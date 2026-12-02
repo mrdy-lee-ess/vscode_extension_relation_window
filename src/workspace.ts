@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { ANALYSIS_CACHE_VERSION, CacheIncompatibility, CacheSaveResult } from './analysis-cache';
 import { CallbackProgress, FileAnalysis, fileKey } from './model';
 import { RelationIndex } from './relations';
-import { runNavigation, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
+import { runNavigation, sameNavigationQuery, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
 import { Minimatch } from 'minimatch';
 import { getHeapStatistics } from 'node:v8';
 import { BuildEpoch, BuildProfile, BuildSourceScope, sameBuildEpoch } from './build-context';
@@ -688,7 +688,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const fallback = () => {
       const stalled = this.workerError?.stalledNavigation;
       if (view && stalled && view.id === stalled.view.id && view.version === stalled.view.version &&
-          JSON.stringify(operation) === JSON.stringify(stalled.operation)) return;
+          sameNavigationQuery(operation, stalled.operation)) return;
       return { value: runNavigation(index, operation) };
     };
     if (!view || this.workerError) return fallback();

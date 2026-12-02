@@ -1054,17 +1054,23 @@ test('a navigation operation that stalls the engine is not replayed in the exten
   const index = workspace.index, worker = workspace.worker, send = worker.postMessage;
   assert.ok(index.navigationView);
   worker.postMessage = message => { if (message.type !== 'navigation') send.call(worker, message); };
-  const operation = { kind: 'functions', text: 'watchdog', limit: 5 };
+  const target = index.findFunctions('watchdog', 1)[0];
+  const root = { id: target.id, name: target.name, uri: target.location.uri };
+  const operation = { kind: 'graph', root, mode: 'callees', depth: 1, expanded: { caller: 2, callee: 3 },
+    filter: 'all', sort: 'name', includeFunctionArguments: false };
   const pending = workspace.navigate(index, operation);
   worker.emit('error', Object.assign(new Error('Dynsight navigation stopped responding.'), {
     code: 'ERR_DYNSIGHT_NAVIGATION_STALLED', stalledNavigation: { view: index.navigationView, operation }
   }));
   assert.equal(await bounded(pending), undefined, 'the timed-out request cannot block the extension host again');
   assert.equal(await workspace.navigate(index, { ...operation }), undefined, 'a view refresh also skips the timed-out request');
+  const reordered = { ...operation, root: { uri: root.uri, name: root.name, id: root.id }, expanded: { callee: 3, caller: 2 } };
+  assert.equal(await workspace.navigate(index, reordered), undefined, 'property order does not change the request');
+  assert.equal((await workspace.navigate(index, { ...operation, depth: 2 })).value.graph.root.name, 'watchdog_target');
   const selection = { kind: 'selection', uri: file.toString(), key: file.toString(), offset: source.indexOf('watchdog_target') };
   assert.equal((await workspace.navigate(index, selection)).value.candidates[0].name, 'watchdog_target');
   await bounded(workspace.reindex());
-  assert.equal((await workspace.navigate(workspace.index, operation)).value[0].name, 'watchdog_target');
+  assert.equal((await workspace.navigate(workspace.index, operation)).value.graph.root.name, 'watchdog_target');
 });
 
 test('saving an already indexed dirty buffer keeps deferred detail without changing generation', async t => {

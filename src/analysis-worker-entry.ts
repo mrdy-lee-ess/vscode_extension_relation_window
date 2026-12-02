@@ -49,16 +49,18 @@ if (isMainThread) {
       analysisWork.resetWindow(now);
       navigationWork.resetWindow(now);
     }
+    // Preserve the stalled query even when another timeout supplies the failure code.
+    const stalledNavigation = activeNavigation && navigationWork.expired(now)
+      ? { view: activeNavigation.view, operation: activeNavigation.operation } : undefined;
     if (now - lastPing >= heartbeatTimeoutMs) {
       onError(Object.assign(new Error('Dynsight extension host stopped responding.'),
-        { code: 'ERR_DYNSIGHT_HOST_UNRESPONSIVE' }));
+        { code: 'ERR_DYNSIGHT_HOST_UNRESPONSIVE', stalledNavigation }));
     } else if (analysisWork.expired(now)) {
       onError(Object.assign(new Error('Dynsight analysis stopped making progress. Run Rebuild Index to retry.'),
-        { code: 'ERR_DYNSIGHT_ANALYSIS_STALLED' }));
-    } else if (activeNavigation && navigationWork.expired(now)) {
-      const { view, operation } = activeNavigation;
+        { code: 'ERR_DYNSIGHT_ANALYSIS_STALLED', stalledNavigation }));
+    } else if (stalledNavigation) {
       onError(Object.assign(new Error('Dynsight navigation stopped responding. Run Rebuild Index to retry.'),
-        { code: 'ERR_DYNSIGHT_NAVIGATION_STALLED', stalledNavigation: { view, operation } }));
+        { code: 'ERR_DYNSIGHT_NAVIGATION_STALLED', stalledNavigation }));
     }
   });
   const monitor = (thread: Worker, onMessage: (message: WorkerReply) => void) => {

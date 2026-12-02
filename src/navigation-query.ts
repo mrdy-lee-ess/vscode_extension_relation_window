@@ -20,6 +20,15 @@ export type NavigationResult<Q extends NavigationQuery> = NavigationResults[Q['k
 export type NavigationReply<Q extends NavigationQuery = NavigationQuery> = { value: NavigationResult<Q> } | { stale: true };
 export interface NavigationRequest { type: 'navigation'; id: number; view: NavigationViewVersion; operation: NavigationQuery }
 
+export function sameNavigationQuery(left: NavigationQuery, right: NavigationQuery): boolean {
+  const orderFields = (_key: string, value: unknown) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+    const fields = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(fields).sort().map(key => [key, fields[key]]));
+  };
+  return JSON.stringify(left, orderFields) === JSON.stringify(right, orderFields);
+}
+
 export function runNavigation<Q extends NavigationQuery>(index: RelationIndex, query: Q): NavigationResult<Q>;
 export function runNavigation(index: RelationIndex, query: NavigationQuery): NavigationResult<NavigationQuery> {
   switch (query.kind) {

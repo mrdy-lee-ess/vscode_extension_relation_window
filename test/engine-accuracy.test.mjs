@@ -268,6 +268,26 @@ test('the watchdog identifies the stalled navigation request while analysis keep
     assert.deepEqual(error.stalledNavigation, query);
   });
 
+test('the watchdog preserves the stalled navigation request when analysis expires on the same tick',
+  { skip: !SearchStore.supported, timeout: 5000 }, async t => {
+    const store = SearchStore.temporary('portable');
+    t.after(store.cleanup);
+    const { child, send, receive, heartbeatTicks } = engineWithWatchdogClock(t, store.filename);
+    send({ type: 'derive', id: 1, versions: [], analyzeCallbacks: false });
+    await receive(message => Buffer.isBuffer(message) && deserialize(message).type === 'basic-ready');
+    // Navigation starts one cancellation grace period after the analysis request.
+    await heartbeatTicks(6);
+    const query = { view: { id: 'test', version: 0 }, operation: { kind: 'functions', text: 'target', limit: 10 } };
+    send({ type: 'navigation', id: 2, ...query });
+    await heartbeatTicks(35);
+    const exited = once(child, 'exit', { signal: AbortSignal.timeout(1000) });
+    child.send({ advance: 5000 });
+    assert.deepEqual(await exited, [1, null]);
+    const error = await receive(message => !!message?.code);
+    assert.equal(error.code, 'ERR_DYNSIGHT_ANALYSIS_STALLED');
+    assert.deepEqual(error.stalledNavigation, query);
+  });
+
 test('the watchdog counts work progress and does not renew a stalled request when queuing work', t => {
   const { WorkWatchdog } = requireTs('../src/engine-watchdog.ts', import.meta.url);
   let now = 0;
