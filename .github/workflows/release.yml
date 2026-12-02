@@ -23,6 +23,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm test
+      - run: node --test test/engine-release.test.mjs
       - run: npm run test:memory
       - run: npm run test:performance
       - run: npm run test:worker
@@ -49,22 +50,29 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Verify release tag
         run: node -e 'if (process.env.GITHUB_REF_NAME !== "v" + require("./package.json").version) process.exit(1)'
-      - run: mkdir -p artifacts && npm run package
+      - name: Package six checksum-pinned Node runtimes and write the VSIX manifest
+        run: node scripts/package-engine.mjs
+      - run: npm run package
       - name: Prepare downloads and checksums
         run: |
           version=$(node -p 'require("./package.json").version')
+          vsix="artifacts/dynsight-$version.vsix"
+          test "$(stat -c %s "$vsix")" -le "$((32 * 1024 * 1024))"
+          for file in engine-manifest.json dynsight-engine-LICENSE.txt; do
+            unzip -p "$vsix" "extension/dist/$file" | cmp - "dist/$file"
+          done
           for platform in windows macos wsl; do
             cp "artifacts/dynsight-$version.vsix" "artifacts/dynsight-$version-$platform.vsix"
           done
           # Older installed versions still request this universal filename.
           cp "artifacts/dynsight-$version.vsix" "artifacts/c-relation-explorer-$version.vsix"
           cd artifacts
-          sha256sum *.vsix > SHA256SUMS.txt
+          sha256sum *.vsix dynsight-engine-*.gz dynsight-engine-LICENSE.txt > SHA256SUMS.txt
       - name: Publish release with all assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           version=$(node -p 'require("./package.json").version')
-          gh release create "$RELEASE_TAG" artifacts/*.vsix artifacts/SHA256SUMS.txt --verify-tag --draft --title "Dynsight $version — Windows / macOS / WSL" --notes-file "docs/releases/$version.md"
+          gh release create "$RELEASE_TAG" artifacts/*.vsix artifacts/dynsight-engine-*.gz artifacts/dynsight-engine-LICENSE.txt artifacts/SHA256SUMS.txt --verify-tag --draft --title "Dynsight $version — Windows / macOS / WSL" --notes-file "docs/releases/$version.md"
           gh release edit "$RELEASE_TAG" --draft=false --latest

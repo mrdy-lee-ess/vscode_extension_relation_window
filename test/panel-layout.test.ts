@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import path from 'node:path';
 import { RelationIndex } from '../src/relations';
+import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 
 const require = createRequire(path.resolve('package.json'));
 const bundle = buildSync({ entryPoints: ['src/view.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode'] }).outputFiles[0].text;
@@ -27,7 +28,7 @@ function harness(layout = 'combined') {
   const module = { exports: {} as any };
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, setTimeout, clearTimeout, require: (name: string) => name === 'vscode' ? vscode : require(name) });
   const index = new RelationIndex();
-  const view = new module.exports.RelationView({ index, indexFor: () => index, changed: new Emitter(), diagnosticsChanged: new Emitter(), failures: new Map(), skipInactive: true, status: 'Index ready' }, {});
+  const view = new module.exports.RelationView({ foreground: true, index, indexFor: () => index, navigate: async (target: RelationIndex, query: NavigationQuery) => ({ value: runNavigation(target, query) }), changed: new Emitter(), diagnosticsChanged: new Emitter(), failures: new Map(), skipInactive: true, status: 'Index ready' }, {});
   const set = (key: string, value: unknown) => { config.set(key, value); settings.fire({ affectsConfiguration: (name: string) => name === `dynsight.${key}` }); };
   const update = (value: string) => { set('contextLayout', value); return view.panelLayout; };
   return { view, index, commands, errors, copied, set, update, pause: (value?: () => Promise<void>) => { pause = value; } };
@@ -64,14 +65,14 @@ test('macro candidate definitions use the current validated location registry',a
   h.index.update({uri:main,text:'void run(void){CHECK(1);}',symbols:[run],references:[{id:'macro-use',name:'CHECK',kind:'call',access:'read',functionId:run.id,ownerId:run.id,location:location(main),conditions:[],macroIds:[first.id,second.id]}],includes:[],issues:[]});
   h.view.root={id:run.id,name:run.name,uri:main};h.view.state.mode='callees';
   try{
-    h.view.refresh();assert.equal(h.view.state.graph.root.children.length,1);
+    await h.view.refresh();assert.equal(h.view.state.graph.root.children.length,1);
     assert.equal(h.view.locations.get(first.id).location.uri,a);assert.equal(h.view.locations.get(second.id).location.uri,b);
-    h.index.remove(b);h.view.refresh();assert.equal(h.view.locations.has(second.id),false);
+    h.index.remove(b);await h.view.refresh();assert.equal(h.view.locations.has(second.id),false);
     await h.view.handleMessage({type:'open',id:second.id});
   }finally{h.view.dispose();}
 });
 
-test('status-only refresh preserves the graph while source and graph settings invalidate it', () => {
+test('status-only refresh preserves the graph while source and graph settings invalidate it', async () => {
   const h = harness(), uri = 'file:///graph-refresh.c';
   const location = { uri, start: 5, end: 9, line: 0, column: 5, endLine: 0, endColumn: 9 };
   const symbol = { id: uri + '#5', name: 'root', kind: 'function' as const, definition: true, pointer: false,
@@ -81,13 +82,13 @@ test('status-only refresh preserves the graph while source and graph settings in
   const original = h.index.graph.bind(h.index); let builds = 0;
   h.index.graph = (...args: Parameters<typeof original>) => { builds++; return original(...args); };
   try {
-    h.view.refresh(); const first = h.view.state.graph;
-    h.view.refresh(); h.view.refresh();
+    await h.view.refresh(); const first = h.view.state.graph;
+    await h.view.refresh(); await h.view.refresh();
     assert.equal(h.view.state.graph, first);
     assert.equal(builds, 1);
-    h.index.update({ ...file, text: 'void root(void){ }' }); h.view.refresh();
+    h.index.update({ ...file, text: 'void root(void){ }' }); await h.view.refresh();
     assert.equal(builds, 2);
-    h.view.state.depth = 2; h.view.refresh();
+    h.view.state.depth = 2; await h.view.refresh();
     assert.equal(builds, 3);
   } finally { h.view.dispose(); }
 });

@@ -3,6 +3,7 @@ import type { CallbackProgress } from './model';
 
 export type AnalysisPhase = 'sources' | 'macros' | 'callbacks' | 'transfer';
 export const copilotWaitMessages = {
+  'panel-hidden': 'Open the Dynsight panel in the active VS Code window to resume analysis.',
   'unsaved-sources': 'Save all modified C/H files in the analysis scope to continue.',
   'indexing': 'Waiting for local indexing to finish.',
   'source-update': 'Waiting for source changes to finish indexing.',
@@ -38,7 +39,7 @@ export interface IndexDiagnostics {
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
   cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
-    reason?: CacheIncompatibility; version?: number; savedVersion?: number; restored: number; saved: number };
+    reason?: CacheIncompatibility | 'size-limit'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {
   run: string;

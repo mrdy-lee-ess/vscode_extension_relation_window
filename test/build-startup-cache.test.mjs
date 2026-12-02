@@ -93,7 +93,7 @@ async function scenario(t, options = {}) {
     }
     const module = { exports: {} };
     const localRequire = Object.assign(name => name === 'vscode' ? vscode : name === 'node:worker_threads' ? { Worker: TracedWorker } : require(name), { resolve: require.resolve });
-    runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, performance, setTimeout, clearTimeout,
+    runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, AbortController, performance, setTimeout, clearTimeout,
       __dirname: path.join(process.cwd(), 'src'), require: localRequire });
     const workspace = new module.exports.WorkspaceIndex(process.cwd(), storage);
     const context = { subscriptions: [], workspaceState: { get: key => saved.get(key), update: async (key, value) => saved.set(key, value) } };

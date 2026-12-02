@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { AnalysisCache, ANALYSIS_CACHE_VERSION } from '../src/analysis-cache';
-import { FileAnalysis } from '../src/model';
+import { FileAnalysis, FlowStatement, ReferenceRecord } from '../src/model';
 
 const file = (uri: string, text: string): FileAnalysis => ({ uri, text, symbols: [], references: [], includes: [], issues: [],
   programs: [{ id: uri + '#0', locals: [], params: [], body: [] }] });
@@ -121,6 +121,56 @@ test('failed generation leaves the last complete manifest usable', async () => t
   assert.equal(await reopened.restore('file:///new.c', 'void new(void){}', true, false), undefined);
 }));
 
+test('cache stops serializing oversized record rows and keeps the previous generation', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.equal((await cache.save([entry()])).saved, true);
+  const large = entry('file:///large.c');
+  const reference: ReferenceRecord = { id: 'ref', name: 'x'.repeat(256 * 1024), kind: 'reference',
+    location: { uri: large.raw.uri, start: 0, end: 1, line: 0, column: 0, endLine: 0, endColumn: 1 }, conditions: [] };
+  const rows = Array<ReferenceRecord>(768).fill(reference);
+  Object.defineProperty(rows, 767, { get: () => { throw new Error('serialized beyond the byte limit'); } });
+  large.raw.references = rows;
+  large.derived.references = rows;
+  const result = await cache.save([large]);
+  assert.deepEqual(result, { saved: false, reason: 'Error: Analysis cache size limit', limitReached: true });
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.deepEqual((await reopened.restore('file:///main.c', entry().raw.text, true, false))?.derived.issues, entry().derived.issues);
+  assert.equal(await reopened.restore(large.raw.uri, large.raw.text, true, false), undefined);
+  assert.equal((await readdir(directory)).filter(name => name.startsWith('generation-')).length, 1);
+}));
+
+test('cache enforces the record size limit inside one function body', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry();
+  const location = { uri: record.raw.uri, start: 0, end: 1, line: 0, column: 0, endLine: 0, endColumn: 1 };
+  const statement: FlowStatement = { kind: 'expression', value: { kind: 'name', name: 'x'.repeat(64 * 1024), location } };
+  const body = Array<FlowStatement>(1200).fill(statement);
+  Object.defineProperty(body, body.length - 1, { get: () => { throw new Error('serialized past the nested byte limit'); } });
+  record.raw.programs![0].body = body;
+  assert.deepEqual(await cache.save([record]), { saved: false, reason: 'Error: Analysis cache size limit', limitReached: true });
+}));
+
+test('chunked records preserve Unicode, reference order and removed fields', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry('file:///chunked.c', '/*한글🙂*/\r\n');
+  record.raw.references = Array.from({ length: 640 }, (_, n): ReferenceRecord => ({
+    id: 'ref-' + n, name: '심볼🙂'.repeat(45), kind: 'reference',
+    location: { uri: record.raw.uri, start: n, end: n + 1, line: 0, column: n, endLine: 0, endColumn: n + 1 },
+    conditions: ['#if OPTION']
+  }));
+  const location = record.raw.references[0].location;
+  record.raw.programs![0].body = record.raw.references.map(ref => ({
+    kind: 'expression', value: { kind: 'name', location, name: ref.name }
+  }));
+  record.raw.systemIncludes = ['stdlib.h'];
+  record.derived.references = record.raw.references.map(ref => ({ ...ref, access: 'write' }));
+  record.derived.systemIncludes = undefined;
+  assert.equal((await cache.save([record])).saved, true);
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  const restored = await reopened.restore(record.raw.uri, record.raw.text, true, false);
+  assert.deepEqual(restored?.raw, record.raw);
+  assert.deepEqual(restored?.derived.references, record.derived.references);
+  assert.equal(restored?.derived.systemIncludes, undefined);
+}));
+
 test('each source has a separate record and completed generations remain bounded', async () => temporary(async directory => {
   const cache = await AnalysisCache.open(directory, 'workspace-v1');
   for (let revision = 0; revision < 4; revision++) {
@@ -154,4 +204,24 @@ test('cleanup never removes another window staging a generation', async () => te
   await mkdir(staging); await writeFile(path.join(staging, 'pending.json'), '{}');
   assert.equal((await cache.save([entry()])).saved, true);
   assert.equal(await readFile(path.join(staging, 'pending.json'), 'utf8'), '{}');
+}));
+
+test('a cache-save checkpoint can suspend a large record between write chunks', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1');
+  const prior = entry();
+  assert.equal((await cache.save([prior])).saved, true);
+  const record = entry('file:///new.c');
+  const row: FlowStatement = { kind: 'expression', value: {
+    kind: 'number', value: '0', location: { uri: record.raw.uri, start: 0, end: 1, line: 0, column: 0, endLine: 0, endColumn: 1 }
+  } };
+  let firstChunkStarted = false;
+  Object.defineProperty(row.value, 'value', { get: () => { firstChunkStarted = true; return '0'.repeat(70_000); } });
+  const body = record.raw.programs![0].body;
+  body.push(row, row);
+  Object.defineProperty(body, 1, { get: () => { throw new Error('serialization continued without checking whether the panel was hidden'); } });
+  const result = await cache.save([record], new Set(), () => {
+    if (firstChunkStarted) throw new Error('suspended at the next write chunk');
+  });
+  assert.deepEqual(result, { saved: false, reason: 'Error: suspended at the next write chunk' });
+  assert.ok(await cache.restore(prior.raw.uri, prior.raw.text, true, false));
 }));

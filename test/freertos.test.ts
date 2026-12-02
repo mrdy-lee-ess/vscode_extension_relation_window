@@ -10,6 +10,16 @@ export async function run() {
   await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.include', detailed ? ['**'] : [], vscode.ConfigurationTarget.Global);
   const start = Date.now();
   const api = await vscode.extensions.getExtension('dylee.dynsight')!.activate();
+  // Capture the initial ready message before revealing the panel.
+  const handleMessage = api.view.handleMessage;
+  let webviewReady = false;
+  api.view.handleMessage = async (message: any) => {
+    const result = await handleMessage.call(api.view, message);
+    if (message?.type === 'ready') webviewReady = true;
+    return result;
+  };
+  api.view.setWindowFocused(true);
+  await vscode.commands.executeCommand('dynsight.explorer.focus');
   let timeout: ReturnType<typeof setTimeout>;
   try {
     await Promise.race([api.workspace.ready.then(() => api.workspace.whenIdle()), new Promise((_, reject) => {
@@ -37,7 +47,7 @@ export async function run() {
   const offset = document.getText().indexOf('prvUnlockQueue');
   assert.ok(offset >= 0);
   editor.selection = new vscode.Selection(document.positionAt(offset + 2), document.positionAt(offset + 2));
-  api.view.track(editor);
+  await api.view.track(editor);
   assert.equal(api.view.state.graph?.root.name, 'prvUnlockQueue');
   assert.ok(api.view.state.graph.root.children.length, 'queue function has incoming references');
   assert.ok(api.view.state.context.tokens.flat().some((token: any) => token.kind === 'function' && token.text === 'prvUnlockQueue'));
@@ -59,13 +69,13 @@ export async function run() {
   assert.ok(memberWrites.length > 0, 'queue member writes resolve through typedefs and pointer declarations');
   assert.ok(memberWrites.every((group: any) => group.sites.every((site: any) => site.member && ['write', 'readwrite'].includes(site.access))));
   editor.selection = new vscode.Selection(document.positionAt(member.location.start), document.positionAt(member.location.start));
-  api.view.track(editor);
+  await api.view.track(editor);
   assert.equal(api.view.state.graph.root.name, 'QueueDefinition.uxMessagesWaiting');
   const tasks = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(vscode.workspace.workspaceFolders![0].uri, 'tasks.c'));
   const tasksEditor = await vscode.window.showTextDocument(tasks);
   const variableOffset = tasks.getText().indexOf('uxCurrentNumberOfTasks');
   tasksEditor.selection = new vscode.Selection(tasks.positionAt(variableOffset), tasks.positionAt(variableOffset));
-  api.view.track(tasksEditor);
+  await api.view.track(tasksEditor);
   assert.equal(api.view.state.graph.root.name, 'uxCurrentNumberOfTasks');
   assert.equal(api.view.state.graph.root.kind, 'variable');
   const accessKinds = new Set(api.view.state.graph.root.children.flatMap((node: any) => node.sites.map((site: any) => site.access)));
@@ -77,13 +87,6 @@ export async function run() {
   const variableName = api.view.state.graph.root.name;
   // Initial webview ready legitimately refreshes the graph. Wait for that handshake
   // before measuring whether subsequent same-symbol cursor movement rebuilds it.
-  const handleMessage = api.view.handleMessage;
-  let webviewReady = false;
-  api.view.handleMessage = async (message: any) => {
-    const result = await handleMessage.call(api.view, message);
-    if (message?.type === 'ready') webviewReady = true;
-    return result;
-  };
   try {
     await vscode.commands.executeCommand('dynsight.open');
     const deadline = Date.now() + 5000;

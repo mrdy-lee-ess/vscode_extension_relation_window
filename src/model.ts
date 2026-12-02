@@ -119,6 +119,7 @@ export interface FileAnalysis {
   projectScoped?: boolean;
   expandMacros?: boolean;
   programs?: FlowProgram[]; initializers?: GlobalInitializer[];
+  packedRegistrations?: { programCount: number; registrationPrograms?: Uint8Array; registrationInitializers?: Uint8Array; statementConditions?: Uint8Array };
   registrationPrograms?: FlowProgram[]; registrationInitializers?: GlobalInitializer[];
   argumentPrograms?: FlowProgram[];
   functionArguments?: ReferenceRecord[];

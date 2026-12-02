@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.103
+
+- Run the C analyzer in a dedicated local Node.js engine. Opening the Dynsight panel installs the matching runtime and verifies its SHA-256. Future sessions reuse it.
+- Read unopened local sources in the engine during initial indexing and cache validation. Open editor buffers keep their unsaved contents.
+- Share search keys through a session SQLite database and link immutable navigation page files into the extension host on supported VS Code versions.
+
 ## 0.1.102 — 2026-11-22
 
 - Expand Salgu to 40 animated scenes in the Relation view. Floor-level scenes leave through the side of the panel.

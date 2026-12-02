@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { RelationView } from '../src/view';
 import { createCliCallbackProvider } from '../src/cli-callback-provider';
+import type { RelationTransfer } from '../src/analysis-worker';
 
 export async function run() {
   const ext = vscode.extensions.getExtension('dylee.dynsight');
@@ -27,6 +28,18 @@ export async function run() {
   await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.macro',true,vscode.ConfigurationTarget.Workspace);
   await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.include',['**'],vscode.ConfigurationTarget.Workspace);
   const api = await ext.activate();
+  const waitFor = async (condition: () => boolean, message: string) => {
+    const deadline = Date.now() + 5000;
+    while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(condition(), `${message} (window focused=${vscode.window.state.focused}, panel visible=${api.view.webview?.visible})`);
+  };
+  // Electron integration test windows may never receive OS focus on headless runners.
+  api.view.setWindowFocused(true);
+  await vscode.commands.executeCommand('workbench.action.terminal.focus');
+  await waitFor(() => !api.workspace.foreground, 'Terminal does not activate Dynsight analysis');
+  assert.equal(api.workspace.worker, undefined, 'cold startup leaves the analysis process unstarted');
+  await vscode.commands.executeCommand('dynsight.explorer.focus');
+  await waitFor(() => api.workspace.foreground, 'the visible Dynsight panel starts analysis');
   const previousClipboard=await vscode.env.clipboard.readText();
   try{for(const name of ['product_network_act_write_nv_data','task_함수']){await api.view.handleMessage({type:'copyFunctionName',requestId:'native-copy',name});assert.equal(await vscode.env.clipboard.readText(),name);}}
   finally{await vscode.env.clipboard.writeText(previousClipboard);}
@@ -48,7 +61,7 @@ export async function run() {
   const updateRelations = async () => {
     await api.workspace.whenIdle();
     if (api.workspace.diagnostics.index.deferredUpdate) await api.workspace.resumeAnalysis();
-    await api.workspace.whenIdle(); api.view.refresh();
+    await api.workspace.whenIdle(); await api.view.refresh();
   };
   assert.equal(automaticReleaseChecks, 0, 'test-mode activation never checks GitHub automatically');
   assert.ok((await vscode.commands.getCommands()).includes('dynsight.checkForUpdates'));
@@ -82,7 +95,7 @@ export async function run() {
     const provider=await createCliCallbackProvider({provider:'claude',executable,model:''});
     assert.equal(JSON.parse(await provider.complete('synthetic callback context',new AbortController().signal)).status,'not-found','CLI transport works inside the actual Electron extension host');
   } finally {await rm(cliFixture,{recursive:true,force:true});}
-  assert.equal(api.workspace.index.files.size, 93, 'all files indexed beyond the document cache limit');
+  assert.equal(api.workspace.index.files.size, 93, `all files indexed beyond the document cache limit (${api.workspace.status}; ${JSON.stringify([...api.workspace.failures].slice(0,2))})`);
   assert.equal(api.workspace.diagnostics.index.cache.saved, 93, 'native workspace writes the saved index');
   assert.equal(api.workspace.diagnostics.index.rebuilds[0].reason, 'startup');
   let openedByReindex = 0;
@@ -118,7 +131,14 @@ export async function run() {
   await vscode.commands.executeCommand('dynsight.open');
   const offset = document.getText().indexOf('check_fault(1)');
   editor.selection = new vscode.Selection(document.positionAt(offset), document.positionAt(offset));
-  await new Promise(resolve => setTimeout(resolve, 500));
+  if (api.workspace.index.navigationView) {
+    const index = api.workspace.index, graph = index.graph;
+    index.graph = () => { throw new Error('The host must not build a Relation graph when the engine view is available'); };
+    try {
+      await api.view.track(editor, true);
+      await waitFor(() => api.view.state.graph?.root.name === 'check_fault', 'the engine supplies the selected graph');
+    } finally { index.graph = graph; }
+  } else await api.view.track(editor, true);
   const selected = { ...api.view.state };
   assert.ok(api.workspace.diagnostics.worker.sample.heapUsed > 0, 'real Worker measurements reach the host');
   const graphBeforeDiagnostics = api.view.state.graph;
@@ -233,7 +253,7 @@ export async function run() {
   assert.equal(api.workspace.diagnostics.index.sourceParses, beforeTyping.sourceParses + 1, 'typing reparses only the edited source');
   assert.equal(api.workspace.diagnostics.index.relationPasses, beforeTyping.relationPasses, 'native typing does not restart project relations');
   assert.equal(api.workspace.diagnostics.index.callbackAnalysis.running, false);
-  api.view.refresh(false);
+  await api.view.refresh(false);
   assert.match(api.view.state.status, /Unsaved.*Save/i, 'the bottom status explains deferred detail without restarting progress');
   await document.save();
   await new Promise(resolve => setTimeout(resolve, 300)); await api.workspace.whenIdle();
@@ -260,11 +280,11 @@ export async function run() {
   const ambiguousEditor = await vscode.window.showTextDocument(ambiguousDocument);
   const ambiguousPosition = ambiguousDocument.positionAt(ambiguousDocument.getText().indexOf('PORT_READY'));
   ambiguousEditor.selection = new vscode.Selection(ambiguousPosition, ambiguousPosition);
-  api.view.track(ambiguousEditor);
+  await api.view.track(ambiguousEditor);
   assert.equal(api.view.state.candidates.length, 2);
   assert.equal(api.view.state.graph, undefined, 'ambiguous new symbol clears previous graph');
   assert.equal(api.view.state.context, undefined, 'ambiguous new symbol clears previous Context');
-  api.view.refresh();
+  await api.view.refresh();
   assert.equal(api.view.state.graph, undefined, 'index refresh cannot restore stale graph');
   await api.view.handleMessage({ type: 'choose', id: api.view.state.candidates[0].id });
   assert.equal(api.view.state.graph.root.name, 'PORT_READY');
@@ -278,7 +298,7 @@ export async function run() {
   const variableEditor = await vscode.window.showTextDocument(variableDocument);
   const variablePosition = variableDocument.positionAt(variableDocument.getText().indexOf('state'));
   variableEditor.selection = new vscode.Selection(variablePosition, variablePosition);
-  api.view.track(variableEditor);
+  await api.view.track(variableEditor);
   assert.equal(api.view.state.graph.root.name, 'state');
   assert.equal(api.view.state.mode, 'callers', 'function preference persists for variable selection');
   assert.equal(api.view.state.graph.root.children.length, 4);
@@ -305,15 +325,15 @@ export async function run() {
   await new Promise(resolve => setTimeout(resolve, 250));
   expectRoot('writer', 'unlocked tracking follows a selected identifier');
   variableEditor.selection = new vscode.Selection(variableDocument.positionAt(writerOffset + 2), variableDocument.positionAt(writerOffset + 2));
-  api.view.track(variableEditor);
+  await api.view.track(variableEditor);
   const sameGraph = api.view.state.graph;
-  api.view.track(variableEditor);
+  await api.view.track(variableEditor);
   if (api.view.state.graph !== sameGraph) trackingFailures.push('moving within the same symbol rebuilds its graph');
   const pendingFile = api.workspace.index.files.get(variableUri.toString());
   api.workspace.index.remove(variableUri.toString());
   const entryOffset = variableDocument.getText().indexOf('entry(void)');
   variableEditor.selection = new vscode.Selection(variableDocument.positionAt(entryOffset), variableDocument.positionAt(entryOffset));
-  api.view.track(variableEditor); // Selection arrives while this file has no index entry.
+  await api.view.track(variableEditor); // Selection arrives while this file has no index entry.
   await new Promise(resolve => setTimeout(resolve, 200));
   api.workspace.index.update(pendingFile);
   api.workspace.changed.fire();
@@ -584,7 +604,7 @@ export async function run() {
   const includeEditor = await vscode.window.showTextDocument(includeDocument);
   const includePosition = includeDocument.positionAt(includeSource.indexOf('include_task'));
   includeEditor.selection = new vscode.Selection(includePosition, includePosition);
-  api.view.track(includeEditor, true);
+  await api.view.track(includeEditor, true);
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   assert.equal(api.view.state.graph.root.name, 'include_task');
   assert.equal(api.view.state.graph.root.children[0].name, 'include_target');
@@ -597,11 +617,11 @@ export async function run() {
   assert.equal(api.view.state.context.location.start, includeSource.indexOf('include_argument);'), 'partial argument previews its original location');
   const includeArgumentPosition = includeDocument.positionAt(includeSource.indexOf('include_argument(void)'));
   includeEditor.selection = new vscode.Selection(includeArgumentPosition, includeArgumentPosition);
-  api.view.track(includeEditor, true);
+  await api.view.track(includeEditor, true);
   await api.view.handleMessage({ type: 'mode', value: 'callers' });
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['include_task']);
   includeEditor.selection = new vscode.Selection(includePosition, includePosition);
-  api.view.track(includeEditor, true);
+  await api.view.track(includeEditor, true);
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(includeRoot, 'h27.h'), Buffer.from(''));
   await includeIdle();
@@ -670,13 +690,13 @@ export async function run() {
   const parsesBeforeCallbackNavigation = api.workspace.diagnostics.index.sourceParses;
   const callbackPosition = pointerDocument.positionAt(pointerSource.indexOf('review_ops.run()') + 'review_ops.'.length);
   pointerEditor.selection = new vscode.Selection(callbackPosition, callbackPosition);
-  api.view.track(pointerEditor, true);
+  await api.view.track(pointerEditor, true);
   assert.deepEqual(api.view.state.callback?.targets.map((s: any) => s.name), ['pointer_target'],
     'selecting a callback member exposes its inferred target');
   for (const enabled of [false, true]) {
     await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.macro', enabled, vscode.ConfigurationTarget.Workspace);
     await new Promise(resolve => setTimeout(resolve, 100)); await updateRelations();
-    api.view.track(pointerEditor, true); api.view.refresh();
+    await api.view.track(pointerEditor, true); await api.view.refresh();
     assert.equal(api.view.state.analyzeCallbacks, enabled);
     assert.equal(!!api.view.state.callback, enabled, 'callback selection follows its independent setting');
     if (!enabled) assert.equal(api.view.state.graph?.root.kind, 'variable', 'off preserves ordinary member navigation');
@@ -692,13 +712,13 @@ export async function run() {
   api.workspace.index.remove(pointerUri.toString());
   await api.view.handleMessage({ type: 'choose', id: callbackTargetId });
   api.workspace.index.update(callbackFile);
-  api.view.refresh();
+  await api.view.refresh();
   assert.equal(api.view.state.callback?.targets[0].name, 'pointer_target', 'stale candidate clicks preserve the call-site selection for recovery');
   await api.view.handleMessage({ type: 'choose', id: api.view.state.callback.targets[0].id });
   assert.equal(api.view.state.graph.root.name, 'pointer_target');
   assert.equal(api.view.state.callback, undefined);
   await api.view.handleMessage({ type: 'lock' });
-  api.view.track(pointerEditor, true);
+  await api.view.track(pointerEditor, true);
   assert.equal(api.view.state.graph.root.name, 'pointer_target', 'pin pauses callback tracking too');
   await api.view.handleMessage({ type: 'lock' });
   assert.equal(api.view.state.callback?.targets[0].name, 'pointer_target', 'unpin resumes callback tracking');
@@ -729,7 +749,7 @@ export async function run() {
   await new Promise(resolve=>setTimeout(resolve,500));await updateRelations();
   const shortCircuitPosition=shortCircuitDocument.positionAt(shortCircuitSource.indexOf('cb();'));
   shortCircuitEditor.selection=new vscode.Selection(shortCircuitPosition,shortCircuitPosition);
-  api.view.track(shortCircuitEditor,true);
+  await api.view.track(shortCircuitEditor,true);
   assert.deepEqual(api.view.state.callback?.targets.map((symbol:any)=>symbol.name).sort(),['short_circuit_first','short_circuit_second'],'packaged callback selection preserves both short-circuit paths');
   await vscode.workspace.fs.delete(shortCircuitUri);
   await new Promise(resolve=>setTimeout(resolve,500));await updateRelations();
@@ -744,7 +764,7 @@ export async function run() {
   const registeredEditor = await vscode.window.showTextDocument(registeredDocument);
   const registeredPosition = registeredDocument.positionAt(registeredSource.indexOf('ccc->cb_preprocess') + 5);
   registeredEditor.selection = new vscode.Selection(registeredPosition, registeredPosition);
-  api.view.track(registeredEditor, true);
+  await api.view.track(registeredEditor, true);
   assert.equal(api.view.state.analyzeCallbacks, false);
   assert.deepEqual(api.view.state.callback?.targets.map((symbol: any) => symbol.name), ['registered_target'], 'static OFF exposes explicit registrations at the actual call site');
   await api.view.handleMessage({ type: 'choose', id: api.view.state.callback.targets[0].id });
@@ -767,7 +787,7 @@ export async function run() {
   await api.view.handleMessage({type:'mode',value:'both'});
   for (const name of ['sparse_run', 'sparse_array']) {
     const position = sparseDocument.positionAt(sparseSource.indexOf(name + '('));
-    sparseEditor.selection = new vscode.Selection(position,position); api.view.track(sparseEditor,true);
+    sparseEditor.selection = new vscode.Selection(position,position); await api.view.track(sparseEditor,true);
     const target = api.view.state.graph.root.children.find((node:any)=>node.name==='sparse_target');
     assert.equal(target.callKind,'inferred');
     assert.ok(target.sites.every((site:any)=>site.inference.incomplete===false));
@@ -790,7 +810,7 @@ export async function run() {
     do {
       await updateRelations();
       // Worker idle does not include the file watcher or the View's 70ms refresh timer.
-      api.view.refresh();
+      await api.view.refresh();
       const detail=api.view.state.callbackDiagnostics.find((item:any)=>item.symbol==='limit_update');
       if(api.workspace.sourceFiles.has(limitUri.toString())===expected&&!!detail===expected)return detail;
       await new Promise(resolve=>setTimeout(resolve,50));
@@ -814,7 +834,7 @@ export async function run() {
   const layoutEditor = await vscode.window.showTextDocument(layoutDocument);
   const layoutPosition = layoutDocument.positionAt(layoutSource.indexOf('layout_pivot(void)'));
   layoutEditor.selection = new vscode.Selection(layoutPosition, layoutPosition);
-  api.view.track(layoutEditor, true);
+  await api.view.track(layoutEditor, true);
   await api.view.handleMessage({ type: 'mode', value: 'both' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
   assert.equal(api.view.state.graph.root.name, 'layout_pivot');
@@ -826,6 +846,7 @@ export async function run() {
   assert.equal(api.view.state.graph.root.name, 'layout_pivot');
   const originalAnalysis = api.workspace.index.files.get(layoutUri.toString());
   await vscode.workspace.getConfiguration('dynsight').update('calleeSort', 'source', vscode.ConfigurationTarget.Workspace);
+  await waitFor(() => api.view.state.graph?.root.children[0]?.name === 'layout_z', 'source order arrives from the engine');
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['layout_z', 'layout_a']);
   assert.equal(vscode.workspace.getConfiguration('dynsight').inspect('calleeSort')!.workspaceValue, 'source');
   for (const layout of ['combined-keep-left-sidebar', 'combined-center', 'combined-keep-right-sidebar', 'combined-full-width']) {
@@ -866,16 +887,17 @@ export async function run() {
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
   const argumentsDocument = await vscode.workspace.openTextDocument(argumentsUri);
   const argumentsEditor = await vscode.window.showTextDocument(argumentsDocument);
-  const selectArgumentSymbol = (name: string) => {
+  const selectArgumentSymbol = async (name: string) => {
     const pos = argumentsDocument.positionAt(argumentsSource.indexOf(name + '(void)'));
-    argumentsEditor.selection = new vscode.Selection(pos, pos); api.view.track(argumentsEditor, true);
+    argumentsEditor.selection = new vscode.Selection(pos, pos); await api.view.track(argumentsEditor, true);
   };
-  selectArgumentSymbol('arg_target'); await api.view.handleMessage({ type: 'mode', value: 'callers' });
+  await selectArgumentSymbol('arg_target'); await api.view.handleMessage({ type: 'mode', value: 'callers' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
   assert.equal(api.view.state.includeFunctionArguments, false);
   assert.deepEqual(api.view.state.graph.root.children, []);
   const argumentAnalysis = api.workspace.index.files.get(argumentsUri.toString());
   await vscode.workspace.getConfiguration('dynsight').update('includeFunctionArguments', true, vscode.ConfigurationTarget.Workspace);
+  await api.view.refresh();
   assert.equal(api.view.state.graph.root.name, 'arg_target');
   assert.equal(api.workspace.index.files.get(argumentsUri.toString()), argumentAnalysis, 'argument option reuses the index');
   const originArgument = api.view.state.graph.root.children.find((node: any) => node.name === 'arg_origin');
@@ -885,13 +907,14 @@ export async function run() {
   assert.equal(api.view.state.context.location.start, argumentOffset, 'incoming argument previews the original argument');
   await api.view.handleMessage({ type: 'open', id: originArgument.sites[0].id });
   assert.equal(argumentsDocument.offsetAt(vscode.window.activeTextEditor!.selection.start), argumentOffset);
-  selectArgumentSymbol('arg_origin'); await api.view.handleMessage({ type: 'mode', value: 'callees' });
+  await selectArgumentSymbol('arg_origin'); await api.view.handleMessage({ type: 'mode', value: 'callees' });
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['arg_svc', 'arg_target']);
   const outgoingArgument = api.view.state.graph.root.children.find((node: any) => node.name === 'arg_target');
   await api.view.handleMessage({ type: 'selectNode', key: outgoingArgument.key });
   assert.equal(api.view.state.context.location.start, argumentOffset);
   assert.deepEqual(api.view.state.graph.root.children.find((node: any) => node.name === 'arg_target').children.map((node: any) => node.name), ['arg_leaf']);
   await vscode.workspace.getConfiguration('dynsight').update('includeFunctionArguments', false, vscode.ConfigurationTarget.Workspace);
+  await api.view.refresh();
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['arg_svc']);
   assert.equal(api.workspace.index.files.get(argumentsUri.toString()), argumentAnalysis);
   await vscode.workspace.fs.delete(argumentsUri);
@@ -924,16 +947,13 @@ export async function run() {
   assert.ok(api.workspace.index.files.size > 90, 'rebuilding after Worker failure restores the index');
   const limitedWorker = api.workspace.worker;
   let injectedMemoryNotice = false;
-  api.workspace.request = function(message: any) {
-    const request = originalRequest.call(this, message);
-    if (message.type !== 'derive' || injectedMemoryNotice) return request;
+  const injectMemoryNotice = (message: RelationTransfer) => {
+    if (message.type !== 'derived-file' || injectedMemoryNotice) return;
     injectedMemoryNotice = true;
-    return { ...request, promise: request.promise.then((result: any) => {
-      result.files[0].issues.push('Macro analysis memory budget reached; results may be incomplete.');
-      return result;
-    }) };
+    message.file.issues.push('Macro analysis memory budget reached; results may be incomplete.');
   };
-  try { await api.workspace.reindex(); } finally { api.workspace.request = originalRequest; }
+  limitedWorker.prependListener('message', injectMemoryNotice);
+  try { await api.workspace.reindex(); } finally { limitedWorker.off('message', injectMemoryNotice); }
   assert.ok(injectedMemoryNotice);
   assert.match(api.workspace.status, /^Partial index: memory budget/);
   await api.workspace.reindex(); await api.workspace.whenIdle();
@@ -979,13 +999,13 @@ export async function run() {
     'AI retains the basic callback index used by files outside the selected compile projection');
   const buildDocument=await vscode.workspace.openTextDocument(buildSourceUri),buildEditor=await vscode.window.showTextDocument(buildDocument);
   const buildPosition=buildDocument.positionAt(buildSource.lastIndexOf('native_cb();')+2);
-  buildEditor.selection=new vscode.Selection(buildPosition,buildPosition);api.view.state.locked=false;api.view.track(buildEditor,true);
+  buildEditor.selection=new vscode.Selection(buildPosition,buildPosition);api.view.state.locked=false;await api.view.track(buildEditor,true);
   assert.deepEqual(api.view.state.callback.targets.map((target:any)=>target.name),['native_first']);
   assert.equal(api.view.state.context.location.uri,buildSourceUri.toString(),'Context uses the original source URI');
   const sourceParses=api.workspace.diagnostics.index.sourceParses;
   await vscode.workspace.fs.writeFile(makeUri,Buffer.from(makeText(2)));
   await vscode.commands.executeCommand('dynsight.refreshBuildConfiguration');await api.workspace.whenIdle();
-  api.view.track(buildEditor,true);api.view.refresh();
+  await api.view.track(buildEditor,true);await api.view.refresh();
   assert.equal(api.workspace.buildProfile.units[0].compiler,'diab');
   assert.equal(api.workspace.buildProfile.units[0].status,'resolved');
   assert.deepEqual(api.workspace.index.callbackAt(buildSourceUri.toString(),buildSource.lastIndexOf('native_cb();')+2).targets.map((target:any)=>target.name),['native_second']);
@@ -997,7 +1017,7 @@ export async function run() {
   const slotDocument = await vscode.workspace.openTextDocument(slotUri), slotEditor = await vscode.window.showTextDocument(slotDocument);
   const slotPosition = slotDocument.positionAt(slotSource.indexOf('slot_A('));
   slotEditor.selection = new vscode.Selection(slotPosition, slotPosition);
-  api.view.state.locked = false; api.view.track(slotEditor, true);
+  api.view.state.locked = false; await api.view.track(slotEditor, true);
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
   await api.view.handleMessage({ type: 'selectNode', key: api.view.state.graph.root.children.find((node: any) => node.name === 'slot_Side').key });
@@ -1019,7 +1039,7 @@ export async function run() {
   assert.equal(JSON.stringify(api.view.state.context), slotContext, 'native undo keeps the currently selected function preview');
   await api.view.handleMessage({ type: 'back' }); assert.equal(JSON.stringify(api.view.state.graph), slotInitial);
   assert.equal(JSON.stringify(api.view.state.context), slotContext, 'native undo keeps Context when its branch disappears');
-  await vscode.window.showTextDocument(buildDocument); api.view.track(buildEditor, true);
+  await vscode.window.showTextDocument(buildDocument); await api.view.track(buildEditor, true);
   await api.view.handleMessage({ type: 'recallSlot', slot: 0 });
   assert.equal(JSON.stringify(api.view.state.graph), slotExpanded, 'native recall restores saved expansions');
   assert.equal(api.view.state.locked, false, 'native recall preserves Following Selection');
@@ -1031,7 +1051,7 @@ export async function run() {
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(JSON.stringify(api.view.state.graph), slotExpanded, 'delayed source events preserve the full recalled tree');
   const leafPosition = slotDocument.positionAt(slotSource.indexOf('slot_D('));
-  slotEditor.selection = new vscode.Selection(leafPosition, leafPosition); api.view.track(slotEditor, true);
+  slotEditor.selection = new vscode.Selection(leafPosition, leafPosition); await api.view.track(slotEditor, true);
   assert.equal(api.view.state.graph.root.name, 'slot_D', 'following still tracks editor selections after recall');
   await api.view.handleMessage({ type: 'pinNode', key: 'root' });
   await api.view.handleMessage({ type: 'recallSlot', slot: 0 });
@@ -1109,9 +1129,30 @@ export async function run() {
     assert.equal(currentConfig().inspect('smartAnalysis.ai')?.workspaceValue,undefined,'cancelling a User checkbox does not leave a hidden workspace override');
     console.log('Native AI setup passed: two real pickers, default/live-catalog model choice, checkbox enable/cancel, zero inference requests');
   }
+  const foregroundUri = vscode.Uri.joinPath(root, 'foreground-check.c'), worker = api.workspace.worker;
+  const beforeForeground = api.workspace.diagnostics.index;
+  api.view.setWindowFocused(false);
+  assert.equal(api.workspace.foreground, false, 'losing window focus pauses the visible Dynsight panel');
+  api.view.setWindowFocused(true);
+  assert.equal(api.workspace.foreground, true, 'window focus resumes the visible Dynsight panel');
+  await vscode.commands.executeCommand('workbench.action.terminal.focus');
+  await waitFor(() => !api.workspace.foreground, 'switching to Terminal suspends the opened Dynsight panel');
+  await vscode.workspace.fs.writeFile(foregroundUri, Buffer.from('void foreground_check(void){}'));
+  await waitFor(() => api.workspace.deferredSources.has(foregroundUri.toString()), 'the hidden panel records changes without parsing');
+  assert.equal(api.workspace.diagnostics.index.sourceParses, beforeForeground.sourceParses);
+  assert.equal(api.workspace.index.files.has(foregroundUri.toString()), false);
+  await vscode.commands.executeCommand('dynsight.explorer.focus');
+  await waitFor(() => api.workspace.index.files.has(foregroundUri.toString()), 'the pending source is parsed on return to Dynsight');
+  assert.equal(api.workspace.worker, worker);
+  assert.equal(api.workspace.diagnostics.index.rebuildCount, beforeForeground.rebuildCount);
+  await vscode.workspace.fs.delete(foregroundUri);
+  await waitFor(() => !api.workspace.index.files.has(foregroundUri.toString()), 'the temporary source is removed from the saved index');
+  await api.workspace.resumeAnalysis();
+  console.log('Native foreground tab suspension and warm resume passed');
   const output = process.env.C_RELATION_TEST_OUTPUT!;
   await mkdir(path.dirname(output), { recursive: true });
   await writeFile(path.join(path.dirname(output), 'diagnostic-report.md'), report);
+  await writeFile(process.env.DYNSIGHT_ENGINE_PID_OUTPUT!, String(worker.pid));
   await writeFile(output, JSON.stringify({ passed: true, functionArguments: true, memberSyntax: true, boundedIncludeTraversal: true, partialFunctionArguments: true, workerRecovery: true, checks: ['cast, returned, anonymous and initialized member navigation', 'workspace-persistent sorting, layout and direction preferences', 'native Settings entry point, separate Context registration and shared navigation', 'dual-direction call-site preview and index reuse', 'Context source navigation and relation reroot', 'Context cross-file variable navigation', 'Context lock and stale-message checks', 'selected identifier tracking', 'selection retry after indexing', 'unlock follows latest editor', 'same-symbol graph reuse', 'variable selection and access filters', 'variable actual-site preview preserves editor', 'variable access filter validation', 'variable uses continue into caller tree', 'activation', '93-file index completion', 'indexing does not open documents', 'WASM worker', 'click tracking', 'variable icon data', 'call sites', 'Context preserves editor', 'mode/depth/expand/collapse', 'locked root', 'explicit source open', 'invalid message target', '#if0 setting reindex', 'unsaved buffer', 'file create/delete', 'ambiguous symbol clears stale graph and Context', 'candidate selection'] }, null, 2));
   console.log('Dynsight extension integration checks passed');
 }

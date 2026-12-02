@@ -8,12 +8,14 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   const missing = (error: unknown) => ['FileNotFound', 'ENOENT'].includes((error as { code?: string }).code ?? '');
   const fs: BuildFileSystem = {
     readText: async uri => {
+      if (workspace.foreground === false && !await workspace.waitForForeground()) return;
       try {
         const data = await vscode.workspace.fs.readFile(vscode.Uri.parse(uri));
         return data.byteLength > (/\/compile_commands\.json$/i.test(uri) ? 16*1024*1024 : 1_048_576) ? undefined : Buffer.from(data).toString('utf8');
       } catch (error) { if (missing(error)) return; throw error; }
     },
     list: async uri => {
+      if (workspace.foreground === false && !await workspace.waitForForeground()) return [];
       try { return (await vscode.workspace.fs.readDirectory(vscode.Uri.parse(uri))).map(([name, type]) => ({ uri: resolveBuildUri(uri, name), kind: type & vscode.FileType.SymbolicLink ? 'link' as const : type & vscode.FileType.Directory ? 'directory' as const : 'file' as const })); }
       catch (error) { if (missing(error)) return []; throw error; }
     }
@@ -27,6 +29,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   const changed = () => workspace.changed.fire();
   async function refresh(force = false, initial = false) {
     if (!initial) await workspace.ready;
+    if (workspace.foreground === false && !await workspace.waitForForeground()) return;
     if (disposed) return;
     if (force) { cache.clear(); inputKey = ''; }
     const files = sources(), folders = vscode.workspace.workspaceFolders ?? [];
@@ -69,7 +72,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
       workspace.buildStatus = { label: `Build configuration: ${String(error)}`, state: 'error', candidates: entries.length, resolved: 0, unresolved: 0 }; changed();
     }
   }
-  function schedule(force = false) { if (!initialized) return; clearTimeout(timer); timer = setTimeout(() => { void refresh(force); }, 150); }
+  function schedule(force = false) { if (!initialized) return; clearTimeout(timer); if (workspace.foreground !== false) timer = setTimeout(() => { void refresh(force); }, 150); }
   function report() {
     if (!current) {
       if(!discoveryIssues.length)return;
@@ -115,8 +118,14 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   const subscriptions = [watcher, watcher.onDidCreate(uri=>onMetadata(uri,true)), watcher.onDidChange(uri=>onMetadata(uri)), watcher.onDidDelete(uri=>onMetadata(uri,true)),
     workspace.changed.event(() => schedule()), vscode.workspace.onDidChangeWorkspaceFolders(() => schedule(true)),
     vscode.workspace.onDidChangeConfiguration(event => { if (['include', 'exclude'].some(key => event.affectsConfiguration('dynsight.' + key))) schedule(true); }),
-    vscode.commands.registerCommand('dynsight.selectBuildConfiguration', () => select()),
-    vscode.commands.registerCommand('dynsight.refreshBuildConfiguration', async () => { await refresh(true); await report(); })];
+    vscode.commands.registerCommand('dynsight.selectBuildConfiguration', async () => {
+      if (workspace.foreground === false) await vscode.commands.executeCommand('dynsight.explorer.focus');
+      await select();
+    }),
+    vscode.commands.registerCommand('dynsight.refreshBuildConfiguration', async () => {
+      if (workspace.foreground === false) await vscode.commands.executeCommand('dynsight.explorer.focus');
+      await refresh(true); await report();
+    })];
   if (selected) workspace.setBuildInitializer(() => refresh(false, true));
   const ready = workspace.ready.then(async () => { initialized = true; await refresh(); });
   const service = { ready, refresh, dispose() { disposed = true; revision++; clearTimeout(timer); subscriptions.forEach(value => value.dispose()); cache.clear(); } };

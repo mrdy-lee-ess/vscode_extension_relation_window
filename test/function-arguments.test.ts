@@ -2,6 +2,7 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
+import { FunctionArguments } from '../src/function-arguments';
 import { RelationIndex } from '../src/relations';
 import { FileAnalysis } from '../src/model';
 
@@ -66,6 +67,25 @@ test('partial argument candidates reuse cached identity and recover after depend
   const repaired = analyzer.derive(raw.map(file => file.uri === 'file:///demo/h18.h' ? analyzer.analyze(file.uri, '') : file));
   assert.equal(args(repaired).length, 1);
   assert.equal(args(repaired)[0].inference?.incomplete, undefined, 'a repaired environment clears partial markers');
+});
+
+test('literal callback arguments read each file before opening the next call table', () => {
+  const files = ['one', 'two'].map(name => analyzer.analyze('file:///' + name + '.c',
+    'typedef void(*CB)(void); static void target(void){} void sink(CB); void run(void){sink(target);}'));
+  const index = new RelationIndex('bindings');
+  for (const file of files) index.update(file);
+  const reads: string[] = [];
+  for (const file of files) for (const key of ['references', 'programs'] as const) {
+    const value = file[key];
+    Object.defineProperty(file, key, { get: () => { reads.push(key + ':' + file.uri); return value; } });
+  }
+  const facts = new FunctionArguments(files, index);
+  assert.ok(reads.indexOf('programs:file:///one.c') < reads.indexOf('references:file:///two.c'), reads.join(', '));
+  for (const file of files) {
+    const results = facts.forFile(file.uri);
+    assert.equal(results.length, 1);
+    assert.equal(index.symbol(results[0].targetId!)?.location.uri, file.uri);
+  }
 });
 
 test('direct/address arguments retain exact locations and opaque receiver metadata', () => {

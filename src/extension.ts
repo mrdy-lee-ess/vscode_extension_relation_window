@@ -1,4 +1,7 @@
 import * as vscode from 'vscode';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { resolveEngineRuntime } from './engine-runtime';
 import { WorkspaceIndex } from './workspace';
 import { RelationView } from './view';
 import { registerUpdates } from './update-service';
@@ -10,6 +13,8 @@ import { registerScopeFolders } from './scope-folders';
 import { registerBuildConfigurations } from './build-service';
 import { registerMarkdownPreview } from './markdown-preview';
 
+let activeWorkspace: WorkspaceIndex | undefined;
+
 export async function activate(context: vscode.ExtensionContext) {
   if (!await prepareUpgrade()) return;
   try { await migrateSettings(context.extension.packageJSON.contributes.configuration.properties); }
@@ -19,24 +24,33 @@ export async function activate(context: vscode.ExtensionContext) {
   }
   registerUpdates(context);
   registerScopeFolders(context);
-  const workspace = new WorkspaceIndex(context.extensionPath, context.storageUri?.fsPath);
+  const workspace = activeWorkspace = new WorkspaceIndex(context.extensionPath, context.storageUri?.fsPath, false, async signal => {
+    const dist = path.join(context.extensionPath, 'dist');
+    if (context.extensionMode !== vscode.ExtensionMode.Production) {
+      // Created by the local build; never included in a distributed VSIX.
+      return JSON.parse(await readFile(path.join(dist, 'development-node.json'), 'utf8')).execPath;
+    }
+    const manifest = JSON.parse(await readFile(path.join(dist, 'engine-manifest.json'), 'utf8'));
+    return resolveEngineRuntime(context.globalStorageUri.fsPath, context.extension.packageJSON.version, manifest, { signal });
+  });
   registerBuildConfigurations(context, workspace);
   const copilot = registerCopilotCallbacks(context, workspace);
   const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState);
   registerIssueReporting(context, workspace, view);
+  const reveal = () => vscode.commands.executeCommand('dynsight.explorer.focus');
   let timer: ReturnType<typeof setTimeout> | undefined;
   const openGuide = registerMarkdownPreview(context);
   context.subscriptions.push(workspace, view,
     vscode.window.registerWebviewViewProvider('dynsight.explorer', { resolveWebviewView: webview => view.resolveWebviewView(webview) }),
     vscode.window.registerWebviewViewProvider('dynsight.context', { resolveWebviewView: webview => view.resolveWebviewView(webview, true) }),
     vscode.commands.registerCommand('dynsight.open', async () => {
-      await vscode.commands.executeCommand('dynsight.explorer.focus');
+      await reveal();
       await workspace.ready;
-      view.track(vscode.window.activeTextEditor);
+      await view.track(vscode.window.activeTextEditor);
     }),
-    vscode.commands.registerCommand('dynsight.reindex', () => workspace.reindex()),
+    vscode.commands.registerCommand('dynsight.reindex', async () => { await reveal(); await workspace.reindex(); }),
     vscode.commands.registerCommand('dynsight.stopLocalAnalysis', () => workspace.stopAnalysis()),
-    vscode.commands.registerCommand('dynsight.resumeLocalAnalysis', () => workspace.resumeAnalysis()),
+    vscode.commands.registerCommand('dynsight.resumeLocalAnalysis', async () => { await reveal(); await workspace.resumeAnalysis(); }),
     vscode.commands.registerCommand('dynsight.selectSmartAnalysisFolders', () => selectDetailedAnalysisFolders()),
     vscode.commands.registerCommand('dynsight.selectDetailedAnalysisFolders', () => selectDetailedAnalysisFolders()),
     vscode.commands.registerCommand('dynsight.selectMacroExpansionFolders', () => selectMacroExpansionFolders().catch(error =>
@@ -48,10 +62,11 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('dynsight.helpKorean', () => openGuide('ko')),
     vscode.commands.registerCommand('dynsight.helpEnglish', () => openGuide('en')),
     vscode.window.onDidChangeTextEditorSelection(event => {
-      clearTimeout(timer); timer = setTimeout(() => view.track(event.textEditor), 80);
+      clearTimeout(timer);
+      if (workspace.foreground) timer = setTimeout(() => { void view.track(event.textEditor); }, 80);
     }),
-    vscode.window.onDidChangeActiveTextEditor(editor => view.track(editor)),
-    vscode.window.onDidChangeWindowState(() => view.publishMascotAvailability()),
+    vscode.window.onDidChangeActiveTextEditor(editor => { void view.track(editor); }),
+    vscode.window.onDidChangeWindowState(state => view.setWindowFocused(state.focused)),
     { dispose: () => clearTimeout(timer) });
   void workspace.ready.then(() => view.track(vscode.window.activeTextEditor));
   // Preserve existing custom keybindings without exposing old command labels.
@@ -60,4 +75,10 @@ export async function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(vscode.commands.registerCommand(command.replace(/^dynsight\./, 'cRelation.'),
       (...args: unknown[]) => vscode.commands.executeCommand(command, ...args)));
   return { workspace, view };
+}
+
+export function deactivate() {
+  const workspace = activeWorkspace;
+  activeWorkspace = undefined;
+  return workspace?.dispose();
 }

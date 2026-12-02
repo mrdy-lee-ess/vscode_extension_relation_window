@@ -14,6 +14,8 @@ export async function run() {
   const withinDeadline = new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error('Large workspace indexing exceeded 120 seconds')), 120000); });
   try {
     const api = await vscode.extensions.getExtension('dylee.dynsight')!.activate();
+    api.view.setWindowFocused(true);
+    await vscode.commands.executeCommand('dynsight.explorer.focus');
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'target.c'));
     const editor = await vscode.window.showTextDocument(doc);
     while (!api.workspace.index.files.has(doc.uri.toString())) await Promise.race([withinDeadline, new Promise(r => setTimeout(r, 20))]);

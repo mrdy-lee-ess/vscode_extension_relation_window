@@ -66,7 +66,7 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     return detailed(uri) && (scope.unified || (match(config.get<string[]>('copilotInclude', []), relative) && !match(config.get<string[]>('copilotExclude', []), relative)));
   }
   function project() {
-    if (disposed) return;
+    if (disposed || workspace.foreground === false) return;
     const resolved=resolvedOverrides();
     activity.manualReview=resolved.filter(value=>value.status==='needs-review').length;activity.manualInactive=resolved.filter(value=>value.status==='inactive').length;
     const manual = resolved.filter(value => value.status !== 'active' || detailed(value.record.uri));
@@ -74,8 +74,8 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     workspace.copilotDiagnostics={...activity};workspace.diagnosticsChanged.fire();workspace.changed.fire();
   }
   function snapshot(): CopilotSnapshot {
-    const all=new Map(indexes().flatMap(index=>[...index.files.values()].map(file=>[fileKey(file),file] as const)));
-    const files = [...all.values()].map(file => file.references.some(ref => ['ai-candidate', 'user-confirmed'].includes(ref.callKind ?? '')) ?
+    const all=new Map(indexes().flatMap(index=>[...index.files.values()].map(file=>[fileKey(file),{file,index}] as const)));
+    const files = [...all.values()].map(({file,index}) => index.hasCallbackHints(file) ?
       {...file, references: file.references.filter(ref => !['ai-candidate', 'user-confirmed'].includes(ref.callKind ?? ''))} : file);
     return {generation: workspace.generation, settingsKey: workspace.analysisKey, scopeRevision: revision, files, callsiteUris: new Set(files.filter(file => eligible(file.uri)).map(file => file.uri))};
   }
@@ -191,7 +191,7 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
       }}});
   }
   async function analyzeAutomatically() {
-    if (disposed || running || configuring) return;
+    if (disposed || running || configuring || workspace.foreground === false) return;
     if (automaticPaused) { project(); return; }
     if (!enabled()) { project(); status('off'); return; }
     if (!canAnalyze()) { activity.automatic = true; status('waiting-for-saved-index'); return; }
@@ -244,7 +244,7 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     const index=indexForSite(site);
     const members=site.file.references.filter(ref=>ref.member&&ref.location.start>=site.call.location.start&&ref.location.end<=site.call.location.end);
     const bindings = members.length ? members.flatMap(ref=>index.resolveReference(ref)) : index.resolveReference(site.call);
-    const signatures = bindings.flatMap(symbol => symbol.signature ? [symbol.signature] : index.symbols().filter(type => type.kind === 'type' && type.name === symbol.type?.name && type.signature).map(type => type.signature!));
+    const signatures = bindings.flatMap(symbol => symbol.signature ? [symbol.signature] : index.symbolsNamed(symbol.type?.name ?? '').filter(type => type.kind === 'type' && type.signature).map(type => type.signature!));
     const actual = target.signature;
     if (!actual?.parameters || !signatures.length) return 'unknown';
     const known = signatures.filter(value => value.parameters); if (!known.length) return 'unknown';
@@ -261,7 +261,9 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
   const actions = {
     async search(action: CallbackActionHandle, query: string): Promise<CallbackTargetChoice[]> {
       const {site} = await siteFor(action), text = query.trim().toLowerCase();
-      return indexForSite(site).symbols().filter(symbol => symbol.kind === 'function' && symbol.definition && symbol.name.toLowerCase().includes(text)).slice(0, 50)
+      const reply = await workspace.navigate(indexForSite(site), { kind: 'functions', text, limit: 50 });
+      if (!reply || !canAnalyze()) throw new Error('The index changed. Search again.');
+      return reply.value
         .map(target => ({id: target.id, name: target.name, location: target.location, compatibility: compatibility(site, target), reason: compatibility(site, target) === 'incompatible' ? 'Function signature does not match the callback.' : undefined}));
     },
     async setTarget(action: CallbackActionHandle, targetId: string) {
@@ -321,6 +323,10 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
   };
   async function command(recheck = false, action?: CallbackActionHandle) {
     if (!enabled()) { await vscode.window.showInformationMessage('Enable Smart Analysis: AI in Dynsight Settings to analyze unresolved callbacks automatically.'); return; }
+    if (workspace.foreground === false) {
+      await vscode.commands.executeCommand('dynsight.explorer.focus');
+      if (!await workspace.waitForForeground()) return;
+    }
     if (!action) { automaticPaused = false; await running?.catch(() => {}); await analyzeAutomatically(); return; }
     await actions.analyze(action, recheck);
   }
@@ -356,6 +362,11 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
       stop('waiting-for-saved-index'); hints.clear(); project(); if (automaticPaused) status(pausedState);
     }),
     workspace.settled.event(schedule),
+    ...(workspace.foregroundChanged ? [workspace.foregroundChanged.event(active => {
+      if (active) return;
+      clearTimeout(timer);
+      if (running) stop('waiting-for-saved-index');
+    })] : []),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (selecting) return;
       if(event.affectsConfiguration('dynsight.smartAnalysis.ai')) {

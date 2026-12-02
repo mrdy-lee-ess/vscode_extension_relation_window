@@ -8,6 +8,8 @@
 !THIRD_PARTY_NOTICES.txt
 !dist/extension.cjs
 !dist/analysis-worker.cjs
+!dist/engine-manifest.json
+!dist/dynsight-engine-LICENSE.txt
 !dist/*.wasm
 !dist/webview.*
 !media/**

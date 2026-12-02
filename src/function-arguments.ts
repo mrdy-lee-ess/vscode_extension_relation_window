@@ -1,4 +1,5 @@
-import { FileAnalysis, FlowExpression, Location, ReferenceRecord, locationKey } from './model';
+import { registrationField } from './registration-storage';
+import { FileAnalysis, FlowExpression, Location, ReferenceRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 
 type Call = Extract<FlowExpression, { kind: 'call' }>;
@@ -17,38 +18,54 @@ function expression(expr: FlowExpression): string {
 
 // Passing a function is a separate fact from calling it. Keep ordinary refs intact.
 export class FunctionArguments {
-  private calls = new Map<string, ReferenceRecord>();
+  private files = new Map<string, FileAnalysis>();
+  private current?: { key: string; calls: Map<string, ReferenceRecord> };
   private records = new Map<string, Map<string, ReferenceRecord>>();
   constructor(files: FileAnalysis[], private index: RelationIndex) {
-    for (const file of files) for (const ref of file.references) {
-      if (ref.kind === 'call' && ref.flowKey && ref.functionId && ref.access) this.calls.set(ref.flowKey, ref);
-    }
-    const names = new Set(index.symbols().filter(s => s.kind === 'function').map(s => s.name));
-    const direct = (value: FlowExpression, call: Call, n: number, conditional = false) => {
-      if (value.kind === 'address' || value.kind === 'cast') { direct(value.object, call, n, conditional); return; }
-      if (value.kind === 'choice') { value.values.forEach(part => direct(part, call, n, true)); return; }
-      if (value.kind === 'sequence') { if (value.values.length) direct(value.values[value.values.length - 1], call, n, conditional); return; }
+    for (const file of files) this.files.set(fileKey(file), file);
+    const names = index.functionIdentifiers();
+    const direct = (source: ReferenceRecord, value: FlowExpression, call: Call, n: number, conditional = false) => {
+      if (value.kind === 'address' || value.kind === 'cast') { direct(source, value.object, call, n, conditional); return; }
+      if (value.kind === 'choice') { value.values.forEach(part => direct(source, part, call, n, true)); return; }
+      if (value.kind === 'sequence') { if (value.values.length) direct(source, value.values[value.values.length - 1], call, n, conditional); return; }
       if (value.kind !== 'name' || (value.localId && !value.globalFallback) || !names.has(value.name)) return;
       const candidates = index.resolveReference({ id: '', name: value.name, location: value.location, kind: 'reference', conditions: [], macroIds: [] });
       const targets = candidates.filter(s => s.kind === 'function');
       const reasons = [...(conditional ? ['Conditional argument expression'] : []), ...(value.globalFallback ? ['Conditional symbol binding'] : [])];
-      this.add(call, n, new Map(targets.map(s => [s.id, []])), false, conditional || !!value.globalFallback || candidates.length > 1, reasons);
+      this.record(source, call, n, new Map(targets.map(s => [s.id, []])), false, conditional || !!value.globalFallback || candidates.length > 1, reasons);
     };
-    const visit = (value: unknown) => {
+    const visit = (value: unknown, key: string) => {
       if (!value || typeof value !== 'object') return;
-      if (Array.isArray(value)) { value.forEach(visit); return; }
+      if (Array.isArray(value)) { for (const part of value) visit(part, key); return; }
       const node = value as Record<string, unknown>;
       if (node.kind === 'call') {
-        const call = value as Call;
-        if (this.calls.has(call.key)) call.args.forEach((arg, n) => direct(arg, call, n));
+        const call = value as Call, source = this.callsIn(key).get(call.key);
+        if (source) call.args.forEach((arg, n) => direct(source, arg, call, n));
       }
-      for (const key of Object.keys(node)) if (key !== 'location' && key !== 'type' && key !== 'path') visit(node[key]);
+      for (const field of Object.keys(node)) if (field !== 'location' && field !== 'type' && field !== 'path') visit(node[field], key);
     };
-    for (const file of files) for (const program of [...(file.programs ?? file.registrationPrograms ?? []), ...(file.argumentPrograms ?? [])]) visit(program.body);
+    for (const file of files) {
+      const key = fileKey(file);
+      for (const program of file.programs ?? registrationField(file, 'registrationPrograms') ?? []) visit(program.body, key);
+      for (const program of file.argumentPrograms ?? []) visit(program.body, key);
+    }
+  }
+  private callsIn(key: string) {
+    if (this.current?.key === key) return this.current.calls;
+    const calls = new Map<string, ReferenceRecord>();
+    for (const ref of this.files.get(key)?.references ?? []) {
+      if (ref.kind === 'call' && ref.flowKey && ref.functionId && ref.access) calls.set(ref.flowKey, ref);
+    }
+    this.current = { key, calls };
+    return calls;
   }
   add(call: Call, n: number, targets: Map<string, Evidence[]>, inferred: boolean, incomplete: boolean, reasons: string[] = []) {
-    const source = this.calls.get(call.key);
-    if (!source) return;
+    if (!targets.size) return;
+    const source = this.callsIn(locationKey(call.location)).get(call.key);
+    if (source) this.record(source, call, n, targets, inferred, incomplete, reasons);
+  }
+  private record(source: ReferenceRecord, call: Call, n: number, targets: Map<string, Evidence[]>, inferred: boolean, incomplete: boolean, reasons: string[]) {
+    if (!targets.size) return;
     incomplete ||= !!source.inference?.incomplete;
     reasons = [...reasons, ...(source.inference?.reasons ?? [])];
     const location = call.args[n].location, callee = expression(call.callee);

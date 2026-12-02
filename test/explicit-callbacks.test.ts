@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
 import { suggestExplicitCallbacks } from '../src/explicit-callbacks';
 import { RelationIndex } from '../src/relations';
+import { CallbackProgress } from '../src/model';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
@@ -38,6 +39,32 @@ test('Stop within registration collection retains its prefix without caching it 
   assert.ok(!retried[0].issues.some(issue => /cancelled/.test(issue)));
   assert.ok(retried[0].callbackRegistrations?.some(ref => ref.id === retained[0].id));
 });
+test('registration scans do not retain the next file’s call table while processing the first', () => {
+  const files = ['one', 'two'].map(name => analyzer.analyze('file:///' + name + '.c',
+    'static void target(void){} void run_' + name + '(void){void(*cb)(void)=target;cb();}'));
+  const second = files[1], references = second.references;
+  let reads = 0, readsAtFirstBody: number | undefined;
+  Object.defineProperty(second, 'references', { get: () => { reads++; return references; } });
+  const derived = suggestExplicitCallbacks(files, files, { onProgress: progress => {
+    if (progress.symbol === 'run_one') readsAtFirstBody ??= reads;
+  } });
+  assert.equal(readsAtFirstBody, 2, 'only the existing-candidate and condition scans should read the next file');
+  for (const file of derived) {
+    const call = file.references.find(ref => ref.callKind === 'registered');
+    assert.ok(call?.targetId?.startsWith(file.uri + '#'));
+  }
+});
+
+test('large registration passes bound progress notifications and report the final count', () => {
+  const count = 256;
+  const raw = analyzer.analyze('file:///progress.c', Array.from({ length: count }, (_, n) => 'void run_' + n + '(void){svc();}').join('\n'));
+  const progress: CallbackProgress[] = [];
+  suggestExplicitCallbacks([raw], [raw], { now: () => 0, onProgress: update => progress.push(update) });
+  assert.ok(progress.length <= 3, 'expected at most start, first body and completion, got ' + progress.length);
+  assert.equal(progress.at(-1)?.outcome, 'completed');
+  assert.equal(progress.at(-1)?.functionsDone, count);
+});
+
 function project(sources: Record<string, string>, callbacks = false) {
   const raw = Object.entries(sources).map(([name, text]) => ({ ...analyzer.analyze('file:///demo/' + name, text), expandMacros: false }));
   const derived = analyzer.derive(raw, undefined, undefined, callbacks);

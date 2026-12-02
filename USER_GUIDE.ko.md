@@ -31,6 +31,8 @@
 4. 하단의 **Indexing C sources…** 표시가 끝날 때까지 기다린 뒤, `.c` 또는 `.h` 편집기에서 함수나 변수 이름을 클릭합니다.
 5. **Relation**에서 관계를 보고, **Context**에서 해당 코드를 확인합니다. 트리의 항목을 한 번 클릭하면 미리보기, 두 번 클릭하거나 **Enter**를 누르면 원본 편집기로 이동합니다.
 
+자동 인덱싱과 관계 계산은 활성 VS Code 창에서 **Dynsight** 패널이 보일 때 진행됩니다. **Terminal**이나 **Ports**로 전환하거나 다른 앱으로 이동하면 대기합니다. Dynsight로 돌아오면 기존 인덱스를 재사용해 이어갑니다.
+
 **바로 해볼 예시:** `main` 함수를 클릭하고 모드를 **Callees · Called functions**, 깊이를 **1 level**로 선택하세요. `main`이 호출하는 함수부터 볼 수 있습니다. 필요한 가지를 클릭하며 펼쳐 보세요.
 
 ## 2. 설정 따라 하기
@@ -304,6 +306,8 @@ Copilot은 VS Code 모델 API를 사용하고, Claude Code·Codex는 설치된 �
 1. [GitHub Releases](https://github.com/mrdylee/vscode_extension_relation_window/releases)에서 VSIX를 받습니다.
 2. 명령 팔레트에서 **Extensions: Install from VSIX…** 명령을 실행합니다.
 3. 필요하면 **Developer: Reload Window**를 실행하고 Context 옆의 버전을 확인합니다.
+
+0.1.103부터 업데이트한 뒤 Dynsight 패널을 처음 열면 **Preparing Dynsight Engine…**이 표시됩니다. 이때 GitHub 릴리스에서 해당 OS와 CPU의 엔진을 받아 체크섬을 확인한 뒤 C 파일 인덱싱을 시작합니다. 다음 실행에서는 설치한 엔진을 재사용합니다. 다운로드가 끊기면 연결을 확인하고 **Rebuild Index**를 누르세요.
 
 Windows/macOS/WSL 이름의 파일은 같은 공통 JavaScript/WASM 패키지입니다. VS Code 데스크톱 1.95 이상을 사용하세요. 웹 전용 VS Code는 지원하지 않습니다. WSL은 연결된 창의 WSL 확장 목록에 설치하고 같은 창에서 설정합니다. WSL 원격 연결·자동 설치는 실환경 검증 범위에 포함되지 않았습니다.
 

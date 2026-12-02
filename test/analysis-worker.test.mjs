@@ -1,7 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
+import { fork } from 'node:child_process';
+import { deserialize } from 'node:v8';
+import { inflateRawSync } from 'node:zlib';
 import path from 'node:path';
+
+function sendCommand(child, message) {
+  child.stdin.write(JSON.stringify(message) + '\n');
+}
 
 function snapshot(worker, accept = () => true) {
   return new Promise((resolve, reject) => {
@@ -13,6 +20,178 @@ function snapshot(worker, accept = () => true) {
     worker.on('message', listener); worker.postMessage({ type: 'diagnostics' });
   });
 }
+
+test('host navigation receives macro bindings without worker-only parse tables', async t => {
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });
+  t.after(() => worker.terminate());
+  const request = data => new Promise((resolve, reject) => {
+    const receive = message => {
+      if (message.id !== data.id) return;
+      worker.off('message', receive);
+      if (message.error) reject(new Error(message.error)); else resolve(message.result);
+    };
+    worker.on('message', receive); worker.postMessage(data);
+  });
+  const uri = 'file:///projection.c', text = '#define VALUE 1\nint get(void){return VALUE;}';
+  const raw = await request({ id: 1, uri, text, skip: true, expandMacros: false, propagateCallbacks: false });
+  const derived = await request({ id: 2, type: 'derive', versions: [[uri, 1, -1]], analyzeCallbacks: false });
+  for (const file of [raw, ...derived.files]) {
+    assert.equal(file.preprocessor, undefined, 'preprocessor timeline belongs to the worker');
+    assert.equal(file.functions, undefined, 'function body ranges belong to the worker');
+    assert.equal(file.text, text);
+  }
+  assert.ok(derived.files[0].references.some(ref => ref.name === 'VALUE' && ref.macroIds?.length));
+});
+
+
+test('isolated worker commits search keys to the host database before publishing the file', { skip: !process.getBuiltinModule?.('node:sqlite') }, async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-search-')), filename = path.join(dir,'search.sqlite');
+  const child = fork(path.resolve('dist/analysis-worker.cjs'), [dir, filename], { serialization:'advanced', stdio:['pipe','ignore','inherit','ipc'] });
+  const closed = new Promise(resolve => child.once('close',resolve));
+  t.after(async () => { child.kill(); await closed; rmSync(dir,{recursive:true,force:true}); });
+  const response = new Promise((resolve,reject) => {
+    child.once('error',reject);
+    child.on('message',bytes => { const reply=deserialize(bytes); if(reply.id===1) resolve(reply); });
+  });
+  sendCommand(child, {id:1,uri:'file:///caller.c',text:'void f(void){} void run(void){f();}',skip:true});
+  const {result,error} = await response;
+  assert.equal(error,undefined);
+  assert.ok(result.navigation?.search, 'host needs a committed disk revision');
+  assert.equal(result.navigation.keys,undefined);
+  const db = new DatabaseSync(filename,{readOnly:true});
+  try { assert.deepEqual(db.prepare('SELECT name FROM rows WHERE rev=? AND folded IS NOT NULL ORDER BY pos').all(result.navigation.search.id).map(r=>r.name),['f','run']); }
+  finally { db.close(); }
+});
+
+test('isolated transport sends large navigation tables as compressed pages with searchable keys', async t => {
+  const child = fork(path.resolve('dist/analysis-worker.cjs'), [], { serialization: 'advanced', stdio: ['pipe', 'ignore', 'inherit', 'ipc'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  t.after(async () => { child.kill(); await closed; });
+  const uri = 'file:///source/' + 'deep-directory/'.repeat(8) + 'many.c';
+  const reply = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.on('message', bytes => {
+      const message = deserialize(bytes);
+      if (message.id === 1) resolve({ file: message.result, bytes: bytes.length });
+    });
+  });
+  sendCommand(child, { id: 1, uri, text: 'void target(void){} void run(void){' + 'target();'.repeat(1000) + '}', skip: true });
+  const { file, bytes } = await reply;
+  assert.ok(file.navigation, 'large tables must be encoded before they enter the extension host');
+  assert.equal(file.references.length, 0);
+  assert.ok(bytes < 100_000, 'compressed records and lookup keys, received ' + bytes + ' bytes');
+  const keys = deserialize(inflateRawSync(file.navigation.keys));
+  assert.equal(keys.references.filter(ref => ref.name === 'target' && ref.kind === 'call').length, 1000);
+  const basic = new Promise(resolve => child.on('message', bytes => {
+    const message = deserialize(bytes);
+    if (message.type === 'basic-file') resolve(message.file);
+    if (['basic-file','basic-ready','derived-file'].includes(message.type)) sendCommand(child, { type: 'transfer-ack', id: 2, accepted: true });
+  }));
+  sendCommand(child, { type: 'derive', id: 2, versions: [[uri, 1, -1]], analyzeCallbacks: false });
+  assert.ok((await basic).navigation, 'large basic results must replace pages without inflating the old file in the host');
+});
+
+test('a host retaining its input can parse without receiving another copy of the source', { timeout: 10000 }, async t => {
+  const child = fork(path.resolve('dist/analysis-worker.cjs'), [], { serialization: 'advanced', stdio: ['pipe', 'ignore', 'inherit', 'ipc'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  t.after(async () => { child.kill(); await closed; });
+  const text = '/*' + 'source-padding '.repeat(20000) + '*/\nint kept(void){return 42;}';
+  async function parse(id, reuseSourceText) {
+    const response = new Promise(resolve => {
+      const receive = bytes => {
+        const reply = deserialize(bytes);
+        if (reply.id !== id) return;
+        child.off('message', receive); resolve({ ...reply, size: bytes.length });
+      };
+      child.on('message', receive);
+    });
+    sendCommand(child, { id, uri: 'file:///large-comment.c', text, skip: true, reuseSourceText });
+    return response;
+  }
+  const full = await parse(1, false), compact = await parse(2, true);
+  assert.equal(full.result.text, text);
+  assert.equal(compact.result.text, '');
+  assert.deepEqual({ ...compact.result, text }, full.result);
+  assert.ok(full.size - compact.size >= Buffer.byteLength(text));
+});
+
+test('a foreground checkpoint holds a queued source request until the worker is resumed', async () => {
+  const foreground = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist'), foreground: foreground.buffer } });
+  try {
+    let completed = false;
+    const result = new Promise((resolve, reject) => {
+      worker.once('error', reject);
+      worker.on('message', message => {
+        if (message.id !== 1) return;
+        completed = true; message.error ? reject(new Error(message.error)) : resolve(message.result);
+      });
+    });
+    worker.postMessage({ id: 1, uri: 'file:///foreground.c', text: 'void foreground(void){}', skip: true });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(completed, false);
+    Atomics.store(foreground, 0, 1); Atomics.notify(foreground, 0);
+    assert.equal((await result).symbols[0].name, 'foreground');
+  } finally { await worker.terminate(); }
+});
+
+test('the isolated worker waits for the host before transferring another result file', { timeout: 15000 }, async t => {
+  const child = fork(path.resolve('dist/analysis-worker.cjs'), [], { serialization: 'advanced', stdio: ['pipe', 'ignore', 'inherit', 'ipc'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  t.after(async () => { child.kill(); await closed; });
+  const pending = new Map(), transfers = [];
+  let serial = 0, hold = true, reportFirst;
+  const first = new Promise(resolve => { reportFirst = resolve; });
+  child.on('message', bytes => {
+    const message = Buffer.isBuffer(bytes) ? deserialize(bytes) : bytes;
+    if (message.type === 'derived-file') {
+      transfers.push({ uri: message.file.uri, size: bytes.length });
+      reportFirst(message);
+      if (hold) return;
+    }
+    if (['basic-file', 'basic-ready', 'derived-file'].includes(message.type)) {
+      sendCommand(child, { type: 'transfer-ack', id: message.requestId, accepted: true });
+    }
+    const job = pending.get(message.id);
+    if (!job) return;
+    pending.delete(message.id);
+    if (message.error) job.reject(new Error(message.error)); else job.resolve({ result: message.result, size: bytes.length });
+  });
+  const ask = input => {
+    const id = ++serial;
+    const promise = new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); sendCommand(child, { ...input, id }); });
+    return { id, promise };
+  };
+  const versions = [];
+  const parse = async (uri, text) => {
+    const job = ask({ uri, text, skip: true, expandMacros: false, propagateCallbacks: false });
+    await job.promise;
+    versions.push([uri, job.id, -job.id]);
+  };
+  await parse('file:///target.c', 'void target(void){}');
+  const fileCount = 12, padding = '/*' + 'padding '.repeat(14_000) + '*/\n';
+  for (let n = 0; n < fileCount; n++) await parse(`file:///caller-${n}.c`, padding + `void target(void);void run_${n}(void){target();}`);
+  const input = { type: 'derive', versions, analyzeCallbacks: false };
+  const task = ask(input);
+  const message = await Promise.race([first, task.promise.then(() => undefined)]);
+  assert.equal(message?.type, 'derived-file');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(transfers.length, 1);
+  sendCommand(child, { type: 'transfer-ack', id: task.id, accepted: false });
+  assert.equal((await task.promise).result.discarded, true);
+  assert.equal(transfers.length, 1);
+
+  transfers.length = 0; hold = false;
+  const { result, size } = await ask(input).promise;
+  assert.equal(result.stale, false);
+  assert.equal(result.files, undefined);
+  assert.equal(transfers.length, fileCount);
+  assert.equal(new Set(transfers.map(file => file.uri)).size, fileCount);
+  assert.ok(Math.max(size, ...transfers.map(file => file.size)) < 150_000);
+});
 
 test('a saved source edit reuses unrelated consumers of shared types and token-pasting macros', async () => {
   const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });

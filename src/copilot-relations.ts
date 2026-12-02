@@ -13,7 +13,7 @@ export function applyCallbackHints(index: RelationIndex, hints: readonly Callbac
   for (const file of index.files.values()) {
     const manual = overrides.filter(value=>value.status==='active'&&!!value.site&&locationKey(value.site.location)===fileKey(file));
     const fileHints = byFile.get(fileKey(file)) ?? [];
-    const hasPrevious = file.references.some(ref => ['ai-candidate','user-confirmed'].includes(ref.callKind??''));
+    const hasPrevious = index.hasCallbackHints(file);
     if (!hasPrevious && !fileHints.length && !manual.length) continue;
     const references = hasPrevious ? file.references.filter(ref => !['ai-candidate','user-confirmed'].includes(ref.callKind??'')) : file.references;
     const callsites = new Map<string, ReferenceRecord>(), existingTargets = new Map<string, boolean>();
@@ -51,6 +51,6 @@ export function applyCallbackHints(index: RelationIndex, hints: readonly Callbac
         callKind:'user-confirmed',manual:{overrideKey:value.record.key,originalTargetId:value.original!.id,originalTargetName:value.original!.name},
         inference:{expression:file.text.slice(site.location.start,site.location.end),incomplete:true,reasons:['User confirmed target; not proof of invocation.'],evidence:[]}});
     }
-    if (added.length || references.length !== file.references.length) index.update({ ...file, references: [...references, ...added] });
+    if (added.length || hasPrevious) index.update({ ...file, references: [...references, ...added] });
   }
 }

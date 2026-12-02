@@ -492,6 +492,8 @@ npm run test:extension
 npm run package
 ```
 
+`npm run package`는 공식 Node.js 배포 파일 여섯 개의 해시를 검사해 플랫폼별 엔진을 만들고, `artifacts/`에 VSIX와 엔진 파일을 저장합니다. 첫 빌드에는 인터넷 연결이 필요하며 이후에는 검증한 캐시를 재사용합니다. 사용자 설치와 첫 실행 흐름은 [한국어 사용 설명서](USER_GUIDE.ko.md#10-설치와-업데이트)를 참고하세요.
+
 `test:ui`는 로컬 Google Chrome을 사용합니다. `test:extension`은 macOS의 설치된 VS Code를 우선 사용하며, 다른 실행 파일은 `VSCODE_EXECUTABLE`로 지정할 수 있습니다. 없으면 테스트 도구가 VS Code를 내려받습니다. 격리된 임시 프로필/예제 폴더를 사용하므로 평소 VS Code 설정은 변경하지 않습니다.
 
 F5로 Extension Development Host를 실행할 수 있습니다. 예제는 `examples/demo`입니다. 자동 검증 범위는 분석 단위 테스트, 실제 Extension Host의 선택·옵션·편집·파일 변경, 브라우저의 그래프·Context·키보드 연결입니다. 사용자 실제 프로젝트 전체의 정확도를 보증하는 결과는 아닙니다.

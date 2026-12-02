@@ -1,3 +1,5 @@
+import { reviseAnalysis } from './worker-references';
+import { registrationField } from './registration-storage';
 import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowStatement, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 
@@ -10,7 +12,7 @@ const projectionCache = new WeakMap<FileAnalysis, { signature: string; result: F
 
 // A written registration is useful evidence even when full pointer propagation is
 // disabled or incomplete. This deliberately does not prove a runtime invocation.
-export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnalysis[], options: CallbackAnalysisOptions = {}, expanded: FileAnalysis[] = []): FileAnalysis[] {
+export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnalysis[], options: CallbackAnalysisOptions = {}, expanded: FileAnalysis[] = [], bindings?: RelationIndex): FileAnalysis[] {
   const now = options.now ?? (() => performance.now()), started = now();
   const cancelled = {}, added = new Map<string, ReferenceRecord[]>(), registrations = new Map<string, Map<string, ReferenceRecord>>();
   let stopped = false, symbol: SymbolRecord | undefined, scopeStarted = started, operations = 0, scopeOperations = 0;
@@ -31,17 +33,16 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
   };
   try {
   check();
-  functionsTotal = raw.reduce((count, file) => count + ((file.registrationPrograms ?? file.programs)?.length ?? 0), 0);
+  functionsTotal = raw.reduce((count, file) => count + (file.packedRegistrations?.programCount ?? (file.registrationPrograms ?? file.programs)?.length ?? 0), 0);
   progress(true);
-  const index = new RelationIndex();
-  raw.forEach(file => { check(); index.update({ ...file, references: [], functionArguments: undefined }); });
+  const index = bindings ?? new RelationIndex('bindings');
+  if (!bindings) raw.forEach(file => { check(); index.update(file); });
   const initial = new Map<string, Registration[]>();
   const pathsByRoot = new Map<string, Map<string, string[]>>();
   function keyFor(storage: Storage) {
     const key = storageKey(storage), paths = pathsByRoot.get(storage.root) ?? new Map<string, string[]>();
     paths.set(key, storage.path); pathsByRoot.set(storage.root, paths); return key;
   }
-  const callsites = new Map<string, ReferenceRecord>();
   const existing = new Set<string>(), complete = new Set<string>();
   const siteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
   for (const file of derived) for (const ref of file.references) { check(); if (ref.kind === 'call' && ref.access) {
@@ -49,23 +50,19 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     if (ref.targetId) existing.add(`${key}:${ref.targetId}`);
     if (ref.callKind === 'inferred' && !ref.inference?.incomplete) complete.add(key);
   } }
-  for (const file of raw) for (const ref of file.references) {
-    check();
-    if (ref.kind === 'call' && ref.access && ref.flowKey) callsites.set(ref.flowKey, ref);
-  }
   const resolve = (value: Extract<Expr, { kind: 'name' }>) => index.resolveReference({
     id: '', kind: 'reference', name: value.name, location: value.location, conditions: []
   });
+  const functionNames = index.functionIdentifiers();
   function direct(value: Expr): Registration[] {
     check();
     if (value.kind === 'cast' || value.kind === 'address') return direct(value.object);
-    if (value.kind !== 'name' || value.localId) return [];
+    if (value.kind !== 'name' || value.localId || !functionNames.has(value.name)) return [];
     const symbols = resolve(value);
     if (symbols.some(symbol => symbol.kind !== 'function')) return [];
     return symbols.map(symbol => ({ targetId: symbol.id,
       evidence: [{ location: value.location, reason: `Explicit function registration: ${value.name}` }] }));
   }
-  const functionNames = new Set(index.symbols().filter(symbol => symbol.kind === 'function').map(symbol => symbol.name));
   const sourceConditions = new Map(raw.flatMap(file => file.references.filter(ref => { check(); return ref.kind === 'reference' && functionNames.has(ref.name); })
     .map(ref => [`${fileKey(file)}:${ref.location.start}`, ref.conditions] as const)));
   function register(value: Expr, ownerId: string, functionId: string | undefined, expression: string) {
@@ -137,11 +134,11 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     }
   }
   const persistentOwners = new Map<string, { functionId: string; name: string }>();
-  for (const file of raw) for (const program of file.registrationPrograms ?? file.programs ?? []) for (const local of program.locals) {
+  for (const file of raw) for (const program of registrationField(file, 'registrationPrograms') ?? file.programs ?? []) for (const local of program.locals) {
     check();
     if (local.persistent) persistentOwners.set(local.id, { functionId: program.id, name: local.name });
   }
-  for (const file of raw) for (const init of file.registrationInitializers ?? file.initializers ?? []) {
+  for (const file of raw) for (const init of registrationField(file, 'registrationInitializers') ?? file.initializers ?? []) {
     check();
     const symbol = index.symbol(init.id);
     const local = persistentOwners.get(init.id);
@@ -153,13 +150,31 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
   }
   // Reuse already-expanded bodies only for literal registration facts. Keep
   // local invocation inference on its existing source flow; no propagation runs.
-  const sourcePrograms = new Set(raw.flatMap(file => file.registrationPrograms ?? file.programs ?? []));
+  // Expanded programs can share identity with full flow programs. Packed literal-only
+  // bodies are never inputs to macro expansion and need not be retained for this check.
+  const sourcePrograms = new Set(raw.flatMap(file => file.programs ?? []));
   for (const file of expanded) for (const program of file.programs ?? []) {
     if (sourcePrograms.has(program)) continue;
     check(); collectStatements(program.body, program.id);
   }
-  for (const file of raw) for (const program of file.registrationPrograms ?? file.programs ?? []) {
-    check(); symbol = index.symbol(program.id); scopeStarted = now(); scopeOperations = operations; progress(true);
+  function* programsWithCallsites() {
+    for (const file of raw) {
+      check();
+      const programs = registrationField(file, 'registrationPrograms') ?? file.programs;
+      if (!programs?.length) continue;
+      const callsites = new Map<string, ReferenceRecord>();
+      for (const ref of file.references) {
+        check();
+        if (ref.kind === 'call' && ref.access && ref.flowKey) callsites.set(ref.flowKey, ref);
+      }
+      for (const program of programs) yield { file, program, callsites };
+    }
+  }
+  for (const { file, program, callsites } of programsWithCallsites()) {
+    check(); symbol = index.symbol(program.id); scopeStarted = now(); scopeOperations = operations;
+    // Keep small passes descriptive without queuing one IPC message per
+    // function during whole-project registration scans.
+    progress(functionsTotal <= 64 || functionsDone === 0);
     collectStatements(program.body, program.id);
     const aliases = new Map<string, Storage>(), bindings = new Map<string, Registration[]>();
     let useInitial = true;
@@ -280,15 +295,15 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       if (!refs?.length && !written.length) return file;
       const retained = new Map((file.callbackRegistrations ?? []).map(ref => [ref.id, ref]));
       for (const ref of written) retained.set(ref.id, ref);
-      return { ...file, references: refs?.length ? [...file.references, ...refs] : file.references,
-        callbackRegistrations: retained.size ? [...retained.values()] : undefined };
+      return reviseAnalysis(file, { references: refs?.length ? [...file.references, ...refs] : file.references,
+        callbackRegistrations: retained.size ? [...retained.values()] : undefined });
     }
     const same = JSON.stringify(written) === JSON.stringify(file.callbackRegistrations ?? []);
     if (!refs?.length && same) return file;
     const signature = JSON.stringify([refs, written]), previous = projectionCache.get(file);
     if (!stopped && previous?.signature === signature) return previous.result;
-    const result = { ...file, references: refs?.length ? [...file.references, ...refs] : file.references,
-      callbackRegistrations: same ? file.callbackRegistrations : written.length ? written : undefined };
+    const result = reviseAnalysis(file, { references: refs?.length ? [...file.references, ...refs] : file.references,
+      callbackRegistrations: same ? file.callbackRegistrations : written.length ? written : undefined });
     if (!stopped) projectionCache.set(file, { signature, result });
     return result;
   });
@@ -300,11 +315,11 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     result = result.map(file => {
       const callbackDiagnostics = file.callbackDiagnostics?.slice(0, remaining);
       remaining -= callbackDiagnostics?.length ?? 0;
-      return file === target ? { ...file, issues: [...file.issues, message], callbackDiagnostics: [...(callbackDiagnostics ?? []), {
+      return file === target ? reviseAnalysis(file, { issues: [...file.issues, message], callbackDiagnostics: [...(callbackDiagnostics ?? []), {
         kind: 'cancelled' as const, stage: 'registrations' as const, message, symbol: symbol?.name, location: symbol?.location,
         elapsedMs: Math.max(0, Math.round(now() - started)), scopeElapsedMs: symbol ? Math.max(0, Math.round(now() - scopeStarted)) : 0,
         evaluations: operations, scopeEvaluations: symbol ? operations - scopeOperations : 0
-      }] } : callbackDiagnostics?.length === file.callbackDiagnostics?.length ? file : { ...file, callbackDiagnostics };
+      }] }) : callbackDiagnostics?.length === file.callbackDiagnostics?.length ? file : reviseAnalysis(file, { callbackDiagnostics });
     });
   }
   symbol = undefined; progress(true, stopped ? 'cancelled' : 'completed');

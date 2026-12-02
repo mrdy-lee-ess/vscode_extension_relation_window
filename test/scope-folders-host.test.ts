@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 export async function run() {
   const ext = vscode.extensions.getExtension('dylee.dynsight')!;
   const api = await ext.activate();
+  api.view.setWindowFocused(true);
+  await vscode.commands.executeCommand('dynsight.explorer.focus');
   await api.workspace.ready;
   await api.workspace.whenIdle();
   const [first, second] = vscode.workspace.workspaceFolders!;

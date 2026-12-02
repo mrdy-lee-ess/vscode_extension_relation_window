@@ -1,8 +1,9 @@
+import { registrationField } from './registration-storage';
 import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
-import { identifier, tokenizeC } from './c-tokens';
+import { cIdentifierNames, identifier, tokenizeC } from './c-tokens';
 
-interface Facts { uses: Set<string>; macroUses: Set<string>; pasting: Set<string>; runtime: boolean; references: ReferenceRecord[]; globalFallback: Set<string>; fields: Set<string> }
+interface Facts { uses: Set<string>; macroUses: Set<string>; pasting: Set<string>; runtime: boolean; flowNames: { name: string; location: ReferenceRecord['location'] }[]; globalFallback: Set<string>; fields: Set<string> }
 interface Group { inputs: FileAnalysis[]; members: FileAnalysis[] }
 interface Component extends Group { results: FileAnalysis[]; analyzeCallbacks: boolean; complete: boolean }
 
@@ -11,8 +12,26 @@ interface Component extends Group { results: FileAnalysis[]; analyzeCallbacks: b
 export class IncrementalAnalysis {
   private facts = new WeakMap<FileAnalysis, Facts>();
   private cached = new Map<string, Component>();
+  private cold?: { files: FileAnalysis[]; dependencies: FileAnalysis[]; results: FileAnalysis[]; callbacks: boolean };
+  constructor(private checkpoint?: () => void) {}
 
   derive(files: FileAnalysis[], derive: (files: FileAnalysis[]) => FileAnalysis[], analyzeCallbacks = true, dependencyFiles = files): FileAnalysis[] {
+    const cold = this.cold;
+    if (cold && cold.callbacks === analyzeCallbacks) {
+      if ((cold.files === cold.dependencies) === (files === dependencyFiles) && cold.files.length === files.length &&
+          files.every((file, i) => file === cold.files[i] && dependencyFiles[i] === cold.dependencies[i]) &&
+          !this.limited(cold.results)) return cold.results.slice();
+      this.seedComponents(cold.files, cold.results, cold.dependencies, cold.callbacks);
+    }
+    this.cold = undefined;
+    if (!this.cached.size && files.length) {
+      // Every input is dirty on startup. Only an incremental edit needs to
+      // partition the previous snapshot into reusable components.
+      const inputs = files.slice(), fresh = new Map(derive(inputs.slice()).map(file => [fileKey(file), file]));
+      const results = inputs.map(file => fresh.get(fileKey(file))!);
+      this.cold = { files: inputs, dependencies: dependencyFiles === files ? inputs : dependencyFiles.slice(), results, callbacks: analyzeCallbacks };
+      return results.slice();
+    }
     const groups = this.components(files, dependencyFiles, analyzeCallbacks), next = new Map<string, Component>();
     const unchanged = (key: string, group: Group) => {
       const previous = this.cached.get(key);
@@ -47,29 +66,37 @@ export class IncrementalAnalysis {
   seed(rawFiles: FileAnalysis[], derivedFiles: FileAnalysis[], analyzeCallbacks = true): void {
     this.clear();
     if (rawFiles.length !== derivedFiles.length || rawFiles.some((file, n) => fileKey(file) !== fileKey(derivedFiles[n]))) return;
+    this.cold = { files: rawFiles.slice(), dependencies: derivedFiles.slice(), results: derivedFiles.slice(), callbacks: analyzeCallbacks };
+  }
+
+  private seedComponents(rawFiles: FileAnalysis[], derivedFiles: FileAnalysis[], dependencies: FileAnalysis[], analyzeCallbacks: boolean) {
     const results = new Map(derivedFiles.map(file => [fileKey(file), file]));
-    for (const [key, group] of this.components(rawFiles, derivedFiles, analyzeCallbacks)) {
+    for (const [key, group] of this.components(rawFiles, dependencies, analyzeCallbacks)) {
       this.cached.set(key, { ...group, results: group.members.map(file => results.get(fileKey(file))!), analyzeCallbacks,
         complete: !this.limited(group.inputs.map(file => results.get(fileKey(file))!)) });
     }
   }
 
-  clear(): void { this.cached.clear(); this.facts = new WeakMap(); }
+  clear(): void { this.cold = undefined; this.cached.clear(); this.facts = new WeakMap(); }
 
   private limited(files: FileAnalysis[]): boolean {
     return files.some(file => file.callbackDiagnostics?.some(diagnostic => ['memory', 'time', 'work', 'cancelled'].includes(diagnostic.kind)) ||
       file.issues.some(issue => /memory budget|analysis (?:time )?budget|work limit|analysis cancelled/i.test(issue)));
   }
 
-  private dependencies(file: FileAnalysis): Facts {
+  private dependencies(file: FileAnalysis, references: ReferenceRecord[]): Facts {
     const cached = this.facts.get(file); if (cached) return cached;
     const tokens = (text: string) => tokenizeC(text, () => ({ uri: '', start: 0, end: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }));
-    const uses = new Set(tokens(file.context?.prepared.maskedText ?? file.text).filter(token => identifier.test(token.text)).map(token => token.text));
-    file.references.forEach(ref => uses.add(ref.name));
-    const references = file.references.filter(ref => ref.kind !== 'declaration'), known = new Set(references.map(ref => `${ref.name}:${ref.location.start}`));
+    const uses = cIdentifierNames(file.context?.prepared.maskedText ?? file.text);
+    const known = new Set<string>(), flowNames: Facts['flowNames'] = [];
     const fields = new Set(file.symbols.filter(symbol => symbol.memberOf).map(symbol => symbol.name));
-    references.forEach(ref => { if (ref.member) fields.add(ref.member.name); });
-    const pending: unknown[] = [file.programs, file.initializers, file.registrationPrograms, file.registrationInitializers, file.argumentPrograms], seen = new Set<object>(), globalFallback = new Set<string>();
+    for (const ref of references) {
+      uses.add(ref.name);
+      if (ref.kind === 'declaration') continue;
+      known.add(`${ref.name}:${ref.location.start}`);
+      if (ref.member) fields.add(ref.member.name);
+    }
+    const pending: unknown[] = [file.programs, file.initializers, registrationField(file, 'registrationPrograms'), registrationField(file, 'registrationInitializers'), file.argumentPrograms], seen = new Set<object>(), globalFallback = new Set<string>();
     while (pending.length) {
       const value = pending.pop(); if (!value || typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
@@ -80,7 +107,7 @@ export class IncrementalAnalysis {
         uses.add(expression.name);
         if (expression.globalFallback) globalFallback.add(expression.name);
         const key = `${expression.name}:${expression.location.start}`;
-        if (!known.has(key)) { known.add(key); references.push({ id: '', name: expression.name, location: expression.location, kind: 'reference', conditions: [] }); }
+        if (!known.has(key)) { known.add(key); flowNames.push({ name: expression.name, location: expression.location }); }
       }
       for (const [key, child] of Object.entries(value)) if (key !== 'location' && child && typeof child === 'object') pending.push(child);
     }
@@ -92,13 +119,14 @@ export class IncrementalAnalysis {
       if (body.some(token => token.text === '##')) pasting.add(event.macro.name);
     }
     const runtime = !!file.functions?.length || !!file.programs?.length || !!file.initializers?.length ||
-      file.symbols.some(symbol => symbol.kind === 'variable' && symbol.definition && symbol.storage !== 'local' && !symbol.memberOf);
-    const facts = { uses, macroUses, pasting, runtime, references, globalFallback, fields };
+      file.symbols.some(symbol => symbol.definition && (symbol.kind === 'function' ||
+        symbol.kind === 'variable' && symbol.storage !== 'local' && !symbol.memberOf));
+    const facts = { uses, macroUses, pasting, runtime, flowNames, globalFallback, fields };
     this.facts.set(file, facts); return facts;
   }
 
   private components(files: FileAnalysis[], dependencyFiles: FileAnalysis[], analyzeCallbacks: boolean): Map<string, Group> {
-    const facts = dependencyFiles.map(file => this.dependencies(file));
+    const facts: Facts[] = [];
     const parents = files.map((_, i) => i);
     const root = (i: number): number => {
       while (parents[i] !== i) { parents[i] = parents[parents[i]]; i = parents[i]; }
@@ -106,8 +134,8 @@ export class IncrementalAnalysis {
     };
     const join = (a: number, b: number) => { parents[root(a)] = root(b); };
     const context = files.map(() => new Set<number>()), contextual = new Map<string, number[]>(), values = new Map<string, number[]>();
-    const uris = new Map<string, number>(), names = new Map<string, number[]>(), index = new RelationIndex();
-    dependencyFiles.forEach(file => index.update(file));
+    const uris = new Map<string, number>(), names = new Map<string, number[]>(), index = new RelationIndex('bindings');
+    dependencyFiles.forEach(file => { this.checkpoint?.(); index.update(file); });
     files.forEach((file, i) => {
       uris.set(fileKey(file), i);
       const name = file.uri.split('/').pop()!, matches = names.get(name) ?? [];
@@ -119,29 +147,34 @@ export class IncrementalAnalysis {
       }
     });
     const fieldOwners = new Map<string, number[]>(), unknownFields = new Set<string>();
-    facts.forEach((fact, i) => { if (fact.runtime) for (const name of fact.fields) { const owners = fieldOwners.get(name) ?? []; owners.push(i); fieldOwners.set(name, owners); } });
     dependencyFiles.forEach((file, i) => {
-      for (const name of facts[i].uses) {
+      this.checkpoint?.();
+      const references = file.references, fact = this.dependencies(file, references);
+      facts.push(fact);
+      if (fact.runtime) for (const name of fact.fields) { const owners = fieldOwners.get(name) ?? []; owners.push(i); fieldOwners.set(name, owners); }
+      for (const name of fact.uses) {
         const owners = contextual.get(name) ?? [];
         const headers = owners.filter(owner => /\.h$/i.test(files[owner].uri));
         const visible = file.context ? owners.filter(owner => file.context!.unitId === files[owner].context?.unitId)
           : owners.includes(i) ? [i] : headers.length ? headers : owners;
         for (const owner of visible) context[i].add(owner);
       }
-      for (const ref of facts[i].references) {
+      const bind = (ref: ReferenceRecord) => {
         const targets = index.resolveReference(ref);
         for (const symbol of targets) {
           const owner = uris.get(locationKey(symbol.location)); if (owner === undefined || symbol.storage === 'local') continue;
-          if (facts[i].runtime && !symbol.memberOf && (symbol.kind === 'variable' || symbol.kind === 'function' && symbol.definition)) join(i, owner);
+          if (fact.runtime && !symbol.memberOf && (symbol.kind === 'variable' || symbol.kind === 'function' && symbol.definition)) join(i, owner);
           else context[i].add(owner);
         }
-        if (facts[i].runtime && ref.member) {
+        if (fact.runtime && ref.member) {
           // Unknown aggregate declarations still share sparse field effects.
           if (!targets.some(symbol => symbol.memberOf)) unknownFields.add(ref.member.name);
         }
-      }
-      if (facts[i].runtime) for (const name of facts[i].globalFallback) for (const owner of values.get(name) ?? []) join(i, owner);
-      if (analyzeCallbacks && dependencyFiles === files) for (const name of facts[i].macroUses) for (const owner of values.get(name) ?? []) context[i].add(owner);
+      };
+      for (const ref of references) if (ref.kind !== 'declaration') bind(ref);
+      for (const { name, location } of fact.flowNames) bind({ id: '', name, location, kind: 'reference', conditions: [] });
+      if (fact.runtime) for (const name of fact.globalFallback) for (const owner of values.get(name) ?? []) join(i, owner);
+      if (analyzeCallbacks && dependencyFiles === files) for (const name of fact.macroUses) for (const owner of values.get(name) ?? []) context[i].add(owner);
       if (file.context) { for (const include of file.context.prepared.resolvedIncludes) { const target = include.key ? uris.get(include.key) : undefined; if (target !== undefined) context[i].add(target); } return; }
       for (const include of file.includes) {
         const relative = uris.get(new URL(include, file.uri).href);
@@ -158,6 +191,7 @@ export class IncrementalAnalysis {
     const groups = new Map<number, number[]>();
     files.forEach((_, i) => { const key = root(i), group = groups.get(key) ?? []; group.push(i); groups.set(key, group); });
     return new Map([...groups.values()].map(members => {
+      this.checkpoint?.();
       const needed = new Set(members), pending = [...members];
       for (let n = 0; n < pending.length; n++) for (const dependency of context[pending[n]]) if (!needed.has(dependency)) { needed.add(dependency); pending.push(dependency); }
       const output = members.map(i => files[i]);

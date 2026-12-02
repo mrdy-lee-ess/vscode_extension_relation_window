@@ -1,11 +1,13 @@
 import { runTests } from '@vscode/test-electron';
 import path from 'node:path';
-import { mkdtemp, mkdir, cp, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, cp, symlink, writeFile, readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import os from 'node:os';
 import { existsSync } from 'node:fs';
 const scratch = await mkdtemp(path.join(os.tmpdir(), 'dynsight-host-'));
 const workspace = path.join(scratch, 'workspace');
 const extensions = path.join(scratch, 'extensions');
+const enginePidOutput = path.join(scratch, 'engine.pid');
 const settings = { 'cRelation.calleeSort': 'source', 'cRelation.include': ['**/*.{c,h}'] };
 if(process.env.DYNSIGHT_CODEX_ENGINE) {
   const stub=path.join(extensions,'openai.chatgpt-0.0.1');
@@ -28,5 +30,16 @@ await runTests({
   extensionDevelopmentPath: path.resolve(process.env.EXTENSION_PATH || '.'),
   extensionTestsPath: path.resolve('dist/extension.test.cjs'),
   launchArgs: [workspace, '--user-data-dir=' + path.join(scratch, 'profile'), '--extensions-dir=' + extensions, '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--disable-updates'],
-  extensionTestsEnv: { C_RELATION_TEST_OUTPUT: path.resolve('test-results/extension.json'), DYNSIGHT_AI_SETUP_TEST: process.env.DYNSIGHT_CODEX_ENGINE?'1':'' }
+  extensionTestsEnv: { C_RELATION_TEST_OUTPUT: path.resolve('test-results/extension.json'), DYNSIGHT_ENGINE_PID_OUTPUT: enginePidOutput,
+    DYNSIGHT_AI_SETUP_TEST: process.env.DYNSIGHT_CODEX_ENGINE?'1':'' }
 });
+const enginePid = Number(await readFile(enginePidOutput, 'utf8'));
+if (!Number.isInteger(enginePid) || enginePid <= 0) throw new Error('Missing Dynsight engine PID');
+let alive = true;
+for (let attempt = 0; attempt < 50; attempt++) {
+  try { process.kill(enginePid, 0); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; alive = false; break; }
+  await delay(50);
+}
+if (alive) throw new Error(`Dynsight engine ${enginePid} survived VS Code shutdown`);
+console.log(`Dynsight engine ${enginePid} exited with VS Code`);

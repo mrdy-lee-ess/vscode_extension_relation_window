@@ -30,6 +30,8 @@
 4. Wait for indexing to finish, then click a function name in a `.c` or `.h` editor.
 5. Read the **Relation** tree and the code in **Context**. Click a tree node to preview it; double-click or press **Enter** to open its location in the main editor.
 
+Automatic indexing and relationship analysis run while the **Dynsight** panel is visible in the focused VS Code window. Switching to **Terminal**, **Ports**, or another app pauses analysis. Returning to Dynsight resumes using the existing index.
+
 **First useful example:** Select `main`, choose **Callees · Called functions**, and start with **1 level**. You can expand an individual branch later by clicking it.
 
 ## Settings step by step
@@ -171,6 +173,8 @@ This guide is included with the extension and works offline. You do not need Git
 
 Download the Windows (`-windows.vsix`), macOS (`-macos.vsix`) or WSL (`-wsl.vsix`)
 file from GitHub Releases and use **Extensions: Install from VSIX…** in VS Code.
+From 0.1.103, the first time you open Dynsight after updating, the panel shows **Preparing Dynsight Engine…**. It downloads the runtime for your workspace OS and CPU from the matching GitHub release, verifies its checksum, and starts indexing. Subsequent sessions reuse the installed engine. If the download is interrupted, restore connectivity and run **Rebuild Index**.
+
 All platform filenames contain the same universal JavaScript/WASM package.
 Release CI runs unit and Extension Host tests on Windows, macOS and Ubuntu.
 WSL remote connectivity and remote automatic installation require user-side verification.

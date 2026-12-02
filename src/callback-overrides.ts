@@ -19,7 +19,7 @@ function anchor(index: RelationIndex, symbol: SymbolRecord): TargetAnchor {
   return {...(symbol.location.context?{context:symbol.location.context}:{}),uri:file.uri,name:symbol.name,digest:digest(file.text.slice(symbol.extent.start,symbol.extent.end))};
 }
 function find(index: RelationIndex, target: TargetAnchor) {
-  return index.symbols().filter(symbol=>symbol.kind==='function'&&symbol.definition&&symbol.name===target.name&&symbol.location.uri===target.uri&&(!target.context||symbol.location.context===target.context)&&anchor(index,symbol).digest===target.digest);
+  return index.symbolsNamed(target.name).filter(symbol=>symbol.kind==='function'&&symbol.definition&&symbol.location.uri===target.uri&&(!target.context||symbol.location.context===target.context)&&anchor(index,symbol).digest===target.digest);
 }
 function calls(index: RelationIndex, owner: SymbolRecord, expression: string) {
   const file=index.fileAt(owner.location.uri,owner.location.context)!;

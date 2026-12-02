@@ -1,12 +1,16 @@
 import { test } from 'node:test';
+import { spawn as spawnProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { require as requireTs } from 'tsx/cjs/api';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-function client() {
-  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });
+function client(referenceDirectory) {
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist'), referenceDirectory } });
   let serial = 0; const pending = new Map(); let diagnostics;
   worker.on('message', message => {
     if (message.type === 'diagnostics') { diagnostics = message.diagnostics; return; }
@@ -41,9 +45,33 @@ async function build(connection) {
 }
 async function temporary(run) {
   const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-worker-cache-'));
-  const clients = []; const spawn = () => { const connection = client(); clients.push(connection); return connection; };
+  const clients = []; const spawn = referenceDirectory => { const connection = client(referenceDirectory); clients.push(connection); return connection; };
   try { await run(directory, spawn); } finally { await Promise.all(clients.map(connection => connection.worker.terminate())); await rm(directory, { recursive: true, force: true }); }
 }
+
+test('paged worker references survive cache restart and change target after a header edit', async () => temporary(async (directory, spawn) => {
+  const header = 'file:///api.h', uri = 'file:///main.c';
+  const text = '#include "api.h"\nvoid first(void){}void second(void){}void main(void){' + 'RUN();'.repeat(140) + '}';
+  const input = '#define RUN() first()';
+  const first = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await first.request({ type: 'cache-init', directory, key: 'paged' }).promise;
+  const versions = [];
+  for (const [sourceUri, source] of [[header, input], [uri, text]]) {
+    const job = first.request({ uri: sourceUri, text: source, skip: true }); await job.promise; versions.push([sourceUri, job.id, -job.id]);
+  }
+  const analyzed = await first.request({ type: 'derive', versions }).promise;
+  for (const [uri, stamp] of analyzed.versions) versions.find(row => row[0] === uri)[2] = stamp;
+  assert.equal((await first.request({ type: 'cache-save', versions }).promise).saved, true);
+  const next = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await next.request({ type: 'cache-init', directory, key: 'paged' }).promise;
+  const restore = next.request({ type: 'cache-restore', uri, text, skip: true }), saved = await restore.promise;
+  assert.deepEqual(saved.file.references, analyzed.files.find(file => file.uri === uri).references);
+  const edit = next.request({ uri: header, text: input.replace('first', 'second'), skip: true }); await edit.promise;
+  const changed = await next.request({ type: 'derive', versions: [[header, edit.id, -edit.id], [uri, restore.id, saved.stamp]] }).promise;
+  const calls = changed.files.find(file => file.uri === uri).references.filter(ref => ref.callKind === 'expanded');
+  assert.equal(calls.length, 140);
+  assert.ok(calls.every(ref => ref.name === 'second'));
+}));
 
 test('unchanged restart restores full callback results without source or relation phases', async () => temporary(async (directory, spawn) => {
   const first = spawn();
@@ -242,4 +270,82 @@ test('conditional guard re-entry survives Worker cache restore and a header edit
   restored[1]=[inputs[1].uri,edit.id,-edit.id];
   const changed=await second.request({type:'derive',versions:restored,analyzeCallbacks:true}).promise;
   check(changed.files.find(file=>file.uri===inputs[0].uri),['first']);
+}));
+
+const { AnalysisCache } = requireTs('../src/analysis-cache.ts', import.meta.url);
+const versionKey = 'boundary-cache';
+const file = 'file:///boundary-cache.c';
+const record = text => {
+  const raw = { uri: file, text, symbols: [], references: [], includes: [], issues: [] };
+  return { raw, derived: raw, skip: true, expandMacros: false };
+};
+const uninterrupted = 'void previous(void){}';
+const updated = 'void replacement(void){}';
+
+test('a dead cache writer is reclaimed while a live writer and published generations stay usable', { timeout: 10000 }, async t => {
+  const scratch = await mkdtemp(path.join(tmpdir(), 'dynsight-interrupted-generation-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const prior = await AnalysisCache.open(scratch, versionKey);
+  assert.equal((await prior.save([record(uninterrupted)])).saved, true);
+  const manifestPath = path.join(scratch, 'manifest.json');
+  const before = await readFile(manifestPath, 'utf8');
+  const code = `
+    import { writeSync } from 'node:fs';
+    import { require as requireTs } from 'tsx/cjs/api';
+    const [directory, key, uri] = process.argv.slice(1);
+    const { AnalysisCache } = requireTs('./src/analysis-cache.ts', import.meta.url);
+    const cache = await AnalysisCache.open(directory, key);
+    const raw = { uri, text: '/*'+ 'x'.repeat(128 * 1024) + '*/', symbols: [], references: [], includes: [], issues: [] };
+    let checkpoints = 0;
+    await cache.save([{ raw, derived:raw, skip:true, expandMacros:false }], new Set(), () => {
+      if (++checkpoints === 2) {
+        writeSync(1, 'first chunk written\\n');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      }
+    });
+  `;
+  const child = spawnProcess(process.execPath, ['--input-type=module', '-e', code, scratch, versionKey, file], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = once(child, 'exit');
+  const events = createInterface({ input: child.stdout });
+  try {
+    const [line] = await once(events, 'line', { signal: AbortSignal.timeout(3000) });
+    assert.equal(line, 'first chunk written');
+    const dirs = (await readdir(scratch)).filter(name => name.startsWith('generation-') && name !== JSON.parse(before).generation);
+    assert.equal(dirs.length, 1);
+    const staged = path.join(scratch, dirs[0]), [name] = await readdir(staged);
+    assert.ok((await stat(path.join(staged, name))).size >= 64 * 1024);
+    assert.equal(await readFile(manifestPath, 'utf8'), before);
+    const liveReader = await AnalysisCache.open(scratch, versionKey);
+    assert.equal((await liveReader.restore(file, uninterrupted, true, false))?.raw.text, uninterrupted);
+    assert.ok((await stat(path.join(staged, name))).size, 'opening the cache preserves the live writer');
+    assert.equal(child.kill('SIGKILL'), true);
+    await exited;
+
+    const restored = await AnalysisCache.open(scratch, versionKey);
+    assert.equal(restored.state, 'ready');
+    assert.equal((await restored.restore(file, uninterrupted, true, false))?.raw.text, uninterrupted);
+    assert.equal((await restored.save([record(updated)])).saved, true);
+    assert.equal((await restored.restore(file, updated, true, false))?.raw.text, updated);
+    await assert.rejects(stat(staged), { code: 'ENOENT' }, 'an abandoned, unpublished generation must be removed');
+  } finally {
+    events.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited.catch(() => {});
+  }
+});
+
+test('recovering a dead cache marker keeps the generations named by the manifest', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, versionKey);
+  assert.equal((await cache.save([record(uninterrupted)])).saved, true);
+  assert.equal((await cache.save([record(updated)])).saved, true);
+  const published = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  const child = spawnProcess(process.execPath, ['-e', ''], { stdio: 'ignore' });
+  await once(child, 'exit');
+  const generations = [published.generation, published.previous];
+  const markers = generations.map(generation => path.join(directory, `pending-${child.pid}-${generation.slice('generation-'.length)}`));
+  await Promise.all(markers.map(marker => writeFile(marker, '')));
+  const restored = await AnalysisCache.open(directory, versionKey);
+  assert.equal((await restored.restore(file, updated, true, false))?.raw.text, updated);
+  for (const generation of generations) assert.ok((await stat(path.join(directory, generation))).isDirectory());
+  for (const marker of markers) await assert.rejects(stat(marker), { code: 'ENOENT' }, 'published recovery markers should be retired');
 }));

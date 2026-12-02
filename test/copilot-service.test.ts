@@ -7,6 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { RelationIndex } from '../src/relations';
+import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 import { createAnalyzer } from '../src/analyzer';
 import { callbackContexts } from '../src/copilot-context';
 const require = createRequire(path.resolve('package.json'));
@@ -26,7 +27,7 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
   const aiExtensions={installedAiExtensions:()=>installed.map(value=>({label:value,value})),bundledAiEngine:async(provider:string)=>{
     if(!installed.includes(provider))throw new Error('Install the selected AI extension');return `/extensions/${provider}/bundled`;
   }};
-  const calls:string[]=[],queries:unknown[]=[],messages:string[]=[],prompts:string[]=[];
+  const calls:string[]=[],queries:unknown[]=[],messages:string[]=[],prompts:string[]=[],executedCommands:string[]=[];
   const cliSelections:{provider:string;model:string;executable:string}[]=[],cliSignals:AbortSignal[]=[];
   const pickerCalls:{title:string;labels:string[]}[]=[],catalogCalls:string[]=[],stateWrites:{key:string;value:unknown}[]=[];
   let picks:(string|undefined)[]|undefined;
@@ -52,7 +53,7 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
   let available=models;
   async function update(key:string,value:unknown){config.set(key,value);settings.fire({affectsConfiguration:(name:string)=>name===`dynsight.${key}`});}
   const vscode={lm:{selectChatModels:async(selector:{id?:string})=>{queries.push(selector);if(selector.id)await waitHeld(selector.id,'discovery');return available;}},
-    commands:{registerCommand:(id:string,command:any)=>{commands.set(id,command);return{dispose(){}};}},
+    commands:{registerCommand:(id:string,command:any)=>{commands.set(id,command);return{dispose(){}};},executeCommand:async(id:string)=>{executedCommands.push(id);if(id==='dynsight.explorer.focus')workspace.foreground=true;}},
     Uri: { parse: uri },
     workspace:{isTrusted:true,workspaceFolders:folders,getConfiguration:(_section:string,resource?:ReturnType<typeof uri>)=>({get:(key:string,fallback:unknown)=>(folderConfigs.get(resource?.toString() ?? '')?.get(key) ?? config.get(key))??(key==='detailedAnalysisFolders'?[]:fallback),
       inspect:(key:string)=>({workspaceValue:config.get(key),workspaceFolderValue:folderConfigs.get(resource?.toString() ?? '')?.get(key)}),
@@ -63,8 +64,8 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
     LanguageModelChatMessage:{User:(value:string)=>value},CancellationTokenSource:class{token={cancelled:false};cancel(){this.token.cancelled=true;}dispose(){}}
   };
   const context={storageUri:{fsPath:storage},subscriptions:[]as{dispose():void}[],workspaceState:{get:(key:string)=>state.get(key),update:async(key:string,value:unknown)=>{stateWrites.push({key,value});state.set(key,value);}},languageModelAccessInformation:{canSendRequest:(model:{id:string})=>permissions.get(model.id)}};
-  const workspace={index:new RelationIndex(),ready:Promise.resolve(),stable:true,generation:1,analysisKey:'key',hasDirtySources:false,
-    copilotWaitReason:undefined as string|undefined,
+  const workspace={index:new RelationIndex(),navigate:async (index:RelationIndex,query:NavigationQuery)=>({value:runNavigation(index,query)}),ready:Promise.resolve(),stable:true,generation:1,analysisKey:'key',hasDirtySources:false,
+    copilotWaitReason:undefined as string|undefined,foreground:true,waitForForeground:async()=>workspace.foreground,
     sourceChanged:new Emitter(),settled:new Emitter(),changed:new Emitter(),diagnosticsChanged:new Emitter(),whenIdle:async()=>{},copilotDiagnostics:undefined as any};
   workspace.index.update(file);
   function stop(){for(const item of context.subscriptions.splice(0))item.dispose();}
@@ -78,7 +79,7 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
   }};}};
   function start(){const module={exports:{}as any};runInNewContext(bundle,{module,exports:module.exports,process,Buffer,URL,AbortController,setTimeout:(fn:()=>void,ms:number)=>setTimeout(fn,ms===60_000&&timeoutMs!==undefined?timeoutMs:ms),clearTimeout,setImmediate,require:(name:string)=>name==='vscode'?vscode:name==='./cli-callback-provider'?cli:name==='./ai-extensions'?aiExtensions:require(name)});return module.exports.registerCopilotCallbacks(context,workspace);}
   async function startPaused(){const api=start();await commands.get('dynsight.stopCopilotAnalysis')!();await api.ready;return api;}
-  return{start,startPaused,stop,config,commands,calls,prompts,queries,messages,workspace,update,state,tokens,folders,folderConfigs,cliSelections,cliSignals,vscode,pickerCalls,catalogCalls,stateWrites,
+  return{start,startPaused,stop,config,commands,calls,prompts,queries,messages,workspace,update,state,tokens,folders,folderConfigs,cliSelections,cliSignals,vscode,pickerCalls,catalogCalls,stateWrites,executedCommands,
     picks:(values:(string|undefined)[])=>{picks=values;},
     installed:(ids:string[])=>{installed=ids;},failCli:()=>{cliFailure=true;},maxActiveCli:()=>maxActiveCli,
     setReply:(value:(prompt:string)=>string)=>{reply=value;},
@@ -93,6 +94,18 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
 const settle=()=>new Promise(done=>setTimeout(done,50));
 async function until(check:()=>boolean){const deadline=Date.now()+3000;while(!check()&&Date.now()<deadline)await new Promise(done=>setTimeout(done,10));assert.ok(check(),'service did not reach the expected state');}
 const firstSite=(h:Awaited<ReturnType<typeof harness>>)=>({siteKey:callbackContexts([...h.workspace.index.files.values()])[0].key});
+test('an explicit AI analysis command reveals the hidden Dynsight panel before sending a request',async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.workspace.foreground=false;
+  h.config.set('smartAnalysis.ai',true);
+  h.state.set('smartAiSelection-v1',{provider:'copilot',modelId:'model-a',modelLabel:'Model A'});
+  await h.start().ready;
+  assert.deepEqual(h.calls,[]);
+  await h.commands.get('dynsight.analyzeCallbacksWithAI')!();
+  assert.deepEqual(h.executedCommands,['dynsight.explorer.focus']);
+  assert.deepEqual(h.calls,['model-a']);
+  assert.equal(h.workspace.copilotDiagnostics.state,'ready');
+});
 test('enabling the single AI checkbox immediately guides provider then model before any source request',async t=>{
   const h=await harness();t.after(h.dispose);h.workspace.stable=false;h.config.set('smartAnalysis.include',[]);h.picks(['codex','codex-balanced']);
   await h.start().ready;await h.update('smartAnalysis.ai',true);

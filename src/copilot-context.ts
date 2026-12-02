@@ -27,13 +27,14 @@ export class CallbackContextBuilder {
   private ordered = new Map<string, ReferenceRecord[]>();
   private seen = new Set<string>();
   private localCandidates = new Map<string, ReferenceRecord[]>();
-  private bindings = new RelationIndex();
+  private bindings = new RelationIndex('bindings');
   addFile(file: FileAnalysis) {
     this.fileByUri.set(fileKey(file), file);
+    const symbols = file.symbols;
     // Binding needs declarations/includes, not another index of every reference.
-    this.bindings.update({...file,references:[],functionArguments:undefined});
+    this.bindings.update(file, symbols);
     const names = new Set<string>();
-    for (const symbol of file.symbols) {
+    for (const symbol of symbols) {
       this.symbols.set(symbol.id,symbol); names.add(symbol.name);
       if (symbol.kind === 'function' && symbol.definition) {
         const entries = this.definitions.get(symbol.name) ?? []; entries.push(symbol); this.definitions.set(symbol.name,entries);

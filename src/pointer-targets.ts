@@ -1,3 +1,4 @@
+import { reviseAnalysis } from './worker-references';
 import { CallbackAnalysisOptions, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 import { FunctionArguments } from './function-arguments';
@@ -164,7 +165,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   }
   let fileCache = fileCaches.get(owner);
   if (!fileCache) fileCaches.set(owner, fileCache = new WeakMap());
-  const index = new RelationIndex(); files.forEach(file => index.update(file));
+  const index = new RelationIndex('bindings'); files.forEach(file => index.update(file));
   const functionArguments = new FunctionArguments(files, index);
   const outsideScope = new Set(files.filter(file => file.analysisPolicy?.propagateCallbacks === false).map(file => fileKey(file)));
   const programs = analyzeCallbacks ? files.flatMap(file => file.analysisPolicy?.propagateCallbacks === false ? [] : file.programs ?? []) : [], byFunction = new Map<string, FlowProgram[]>();
@@ -179,10 +180,10 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (references === file.references && !argumentsFound.length && !warnings.length) return file;
       const fingerprint = JSON.stringify(['direct-sites', argumentsFound, warnings]);
       const previous = fileCache!.get(file); if (previous?.fingerprint === fingerprint) return previous.result;
-      const result = { ...file, references, issues: warnings.length ? [...file.issues, ...warnings] : file.issues,
+      const result = reviseAnalysis(file, { references, issues: warnings.length ? [...file.issues, ...warnings] : file.issues,
         callbackDiagnostics: warnings.length ? [{ kind: 'memory' as const, stage: 'setup' as const, message: callbackMemoryLimit,
           elapsedMs: 0, scopeElapsedMs: 0, evaluations: 0, scopeEvaluations: 0 }] : undefined,
-        functionArguments: argumentsFound.length ? argumentsFound : undefined };
+        functionArguments: argumentsFound.length ? argumentsFound : undefined });
       fileCache!.set(file, { fingerprint, result }); return result;
     });
     const progress: CallbackProgress = { stage: 'setup', elapsedMs: 0, round: 0, maxRounds: 12, functionsDone: 0,
@@ -759,7 +760,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       for(const callee of writes?.calls??[])pending.push(callee);
     }
     if(opaque) {
-      for(const symbol of index.symbols())if(symbol.kind==='variable'&&symbol.storage!=='local'&&!symbol.memberOf) {
+      for(const symbol of index.symbolRecords())if(symbol.kind==='variable'&&symbol.storage!=='local'&&!symbol.memberOf) {
         if(!roots.has(symbol.id)&&roots.size>=storageLimit){projectIncomplete=true;return new Set();}roots.add(symbol.id);
       }
       for(const [n,layouts] of (parameterLayouts.get(id)??[]).entries())
@@ -1382,7 +1383,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const fingerprint = JSON.stringify([unique.filter(ref => ref.inference).map(ref => [ref.id, ref.name, ref.targetId, ref.callKind, ref.inference]), warnings, argumentsFound, diagnostics]);
     const previous = fileCache!.get(file);
     if (previous?.fingerprint === fingerprint) return previous.result;
-    const result = { ...file, references: unique, issues: [...file.issues, ...warnings], callbackDiagnostics: diagnostics.length ? diagnostics : undefined, functionArguments: argumentsFound.length ? argumentsFound : undefined };
+    const result = reviseAnalysis(file, { references: unique, issues: [...file.issues, ...warnings], callbackDiagnostics: diagnostics.length ? diagnostics : undefined, functionArguments: argumentsFound.length ? argumentsFound : undefined });
     fileCache!.set(file, { fingerprint, result }); return result;
   });
   const kinds = new Set([...details.values()].map(detail => detail.kind));

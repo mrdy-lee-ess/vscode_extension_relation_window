@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
+import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 import { applyCallbackHints } from '../src/copilot-relations';
 import { CallbackHint } from '../src/copilot-callbacks';
 import { FileAnalysis, ReferenceRecord, SymbolRecord } from '../src/model';
@@ -35,14 +36,15 @@ for (const mode of ['callees', 'both']) test(`AI candidate navigation previews i
     }}, ViewColumn:{One:1},
     workspace:{getConfiguration:() => ({get:(_key:string, fallback:unknown) => fallback}),
       onDidChangeConfiguration:() => ({dispose(){}}), asRelativePath:(uri:any) => uri.path},
-    window:{showTextDocument:async (uri:any, options:any) => {opened.push({uri:uri.toString(),options});}}};
+    window:{state:{focused:true},showTextDocument:async (uri:any, options:any) => {opened.push({uri:uri.toString(),options});}}};
   const module = {exports:{} as any};
   runInNewContext(viewBundle, {module, exports:module.exports, process, Buffer, URL, setTimeout, clearTimeout,
     require:(name:string) => name === 'vscode' ? vscode : require(name)});
-  const view = new module.exports.RelationView({index,indexFor:()=>index, changed:new Emitter(), diagnosticsChanged:new Emitter(),
+  const view = new module.exports.RelationView({foreground:true,index,indexFor:()=>index,
+    navigate:async (target: RelationIndex, query: NavigationQuery) => ({ value: runNavigation(target, query) }), changed:new Emitter(), diagnosticsChanged:new Emitter(),
     failures:new Map(), skipInactive:true, status:'Index ready'}, {});
   try {
-    view.state.mode = mode; view.setRoot(root);
+    view.state.mode = mode; await view.setRoot(root);
     const node = view.state.graph.root.children.find((node:any) => node.name === 'target');
     assert.equal(node.callKind, 'ai-candidate');
     await view.handleMessage({type:'selectNode', key:node.key});
@@ -96,6 +98,13 @@ test('AI candidates replace unresolved tree entries while retaining evidence and
     candidates: [{ targetId: target.id, evidence: [target.location], reason: 'Duplicate candidate' }] }]);
   assert.equal(index.relations(target.id, 'callers')[0].sites.length, 1, 'AI does not duplicate an already resolved static call');
   assert.equal(index.files.get(file.uri)!.references.some(ref => ref.callKind === 'ai-candidate'), false);
+});
+
+test('idle callback projection leaves unrelated reference pages unopened', () => {
+  const { file } = synthetic(32), index = new RelationIndex();
+  index.update(file);
+  Object.defineProperty(file, 'references', { get() { throw new Error('unrelated reference page opened'); } });
+  applyCallbackHints(index, []);
 });
 
 test('many cached hints inspect reference locations once rather than scanning the file per hint', () => {

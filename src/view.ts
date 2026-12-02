@@ -1,12 +1,16 @@
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
-import { WorkspaceIndex } from './workspace';
+import type { WorkspaceIndex } from './workspace';
 import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey } from './model';
 import { ViewState, nodePreviewId, canExpandNode } from './view-state';
 import { analysisNotices } from './analysis-notices';
 import type { CallbackActions } from './copilot-service';
 import { highlightC, SyntaxToken } from './syntax';
 import { matchSavedSymbol, readSlots, SavedBranch, SavedSlot, SavedSymbol, SlotViewOptions } from './relation-slots';
+import type { NavigationQuery, NavigationResult } from './navigation-query';
+
+type GraphQuery = Extract<NavigationQuery, { kind: 'graph' }>;
+type SlotRecall = { sequence: number; selectionRequest: number; editor?: vscode.TextEditor; selection?: vscode.Selection };
 
 const panelAlignments: Partial<Record<ViewState['contextLayout'], string>> = {
   'combined-full-width': 'Justify', 'combined-center': 'Center',
@@ -20,6 +24,7 @@ export class RelationView implements vscode.Disposable {
     issues: [], mode: 'references', accessFilter: 'all', depth: 1, locked: false, skipInactive: true,
     calleeSort: 'name', contextLayout: 'combined', callGraphDirection: 'callers-left', includeFunctionArguments: false, analyzeCallbacks: true };
   readonly activity = new vscode.EventEmitter<string>();
+  private windowFocused = vscode.window.state.focused;
   private webview?: vscode.WebviewView;
   private contextView?: vscode.WebviewView;
   private root?: { id: string; name: string; uri: string };
@@ -40,16 +45,29 @@ export class RelationView implements vscode.Disposable {
   private pendingTrack = false;
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
   private panelLayout = Promise.resolve();
-  private graphSnapshot?: { key: string; files: FileAnalysis[]; graph?: GraphData };
+  private graphSnapshot?: {
+    key: string; index: WorkspaceIndex['index']; version: number; graph?: GraphData;
+    options: SlotViewOptions; expanded: Record<string, number>;
+  };
+  private pendingGraph?: {
+    key: string; index: WorkspaceIndex['index']; version: number;
+    reply: Promise<{ value: NavigationResult<GraphQuery> } | undefined>;
+  };
   private savedSlots: (SavedSlot | null)[];
   private slotActions = Promise.resolve();
+  private treeActions = Promise.resolve();
   private expansionHistory: Record<string, number>[] = [];
-  private historyContext?: { key: string; files: FileAnalysis[] };
+  private historyContext?: { key: string; index?: WorkspaceIndex['index']; version?: number };
+  private selectionRequest = 0;
+  private slotRecallRequest = 0;
+  private refreshRequest = 0;
+  private disposed = false;
   constructor(private workspace: WorkspaceIndex, private extensionUri: vscode.Uri, private callbackActions?: CallbackActions,
     private storage?: Pick<vscode.Memento, 'get' | 'update'>) {
     this.savedSlots = readSlots(storage?.get('relationSlots-v1'));
     this.slotSummaries();
     this.diagnosticsListener = workspace.diagnosticsChanged.event(() => {
+      if (!workspace.foreground) return;
       this.state.diagnostics = workspace.diagnostics;
       void this.webview?.webview.postMessage({ type: 'diagnostics', diagnostics: this.state.diagnostics });
     });
@@ -57,27 +75,32 @@ export class RelationView implements vscode.Disposable {
     this.preferences = vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('dynsight.salgu.enabled')) this.publishMascotAvailability();
       const analysisChanged = ['analyzeCallbacks', 'detailedAnalysisFolders', 'smartAnalysis.macro', 'smartAnalysis.include', 'smartAnalysis.exclude'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`));
-      if (event.affectsConfiguration('dynsight.calleeSort') || event.affectsConfiguration('dynsight.contextLayout') || event.affectsConfiguration('dynsight.includeFunctionArguments') || analysisChanged) {
+      const graphOptionsChanged = event.affectsConfiguration('dynsight.calleeSort') || event.affectsConfiguration('dynsight.includeFunctionArguments');
+      if (graphOptionsChanged || event.affectsConfiguration('dynsight.contextLayout') || analysisChanged) {
+        if (graphOptionsChanged) this.slotRecallRequest++;
         const previousLayout = this.state.contextLayout;
         this.readPreferences();
         if (analysisChanged) {
           this.clearHistory();
           this.callbackFocus = undefined; this.state.callback = undefined;
-          this.track(this.lastEditor, true);
+          void this.track(this.lastEditor, true).then(changed => { if (!changed) void this.refresh(); });
+        } else {
+          void this.refresh();
         }
-        this.refresh();
         if (previousLayout !== this.state.contextLayout) void this.applyPanelLayout(previousLayout);
         if (previousLayout !== 'separate' && this.state.contextLayout === 'separate') {
           void vscode.commands.executeCommand('dynsight.context.focus', { preserveFocus: true });
         }
       } else if (event.affectsConfiguration('dynsight.callGraphDirection')) {
+        this.slotRecallRequest++;
         this.clearHistory(); this.readPreferences(); this.publish();
       }
     });
     this.listener = workspace.changed.event(() => {
       clearTimeout(this.refreshTimer);
-      this.refreshTimer = setTimeout(() => {
-        if (!this.pendingTrack || !this.track(this.lastEditor)) this.refresh();
+      if (!workspace.foreground) return;
+      this.refreshTimer = setTimeout(async () => {
+        if (!this.pendingTrack || !await this.track(this.lastEditor)) await this.refresh();
       }, 70);
     });
   }
@@ -114,18 +137,32 @@ export class RelationView implements vscode.Disposable {
     view.webview.onDidReceiveMessage(message => { void this.handleMessage(message).catch(error => vscode.window.showErrorMessage(`Dynsight: ${String(error)}`)); });
     view.onDidDispose(() => {
       if (contextOnly && this.contextView === view) this.contextView = undefined;
-      if (!contextOnly && this.webview === view) this.webview = undefined;
+      if (!contextOnly && this.webview === view) { this.webview = undefined; this.updateForeground(); }
     });
     if (!contextOnly) {
-      view.onDidChangeVisibility(() => this.publishMascotAvailability());
+      view.onDidChangeVisibility(() => { if (this.webview === view) this.updateForeground(); });
+      this.updateForeground();
       this.publish(); void this.applyPanelLayout();
     }
+  }
+  setWindowFocused(focused: boolean) {
+    if (this.windowFocused === focused) return;
+    this.windowFocused = focused;
+    this.updateForeground();
+  }
+  private updateForeground() {
+    const active = this.webview?.visible === true && this.windowFocused;
+    const resumed = active && !this.workspace.foreground;
+    this.workspace.setForeground(active);
+    if (!active) { this.selectionRequest++; this.refreshRequest++; this.pendingGraph = undefined; }
+    if (resumed) void this.track(vscode.window.activeTextEditor).then(changed => { if (!changed) void this.refresh(); });
+    this.publishMascotAvailability();
   }
   publishMascotAvailability() {
     const view = this.webview;
     if (!view) return;
     const enabled = vscode.workspace.getConfiguration('dynsight').get('salgu.enabled', true);
-    void view.webview.postMessage({ type: 'mascotAvailability', available: enabled && view.visible && vscode.window.state.focused });
+    void view.webview.postMessage({ type: 'mascotAvailability', available: enabled && view.visible && this.windowFocused });
   }
   private get index() { const uri = this.root?.uri ?? this.lastEditor?.document.uri.toString(); return uri ? this.workspace.indexFor(uri) : this.workspace.index; }
   private contextKey(uri: string, index = this.index) { const key = this.contextChoices.get(uri); return key && index.files.has(key) ? key : uri; }
@@ -137,13 +174,19 @@ export class RelationView implements vscode.Disposable {
         const unit = this.workspace.buildProfile?.units.find(unit => unit.id === file.context?.unitId);
         return {label:unit ? vscode.workspace.asRelativePath(vscode.Uri.parse(unit.sourceUri)) : `Source context ${n+1}`, description:`Header variant ${n+1}`, key:fileKey(file)};
       }), {title:'Select the source file that includes this header'});
-      if (selected && this.lastEditor === editor) { this.contextChoices.set(editor.document.uri.toString(), selected.key); this.track(editor, true); }
+      if (selected && this.lastEditor === editor) { this.contextChoices.set(editor.document.uri.toString(), selected.key); await this.track(editor, true); }
     } finally { this.choosingContext = false; }
   }
-  track(editor: vscode.TextEditor | undefined, explicit = false) {
-    if (!editor || !/\.[ch]$/i.test(editor.document.uri.path)) return false;
+  private async query<Q extends NavigationQuery>(index: WorkspaceIndex['index'], operation: Q) {
+    try { return await this.workspace.navigate(index, operation); }
+    catch (error) { console.warn('Dynsight navigation query failed', error); return undefined; }
+  }
+  async track(editor: vscode.TextEditor | undefined, explicit = false) {
+    const tracking = !this.state.locked && (!this.openingSource || explicit);
+    const request = tracking ? ++this.selectionRequest : this.selectionRequest;
+    if (this.disposed || !this.workspace.foreground || !editor || !/\.[ch]$/i.test(editor.document.uri.path)) return false;
     this.lastEditor = editor;
-    if (this.state.locked || (this.openingSource && !explicit)) return false;
+    if (!tracking) return false;
     this.pendingTrack = false;
     const position = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
     const word = editor.document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
@@ -151,37 +194,49 @@ export class RelationView implements vscode.Disposable {
     const uri = editor.document.uri.toString(), offset = editor.document.offsetAt(word.start), index = this.workspace.indexFor(uri);
     const contexts = index.contextsAt(uri);
     if (contexts.length > 1 && this.contextKey(uri, index) === uri) { void this.chooseContext(editor, contexts); return false; }
-    const foundCallback = index.callbackAt(this.contextKey(uri, index), offset);
+    const documentVersion = editor.document.version, version = index.version;
+    this.pendingTrack = true;
+    const reply = await this.query(index, { kind: 'selection', uri, key: this.contextKey(uri, index), offset });
+    const currentPosition = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
+    if (!reply || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
+      this.workspace.indexFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
+      editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
+    this.pendingTrack = false;
+    const { callback: foundCallback, callbackText, candidates } = reply.value;
     const callback = this.state.analyzeCallbacks || foundCallback?.targets.length ? foundCallback : undefined;
-    if (callback) {
+    if (callback && callbackText !== undefined) {
       if (this.callbackFocus?.uri === uri && this.callbackFocus.offset === offset && this.state.callback) return false;
       this.activity.fire('callback-selection');
-      this.callbackFocus = { uri, offset, text: index.fileAt(uri)!.text.slice(callback.location.start, callback.location.end) };
+      this.callbackFocus = { uri, offset, text: callbackText };
       this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
-      this.state.graph = undefined; this.state.candidates = []; this.refresh(); return true;
+      this.state.graph = undefined; this.state.candidates = []; await this.refresh(true, callback); return true;
     }
-    const candidates = index.resolveAt(this.contextKey(uri, index), offset);
     if (!candidates.length) { this.pendingTrack = true; return false; }
     if (candidates.length > 1) {
       this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
       this.callbackFocus = undefined; this.state.callback = undefined;
       this.state.graph = undefined; this.state.context = undefined;
-      this.state.candidates = candidates; this.refresh(); return true;
+      this.state.candidates = candidates; await this.refresh(); return true;
     }
     // Cursor movement inside an unchanged symbol must not resend a large graph to WSL.
     if (this.root?.id === candidates[0].id && this.state.graph) return false;
     this.activity.fire('editor-selection');
-    this.setRoot(candidates[0]);
+    await this.setRoot(candidates[0]);
     return true;
   }
   private setRoot(symbol: SymbolRecord) {
+    this.selectionRequest++;
     this.callbackFocus = undefined; this.state.callback = undefined;
     if (symbol.id !== this.root?.id) { this.expanded = {}; this.selection = symbol.id; this.selectedNodeKey = undefined; }
     this.root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
-    this.state.candidates = []; this.refresh();
+    this.state.candidates = []; return this.refresh();
   }
-  refresh(publish = true) {
+  async refresh(publish = true, selectedCallback?: ViewState['callback']) {
     clearTimeout(this.refreshTimer); this.refreshTimer = undefined;
+    const request = ++this.refreshRequest;
+    if (this.disposed || !this.workspace.foreground) return;
+    const index = this.index, version = index.version, files = [...index.files.values()];
+    const current = () => request === this.refreshRequest && !this.disposed && this.workspace.foreground && this.index === index && index.version === version;
     this.state.diagnostics = this.workspace.diagnostics;
     this.state.skipInactive = this.workspace.skipInactive;
     this.state.status = this.workspace.status;
@@ -192,36 +247,50 @@ export class RelationView implements vscode.Disposable {
       else if(!this.workspace.skipInactive)this.state.status+=' · All preprocessing branches shown';
     }
     this.state.buildStatus = this.workspace.buildStatus;
-    this.state.fileCount = new Set([...this.index.files.values()].map(file=>file.uri)).size;
-    this.state.callbackDiagnostics = [...this.index.files.values()].flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
+    this.state.fileCount = new Set(files.map(file=>file.uri)).size;
+    this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
     this.state.issues = [
       ...[...this.workspace.failures].map(([uri, error]) => `${vscode.workspace.asRelativePath(vscode.Uri.parse(uri))}: ${error}`),
-      ...analysisNotices([...this.index.files.values()], uri => vscode.workspace.asRelativePath(vscode.Uri.parse(uri)))
+      ...analysisNotices(files, uri => vscode.workspace.asRelativePath(vscode.Uri.parse(uri)))
     ];
     if (this.root) {
-      let symbol = this.index.symbol(this.root.id);
-      if (!symbol || symbol.name !== this.root.name) {
-        const matches = this.index.symbols().filter(s => s.name === this.root!.name && s.location.uri === this.root!.uri && s.definition);
-        symbol = matches.length === 1 ? matches[0] : undefined;
-        if (symbol) { this.root.id = symbol.id; this.expanded = {}; this.selection = symbol.id; }
-      }
-      if (symbol) {
-        const key = JSON.stringify([symbol.id, this.state.mode, this.state.depth, this.expanded, this.state.accessFilter, this.state.calleeSort, this.state.includeFunctionArguments]);
-        const files = [...this.index.files.values()], previous = this.graphSnapshot;
-        if (previous?.key === key && files.length === previous.files.length && files.every((file, n) => file === previous.files[n])) this.state.graph = previous.graph;
-        else {
-          this.state.graph = this.index.graph(symbol.id, this.state.mode, this.state.depth, this.expanded, this.state.accessFilter, this.state.calleeSort, this.state.includeFunctionArguments);
-          this.graphSnapshot = { key, files, graph: this.state.graph };
+      const root = this.root, previous = this.graphSnapshot, options = this.slotOptions();
+      const operation = this.graphQuery(root, options, { ...this.expanded });
+      const key = JSON.stringify(operation);
+      if (previous?.key === key && previous.index === index && previous.version === version) this.state.graph = previous.graph;
+      else {
+        let pending = this.pendingGraph;
+        if (pending?.key !== key || pending.index !== index || pending.version !== version) {
+          pending = { key, index, version, reply: this.query(index, operation) };
+          this.pendingGraph = pending;
         }
-      } else { this.state.graph = undefined; this.graphSnapshot = undefined; }
-      if (!symbol) this.state.context = undefined;
+        const reply = await pending.reply;
+        if (this.pendingGraph === pending) this.pendingGraph = undefined;
+        if (!current()) return;
+        if (!reply) { if (publish) this.publish(); return; }
+        const { symbol, graph } = reply.value;
+        if (symbol && symbol.id !== root.id) {
+          this.root = { ...root, id: symbol.id };
+          this.expanded = {}; this.selection = symbol.id;
+          operation.expanded = {};
+        }
+        this.state.graph = graph;
+        this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), index, version, graph,
+          options, expanded: operation.expanded };
+        if (!symbol) this.state.context = undefined;
+      }
     } else this.graphSnapshot = undefined;
+    if (this.callbackFocus) {
+      const focus = this.callbackFocus;
+      const reply = selectedCallback ? undefined : await this.query(index, { kind: 'selection', uri: focus.uri, key: this.contextKey(focus.uri, index), offset: focus.offset });
+      if (!current()) return;
+      if (!selectedCallback && !reply) { if (publish) this.publish(); return; }
+      this.state.callback = selectedCallback ?? (reply?.value.callbackText === focus.text ? reply?.value.callback : undefined);
+    }
     this.locations.clear(); this.nodes.clear();
     if (this.callbackFocus) {
-      const focus = this.callbackFocus, callback = this.index.callbackAt(this.contextKey(focus.uri), focus.offset);
-      this.state.callback = callback && this.index.fileAt(focus.uri)?.text.slice(callback.location.start, callback.location.end) === focus.text ? callback : undefined;
       if (this.state.callback) {
-        this.selection = `callback:${focus.uri}@${this.state.callback.location.start}`;
+        this.selection = `callback:${this.callbackFocus.uri}@${this.state.callback.location.start}`;
         this.locations.set(this.selection, { location: this.state.callback.location, label: `Callback · ${this.state.callback.expression}` });
       }
     }
@@ -237,11 +306,10 @@ export class RelationView implements vscode.Disposable {
     };
     if (this.state.graph) visit(this.state.graph.root);
     this.state.graph?.callers?.forEach(visit);
-    const historyKey = JSON.stringify([this.root?.id, this.slotOptions()]), files = this.graphSnapshot?.files ?? [];
-    const sameContext = this.historyContext?.key === historyKey && files.length === this.historyContext.files.length &&
-      files.every((file, n) => file === this.historyContext!.files[n]);
+    const historyKey = JSON.stringify([this.root?.id, this.slotOptions()]), snapshot = this.graphSnapshot;
+    const sameContext = this.historyContext?.key === historyKey && snapshot?.index === this.historyContext.index && snapshot?.version === this.historyContext.version;
     if (!sameContext) this.clearHistory();
-    this.historyContext = { key: historyKey, files };
+    this.historyContext = { key: historyKey, index: snapshot?.index, version: snapshot?.version };
     if (this.selectedNodeKey && !this.nodes.has(this.selectedNodeKey)) this.selectedNodeKey = undefined;
     if (this.selection && this.locations.has(this.selection)) this.preview(this.selection);
     else if (!sameContext || !this.state.context || !this.state.graph) {
@@ -263,20 +331,25 @@ export class RelationView implements vscode.Disposable {
       path: vscode.workspace.asRelativePath(vscode.Uri.parse(selected.location.uri)) };
   }
   private publish() {
+    if (!this.workspace.foreground) return;
+    const snapshot = this.graphSnapshot;
+    if (snapshot?.graph && snapshot.graph === this.state.graph) snapshot.options.callGraphDirection = this.state.callGraphDirection;
     this.state.selectedNodeKey = this.selectedNodeKey && this.selection === this.nodes.get(this.selectedNodeKey)?.symbolId
       ? this.selectedNodeKey : undefined;
     void this.webview?.webview.postMessage({ type: 'state', state: this.state });
     void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context });
   }
-  private pinNode(key: string | undefined) {
-    const id = key ? this.nodes.get(key)?.symbolId : undefined;
-    const symbol = id ? this.index.symbol(id) : undefined;
-    if (!symbol) return;
+  private async pinNode(key: string | undefined) {
+    const node = key && this.nodes.get(key);
+    if (!node || !node.symbolId) return;
+    const index = this.index, version = index.version;
+    const symbol = (await this.query(index, { kind: 'symbol', id: node.symbolId }))?.value;
+    if (!symbol || this.disposed || !this.workspace.foreground || this.index !== index || index.version !== version || this.nodes.get(node.key) !== node) return;
     this.state.locked = true;
     this.pendingTrack = false;
     this.selection = symbol.id;
     this.selectedNodeKey = undefined;
-    this.setRoot(symbol);
+    await this.setRoot(symbol);
   }
   private slotSummaries() {
     this.state.slots = this.savedSlots.map((slot, n) => ({ slot: n, name: slot?.target.name, kind: slot?.target.kind, locked: slot?.locked ?? false }));
@@ -284,6 +357,10 @@ export class RelationView implements vscode.Disposable {
   private slotOptions(): SlotViewOptions {
     const { mode, depth, accessFilter, calleeSort, callGraphDirection, includeFunctionArguments } = this.state;
     return { mode, depth, accessFilter, calleeSort, callGraphDirection, includeFunctionArguments };
+  }
+  private graphQuery(root: NonNullable<RelationView['root']>, options: SlotViewOptions, expanded: Record<string, number>): GraphQuery {
+    return { kind: 'graph', root: { id: root.id, name: root.name, uri: root.uri }, mode: options.mode, depth: options.depth, expanded,
+      filter: options.accessFilter, sort: options.calleeSort, includeFunctionArguments: options.includeFunctionArguments };
   }
   private effectiveLevels(key: string) {
     let levels = this.state.depth, path = '';
@@ -295,16 +372,27 @@ export class RelationView implements vscode.Disposable {
     return levels;
   }
   private clearHistory() { this.expansionHistory = []; this.state.canGoBack = false; }
-  private changeExpansion(change: () => void) {
-    const before = { ...this.expanded };
-    const history = this.expansionHistory, keys = JSON.stringify([...this.nodes.keys()]);
-    change(); this.refresh(false);
-    if (history === this.expansionHistory && keys !== JSON.stringify([...this.nodes.keys()])) {
-      this.expansionHistory.push(before);
-      if (this.expansionHistory.length > 100) this.expansionHistory.shift();
-    }
-    this.state.canGoBack = this.expansionHistory.length > 0;
-    this.publish();
+  private queueTreeAction(action: (current: () => boolean) => Promise<void>) {
+    const root = this.root, index = this.index, version = index.version, history = this.expansionHistory;
+    const current = () => !this.disposed && this.workspace.foreground && this.root === root &&
+      this.expansionHistory === history && this.index === index && index.version === version;
+    const queued = this.treeActions.then(() => { if (current()) return action(current); });
+    this.treeActions = queued.catch(() => {});
+    return queued;
+  }
+  private changeExpansion(key: string, change: (node: GraphNode) => void) {
+    return this.queueTreeAction(async current => {
+      const node = this.nodes.get(key);
+      if (!node) return;
+      const before = { ...this.expanded }, keys = JSON.stringify([...this.nodes.keys()]);
+      change(node); await this.refresh(false);
+      if (current() && keys !== JSON.stringify([...this.nodes.keys()])) {
+        this.expansionHistory.push(before);
+        if (this.expansionHistory.length > 100) this.expansionHistory.shift();
+      }
+      this.state.canGoBack = this.expansionHistory.length > 0;
+      this.publish();
+    });
   }
   private slotSymbols(index: WorkspaceIndex['index'], uris: Set<string>): SavedSymbol[] {
     const result: SavedSymbol[] = [];
@@ -313,9 +401,10 @@ export class RelationView implements vscode.Disposable {
       const unit = file.context && this.workspace.buildProfile?.units.find(unit => unit.id === file.context!.unitId);
       if (file.context && !unit) continue;
       const sourceDigest = createHash('sha256').update(file.text).digest('hex');
-      for (const symbol of file.symbols) {
+      const symbols = file.symbols;
+      for (const symbol of symbols) {
         if (symbol.kind !== 'function' && symbol.kind !== 'variable') continue;
-        const owner = symbol.storage === 'local' ? file.symbols.find(fn => fn.kind === 'function' &&
+        const owner = symbol.storage === 'local' ? symbols.find(fn => fn.kind === 'function' &&
           fn.extent.start <= symbol.location.start && fn.extent.end >= symbol.location.end) : undefined;
         result.push({ id: symbol.id, uri: symbol.location.uri, name: symbol.name, kind: symbol.kind, start: symbol.location.start,
           definition: symbol.definition, storage: symbol.storage, sourceDigest, containerName: symbol.containerName,
@@ -325,14 +414,14 @@ export class RelationView implements vscode.Disposable {
     return result;
   }
   private captureSlot(key: string): SavedSlot | undefined {
-    const node = this.nodes.get(key), graph = this.state.graph;
-    if (!node || !graph) return;
-    const files = this.graphSnapshot?.files;
-    if (!files || files.length !== this.index.files.size || files.some(file => this.index.files.get(fileKey(file)) !== file)) return;
-    const symbols = new Map(this.slotSymbols(this.index, new Set([...this.nodes.values()].map(node => node.location.uri))).map(symbol => [symbol.id, symbol]));
+    const node = this.nodes.get(key), index = this.index, snapshot = this.graphSnapshot;
+    if (!node || !snapshot?.graph) return;
+    if (snapshot.index !== index || snapshot.version !== index.version) return;
+    const { graph, expanded } = snapshot, options = { ...snapshot.options };
+    const symbols = new Map(this.slotSymbols(index, new Set([...this.nodes.values()].map(node => node.location.uri))).map(symbol => [symbol.id, symbol]));
     const target = node.symbolId && symbols.get(node.symbolId);
     if (!target) return;
-    const branches: SavedBranch[] = [], options = this.slotOptions();
+    const branches: SavedBranch[] = [];
     let targetBranch: number | undefined;
     const visit = (child: GraphNode, parent: number | null) => {
       const symbol = child.symbolId && symbols.get(child.symbolId);
@@ -340,7 +429,7 @@ export class RelationView implements vscode.Disposable {
       const n = branches.length;
       if (child.key === key) targetBranch = n;
       branches.push({ parent, symbol, direction: child.direction ?? (options.mode === 'both' ? 'callees' : options.mode),
-        levels: parent === null ? this.effectiveLevels(child.key) : this.expanded[child.key] });
+        levels: expanded[child.key] ?? (parent === null ? options.depth : undefined) });
       child.children.forEach(next => visit(next, n));
     };
     visit(graph.root, null);
@@ -348,17 +437,33 @@ export class RelationView implements vscode.Disposable {
     if (targetBranch === undefined) return;
     return { target, targetBranch, options, branches, locked: false };
   }
-  private async recallSlot(slot: SavedSlot) {
+  private async recallSlot(slot: SavedSlot, recall: SlotRecall) {
+    const { editor, selection } = recall;
+    const sameEditorSelection = () => this.state.locked || (vscode.window.activeTextEditor === editor &&
+      (!selection || editor?.selection.isEqual(selection)));
+    if (recall.sequence !== this.slotRecallRequest || recall.selectionRequest !== this.selectionRequest ||
+        this.disposed || !this.workspace.foreground || !sameEditorSelection()) return;
     const savedRoot = slot.branches[0].symbol;
     const index = this.workspace.indexFor(savedRoot.uri), symbols = this.slotSymbols(index, new Set(slot.branches.map(branch => branch.symbol.uri).concat(slot.target.uri)));
-    const root = matchSavedSymbol(savedRoot, symbols), symbol = root && index.symbol(root.id);
-    if (!symbol) { void vscode.window.showWarningMessage(`Saved symbol is unavailable: ${savedRoot.name}`); return; }
-    const target = matchSavedSymbol(slot.target, symbols), selected = target && index.symbol(target.id);
-    const { mode, depth, accessFilter, calleeSort, includeFunctionArguments } = slot.options;
+    const version = index.version, root = matchSavedSymbol(savedRoot, symbols);
+    if (!root) { void vscode.window.showWarningMessage(`Saved symbol is unavailable: ${savedRoot.name}`); return; }
+    const request = ++this.selectionRequest;
+    this.pendingTrack = false;
+    const current = () => recall.sequence === this.slotRecallRequest && request === this.selectionRequest &&
+      !this.disposed && this.workspace.foreground &&
+      this.workspace.indexFor(savedRoot.uri) === index && index.version === version;
+    const { mode } = slot.options;
     const expanded: Record<string, number> = {}, keys: (string | undefined)[] = [];
     let selectedNodeKey: string | undefined;
-    const build = () => index.graph(symbol.id, mode, depth, expanded, accessFilter, calleeSort, includeFunctionArguments);
-    let graph = build(), partial = false;
+    const build = () => this.query(index, this.graphQuery(root, slot.options, expanded));
+    const initial = await build();
+    if (!initial || !current()) return;
+    const { symbol } = initial.value;
+    if (!symbol) { void vscode.window.showWarningMessage(`Saved symbol is unavailable: ${savedRoot.name}`); return; }
+    const target = matchSavedSymbol(slot.target, symbols);
+    const selected = target && (await this.query(index, { kind: 'symbol', id: target.id }))?.value;
+    if (!current()) return;
+    let graph = initial.value.graph, partial = false;
     for (const [n, branch] of slot.branches.entries()) {
       let node = n === 0 ? graph?.root : undefined;
       if (branch.parent !== null) {
@@ -373,17 +478,28 @@ export class RelationView implements vscode.Disposable {
       keys[n] = node?.key;
       if (n === (slot.targetBranch ?? 0)) selectedNodeKey = node?.key;
       if (!node) { partial = true; continue; }
-      if (branch.levels !== undefined) { expanded[node.key] = branch.levels; graph = build(); }
+      if (branch.levels !== undefined) {
+        expanded[node.key] = branch.levels;
+        const reply = await build();
+        if (!reply || !current()) return;
+        graph = reply.value.graph;
+      }
     }
     if (!selected || !selectedNodeKey) partial = true;
+    // VS Code may still be waiting for the cursor debounce when the query returns.
+    if (!sameEditorSelection()) return;
     await this.openSource((selected ?? symbol).location);
+    if (!current()) return;
     Object.assign(this.state, slot.options);
     this.clearHistory();
     this.state.candidates = []; this.state.callback = undefined;
-    this.callbackFocus = undefined; this.pendingTrack = false;
+    this.callbackFocus = undefined;
     this.root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
     this.expanded = expanded; this.selection = (selected ?? symbol).id; this.selectedNodeKey = selectedNodeKey;
-    this.refresh(false);
+    this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, slot.options, expanded)), index, version, graph,
+      options: { ...slot.options }, expanded: { ...expanded } };
+    await this.refresh(false);
+    if (!current()) return;
     if (selected) { this.locations.set(selected.id, { location: selected.location, label: selected.name }); this.preview(selected.id); }
     this.publish();
     await this.webview?.webview.postMessage({ type: 'revealRoot', id: symbol.id });
@@ -395,9 +511,14 @@ export class RelationView implements vscode.Disposable {
       this.nodes.get(m.key)?.symbolId !== m.symbolId)) return Promise.resolve();
     const slot = Number(m.slot);
     const captured = m.type === 'saveSlot' && typeof m.key === 'string' ? this.captureSlot(m.key) : undefined;
+    let recall: SlotRecall | undefined;
+    if (m.type === 'recallSlot') {
+      const editor = vscode.window.activeTextEditor;
+      recall = { sequence: ++this.slotRecallRequest, selectionRequest: this.selectionRequest, editor, selection: editor?.selection };
+    }
     const action = this.slotActions.then(async () => {
       const current = this.savedSlots[slot];
-      if (m.type === 'recallSlot') { if (current) await this.recallSlot(current); return; }
+      if (recall) { if (current) await this.recallSlot(current, recall); return; }
       const next = readSlots(this.savedSlots);
       if (m.type === 'saveSlot') {
         if (current?.locked || !captured) return;
@@ -442,10 +563,10 @@ export class RelationView implements vscode.Disposable {
         const handle={siteKey:`${locationKey(site.location)}:${site.location.start}:${site.location.end}`,targetId:site.targetId,overrideKey:site.manual?.overrideKey};
         let data:Record<string,unknown>={};
         if(m.type==='callbackSearch') {if(typeof m.query!=='string'||m.query.length>512)return;data={choices:await this.callbackActions.search(handle,m.query)};}
-        if(m.type==='callbackSetTarget') {if(typeof m.targetId!=='string')return;await this.callbackActions.setTarget(handle,m.targetId);data={saved:true};this.refresh();}
-        if(m.type==='callbackRemoveOverride') {await this.callbackActions.removeOverride(handle);data={saved:true};this.refresh();}
+        if(m.type==='callbackSetTarget') {if(typeof m.targetId!=='string')return;await this.callbackActions.setTarget(handle,m.targetId);data={saved:true};await this.refresh();}
+        if(m.type==='callbackRemoveOverride') {await this.callbackActions.removeOverride(handle);data={saved:true};await this.refresh();}
         if(m.type==='callbackAnalyze') data={...await this.callbackActions.analyze(handle,m.recheck===true)};
-        if(m.type==='callbackUseSuggestion') {if(typeof m.suggestionId!=='string'||typeof m.targetId!=='string')return;await this.callbackActions.useSuggestion(handle,m.suggestionId,m.targetId);data={saved:true};this.refresh();}
+        if(m.type==='callbackUseSuggestion') {if(typeof m.suggestionId!=='string'||typeof m.targetId!=='string')return;await this.callbackActions.useSuggestion(handle,m.suggestionId,m.targetId);data={saved:true};await this.refresh();}
         if(m.type==='callbackCancel')this.callbackActions.cancel(handle);
         await this.webview?.webview.postMessage({type:'callbackActionResult',requestId:m.requestId,actionId:m.actionId,ok:true,...data});
       }catch(error){await this.webview?.webview.postMessage({type:'callbackActionResult',requestId:m.requestId,actionId:m.actionId,ok:false,error:String(error instanceof Error?error.message:error)});}
@@ -458,22 +579,25 @@ export class RelationView implements vscode.Disposable {
       case 'copilotStop': await vscode.commands.executeCommand('dynsight.stopAiAnalysis'); break;
       case 'localStop': this.workspace.stopAnalysis(); break;
       case 'localResume': await this.workspace.resumeAnalysis(); break;
-      case 'ready': this.refresh(); this.track(vscode.window.activeTextEditor); this.publishMascotAvailability(); break;
+      case 'ready': await this.refresh(); await this.track(vscode.window.activeTextEditor); this.publishMascotAvailability(); break;
       case 'readyContext': void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context }); break;
       case 'settings': await vscode.commands.executeCommand('dynsight.openSettings'); break;
       case 'help': await vscode.commands.executeCommand('dynsight.help'); break;
       case 'preview': if (typeof m.id === 'string' && this.locations.has(m.id)) { this.preview(m.id); this.publish(); } break;
       case 'back': {
-        this.refresh(false);
-        const previous = this.expansionHistory.pop();
-        if (previous) this.expanded = previous;
-        this.state.canGoBack = this.expansionHistory.length > 0;
-        this.refresh(); break;
+        await this.queueTreeAction(async current => {
+          await this.refresh(false);
+          if (!current()) { this.publish(); return; }
+          const previous = this.expansionHistory.pop();
+          if (previous) this.expanded = previous;
+          this.state.canGoBack = this.expansionHistory.length > 0;
+          await this.refresh();
+        });
+        break;
       }
       case 'selectNode': {
-        const node = typeof m.key === 'string' ? this.nodes.get(m.key) : undefined;
-        if (!node) return;
-        this.changeExpansion(() => {
+        if (typeof m.key !== 'string') return;
+        await this.changeExpansion(m.key, node => {
           this.selectedNodeKey = node.key;
           this.selection = nodePreviewId(node);
           if (canExpandNode(node)) this.expanded[node.key] = Math.max(this.effectiveLevels(node.key), this.state.depth);
@@ -496,30 +620,32 @@ export class RelationView implements vscode.Disposable {
           viewColumn: this.lastEditor?.viewColumn ?? vscode.ViewColumn.One, selection: range, preview: true
         });
         editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-        this.track(editor, true);
+        await this.track(editor, true);
         break;
       }
       case 'choose': if (typeof m.id === 'string') {
         let choices = this.state.candidates;
         if (this.callbackFocus) {
-          const focus = this.callbackFocus, current = this.index.callbackAt(this.contextKey(focus.uri), focus.offset);
-          choices = current && this.index.fileAt(focus.uri)?.text.slice(current.location.start, current.location.end) === focus.text ? current.targets : [];
+          const focus = this.callbackFocus, index = this.index, version = index.version;
+          const reply = await this.query(index, { kind: 'selection', uri: focus.uri, key: this.contextKey(focus.uri, index), offset: focus.offset });
+          if (!reply || this.callbackFocus !== focus || this.index !== index || index.version !== version) break;
+          choices = reply.value.callbackText === focus.text ? reply.value.callback?.targets ?? [] : [];
         }
         const symbol = choices.find(s => s.id === m.id);
-        if (symbol) this.setRoot(symbol); else if (this.callbackFocus) this.refresh();
+        if (symbol) await this.setRoot(symbol); else if (this.callbackFocus) await this.refresh();
       } break;
-      case 'mode': if (m.value === 'references' || m.value === 'callers' || m.value === 'callees' || m.value === 'both') { this.clearHistory(); this.state.mode = m.value; this.expanded = {}; this.refresh(); } break;
+      case 'mode': if (m.value === 'references' || m.value === 'callers' || m.value === 'callees' || m.value === 'both') { this.slotRecallRequest++; this.clearHistory(); this.state.mode = m.value; this.expanded = {}; await this.refresh(); } break;
       case 'access': if (m.value === 'all' || m.value === 'read' || m.value === 'write' || m.value === 'readwrite' || m.value === 'address') {
-        this.clearHistory(); this.state.accessFilter = m.value; this.expanded = {}; this.refresh();
+        this.slotRecallRequest++; this.clearHistory(); this.state.accessFilter = m.value; this.expanded = {}; await this.refresh();
       } break;
-      case 'depth': if (Number.isInteger(m.value) && Number(m.value) >= 1 && Number(m.value) <= 8) { this.clearHistory(); this.state.depth = Number(m.value); this.expanded = {}; this.refresh(); } break;
+      case 'depth': if (Number.isInteger(m.value) && Number(m.value) >= 1 && Number(m.value) <= 8) { this.slotRecallRequest++; this.clearHistory(); this.state.depth = Number(m.value); this.expanded = {}; await this.refresh(); } break;
       case 'lock':
-        if (this.state.locked) { this.state.locked = false; this.publish(); this.track(this.lastEditor); }
-        else this.pinNode(this.selectedNodeKey ?? this.state.graph?.root.key);
+        if (this.state.locked) { this.state.locked = false; this.publish(); await this.track(this.lastEditor); }
+        else await this.pinNode(this.selectedNodeKey ?? this.state.graph?.root.key);
         break;
-      case 'pinNode': if (typeof m.key === 'string') this.pinNode(m.key); break;
+      case 'pinNode': if (typeof m.key === 'string') await this.pinNode(m.key); break;
       case 'skip': if (typeof m.value === 'boolean') await vscode.workspace.getConfiguration('dynsight').update('skipInactive', m.value, vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global); break;
-      case 'refresh': await this.workspace.reindex('toolbar'); this.track(vscode.window.activeTextEditor); this.refresh(); break;
+      case 'refresh': await this.workspace.reindex('toolbar'); if (!await this.track(vscode.window.activeTextEditor)) await this.refresh(); break;
       case 'expand': case 'collapse': case 'expandSpecial': {
         if (typeof m.key !== 'string') return;
         const key = m.key, node = this.nodes.get(key);
@@ -530,7 +656,7 @@ export class RelationView implements vscode.Disposable {
           if (!value || this.nodes.get(key) !== node || !/^[1-8]$/.test(value)) return;
           levels = Number(value);
         }
-        this.changeExpansion(() => { this.expanded[key] = levels; });
+        await this.changeExpansion(key, node => { if (canExpandNode(node)) this.expanded[key] = levels; });
         break;
       }
       case 'open': {
@@ -542,5 +668,5 @@ export class RelationView implements vscode.Disposable {
       }
     }
   }
-  dispose() { this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
+  dispose() { this.disposed = true; this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
 }

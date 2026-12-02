@@ -1,0 +1,277 @@
+import { randomUUID } from 'node:crypto';
+import { closeSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { navigationFields, type NavigationKeys } from './navigation-pages';
+import { FileAnalysis, ReferenceRecord, SymbolRecord } from './model';
+import { createScratchDirectory } from './scratch-directory';
+
+type SearchField = typeof navigationFields[number];
+export interface SearchRevision { id: number; hints: boolean; paged?: string }
+export interface NavigationViewVersion { id: string; version: number }
+interface RowAddress { rev: number; field: number; pos: number }
+type Parameter = string | number | null;
+
+function sqlite() {
+  try { return process.getBuiltinModule?.('node:sqlite') as typeof import('node:sqlite') | undefined; }
+  catch { return undefined; }
+}
+
+// The analyzer writes immutable revisions. Only the host changes view membership.
+export class SearchStore {
+  static get supported() { return !!sqlite()?.StatementSync?.prototype.iterate; }
+  private directory?: string;
+  static temporary(navigationFormat?: 'portable') {
+    const dir = createScratchDirectory('search');
+    try {
+      const store = new SearchStore(path.join(dir, 'lookup.sqlite'), navigationFormat);
+      store.directory = dir; process.once('exit', store.cleanup);
+      return store;
+    } catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
+  }
+  cleanup = () => {
+    if (this.directory) {
+      process.off('exit', this.cleanup);
+      this.close();
+      try { rmSync(this.directory, { recursive: true, force: true, maxRetries: 3 }); } catch (error) { console.warn('Dynsight search cleanup failed', error); }
+      this.directory = undefined;
+    }
+  };
+  readonly db: DatabaseSync;
+  private statements = new Map<string, StatementSync>();
+  private paths = new Map<string, number>();
+  private abandoned = new FinalizationRegistry<number>(rev => {
+    if (!this.open) return;
+    try { this.drop(rev); }
+    catch { /* Session cleanup also removes abandoned, unpublished revisions. */ }
+  });
+  private open = true;
+  constructor(readonly filename: string, readonly navigationFormat?: 'portable' | 'native', readOnly = false) {
+    this.db = new (sqlite()!.DatabaseSync)(filename, { readOnly });
+    if (readOnly) {
+      this.db.exec('PRAGMA busy_timeout=10000; PRAGMA cache_size=-4096');
+      return;
+    }
+    this.db.exec(`
+      PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+      PRAGMA cache_size=-4096; PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS paths(id INTEGER PRIMARY KEY, uri TEXT UNIQUE);
+      CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY AUTOINCREMENT, paged TEXT);
+      CREATE TABLE IF NOT EXISTS rows(rev INTEGER REFERENCES revisions ON DELETE CASCADE,
+        field INTEGER, pos INTEGER, name TEXT, sid INTEGER, owner INTEGER, member INTEGER, anon INTEGER, folded TEXT,
+        PRIMARY KEY(rev,field,pos)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS names ON rows(name,field);
+      CREATE INDEX IF NOT EXISTS ids ON rows(sid) WHERE sid IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS owners ON rows(owner,field) WHERE owner IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS members ON rows(member,name) WHERE member IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS anonymous ON rows(anon) WHERE anon IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS functions ON rows(folded) WHERE folded IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS active(view TEXT, rev INTEGER, position INTEGER, arrival INTEGER,
+        file_key TEXT, packet TEXT, PRIMARY KEY(view,rev)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS active_revision ON active(rev);
+      CREATE TABLE IF NOT EXISTS navigation_versions(view TEXT PRIMARY KEY, version INTEGER) WITHOUT ROWID;
+    `);
+  }
+  statement(sql: string) {
+    let statement = this.statements.get(sql);
+    if (!statement) { statement = this.db.prepare(sql); this.statements.set(sql, statement); }
+    return statement;
+  }
+  // Canonical source IDs repeat a long URI followed by a numeric byte offset.
+  // Keep one URI per file and fit both components into an exact JS integer.
+  key(id: string, create = false): number | string {
+    const separator = id.lastIndexOf('#'), suffix = id.slice(separator + 1);
+    const offset = Number(suffix);
+    if (separator < 0 || !Number.isInteger(offset) || offset < 0 || offset >= 2 ** 32 || String(offset) !== suffix) return '@' + id;
+    const uri = id.slice(0, separator);
+    let file = this.paths.get(uri);
+    if (file === undefined) {
+      if (create) this.statement('INSERT OR IGNORE INTO paths(uri) VALUES(?)').run(uri);
+      const row = this.statement('SELECT id FROM paths WHERE uri=?').get(uri);
+      if (!row) return '@' + id;
+      file = Number(row.id); this.paths.set(uri, file);
+    }
+    const key = file * 2 ** 32 + offset;
+    return Number.isSafeInteger(key) ? key : '@' + id;
+  }
+  write(file: NavigationKeys, encodePages?: (stage?: (data: Uint8Array) => number) => void): SearchRevision {
+    const add = this.statement('INSERT INTO rows VALUES(?,?,?,?,?,?,?,?,?)');
+    let paged: string | undefined;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rev = Number(this.statement('INSERT INTO revisions DEFAULT VALUES').run().lastInsertRowid);
+      let hints = false;
+      for (const [i, s] of file.symbols.entries()) add.run(rev, 0, i, s.name, this.key(s.id, true), null, s.memberOf ? this.key(s.memberOf, true) : null,
+        s.anonymousMemberOf ? this.key(s.anonymousMemberOf, true) : null, s.kind === 'function' && s.definition ? s.name.toLowerCase() : null);
+      for (const [field, key] of navigationFields.entries()) {
+        if (key === 'symbols') continue;
+        for (const [i, ref] of (file[key] ?? []).entries()) {
+          const outgoing = key === 'functionArguments' || ref.callKind === 'registered' || (ref.kind === 'call' && ref.access);
+          add.run(rev, field, i, ref.name, null, outgoing && ref.functionId ? this.key(ref.functionId, true) : null, null, null, null);
+          if (key === 'references' && (ref.callKind === 'ai-candidate' || ref.callKind === 'user-confirmed')) hints = true;
+        }
+      }
+      if (encodePages && this.filename !== ':memory:') {
+        const token = randomUUID();
+        const fd = openSync(this.pageFile(token), 'wx', 0o600);
+        paged = token;
+        let offset = 0;
+        try {
+          encodePages(data => {
+            const start = offset;
+            writeFileSync(fd, data); offset += data.length;
+            return start;
+          });
+        } finally { closeSync(fd); }
+        this.statement('UPDATE revisions SET paged=? WHERE id=?').run(paged, rev);
+      } else encodePages?.();
+      this.db.exec('COMMIT');
+      return paged ? { id: rev, hints, paged } : { id: rev, hints };
+    } catch (error) {
+      this.db.exec('ROLLBACK'); this.paths.clear();
+      if (paged) this.unlinkPages(paged);
+      throw error;
+    }
+  }
+  pageFile(token: string) { return this.filename + '.pages-' + token; }
+  unlinkPages(token: string) {
+    try { rmSync(this.pageFile(token), { force: true }); }
+    catch (error) { console.warn('Dynsight could not remove retired navigation pages', error); }
+  }
+  newView(readPage: (id: number) => SymbolRecord | ReferenceRecord, id = randomUUID() as string) { return new SearchView(this, id, readPage); }
+  navigationVersion(id: string) {
+    return Number(this.statement('SELECT version FROM navigation_versions WHERE view=?').get(id)?.version ?? 0);
+  }
+  track(packet: object, revision: number) { this.abandoned.register(packet, revision, packet); }
+  accepted(packet: object) { this.abandoned.unregister(packet); }
+  drop(rev: number) {
+    const paged = this.deleteUnused(rev);
+    if (paged) this.unlinkPages(paged);
+  }
+  deleteUnused(rev: number) {
+    return this.statement('DELETE FROM revisions WHERE id=? AND NOT EXISTS(SELECT 1 FROM active WHERE rev=?) RETURNING paged').get(rev, rev)?.paged as string | undefined;
+  }
+  close() { if (!this.open) return; this.open = false; this.statements.clear(); this.db.close(); }
+}
+
+export class SearchView {
+  private arrival = 0;
+  private version = 0;
+  private files = new Map<number, { file: FileAnalysis; first: Partial<Record<SearchField, number>> }>();
+  private versions = new Map<string, number>();
+  constructor(private store: SearchStore, private view: string, private readPage: (id: number) => SymbolRecord | ReferenceRecord) { }
+  get navigationView(): NavigationViewVersion | undefined {
+    if (this.store.navigationFormat === 'portable') return { id: this.view, version: this.version };
+  }
+  private publishVersion() {
+    if (this.store.navigationFormat === 'portable') {
+      this.store.statement(`INSERT INTO navigation_versions VALUES(?,?)
+        ON CONFLICT(view) DO UPDATE SET version=excluded.version`).run(this.view, this.version + 1);
+    }
+  }
+  attach(key: string, rev: number, file: FileAnalysis, first: Partial<Record<SearchField, number>>, order: number, packet?: string) {
+    const previous = this.versions.get(key);
+    let retired: string | undefined;
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try {
+      const inserted = this.store.statement('INSERT INTO active SELECT ?, id, ?, ?, ?, ? FROM revisions WHERE id=?')
+        .run(this.view, order, ++this.arrival, key, packet ?? null, rev);
+      if (!inserted.changes) throw new Error('Dynsight search revision is unavailable');
+      if (previous !== undefined) retired = this.detach(previous);
+      this.publishVersion();
+      this.store.db.exec('COMMIT');
+    } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    this.version++;
+    if (retired) this.store.unlinkPages(retired);
+    this.observe(key, rev, file, first);
+  }
+  entries() {
+    return this.store.statement('SELECT file_key AS key,rev FROM active WHERE view=? ORDER BY position').all(this.view) as unknown as { key: string; rev: number }[];
+  }
+  packet(rev: number) {
+    return this.store.statement('SELECT packet FROM active WHERE view=? AND rev=?').get(this.view, rev)?.packet as string | undefined;
+  }
+  observe(key: string, rev: number, file: FileAnalysis, first: Partial<Record<SearchField, number>>) {
+    this.forget(key);
+    this.files.set(rev, { file, first }); this.versions.set(key, rev);
+  }
+  forget(key: string) {
+    const rev = this.versions.get(key);
+    if (rev !== undefined) this.files.delete(rev);
+    this.versions.delete(key);
+  }
+  private detach(rev: number) {
+    this.store.statement('DELETE FROM active WHERE view=? AND rev=?').run(this.view, rev);
+    return this.store.deleteUnused(rev);
+  }
+  remove(key: string) {
+    const rev = this.versions.get(key);
+    if (rev === undefined) return;
+    let retired: string | undefined;
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try { retired = this.detach(rev); this.publishVersion(); this.store.db.exec('COMMIT'); }
+    catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    this.version++;
+    if (retired) this.store.unlinkPages(retired);
+    this.forget(key);
+  }
+  clear(prune: boolean) {
+    if (!this.versions.size) return;
+    this.store.db.exec('BEGIN IMMEDIATE');
+    let retired;
+    try {
+      if (prune) retired = this.store.statement('DELETE FROM revisions WHERE id IN (SELECT rev FROM active WHERE view=?) AND NOT EXISTS(SELECT 1 FROM active b WHERE b.rev=revisions.id AND b.view<>?) RETURNING paged').all(this.view, this.view);
+      this.store.statement('DELETE FROM active WHERE view=?').run(this.view);
+      this.publishVersion();
+      this.store.db.exec('COMMIT');
+    } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    this.version++;
+    for (const row of retired ?? []) if (typeof row.paged === 'string') this.store.unlinkPages(row.paged);
+    this.files.clear(); this.versions.clear();
+  }
+  private rows<T extends SymbolRecord | ReferenceRecord>(where: string, args: Parameter[], order = 'a.position,r.field,r.pos') {
+    // Drive point/substring searches from the on-disk key index. Driving from
+    // active files makes even a unique symbol pay for every file in the workspace.
+    const sql = 'SELECT r.rev,r.field,r.pos FROM rows r CROSS JOIN active a ON a.rev=r.rev WHERE a.view=? AND ' + where + ' ORDER BY ' + order;
+    const rows = this.store.statement(sql).all(this.view, ...args) as unknown as RowAddress[];
+    return rows.map(row => this.load<T>(row));
+  }
+  private load<T extends SymbolRecord | ReferenceRecord>(row: RowAddress) {
+    const entry = this.files.get(row.rev)!, field = navigationFields[row.field], first = entry.first[field];
+    return (first === undefined ? entry.file[field]![row.pos] : this.readPage(first + row.pos)) as T;
+  }
+  symbol(id: string) { return this.rows<SymbolRecord>('r.sid=?', [this.store.key(id)], 'a.arrival DESC,r.pos DESC LIMIT 1')[0]; }
+  symbolsNamed(name: string, key?: string) {
+    return key === undefined ? this.rows<SymbolRecord>('r.field=0 AND r.name=?', [name])
+      : this.rows<SymbolRecord>('r.rev=? AND r.field=0 AND r.name=?', [this.inFile(key), name]);
+  }
+  *symbols(): IterableIterator<SymbolRecord> {
+    // Preserve Map insertion order and last-value semantics for duplicate IDs.
+    // A cursor keeps full-project enumeration out of the host's JS heap.
+    const cursor = this.store.db.prepare(`
+      SELECT rev,field,pos FROM (
+        SELECT r.rev,r.field,r.pos,
+          MIN((a.arrival << 32) + r.pos) OVER (PARTITION BY r.sid) AS first,
+          ROW_NUMBER() OVER (PARTITION BY r.sid ORDER BY a.arrival DESC,r.pos DESC) AS choice
+        FROM active a JOIN rows r ON r.rev=a.rev AND r.field=0 WHERE a.view=?
+      ) WHERE choice=1 ORDER BY first`);
+    for (const row of cursor.iterate(this.view)) yield this.load<SymbolRecord>(row as unknown as RowAddress);
+  }
+  functions(text: string, limit: number) {
+    return this.rows<SymbolRecord>('r.folded IS NOT NULL AND instr(r.folded,?)>0', [text, limit], 'a.arrival,r.pos LIMIT ?');
+  }
+  members(id: string, name?: string) {
+    return name === undefined ? this.rows<SymbolRecord>('r.member=?', [this.store.key(id)]) : this.rows<SymbolRecord>('r.member=? AND r.name=?', [this.store.key(id), name]);
+  }
+  anonymous(id: string) { return this.rows<SymbolRecord>('r.anon=?', [this.store.key(id)]); }
+  incoming(field: Exclude<SearchField, 'symbols'>, name: string) {
+    return this.rows<ReferenceRecord>('r.name=? AND r.field=?', [name, navigationFields.indexOf(field)]);
+  }
+  outgoing(id: string, includeArguments: boolean) {
+    return this.rows<ReferenceRecord>(includeArguments ? 'r.owner=?' : 'r.owner=? AND r.field<>2', [this.store.key(id)]);
+  }
+  inFile(key: string) { return this.versions.get(key) ?? -1; }
+  get symbolCount() {
+    return Number(this.store.statement('SELECT COUNT(DISTINCT r.sid) AS n FROM active a JOIN rows r ON r.rev=a.rev AND r.field=0 WHERE a.view=?').get(this.view)!.n);
+  }
+}

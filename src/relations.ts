@@ -1,123 +1,228 @@
 import { AccessFilter, CallbackTargets, CalleeSort, FileAnalysis, GraphData, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey } from './model';
+import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
+import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys } from './navigation-pages';
 
 const callsiteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
 const callbackTargetKey = (ref: ReferenceRecord) => `${callsiteKey(ref)}:${ref.targetId}`;
 
 // Keep each file's contribution separate so edits never rebuild unrelated files.
-class FileBuckets<T extends { name: string }> {
-  private names = new Map<string, Map<string, T[]>>();
-  private cache = new Map<string, T[]>();
-  clear() { this.names.clear(); this.cache.clear(); }
-  add(uri: string, records: T[]) {
-    for (const record of records) {
-      let files = this.names.get(record.name);
-      if (!files) this.names.set(record.name, files = new Map());
+class FileBuckets<T extends SymbolRecord | ReferenceRecord> {
+  private paged = false;
+  constructor(private load: (row: Stored<T>) => T) {}
+  private names = new Map<string, { uri: string; row: Stored<T> } | Map<string, Stored<T>[]>>();
+  private cache = new Map<string, Stored<T>[]>();
+  clear() { this.names.clear(); this.cache.clear(); this.paged = false; }
+  add(uri: string, keys: { name: string }[], records: T[], first?: number) {
+    this.paged ||= first !== undefined;
+    for (const [i, record] of keys.entries()) {
+      const row = first === undefined ? records[i] : first + i;
+      const existing = this.names.get(record.name);
+      if (!existing) { this.names.set(record.name, { uri, row }); continue; }
+      const files = existing instanceof Map ? existing : new Map([[existing.uri, [existing.row]]]);
+      if (files !== existing) this.names.set(record.name, files);
       let bucket = files.get(uri);
       if (!bucket) files.set(uri, bucket = []);
-      bucket.push(record);
+      bucket.push(row);
       this.cache.delete(record.name);
     }
   }
-  remove(uri: string, records: T[]) {
-    for (const name of new Set(records.map(record => record.name))) {
+  remove(uri: string, names: Iterable<string>) {
+    for (const name of names) {
       const files = this.names.get(name);
-      files?.delete(uri);
-      if (!files?.size) this.names.delete(name);
+      if (files instanceof Map) {
+        files.delete(uri);
+        if (!files.size) this.names.delete(name);
+      } else if (files?.uri === uri) this.names.delete(name);
       this.cache.delete(name);
     }
   }
   get(name: string, order: Map<string, number>): T[] {
+    const files = this.names.get(name);
+    if (!files) return [];
+    if (!(files instanceof Map)) return [this.load(files.row)];
     let records = this.cache.get(name);
     if (!records) {
-      records = [...(this.names.get(name) ?? [])]
+      records = [...files]
         .sort(([a], [b]) => order.get(a)! - order.get(b)!).flatMap(([, values]) => values);
       this.cache.set(name, records);
     }
-    return records;
+    return this.paged ? records.map(this.load) : records as T[];
   }
-  inFile(name: string, uri: string): T[] { return this.names.get(name)?.get(uri) ?? []; }
+  inFile(name: string, uri: string): T[] {
+    const files = this.names.get(name);
+    if (!(files instanceof Map)) return files?.uri === uri ? [this.load(files.row)] : [];
+    const rows = files.get(uri) ?? [];
+    return this.paged ? rows.map(this.load) : rows as T[];
+  }
 }
 
 export class RelationIndex {
   files = new Map<string, FileAnalysis>();
-  private byName = new FileBuckets<SymbolRecord>();
-  private byId = new Map<string, SymbolRecord>();
-  private references = new FileBuckets<ReferenceRecord>();
-  private outgoing = new Map<string, ReferenceRecord[]>();
-  private functionArguments = new FileBuckets<ReferenceRecord>();
-  private callbackRegistrations = new FileBuckets<ReferenceRecord>();
-  private outgoingArguments = new Map<string, ReferenceRecord[]>();
-  private members = new Map<string, Map<string, SymbolRecord[]>>();
-  private anonymousMembers = new Map<string, SymbolRecord[]>();
+  private pages?: NavigationPages;
+  private projected = new WeakSet<FileAnalysis>();
+  hasCallbackHints(file: FileAnalysis) { return this.projected.has(file); }
+  private search?: SearchView;
+  private generation = 0;
+  private observedVersion = -1;
+  get version() { return this.generation; }
+  get navigationView() { return this.search?.navigationView; }
+  constructor(private mode?: 'paged' | 'bindings', private store?: SearchStore, private observedView?: string) {
+    if (mode === 'paged') this.pages = new NavigationPages();
+    if (store) this.search = store.newView(this.load, observedView);
+  }
+  useStore(store: SearchStore) {
+    if (this.store === store) return;
+    if (this.files.size) throw new Error('Cannot switch search store with active files');
+    this.store = store; this.search = store.newView(this.load);
+  }
+  get symbolCount() { return this.search?.symbolCount ?? this.byId.size; }
+  private load = <T extends SymbolRecord | ReferenceRecord>(row: Stored<T>): T =>
+    typeof row === 'number' ? this.pages!.get<T>(row) : row;
+  dispose(prune = true) { this.clear(prune); this.pages?.dispose(); }
+  private byName = new FileBuckets<SymbolRecord>(this.load);
+  private functionNames = new Map<string, string>();
+  private byId = new Map<string, Stored<SymbolRecord>>();
+  private references = new FileBuckets<ReferenceRecord>(this.load);
+  private outgoing = new Map<string, Stored<ReferenceRecord>[]>();
+  private functionArguments = new FileBuckets<ReferenceRecord>(this.load);
+  private callbackRegistrations = new FileBuckets<ReferenceRecord>(this.load);
+  private outgoingArguments = new Map<string, Stored<ReferenceRecord>[]>();
+  private members = new Map<string, Map<string, Stored<SymbolRecord>[]>>();
+  private anonymousMembers = new Map<string, Stored<SymbolRecord>[]>();
   private filesByName = new Map<string, Set<string>>();
   private visibility = new Map<string, Set<string>>();
   private layouts = new Map<string, { type: SymbolRecord['type']; value: ReturnType<MemberResolver['layout']> }>();
   private memberResolver = new MemberResolver({
-    symbols: name => this.byName.get(name, this.fileOrder),
-    symbol: id => this.byId.get(id),
-    fields: (id, name) => name === undefined ? [...(this.members.get(id)?.values() ?? [])].flat() : this.members.get(id)?.get(name) ?? [],
-    anonymous: id => this.anonymousMembers.get(id) ?? [],
+    symbols: name => this.symbolsNamed(name),
+    symbol: id => this.symbol(id),
+    fields: (id, name) => this.search ? this.search.members(id, name) : (name === undefined ? [...(this.members.get(id)?.values() ?? [])].flat() : this.members.get(id)?.get(name) ?? []).map(this.load),
+    anonymous: id => this.search ? this.search.anonymous(id) : (this.anonymousMembers.get(id) ?? []).map(this.load),
     visibleFiles: uri => this.visibleFiles(uri),
     identifier: (name, location) => this.resolve({ id: '', name, location, kind: 'reference', conditions: [] })
   });
   private fileOrder = new Map<string, number>();
   private nextOrder = 0;
   private targets = new Map<string, { definitions: SymbolRecord[]; headerStatics: SymbolRecord[]; declarations: SymbolRecord[] }>();
-  clear() {
+  clear(prune = true) {
+    this.search?.clear(prune);
+    this.generation++;
+    if (this.pages) for (const file of this.files.values()) this.pages.release(file);
     this.files.clear(); this.byName.clear(); this.byId.clear(); this.references.clear();
-    this.fileOrder.clear(); this.nextOrder = 0; this.targets.clear(); this.outgoing.clear();
+    this.functionNames.clear(); this.fileOrder.clear(); this.nextOrder = 0; this.targets.clear(); this.outgoing.clear();
     this.functionArguments.clear(); this.outgoingArguments.clear();
     this.callbackRegistrations.clear();
     this.members.clear(); this.anonymousMembers.clear(); this.filesByName.clear(); this.visibility.clear();
     this.layouts.clear();
   }
-  update(file: FileAnalysis) {
-    const previous = this.files.get(fileKey(file));
-    if (previous) this.unindex(previous);
-    else this.fileOrder.set(fileKey(file), this.nextOrder++);
-    this.files.set(fileKey(file), file);
-    this.layouts.clear();
-    this.visibility.clear();
-    const basename = file.uri.split('/').pop()!;
-    let paths = this.filesByName.get(basename);
-    if (!paths) this.filesByName.set(basename, paths = new Set());
-    paths.add(fileKey(file));
-    for (const symbol of file.symbols) {
-      this.byId.set(symbol.id, symbol); this.targets.delete(symbol.name);
+  updateRelations(current: FileAnalysis, patch: Partial<Omit<FileAnalysis, 'text'>>) {
+    const descriptors = { ...Object.getOwnPropertyDescriptors(current), ...Object.getOwnPropertyDescriptors(patch) };
+    if (this.pages?.sourceFor(current)) descriptors.text = { value: '', enumerable: true };
+    this.update(Object.defineProperties({}, descriptors) as FileAnalysis, undefined, current);
+  }
+  update(file: FileAnalysis, decodedSymbols?: SymbolRecord[], sourceFrom?: FileAnalysis) {
+    if (isNavigationPacket(file) && file.navigation.search && this.search?.inFile(fileKey(file)) === file.navigation.search.id) {
+      this.store!.accepted(file); return;
+    }
+    const key = fileKey(file);
+    const packet = this.pages && this.store && !isNavigationPacket(file) ? encodeNavigation(file, this.store) : file;
+    const staged = packet !== file && isNavigationPacket(packet) ? packet.navigation.search : undefined;
+    let packed: ReturnType<NavigationPages['pack']>;
+    try {
+      packed = this.pages?.pack(packet, this.store, false, sourceFrom);
+      if (this.search && packed?.search)
+        this.search.attach(key, packed.search.id, packed.view, packed.starts, this.fileOrder.get(key) ?? this.nextOrder, packed.published);
+    } catch (error) {
+      if (packed) this.pages!.release(packed.view);
+      if (staged) {
+        try { this.store!.drop(staged.id); }
+        catch { this.store!.track(packet, staged.id); }
+      }
+      throw error;
+    }
+    if (this.search && packed?.search) this.store!.accepted(file);
+    const starts = packed?.starts, current = packed?.view ?? file;
+    if (!this.files.has(key)) this.fileOrder.set(key, this.nextOrder++);
+    this.projected.delete(current);
+    this.remember(key, current);
+    this.generation++;
+    const keys = packed?.keys ?? file;
+    if (this.search && packed?.search) {
+      if (packed.search.hints) this.projected.add(current);
+      return;
+    }
+    const symbols = decodedSymbols ?? file.symbols, symbolKeys = packed?.keys?.symbols ?? symbols;
+    const first = starts?.symbols;
+    for (const [i, symbol] of symbolKeys.entries()) {
+      const row = first === undefined ? symbols[i] : first + i;
+      this.byId.set(symbol.id, row); this.targets.delete(symbol.name);
+      if (symbol.kind === 'function' && (symbol.definition || this.mode === 'bindings')) this.functionNames.set(symbol.id, symbol.name);
       if (symbol.anonymousMemberOf) {
         const members = this.anonymousMembers.get(symbol.anonymousMemberOf) ?? [];
-        members.push(symbol); this.anonymousMembers.set(symbol.anonymousMemberOf, members);
+        members.push(row); this.anonymousMembers.set(symbol.anonymousMemberOf, members);
       }
       if (symbol.memberOf) {
         let fields = this.members.get(symbol.memberOf);
         if (!fields) this.members.set(symbol.memberOf, fields = new Map());
         const named = fields.get(symbol.name) ?? [];
-        named.push(symbol); fields.set(symbol.name, named);
+        named.push(row); fields.set(symbol.name, named);
       }
     }
-    this.byName.add(fileKey(file), file.symbols);
-    this.references.add(fileKey(file), file.references);
-    this.functionArguments.add(fileKey(file), file.functionArguments ?? []);
-    this.callbackRegistrations.add(fileKey(file), file.callbackRegistrations ?? []);
-    for (const ref of file.functionArguments ?? []) {
+    this.byName.add(fileKey(file), symbolKeys, symbols, first);
+    if (this.mode === 'bindings') return;
+    this.references.add(fileKey(file), keys.references, file.references, starts?.references);
+    this.functionArguments.add(fileKey(file), keys.functionArguments ?? [], file.functionArguments ?? [], starts?.functionArguments);
+    this.callbackRegistrations.add(fileKey(file), keys.callbackRegistrations ?? [], file.callbackRegistrations ?? [], starts?.callbackRegistrations);
+    for (const [i, ref] of (keys.functionArguments ?? []).entries()) {
       if (!ref.functionId) continue;
       let argumentsFound = this.outgoingArguments.get(ref.functionId);
       if (!argumentsFound) this.outgoingArguments.set(ref.functionId, argumentsFound = []);
-      argumentsFound.push(ref);
+      argumentsFound.push(starts?.functionArguments === undefined ? file.functionArguments![i] : starts.functionArguments + i);
     }
-    for (const ref of [...file.references, ...(file.callbackRegistrations ?? [])]) {
+    for (const field of ['references', 'callbackRegistrations'] as const) for (const [i, ref] of (keys[field] ?? []).entries()) {
+      if (field === 'references' && (ref.callKind === 'ai-candidate' || ref.callKind === 'user-confirmed')) this.projected.add(current);
       // The analyzer leaves access unset inside unevaluated sizeof/alignof expressions.
       if (!ref.functionId || (ref.callKind !== 'registered' && (ref.kind !== 'call' || !ref.access))) continue;
       let calls = this.outgoing.get(ref.functionId);
       if (!calls) this.outgoing.set(ref.functionId, calls = []);
-      calls.push(ref);
+      const first = starts?.[field];
+      calls.push(first === undefined ? file[field]![i] : first + i);
     }
   }
   remove(uri: string) {
     const previous = this.files.get(uri);
     if (!previous) return;
+    this.search?.remove(uri);
     this.unindex(previous); this.files.delete(uri); this.fileOrder.delete(uri);
+    this.generation++;
+  }
+  private remember(key: string, current: FileAnalysis) {
+    const previous = this.files.get(key);
+    if (previous) this.unindex(previous);
+    this.layouts.clear(); this.visibility.clear();
+    this.files.set(key, current);
+    const basename = current.uri.split('/').pop()!;
+    let paths = this.filesByName.get(basename);
+    if (!paths) this.filesByName.set(basename, paths = new Set());
+    paths.add(key);
+  }
+  // Runs in the engine's read transaction. Load descriptors only for changed files.
+  observeNavigation(version: number) {
+    const search = this.search!;
+    if (this.observedVersion === version) return;
+    if (!this.observedView) throw new Error('Expected an engine navigation view');
+    const current = new Map<string, FileAnalysis>();
+    for (const { key, rev } of search.entries()) {
+      if (search.inFile(key) !== rev) {
+        const packed = this.pages!.pack(JSON.parse(search.packet(rev)!), this.store, true)!;
+        this.remember(key, packed.view);
+        search.observe(key, rev, packed.view, packed.starts);
+      }
+      current.set(key, this.files.get(key)!);
+    }
+    for (const [key, file] of this.files) if (!current.has(key)) { this.unindex(file); search.forget(key); }
+    this.files = current;
+    this.observedVersion = version;
   }
   private unindex(file: FileAnalysis) {
     this.layouts.clear();
@@ -126,14 +231,51 @@ export class RelationIndex {
     const paths = this.filesByName.get(basename);
     paths?.delete(fileKey(file));
     if (!paths?.size) this.filesByName.delete(basename);
-    for (const symbol of file.symbols) { this.byId.delete(symbol.id); this.targets.delete(symbol.name); this.outgoing.delete(symbol.id); this.outgoingArguments.delete(symbol.id); this.members.delete(symbol.id); this.anonymousMembers.delete(symbol.id); }
-    this.byName.remove(fileKey(file), file.symbols);
-    this.references.remove(fileKey(file), file.references);
-    this.functionArguments.remove(fileKey(file), file.functionArguments ?? []);
-    this.callbackRegistrations.remove(fileKey(file), file.callbackRegistrations ?? []);
+    if (this.search) {
+      this.pages?.release(file); return;
+    }
+    const keys = this.pages?.removalKeys(file);
+    const ids = keys?.ids ?? file.symbols.map(s => s.id);
+    for (const id of ids) {
+      this.byId.delete(id); this.functionNames.delete(id); this.outgoing.delete(id); this.outgoingArguments.delete(id);
+      this.members.delete(id); this.anonymousMembers.delete(id);
+    }
+    const names = keys?.symbols ?? new Set(file.symbols.map(s => s.name));
+    for (const name of names) this.targets.delete(name);
+    this.byName.remove(fileKey(file), names);
+    if (this.mode === 'bindings') return;
+    const entries = keys ?? removalKeys(file);
+    this.references.remove(fileKey(file), entries.references);
+    this.functionArguments.remove(fileKey(file), entries.arguments);
+    this.callbackRegistrations.remove(fileKey(file), entries.registrations);
+    this.pages?.release(file);
   }
-  symbols(): SymbolRecord[] { return [...this.byId.values()]; }
-  symbol(id: string) { return this.byId.get(id); }
+  symbols(): SymbolRecord[] {
+    return Array.from(this.symbolRecords());
+  }
+  *symbolRecords() { if (this.search) { yield* this.search.symbols(); return; } for (const row of this.byId.values()) yield this.load(row); }
+  functionIdentifiers() {
+    if (this.mode === 'bindings') return new Set(this.functionNames.values());
+    const names = new Set<string>();
+    for (const symbol of this.symbolRecords()) if (symbol.kind === 'function') names.add(symbol.name);
+    return names;
+  }
+  symbolsNamed(name: string) {
+    return this.search ? this.search.symbolsNamed(name) : this.byName.get(name, this.fileOrder);
+  }
+  findFunctions(text: string, limit: number) {
+    const results: SymbolRecord[] = [];
+    if (this.mode === 'bindings') return results;
+    if (this.search) return this.search.functions(text, Math.max(0, Math.min(2147483647, Math.ceil(limit) || 0)));
+    for (const [id, name] of this.functionNames) {
+      if (results.length >= limit) break;
+      if (name.toLowerCase().includes(text)) results.push(this.symbol(id)!);
+    }
+    return results;
+  }
+  symbol(id: string) {
+    if (this.search) return this.search.symbol(id);
+    const row = this.byId.get(id); return row === undefined ? undefined : this.load(row); }
   linkageUncertain(location: import('./model').Location, target: SymbolRecord) {
     const source=this.files.get(locationKey(location))?.context,other=this.files.get(locationKey(target.location))?.context;
     return !!source&&!!other&&source.unitId!==other.unitId;
@@ -163,31 +305,33 @@ export class RelationIndex {
     this.visibility.set(uri, visible);
     return visible;
   }
-  private targetsFor(name: string) {
-    let targets = this.targets.get(name);
+  private targetsFor(name: string, cache = this.pages ? undefined : this.targets) {
+    let targets = cache?.get(name);
     if (!targets) {
-      const all = this.byName.get(name, this.fileOrder).filter(s => !s.memberOf);
+      const all = this.symbolsNamed(name).filter(s => !s.memberOf);
       targets = {
         definitions: all.filter(s => s.storage === 'global' && s.definition && s.kind !== 'type'),
         headerStatics: all.filter(s => s.storage === 'static' && /\.h$/i.test(s.location.uri)),
         declarations: all.filter(s => (s.kind === 'function' || s.kind === 'variable') && !s.definition && !s.scope)
       };
-      this.targets.set(name, targets);
+      if (cache !== this.targets || all.length) cache?.set(name, targets);
     }
     return targets;
   }
-  private resolve(ref: ReferenceRecord): SymbolRecord[] {
+  private resolve(ref: ReferenceRecord, targetsCache?: RelationIndex['targets']): SymbolRecord[] {
     if (ref.indirect) return [];
     if (ref.member) return this.memberResolver.members(ref.member);
     if (ref.targetId) {
-      const target = this.byId.get(ref.targetId);
+      const target = this.symbol(ref.targetId);
       return target ? [target] : [];
     }
-    if (ref.macroIds?.length) return [...ref.macroIds.map(id => this.byId.get(id)).filter((symbol): symbol is SymbolRecord => !!symbol),
-      ...(ref.macroUncertain ? this.resolve({ ...ref, macroIds: [], macroUncertain: false }) : [])];
+    if (ref.macroIds?.length) return [...ref.macroIds.map(id => this.symbol(id)).filter((symbol): symbol is SymbolRecord => !!symbol),
+      ...(ref.macroUncertain ? this.resolve({ ...ref, macroIds: [], macroUncertain: false }, targetsCache) : [])];
     const macroIds = ref.macroIds ?? (this.files.get(locationKey(ref.location))?.projectScoped ? [] : undefined);
     const active = (symbol: SymbolRecord) => symbol.kind !== 'macro' || !macroIds || macroIds.includes(symbol.id);
-    const here = this.byName.inFile(ref.name, locationKey(ref.location)).filter(s => !s.memberOf && s.kind !== 'type' && active(s));
+    const key = locationKey(ref.location);
+    const here = (this.search ? this.search.symbolsNamed(ref.name, key)
+      : this.byName.inFile(ref.name, key)).filter(s => !s.memberOf && s.kind !== 'type' && active(s));
     const locals = here.filter(s => s.scope && s.scope.start <= ref.location.start && s.scope.end > ref.location.start && s.location.start <= ref.location.start);
     let localTargets: SymbolRecord[] = [], externDeclarations: SymbolRecord[] = [];
     const widths = [...new Set(locals.map(s => s.scope!.end - s.scope!.start))].sort((a, b) => a - b);
@@ -208,7 +352,7 @@ export class RelationIndex {
     if (statics.some(s => s.conditions.length === 0)) return [...localTargets, ...statics];
     const sameFile = here.filter(s => s.storage === 'global' && s.definition && s.kind !== 'type');
     if (sameFile.some(s => s.conditions.length === 0)) return [...localTargets, ...statics, ...sameFile];
-    const targets = this.targetsFor(ref.name);
+    const targets = this.targetsFor(ref.name, targetsCache);
     const definitions = targets.definitions.filter(active), { headerStatics, declarations } = targets;
     // A header-local static is only a candidate in files that include that header.
     const included = headerStatics.filter(s => this.visibleFiles(locationKey(ref.location)).has(locationKey(s.location)));
@@ -223,9 +367,10 @@ export class RelationIndex {
     const file = this.files.get(uri);
     if (!file) return [];
     const contains = (s: { location: { start: number; end: number } }) => s.location.start <= offset && offset < s.location.end;
-    const symbol = file.symbols.find(contains);
+    const symbol = (this.pages?.candidates(file, 'symbols', offset) ?? file.symbols).find(contains);
     if (symbol?.definition) return [symbol];
-    const ref = file.references.find(ref => !ref.indirect && !['inferred', 'ai-candidate', 'user-confirmed', 'registered'].includes(ref.callKind ?? '') && contains(ref));
+    const references = this.pages?.candidates(file, 'references', offset) ?? file.references;
+    const ref = references.find(ref => !ref.indirect && !['inferred', 'ai-candidate', 'user-confirmed', 'registered'].includes(ref.callKind ?? '') && contains(ref));
     return ref ? this.resolve(ref) : symbol ? [symbol] : [];
   }
   callbackAt(uri: string, offset: number): CallbackTargets | undefined {
@@ -236,13 +381,14 @@ export class RelationIndex {
     }
     const file = this.files.get(uri);
     if (!file) return;
-    const calls = file.references.filter(ref => ref.kind === 'call' && ref.access && !ref.expansion &&
+    const references = this.pages?.candidates(file, 'references', offset) ?? file.references;
+    const calls = references.filter(ref => ref.kind === 'call' && ref.access && !ref.expansion &&
       ref.location.start <= offset && offset < ref.location.end &&
       (['inferred', 'ai-candidate', 'user-confirmed', 'registered'].includes(ref.callKind ?? '') || ref.indirect || this.resolve(ref).some(s => s.kind === 'variable')));
     const first = calls.sort((a, b) => (a.location.end - a.location.start) - (b.location.end - b.location.start))[0];
     if (!first) return;
     // In factory()(), selecting factory belongs to the inner direct call.
-    if (file.references.some(ref => ref.kind !== 'declaration' && !ref.indirect && !['inferred', 'ai-candidate', 'user-confirmed', 'registered'].includes(ref.callKind ?? '') &&
+    if (references.some(ref => ref.kind !== 'declaration' && !ref.indirect && !['inferred', 'ai-candidate', 'user-confirmed', 'registered'].includes(ref.callKind ?? '') &&
       ref.location.start <= offset && offset < ref.location.end &&
       ref.location.end - ref.location.start <= first.location.end - first.location.start &&
       this.resolve(ref).some(symbol => symbol.kind === 'function'))) return;
@@ -258,7 +404,7 @@ export class RelationIndex {
     const sites = calls.filter(ref => ref.location.start === first.location.start && ref.location.end === first.location.end);
     const targets = new Map<string, SymbolRecord>();
     for (const site of sites) {
-      const symbols = site.targetId ? [this.byId.get(site.targetId)] : this.resolve(site);
+      const symbols = site.targetId ? [this.symbol(site.targetId)] : this.resolve(site);
       for (const symbol of symbols) if (symbol?.kind === 'function') targets.set(symbol.id, symbol);
     }
     return { location: first.location, expression: first.inference?.expression ?? text,
@@ -267,7 +413,7 @@ export class RelationIndex {
   }
   private aiReplacements(references: ReferenceRecord[]) {
     const sites = new Set<string>(), targets = new Set<string>();
-    for (const ref of references) if (['ai-candidate','user-confirmed'].includes(ref.callKind??'') && this.byId.get(ref.targetId ?? '')?.kind === 'function') {
+    for (const ref of references) if (['ai-candidate','user-confirmed'].includes(ref.callKind??'') && this.symbol(ref.targetId ?? '')?.kind === 'function') {
       sites.add(callsiteKey(ref)); targets.add(callbackTargetKey(ref));
     }
     return { sites, targets };
@@ -275,12 +421,14 @@ export class RelationIndex {
   private callees(target: SymbolRecord, sort: CalleeSort, includeFunctionArguments: boolean): RelationGroup[] {
     if (target.kind !== 'function') return [];
     const groups = new Map<string, RelationGroup>();
-    const calls = [...(this.outgoing.get(target.id) ?? []), ...(includeFunctionArguments ? this.outgoingArguments.get(target.id) ?? [] : [])]
+    const calls = (this.search ? this.search.outgoing(target.id, includeFunctionArguments)
+      : [...(this.outgoing.get(target.id) ?? []), ...(includeFunctionArguments ? this.outgoingArguments.get(target.id) ?? [] : [])].map(this.load))
       .sort((a, b) => a.location.start - b.location.start);
     const ai = this.aiReplacements(calls);
+    const targetsCache: RelationIndex['targets'] | undefined = this.pages ? new Map() : undefined;
     for (const ref of calls) {
       if (!ref.argument && ref.kind === 'call' && (ref.callKind === 'inferred' || ref.callKind === 'registered') && ai.targets.has(callbackTargetKey(ref))) continue;
-      const candidates = this.resolve(ref);
+      const candidates = this.resolve(ref, targetsCache);
       // Replace only this invocation's unresolved/indirect presentation. Keep raw
       // references for cursor tracing, variable uses, AI context and hint removal.
       const replaced = !ref.argument && ref.kind === 'call' && ai.sites.has(callsiteKey(ref));
@@ -310,16 +458,20 @@ export class RelationIndex {
     const result = [...groups.values()];
     return sort === 'source' ? result : result.sort((a, b) => a.name.localeCompare(b.name));
   }
+  private incoming(field: 'references' | 'functionArguments' | 'callbackRegistrations', name: string) {
+    return this.search ? this.search.incoming(field, name) : this[field].get(name, this.fileOrder);
+  }
   relations(id: string, mode: RelationMode, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false): RelationGroup[] {
-    const target = this.byId.get(id);
+    const target = this.symbol(id);
     if (!target) return [];
     if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments);
     const groups = new Map<string, RelationGroup>();
     const argumentsFound = includeFunctionArguments && target.kind === 'function' && (mode === 'callers' || mode === 'both')
-      ? this.functionArguments.get(target.name, this.fileOrder) : [];
-    const references = [...this.references.get(target.name, this.fileOrder),
-      ...(target.kind === 'function' && (mode === 'callers' || mode === 'both') ? this.callbackRegistrations.get(target.name, this.fileOrder) : [])];
+      ? this.incoming('functionArguments', target.name) : [];
+    const references = [...this.incoming('references', target.name),
+      ...(target.kind === 'function' && (mode === 'callers' || mode === 'both') ? this.incoming('callbackRegistrations', target.name) : [])];
     const ai = target.kind === 'function' ? this.aiReplacements(references).targets : undefined;
+    const targetsCache: RelationIndex['targets'] | undefined = this.pages ? new Map() : undefined;
     for (const ref of argumentsFound.length ? [...references, ...argumentsFound] : references) {
       if (!ref.argument && ref.kind === 'call' && (ref.callKind === 'inferred' || ref.callKind === 'registered') && ai?.has(callbackTargetKey(ref))) continue;
       const variable = target.kind === 'variable';
@@ -330,10 +482,10 @@ export class RelationIndex {
         if ((mode === 'callers' || mode === 'both') && (((ref.kind !== 'call' || !ref.access) && !ref.argument && ref.callKind !== 'registered') || target.kind !== 'function')) continue;
         if (ref.location.start === target.location.start && ref.location.uri === target.location.uri) continue;
       }
-      const candidates = this.resolve(ref);
+      const candidates = this.resolve(ref, targetsCache);
       if (!candidates.some(s => s.id === id)) continue;
       const ownerId = variable ? ref.functionId ?? ref.ownerId : ref.ownerId;
-      const owner = ownerId ? this.byId.get(ownerId) : undefined;
+      const owner = ownerId ? this.symbol(ownerId) : undefined;
       const key = owner?.id ?? ref.id;
       const group = groups.get(key) ?? { key, symbol: owner, name: owner?.name ?? `${ref.name} (${ref.kind})`, kind: owner?.kind ?? target.kind, sites: [] };
       const conditional = candidates.some(s => s.conditions.length > 0);
@@ -347,7 +499,7 @@ export class RelationIndex {
     return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name));
   }
   graph(id: string, mode: RelationMode, depth: number, expanded: Record<string, number> = {}, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false): GraphData | undefined {
-    const rootSymbol = this.byId.get(id);
+    const rootSymbol = this.symbol(id);
     if (!rootSymbol) return undefined;
     if (rootSymbol.kind === 'variable' && (mode === 'callees' || mode === 'both')) mode = 'callers';
     const both = mode === 'both';

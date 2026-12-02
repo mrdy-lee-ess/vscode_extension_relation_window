@@ -31,14 +31,14 @@ export class BuildAnalysis {
     return this.disk?.matches(files.map(fileKey)) && files.every(file => this.restored.get(fileKey(file))?.raw === file)
       ? files.map(file => this.restored.get(fileKey(file))!.derived) : undefined;
   }
-  async save(raw: FileAnalysis[], derived: FileAnalysis[]) {
+  async save(raw: FileAnalysis[], derived: FileAnalysis[], checkpoint?: () => void) {
     if (!this.disk || raw.length !== derived.length) return;
     const records = raw.map((file, n) => ({ raw: file, derived: derived[n], skip: true, expandMacros: file.expandMacros !== false }));
     const reusable = new Set(records.filter(record => {
       const previous = this.saved.get(fileKey(record.raw)) ?? this.restored.get(fileKey(record.raw));
       return previous?.raw === record.raw && previous.derived === record.derived;
     }).map(record => fileKey(record.raw)));
-    const result = await this.disk.save(records, reusable);
+    const result = await this.disk.save(records, reusable, checkpoint);
     if (result.saved) this.saved = new Map(records.map(record => [fileKey(record.raw), { raw: record.raw, derived: record.derived }]));
     return result;
   }

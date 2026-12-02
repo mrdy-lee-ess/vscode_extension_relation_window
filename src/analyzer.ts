@@ -1,3 +1,4 @@
+import { reviseAnalysis } from './worker-references';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { Parser, Language, Node } from 'web-tree-sitter';
 import { CallbackAnalysisOptions, CallbackProgress } from './model';
@@ -233,12 +234,12 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       if (['preproc_def', 'preproc_function_def'].includes(node.type)) {
         const name = node.childForFieldName('name');
         if (name) {
-          addSymbol(name, node, 'macro', true);
+          const symbol = addSymbol(name, node, 'macro', true);
           const parameters = node.childForFieldName('parameters')?.text.slice(1, -1).split(',').map(p => p.trim()).filter(Boolean);
           let variadic: string | undefined;
           if (parameters?.at(-1)?.endsWith('...')) variadic = parameters.pop()!.slice(0, -3).trim() || '__VA_ARGS__';
-          (file.preprocessor ??= []).push({ kind: 'define', location: location(node), conditions: conditions.get(node.id) ?? [], branches: branches.get(node.id),
-            macro: { name: name.text, location: location(name), body: node.childForFieldName('value')?.text ?? '', parameters, variadic, conditions: conditions.get(node.id) ?? [], branches: branches.get(node.id) } });
+          (file.preprocessor ??= []).push({ kind: 'define', location: symbol.extent, conditions: symbol.conditions, branches: branches.get(node.id),
+            macro: { name: symbol.name, location: symbol.location, body: node.childForFieldName('value')?.text ?? '', parameters, variadic, conditions: symbol.conditions, branches: branches.get(node.id) } });
         }
       }
       if (node.type === 'preproc_call' && node.childForFieldName('directive')?.text === '#undef')
@@ -249,8 +250,8 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         if (name) {
           const symbol = addSymbol(name, node, 'function', true); functionOwners.set(node.id, symbol.id);
           symbol.type = declaredType(node, declaration!, uri);
-          const body = node.childForFieldName('body');
-          if (body) (file.functions ??= []).push({ id: symbol.id, location: location(node), body: location(body) });
+          const body = policy?.expandMacros === false ? undefined : node.childForFieldName('body');
+          if (body) (file.functions ??= []).push({ id: symbol.id, location: symbol.extent, body: location(body) });
         }
       }
       if (['struct_specifier', 'union_specifier', 'enum_specifier'].includes(node.type) &&
@@ -294,11 +295,11 @@ export async function createAnalyzer(runtime: string, grammar: string) {
           if (kind === 'variable' && child.type === 'init_declarator') {
             const fn = ancestor(node, 'function_definition');
             const functionId = fn ? functionOwners.get(fn.id) : undefined;
-            file.references.push({ id: `${uri}@${info.name.startIndex}`, name: info.name.text, kind: 'reference',
-              location: location(info.name), ownerId: functionId, functionId, targetId: symbol.id, access: 'write', conditions: symbol.conditions });
+            file.references.push({ id: `${uri}@${info.name.startIndex}`, name: symbol.name, kind: 'reference',
+              location: symbol.location, ownerId: functionId, functionId, targetId: symbol.id, access: 'write', conditions: symbol.conditions });
           }
-          if (kind === 'function' || (kind === 'variable' && !symbol.definition)) file.references.push({ id: `${uri}@${info.name.startIndex}`, name: info.name.text,
-            kind: 'declaration', location: location(info.name), conditions: symbol.conditions });
+          if (kind === 'function' || (kind === 'variable' && !symbol.definition)) file.references.push({ id: `${uri}@${info.name.startIndex}`, name: symbol.name,
+            kind: 'declaration', location: symbol.location, conditions: symbol.conditions });
         }
       }
     }
@@ -401,10 +402,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     tree.delete(); return { value, issues };
   }, basic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean) {
     files = bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
-    const index = new RelationIndex(); files.forEach(file=>index.update(file));
+    const index = new RelationIndex('bindings'); files.forEach(file=>index.update(file));
     const argumentsFound = new FunctionArguments(files,index);
-    const facts=files.map(file=>{const values=argumentsFound.forFile(fileKey(file));return values.length?{...file,functionArguments:values}:file;});
-    return suggestExplicitCallbacks(files,facts,options);
+    const facts=files.map(file=>{const values=argumentsFound.forFile(fileKey(file));return values.length?reviseAnalysis(file, {functionArguments:values}):file;});
+    return suggestExplicitCallbacks(files,facts,options,[],index);
   }, reset() {
     clearMacroCache(analyzer.analyze); clearPointerCache(analyzer.analyze);
   }, expand(files: FileAnalysis[], memoryPressure?: () => boolean, analyzeCallbacks = true, options: CallbackAnalysisOptions = {}): FileAnalysis[] {
@@ -424,7 +425,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     phase?.('callbacks');
     const derived = inferPointerCalls(expanded, memoryPressure, analyzer.analyze, analyzeCallbacks, control);
     const memoryLimited = memoryPressure?.() === true;
-    const partial = !memoryLimited && analyzeCallbacks && !options.shouldCancel?.() ? suggestPartialCallbacks(expanded, derived, memoryPressure, options.shouldCancel) : derived;
+    const partial = !memoryLimited && analyzeCallbacks && !options.shouldCancel?.() ? suggestPartialCallbacks(expanded, derived, memoryPressure, options.shouldCancel, now) : derived;
     return (memoryLimited ? partial : suggestExplicitCallbacks(files, partial, control, expanded)).map(file => {
       const cached = statusCache.get(file); if(cached && !options.shouldCancel?.())return cached;
       const buildReasons=file.context?file.issues.filter(issue=>/^(?:Build preprocessing:|Build options are incomplete)/.test(issue)):[];
@@ -438,7 +439,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       return { ...ref, analysis: { status, reasons: reasons.length ? reasons : [status === 'out-of-scope' ? 'Detailed analysis is disabled for this file.' : 'Callback target is not fully resolved.'] } };
       });
       if(references.every((ref,n)=>ref === file.references[n]))return file;
-      const result = { ...file, references };
+      const result = reviseAnalysis(file, { references });
       if(!options.shouldCancel?.())statusCache.set(file,result);
       return result;
     });

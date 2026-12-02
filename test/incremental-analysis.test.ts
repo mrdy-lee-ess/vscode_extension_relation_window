@@ -17,6 +17,20 @@ function harness() {
   return { cache, batches, derive };
 }
 
+test('cold indexing defers the dependency graph until an edit needs component reuse', () => {
+  const cache = new IncrementalAnalysis(), a = source('a.c', 'int a(void){return 1;}'), b = source('b.c', 'int b(void){return 2;}');
+  const symbols = b.symbols;
+  let reads = 0;
+  Object.defineProperty(b, 'symbols', { get() { reads++; return symbols; } });
+  const batches: string[][] = [];
+  const run = (files: FileAnalysis[]) => cache.derive(files, input => { batches.push(input.map(file => file.uri)); return input; });
+  run([a, b]); run([a, b]);
+  assert.equal(reads, 0, 'cold and unchanged snapshots do not build a dependency index');
+  const edit = source('a.c', 'int a(void){return 3;}');
+  assert.deepEqual(run([edit, b]), [edit, b]);
+  assert.deepEqual(batches, [[a.uri, b.uri], [a.uri]]);
+});
+
 test('unrelated edits reuse derived objects and batch all dirty components under one analysis budget', () => {
   const { derive, batches } = harness();
   const a = source('a.c', 'int alpha(void){return 1;}'), b = source('b.c', 'int beta(void){return 2;}');
