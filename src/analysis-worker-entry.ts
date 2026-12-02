@@ -65,8 +65,19 @@ if (isMainThread) {
   });
   const monitor = (thread: Worker, onMessage: (message: WorkerReply) => void) => {
     thread.on('message', onMessage);
-    thread.once('error', onError);
-    thread.once('exit', code => { if (!failed) process.exit(code || 1); });
+    const threadFailed = (error: EngineError) => {
+      if (thread === reader && activeNavigation) {
+        const { view, operation } = activeNavigation;
+        error.stalledNavigation = { view, operation };
+      }
+      onError(error);
+    };
+    thread.once('error', threadFailed);
+    thread.once('exit', code => {
+      if (failed) return;
+      if (thread !== reader || !activeNavigation) process.exit(code || 1);
+      threadFailed(new Error(`Dynsight navigation worker exited unexpectedly (${code}). Run Rebuild Index to retry.`));
+    });
   };
   monitor(worker, (message: WorkerReply | { workProgress: true }) => {
     if ('workProgress' in message) { analysisWork.progress(); return; }

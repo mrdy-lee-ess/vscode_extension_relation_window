@@ -915,6 +915,37 @@ test('Stop reaches a busy Worker, keeps partial targets, and Retry reuses parsed
   assert.equal(workspace.index.callbackAt(file.toString(), source.indexOf('cb();') + 1).incomplete, false);
 });
 
+test('engine-initiated cancellation keeps the index partial until Resume completes', async t => {
+  const file = uri('engine-cancel.c'), source = 'void available(void){}';
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-engine-cancel-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const { workspace } = fixture(t, [file], { storage, sources: new Map([[file.toString(), source]]) });
+  const engine = workspace.worker, send = engine.postMessage.bind(engine);
+  let interrupted = false;
+  engine.postMessage = message => {
+    if (!interrupted && message.type === 'transfer-ack' && message.accepted) {
+      interrupted = true;
+      send({ type: 'cancel', id: message.id });
+    }
+    send(message);
+  };
+  await bounded(workspace.ready);
+  assert.equal(interrupted, true);
+  assert.equal(workspace.stable, false);
+  assert.equal(workspace.diagnostics.index.detailedCurrent, false);
+  assert.equal(workspace.copilotWaitReason, 'analysis-paused');
+  assert.match(workspace.status, /Resume local analysis/);
+  const manifest = path.join(storage, 'analysis-cache', 'manifest.json');
+  await assert.rejects(readFile(manifest), { code: 'ENOENT' });
+  assert.equal(workspace.index.findFunctions('available', 1)[0].name, 'available');
+  const parses = workspace.diagnostics.index.sourceParses;
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(workspace.stable, true);
+  assert.equal(workspace.worker, engine);
+  assert.equal(workspace.diagnostics.index.sourceParses, parses);
+  assert.equal(JSON.parse(await readFile(manifest, 'utf8')).entries.length, 1);
+});
+
 test('startup migrates fixed-deadline derived cache without reparsing unchanged sources', async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-manual-stop-cache-'));
   t.after(() => rm(storage, { recursive: true, force: true }));

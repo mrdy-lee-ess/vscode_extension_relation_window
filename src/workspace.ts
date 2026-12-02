@@ -794,7 +794,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         const request = this.request<RelationResult>({ type: 'derive', versions,
           analyzeCallbacks: this.analyzeCallbacks, buildProfile:this.skipInactive?this.selectedBuild:undefined, buildScope:this.buildScope(), buildEpoch:this.buildEpoch, buildPending:this.buildPending,
           buildVersions: this.appliedBuild.size ? [...this.appliedBuild] : undefined });
-        this.activeAnalysis = { id: request.id, revision, epoch, key };
+        const active = this.activeAnalysis = { id: request.id, revision, epoch, key, cancelled: false };
         if (!this.workerError) { this.changed.fire(); this.diagnosticsChanged.fire(); }
         let result;
         try {
@@ -807,6 +807,12 @@ export class WorkspaceIndex implements vscode.Disposable {
         if (this.hasDirtySources) break;
         if (result.stale) throw new Error('Analysis input changed unexpectedly. Rebuild index to retry.');
         if (this.buildEpoch && (!result.buildEpoch || !sameBuildEpoch(this.buildEpoch, result.buildEpoch))) continue;
+        if (result.cancelled && !active.cancelled) {
+          // The engine watchdog can cancel a pass without a host Stop request.
+          this.analysisPaused = true;
+          this.status = this.completedStatus(); this.changed.fire();
+          break;
+        }
         if (result.buildVersions) {
           const index = this.buildIndex ??= new RelationIndex('paged', this.search), versions = new Map(result.buildVersions);
           for (const key of index.files.keys()) if (!versions.has(key)) index.remove(key);

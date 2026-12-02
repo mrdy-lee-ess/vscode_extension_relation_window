@@ -48,7 +48,7 @@ export type RelationTransfer = { requestId: number; buildEpoch?: BuildEpoch } & 
   { type: 'basic-ready' } |
   { type: 'derived-file' | 'build-file'; file: FileAnalysis; stamp: number }
 );
-export type RelationResult = { stale: boolean; discarded?: boolean; buildVersions?: [string, number][]; buildEpoch?: BuildEpoch };
+export type RelationResult = { stale: boolean; discarded?: boolean; cancelled?: boolean; buildVersions?: [string, number][]; buildEpoch?: BuildEpoch };
 let transferAck: { id: number; resolve: (accepted: boolean) => void } | undefined;
 async function transfer(message: RelationTransfer) {
   // Wait until the host has consumed this file before serializing the next one.
@@ -296,7 +296,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           if (!control.shouldCancel() && !memoryPressure()) await buildAnalysis.save(prepared, buildFiles, storageCheckpoint);
         }
         let derived = buildFiles?.length || request.buildPending ? basic : derive(files, incremental);
-        if(control.shouldCancel?.()||derived.some(file=>file.issues.some(issue=>/memory budget/i.test(issue)))){
+        const cancelled = control.shouldCancel();
+        if(cancelled||derived.some(file=>file.issues.some(issue=>/memory budget/i.test(issue)))){
           let remaining=64-basic.reduce((total,file)=>total+(file.callbackDiagnostics?.filter(detail=>detail.kind==='cancelled').length??0),0);
           derived=derived.map((file,n)=>{
           const key=(ref:ReferenceRecord)=>`${ref.location.uri}:${ref.location.start}:${ref.location.end}:${ref.targetId}`;
@@ -338,7 +339,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           }
         }
         restored.clear(); derivedSnapshot = snapshot;
-        const result: RelationResult = { stale: false, buildVersions, buildEpoch: request.buildEpoch };
+        const result: RelationResult = { stale: false, ...(cancelled && { cancelled }), buildVersions, buildEpoch: request.buildEpoch };
         send({ id: request.id, result: workerData.isolated ? result : { ...result, files: changed, versions, buildFiles: buildFiles?.map(forIndex) } });
         phase('idle');
         if (referenceStore) setImmediate(() => {

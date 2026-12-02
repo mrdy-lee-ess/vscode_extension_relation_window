@@ -247,6 +247,7 @@ test('the watchdog gives a stopped relation request time to complete without ano
   send({ type: 'transfer-ack', id: 6, accepted: true });
   const result = await receive(message => Buffer.isBuffer(message) && deserialize(message).id === 6);
   assert.equal(deserialize(result).result.stale, false);
+  assert.equal(deserialize(result).result.cancelled, true, 'the host must know that detail analysis was interrupted');
   await heartbeatTicks(7);
   assert.equal(child.connected, true);
 });
@@ -267,6 +268,46 @@ test('the watchdog identifies the stalled navigation request while analysis keep
     const error = await receive(message => message?.code === 'ERR_DYNSIGHT_NAVIGATION_STALLED');
     assert.deepEqual(error.stalledNavigation, query);
   });
+
+for (const failure of ['heap exhaustion', 'unexpected exit']) {
+  test(`a navigation reader's ${failure} reports the active query before the engine exits`,
+    { skip: !SearchStore.supported, timeout: 8000 }, async t => {
+      const store = SearchStore.temporary('portable');
+      t.after(store.cleanup);
+      const preload = 'data:text/javascript,' + encodeURIComponent(`
+        import threads from 'node:worker_threads';
+        if (threads.isMainThread) {
+          threads.Worker = class extends threads.Worker {
+            constructor(file, options) {
+              if (options.workerData.navigationReader) options.resourceLimits = { maxOldGenerationSizeMb: 24 };
+              super(file, options);
+            }
+          };
+        } else if (threads.workerData.navigationReader) {
+          threads.parentPort.once('message', () => {
+            if (${JSON.stringify(failure)} === 'unexpected exit') process.exit(7);
+            const retained = [];
+            for (let i = 0; i < 1024; i++) retained.push(new Array(16384).fill(i));
+            throw new Error('Navigation reader exceeded its test heap limit');
+          });
+        }
+      `);
+      const child = fork(path.resolve('dist/analysis-worker.cjs'), [path.dirname(store.filename), store.filename, '--navigation'], {
+        execArgv: ['--import', preload], stdio: ['pipe', 'ignore', 'inherit', 'ipc'], serialization: 'advanced'
+      });
+      t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+      const failures = [];
+      child.on('message', message => { if (message.error) failures.push(message); });
+      const exited = once(child, 'exit', { signal: t.signal });
+      const query = { view: { id: 'accepted', version: 3 }, operation: { kind: 'functions', text: 'first', limit: 10 } };
+      child.stdin.write(JSON.stringify({ type: 'navigation', id: 1, ...query }) + '\n');
+      child.stdin.write(JSON.stringify({ type: 'navigation', id: 2, ...query, operation: { ...query.operation, text: 'queued' } }) + '\n');
+      const [code] = await exited;
+      assert.ok(code > 0);
+      if (failure === 'heap exhaustion') assert.equal(failures[0]?.code, 'ERR_WORKER_OUT_OF_MEMORY');
+      assert.deepEqual(failures.map(error => error.stalledNavigation), [query]);
+    });
+}
 
 test('the watchdog preserves the stalled navigation request when analysis expires on the same tick',
   { skip: !SearchStore.supported, timeout: 5000 }, async t => {
