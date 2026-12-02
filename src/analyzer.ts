@@ -104,7 +104,8 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const tree = parseSource(skipInactive && context ? context.prepared.maskedText : text, recovery, skipInactive);
     if (!tree) throw new Error('C parser returned no tree');
     const file: FileAnalysis = { uri, text, analysisPolicy: policy, expandMacros: policy?.expandMacros, symbols: [], references: [], includes: [], issues: [] };
-    if (recovery.directives.length) file.directives = recovery.directives;
+    const expandMacros = policy?.expandMacros !== false;
+    if (expandMacros && recovery.directives.length) file.directives = recovery.directives;
     if (recovery.inactive.length) file.inactive = recovery.inactive;
     if (context && skipInactive) file.inactive = [...(file.inactive ?? []), ...context.prepared.inactive];
     const nodes: Node[] = [];
@@ -125,7 +126,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const recovered = recovery.contexts.find(range => node.startIndex >= range.start && node.startIndex < range.end);
       nodes.push(node);
       conditions.set(node.id, recovered ? [...context, ...recovered.conditions] : context);
-      branches.set(node.id, choices);
+      if (['preproc_def', 'preproc_function_def', 'preproc_call', 'preproc_include'].includes(node.type)) branches.set(node.id, choices);
       if (['preproc_if', 'preproc_elif', 'preproc_ifdef', 'preproc_elifdef'].includes(node.type)) {
         const split = splitStatement(node, undefined);
         if (split?.embeddedEndif) for (const shared of [split.shared, split.sharedAlternative, ...split.trailing ?? []]) if (shared) sharedContexts.set(shared.id, {context, choices});
@@ -138,8 +139,9 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         if (skipInactive && value === true && alternative) (file.inactive ??= []).push({ start: alternative.startIndex, end: split?.embeddedEndif ? split.shared.startIndex : alternative.endIndex });
         if (!skipInactive || value !== false) {
           const next = value === true && skipInactive ? context : [...context, label];
+          const nextChoices = value === true && skipInactive ? choices : [...choices, branch];
           for (const child of node.namedChildren) {
-            if (child.id !== condition?.id && child.id !== alternative?.id) visit(child, next, value === true && skipInactive ? choices : [...choices, branch]);
+            if (child.id !== condition?.id && child.id !== alternative?.id) visit(child, next, nextChoices);
           }
         }
         if (alternative && (!skipInactive || value !== true)) {
@@ -161,7 +163,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         if (split) {
           split.errors.forEach(id => splitErrors.add(id));
           const condition = children[n].childForFieldName('condition');
-          if (!skipInactive || !condition || literalCondition(condition) === undefined)
+          if (expandMacros && (!skipInactive || !condition || literalCondition(condition) === undefined))
             (file.splitStatements ??= []).push({start: children[n].startIndex, end: children[n].endIndex});
         }
       }
@@ -213,9 +215,9 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       return symbol;
     }
     for (const node of nodes) {
-      if (node.type === 'ERROR' && splitErrors.has(node.id) && /^#\s*endif\s*$/.test(node.text))
+      if (expandMacros && node.type === 'ERROR' && splitErrors.has(node.id) && /^#\s*endif\s*$/.test(node.text))
         (file.directives ??= []).push({start:node.startIndex,end:node.endIndex});
-      if (node.type.startsWith('preproc_')) for (const child of node.children) {
+      if (expandMacros && node.type.startsWith('preproc_')) for (const child of node.children) {
         if (child.isMissing || !child.type.startsWith('#') && child.type !== 'preproc_directive') continue;
         let end = text.indexOf('\n', child.startIndex);
         while (end >= 0 && /\\\r?$/.test(text.slice(child.startIndex, end))) end = text.indexOf('\n', end + 1);
@@ -250,7 +252,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         if (name) {
           const symbol = addSymbol(name, node, 'function', true); functionOwners.set(node.id, symbol.id);
           symbol.type = declaredType(node, declaration!, uri);
-          const body = policy?.expandMacros === false ? undefined : node.childForFieldName('body');
+          const body = expandMacros ? node.childForFieldName('body') : undefined;
           if (body) (file.functions ??= []).push({ id: symbol.id, location: symbol.extent, body: location(body) });
         }
       }
@@ -358,7 +360,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     file.issues = [...new Set(file.issues)];
     file.statementConditions = nodes.filter(node => (['return_statement', 'expression_statement', 'if_statement'].includes(node.type) || node.parent?.type === 'initializer_list') && conditions.get(node.id)?.length)
       .map(node => ({ start: node.startIndex, conditions: conditions.get(node.id)! }));
-    const facts = flowFacts(tree.rootNode, uri, location, new Set(nodes.map(node => node.id)), skipInactive, '', node => conditions.get(node.id) ?? [], policy?.propagateCallbacks === false);
+    const facts = flowFacts(tree.rootNode, uri, location, conditions, skipInactive, '', node => conditions.get(node.id) ?? [], policy?.propagateCallbacks === false);
     if(policy?.propagateCallbacks === false) { file.registrationPrograms = facts.programs; file.registrationInitializers = facts.initializers; }
     else Object.assign(file, facts);
     tree.delete();

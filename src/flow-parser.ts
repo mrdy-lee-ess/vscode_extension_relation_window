@@ -7,7 +7,7 @@ type Locate = (node: Node) => Location;
 function ancestor(node: Node, type: string): Node | undefined {
   for (let parent = node.parent; parent; parent = parent.parent) if (parent.type === type) return parent;
 }
-export function flowFacts(root: Node, uri: string, locate: Locate, active?: Set<number>, skipInactive = true, namespace = '', context?: (node: Node) => string[], basic = false) {
+export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick<ReadonlySet<number>, 'has'>, skipInactive = true, namespace = '', context?: (node: Node) => string[], basic = false) {
   const programs: FlowProgram[] = [], initializers: GlobalInitializer[] = [];
   const present = (node: Node) => !active || active.has(node.id);
   function hasSideEffects(node: Node | null): boolean {

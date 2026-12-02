@@ -8,7 +8,7 @@ import { ReferenceRecord } from '../src/model';
 import { RelationIndex } from '../src/relations';
 import { SearchStore } from '../src/search-store';
 import * as registration from '../src/registration-storage';
-import { environment } from '../src/project-analysis';
+import { bindMacroReferences, environment } from '../src/project-analysis';
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -17,6 +17,30 @@ import { IncrementalAnalysis } from '../src/incremental-analysis';
 import { CallbackContextBuilder } from '../src/copilot-context';
 
 const create = () => createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+test('a register header retains one branch path per conditional arm', async () => {
+  const parser = await create();
+  const registers = Array.from({ length: 512 }, (_, i) => '#define REG_' + i + ' ' + i).join('\n');
+  const file = parser.analyze('file:///registers.h', '#ifdef BOARD\n' + registers + '\n#else\n#define FALLBACK 1\n#endif\n');
+  const definitions = file.preprocessor!.filter(event => event.kind === 'define');
+  assert.equal(definitions.length, 513);
+  assert.equal(new Set(definitions.slice(0, 512).map(event => event.branches)).size, 1);
+  assert.equal(definitions[0].branches![0].value, true);
+  assert.equal(definitions[512].branches![0].value, false);
+});
+
+test('macro lookup shares the stored references when no names match', async t => {
+  const parser = await create(), directory = mkdtempSync(path.join(tmpdir(), 'dynsight-macro-lookup-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = new WorkerReferences(directory);
+  const caller = store.retain(parser.analyze('file:///caller.c', 'void run(void){' + 'target();'.repeat(256) + '}'));
+  const header = parser.analyze('file:///defs.h', '#define OTHER() 1\n');
+  const [bound] = bindMacroReferences([caller, header], parser.analyze);
+  assert.equal(bound.projectScoped, true);
+  assert.ok(bound.references === caller.references, 'a negative lookup wrote a second reference table');
+  const changed = parser.analyze(header.uri, '#define target() 1\n');
+  const [updated] = bindMacroReferences([caller, changed], parser.analyze);
+  assert.ok(updated.references.some(ref => ref.name === 'target' && ref.macroIds !== undefined));
+});
 async function collect() {
   assert.ok(global.gc, 'run with node --expose-gc --import tsx');
   // WeakRef targets stay alive until the end of the current JS job.
@@ -36,6 +60,9 @@ test('only macro expansion retains body ranges and basic callers survive an incr
   const text = '#define START() target()\nvoid target(void){} void run(void){target(); START();}';
   const analyze = (expandMacros: boolean, input = text) => parser.analyze(uri, input, true, { expandMacros, propagateCallbacks: false });
   const basic = analyze(false), expanded = analyze(true);
+  assert.equal(basic.directives, undefined, 'basic macro lookup does not consume expansion mask ranges');
+  assert.ok(expanded.directives?.length);
+  assert.equal(basic.preprocessor?.[0].kind, 'define');
   assert.equal(basic.functions, undefined);
   assert.equal(expanded.functions?.length, 2);
   assert.ok(parser.derive([expanded])[0].references.some(ref => ref.name === 'target' && ref.expansion));

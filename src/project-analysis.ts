@@ -255,7 +255,7 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
     const lookup = environment(events, issues, true);
     const emptyBinding = { ids: [] as string[], incomplete: false, uncertain: false };
     const bindings = new WeakMap<MacroChoice[], typeof emptyBinding>();
-    const references = file.references.map(ref => {
+    const references = !wanted.size ? file.references : file.references.map(ref => {
       if (!wanted.has(ref.name) || ref.kind === 'declaration' || ref.indirect || ref.member || ref.targetId) return ref;
       const choices = lookup(ref.name, ref.location.start);
       let binding = choices.length ? bindings.get(choices) : emptyBinding;
