@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import { once, on } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { deserialize } from 'node:v8';
 import { require as requireTs } from 'tsx/cjs/api';
 
 const { AnalysisProcess } = requireTs('../src/analysis-process.ts', import.meta.url);
@@ -109,6 +112,188 @@ test('closing the engine command pipe exits even while analysis is paused and IP
   await ready;
   child.stdin.end('{"type":"foreground","active":false}\n{"type":"diagnostics"}\n');
   assert.deepEqual(await exited, [0, null]);
+});
+
+function engineWithWatchdogClock(t, searchPath) {
+  const clock = 'data:text/javascript,' + encodeURIComponent(`
+    import timers from 'node:timers';
+    import { isMainThread, parentPort, workerData } from 'node:worker_threads';
+    if (isMainThread) {
+      let now = Date.now(), tick;
+      const setInterval = timers.setInterval;
+      Date.now = () => now;
+      timers.setInterval = (callback, ms, ...args) => {
+        if (ms !== 5000) return setInterval(callback, ms, ...args);
+        tick = () => callback(...args);
+        return { unref() {} };
+      };
+      process.on('message', message => {
+        now += message.advance;
+        tick?.();
+        process.send({ type: 'test-tick' });
+      });
+    }
+    if (workerData?.navigationReader) {
+      const listen = parentPort.on.bind(parentPort);
+      parentPort.on = (name, callback) => listen(name, name === 'message' ? () => {} : callback);
+    }
+  `);
+  const args = searchPath ? [path.dirname(searchPath), searchPath, '--navigation'] : [];
+  const child = fork(path.resolve('dist/analysis-worker.cjs'), args, {
+    execArgv: ['--import', clock], stdio: ['pipe', 'ignore', 'inherit', 'ipc'], serialization: 'advanced'
+  });
+  const messages = on(child, 'message', { close: ['exit'], signal: t.signal });
+  t.after(async () => {
+    await messages.return();
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill('SIGKILL');
+      await exited;
+    }
+  });
+  const send = message => child.stdin.write(JSON.stringify(message) + '\n');
+  async function receive(matches) {
+    for (;;) {
+      const { value, done } = await messages.next();
+      assert.equal(done, false, 'engine exited before sending the expected message');
+      if (matches(value[0])) return value[0];
+    }
+  }
+  async function tick(advance = 5000) {
+    child.send({ advance });
+    await receive(message => message?.type === 'test-tick');
+  }
+  let sequence = 0;
+  async function heartbeat() {
+    send({ type: 'watchdog-ping', sequence: ++sequence });
+    await receive(message => message?.type === 'watchdog-pong' && message.sequence === sequence);
+  }
+  async function heartbeatTicks(count) {
+    for (let n = 0; n < count; n++) {
+      await heartbeat();
+      await tick();
+    }
+  }
+  return { child, send, receive, tick, heartbeat, heartbeatTicks };
+}
+
+test('the watchdog probe bypasses a paused analysis thread', { timeout: 3000 }, async t => {
+  const { send, receive } = engineWithWatchdogClock(t);
+  send({ type: 'diagnostics' });
+  await receive(Buffer.isBuffer);
+  send({ type: 'foreground', active: false });
+  send({ type: 'diagnostics' });
+  send({ type: 'watchdog-ping', sequence: 47 });
+  assert.deepEqual(await receive(message => message?.type === 'watchdog-pong'),
+    { type: 'watchdog-pong', sequence: 47 });
+});
+
+test('the watchdog engine exits after host probes stop on an open connection', { timeout: 4000 }, async t => {
+  const { child, send, receive, tick } = engineWithWatchdogClock(t);
+  send({ type: 'diagnostics' });
+  await receive(Buffer.isBuffer);
+  await tick(120_000);
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(child.connected, true, 'a scheduling gap grants a fresh heartbeat window');
+  const exited = once(child, 'exit', { signal: AbortSignal.timeout(1000) });
+  child.send({ advance: 5000 });
+  assert.deepEqual(await exited, [1, null]);
+});
+
+test('the watchdog host closes a silent child after thirty seconds', { timeout: 4000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-silent-engine-'));
+  await writeFile(path.join(directory, 'analysis-worker.cjs'), "process.stdin.on('data', () => {});");
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 0 });
+  const engine = new AnalysisProcess(directory);
+  const errors = [];
+  engine.on('error', error => errors.push(error));
+  const exited = new Promise(resolve => engine.once('exit', resolve));
+  t.after(async () => { await engine.terminate(); await rm(directory, { recursive: true, force: true }); });
+  for (let i = 0; i < 5; i++) t.mock.timers.tick(5000);
+  assert.equal(errors.length, 0);
+  t.mock.timers.tick(5000);
+  assert.equal(errors[0]?.code, 'ERR_DYNSIGHT_ENGINE_UNRESPONSIVE');
+  await exited;
+});
+
+test('the watchdog ends a stalled relation transfer after foreground work and cancellation windows', { timeout: 5000 }, async t => {
+  const { child, send, receive, heartbeat, heartbeatTicks } = engineWithWatchdogClock(t);
+  send({ type: 'derive', id: 1, versions: [], analyzeCallbacks: false });
+  await receive(message => Buffer.isBuffer(message) && deserialize(message).type === 'basic-ready');
+  await heartbeatTicks(35);
+  send({ type: 'foreground', active: false });
+  await heartbeatTicks(50);
+  assert.equal(child.connected, true, 'paused work can outlast both deadlines');
+
+  send({ type: 'foreground', active: true });
+  await heartbeatTicks(6);
+  send({ type: 'foreground', active: false });
+  await heartbeatTicks(40);
+  assert.equal(child.connected, true, 'a hidden panel also suspends the cancellation grace');
+  send({ type: 'foreground', active: true });
+  await heartbeat();
+  const exited = once(child, 'exit', { signal: AbortSignal.timeout(1000) });
+  child.send({ advance: 5000 });
+  assert.deepEqual(await exited, [1, null]);
+  assert.equal((await receive(message => message?.code === 'ERR_DYNSIGHT_ANALYSIS_STALLED')).code,
+    'ERR_DYNSIGHT_ANALYSIS_STALLED');
+});
+
+test('the watchdog gives a stopped relation request time to complete without another engine', { timeout: 4000 }, async t => {
+  const { child, send, receive, heartbeatTicks } = engineWithWatchdogClock(t);
+  send({ type: 'derive', id: 6, versions: [], analyzeCallbacks: false });
+  await receive(message => Buffer.isBuffer(message) && deserialize(message).type === 'basic-ready');
+  await heartbeatTicks(36);
+  send({ type: 'transfer-ack', id: 6, accepted: true });
+  const result = await receive(message => Buffer.isBuffer(message) && deserialize(message).id === 6);
+  assert.equal(deserialize(result).result.stale, false);
+  await heartbeatTicks(7);
+  assert.equal(child.connected, true);
+});
+
+test('the watchdog identifies the stalled navigation request while analysis keeps responding',
+  { skip: !SearchStore.supported, timeout: 5000 }, async t => {
+    const store = SearchStore.temporary('portable');
+    t.after(store.cleanup);
+    const { child, send, receive, heartbeatTicks } = engineWithWatchdogClock(t, store.filename);
+    const query = { view: { id: 'test', version: 0 }, operation: { kind: 'functions', text: 'target', limit: 10 } };
+    send({ type: 'navigation', id: 1, ...query });
+    send({ type: 'diagnostics' });
+    await receive(Buffer.isBuffer);
+    await heartbeatTicks(35);
+    const exited = once(child, 'exit', { signal: AbortSignal.timeout(1000) });
+    child.send({ advance: 5000 });
+    assert.deepEqual(await exited, [1, null]);
+    const error = await receive(message => message?.code === 'ERR_DYNSIGHT_NAVIGATION_STALLED');
+    assert.deepEqual(error.stalledNavigation, query);
+  });
+
+test('the watchdog counts work progress and does not renew a stalled request when queuing work', t => {
+  const { WorkWatchdog } = requireTs('../src/engine-watchdog.ts', import.meta.url);
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const tracker = new WorkWatchdog(), cancellation = new Int32Array(new SharedArrayBuffer(4));
+  tracker.start(1, cancellation);
+  now = 170_000;
+  tracker.progress();
+  now = 180_000;
+  assert.equal(tracker.expired(now), false);
+  assert.equal(Atomics.load(cancellation, 0), 0);
+  now = 349_999;
+  tracker.start(2);
+  now = 350_000;
+  assert.equal(tracker.expired(now), false);
+  assert.equal(Atomics.load(cancellation, 0), 1);
+  now = 379_999;
+  tracker.progress();
+  assert.equal(tracker.expired(now), false);
+  now = 380_000;
+  assert.equal(tracker.expired(now), true, 'ordinary progress cannot extend the cancellation grace');
+  tracker.complete(1);
+  now = 559_999;
+  assert.equal(tracker.expired(now), false, 'a completed request gives the next request a fresh window');
+  now = 560_000;
+  assert.equal(tracker.expired(now), true, 'a request without a cancellation flag expires immediately');
 });
 
 test('a paused native engine exits when its owning host is killed', { timeout: 10000 }, async t => {

@@ -3,6 +3,7 @@ import { isNavigationPacket, recordsFromPacket } from './navigation-pages';
 import { SearchStore } from './search-store';
 import { reclaimAbandonedScratchDirectories } from './scratch-directory';
 import { AnalysisProcess, compactIndexFile } from './analysis-process';
+import type { EngineError } from './engine-watchdog';
 import type { RelationResult, RelationTransfer } from './analysis-worker';
 import { readFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -118,7 +119,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private epoch = 0;
   private disposed = false;
   private shutdown?: Promise<void>;
-  private workerError?: Error;
+  private workerError?: EngineError;
   private workerDiagnostics?: WorkerDiagnostics;
   private indexDiagnostics: IndexDiagnostics = { sessionStartedAt: Date.now(), rebuildCount: 0, sourceParses: 0, relationPasses: 0, rebuilds: [] };
   copilotDiagnostics?: Diagnostics['copilot'];
@@ -183,7 +184,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         progress: this.callbackProgress }, cache: this.indexDiagnostics.cache && { ...this.indexDiagnostics.cache }, rebuilds: this.indexDiagnostics.rebuilds.map(record => ({ ...record,
         files: record.files ? { ...record.files } : undefined })) },
       worker: this.workerDiagnostics, workerError: this.workerError
-        ? [(this.workerError as NodeJS.ErrnoException).code, this.workerError.message].filter(Boolean).join(': ') : undefined };
+        ? [this.workerError.code, this.workerError.message].filter(Boolean).join(': ') : undefined };
   }
   refreshDiagnostics() {
     this.diagnosticsChanged.fire();
@@ -225,12 +226,12 @@ export class WorkspaceIndex implements vscode.Disposable {
       this.requests.delete(id);
       if (error) request?.reject(new Error(error)); else request?.resolve(result);
     });
-    const failed = (error: Error) => {
+    const failed = (error: EngineError) => {
       if (this.disposed || this.worker !== worker || this.workerError) return;
       this.workerError = error;
       for (const request of this.requests.values()) request.reject(error);
       this.requests.clear();
-      this.status = (error as NodeJS.ErrnoException).code === 'ERR_WORKER_OUT_OF_MEMORY'
+      this.status = error.code === 'ERR_WORKER_OUT_OF_MEMORY'
         ? 'Analysis stopped: Worker ran out of memory. Narrow Include/Exclude, then Rebuild index.'
         : `Analysis unavailable: ${error.message}`;
       this.failures.set('worker', this.status);
@@ -684,7 +685,13 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.disposed || !this.foreground) return;
     const view = index.navigationView;
     // The host retains its accepted, paged view even if the engine stops.
-    if (!view || this.workerError) return { value: runNavigation(index, operation) };
+    const fallback = () => {
+      const stalled = this.workerError?.stalledNavigation;
+      if (view && stalled && view.id === stalled.view.id && view.version === stalled.view.version &&
+          JSON.stringify(operation) === JSON.stringify(stalled.operation)) return;
+      return { value: runNavigation(index, operation) };
+    };
+    if (!view || this.workerError) return fallback();
     if (!this.worker) return;
     const worker = this.worker, version = index.version;
     const current = () => !this.disposed && this.foreground && this.worker === worker && index.version === version;
@@ -694,7 +701,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     } catch (error) {
       if (!current()) return;
       if (!this.workerError) throw error;
-      return { value: runNavigation(index, operation) };
+      return fallback();
     }
   }
   private restorePendingRelations() {

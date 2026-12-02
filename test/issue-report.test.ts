@@ -23,6 +23,21 @@ test('report contains actionable version, state, counts and memory checkpoints',
   assert.ok(report.includes('public'));
   assert.ok(report.includes('not total system RAM'));
 });
+test('report distinguishes watchdog failures without exporting the raw error', () => {
+  const value = input();
+  for (const [code, kind] of [
+    ['ERR_DYNSIGHT_ENGINE_UNRESPONSIVE', 'engine-unresponsive'],
+    ['ERR_DYNSIGHT_HOST_UNRESPONSIVE', 'host-unresponsive'],
+    ['ERR_DYNSIGHT_ANALYSIS_STALLED', 'analysis-stalled'],
+    ['ERR_DYNSIGHT_NAVIGATION_STALLED', 'navigation-stalled']
+  ]) {
+    value.diagnostics.workerError = code + ': SECRET_ERROR';
+    const report = createIssueReport(value);
+    const data = JSON.parse(report.split('```json\n')[1].split('\n```')[0]);
+    assert.equal(data.workerError, kind);
+    assert.doesNotMatch(report, /SECRET_ERROR/);
+  }
+});
 test('report projects allowed fields instead of leaking source, paths, symbols or raw errors', () => {
   const value = input();
   value.state.graph = { root: { name: 'SECRET_SYMBOL', location: { uri: 'file:///SECRET_PATH' } } } as any;

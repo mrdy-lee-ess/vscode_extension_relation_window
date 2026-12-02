@@ -26,6 +26,15 @@ function waitForForeground() {
   while (Atomics.load(foreground, 0) === 0) Atomics.wait(foreground, 0, 0);
   pausedMs += performance.now() - started;
 }
+let lastStorageSignal = 0;
+function storageCheckpoint() {
+  waitForForeground();
+  if (!workerData.isolated) return;
+  const now = Date.now();
+  if (now >= lastStorageSignal && now - lastStorageSignal < 1_000) return;
+  lastStorageSignal = now;
+  parentPort!.postMessage({ workProgress: true });
+}
 function send(message: object) {
   waitForForeground();
   if (!workerData.isolated) { parentPort!.postMessage(message); return; }
@@ -58,6 +67,7 @@ async function readDiskSource(uri: string) {
       const decoder = new StringDecoder('utf8');
       let text = '', bytes = 0;
       for await (const chunk of file.createReadStream({ end: byteLimit, autoClose: false })) {
+        storageCheckpoint();
         bytes += chunk.length;
         text += decoder.write(chunk);
         if (bytes > byteLimit || text.length > limit) break;
@@ -207,7 +217,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             }
           }
           const reusable = new Set(versions.filter(([uri, id, stamp]) => savedVersions.get(uri)?.id === id && savedVersions.get(uri)?.stamp === stamp).map(([uri]) => uri));
-          result = await cache.save(records(), reusable, waitForForeground);
+          result = await cache.save(records(), reusable, storageCheckpoint);
           if (result.saved) savedVersions = new Map(versions.map(([uri, id, stamp]) => [uri, { id, stamp }]));
         }
         send({ id: request.id, result }); return;
@@ -283,7 +293,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           const cached = buildAnalysis.cachedDerived(prepared);
           if (cached) { buildFiles = cached; buildIncremental.seed(prepared, cached, request.analyzeCallbacks); }
           else buildFiles = derive(prepared, buildIncremental, budget);
-          if (!control.shouldCancel() && !memoryPressure()) await buildAnalysis.save(prepared, buildFiles, waitForForeground);
+          if (!control.shouldCancel() && !memoryPressure()) await buildAnalysis.save(prepared, buildFiles, storageCheckpoint);
         }
         let derived = buildFiles?.length || request.buildPending ? basic : derive(files, incremental);
         if(control.shouldCancel?.()||derived.some(file=>file.issues.some(issue=>/memory budget/i.test(issue)))){

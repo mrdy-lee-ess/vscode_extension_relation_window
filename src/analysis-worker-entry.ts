@@ -1,7 +1,10 @@
 import { isMainThread, Worker, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { heartbeatTimeoutMs, startWatchdogTimer, WorkWatchdog, type EngineError } from './engine-watchdog';
 import type { NavigationRequest } from './navigation-query';
+
+type WorkerReply = { id?: number; bytes: Uint8Array };
 
 if (isMainThread) {
   // Keep IPC responsive during synchronous analysis and foreground waits.
@@ -10,8 +13,9 @@ if (isMainThread) {
   const searchPath = process.argv[3], navigationEnabled = process.argv[4] === '--navigation';
   const worker = new Worker(__filename, { workerData: { assets: path.dirname(__filename), referenceDirectory: process.argv[2], searchPath,
     navigationEnabled, isolated: true, foreground: foreground.buffer } });
-  const cancellations = new Map<number, Int32Array>();
+  const analysisWork = new WorkWatchdog(), navigationWork = new WorkWatchdog();
   let failed = false;
+  let lastPing = Date.now(), received = 0;
   let reader: Worker | undefined;
   let activeNavigation: NavigationRequest | undefined;
   const lookups: NavigationRequest[] = [], graphs: NavigationRequest[] = [];
@@ -19,38 +23,80 @@ if (isMainThread) {
     if (!reader || activeNavigation || failed) return;
     // Let short lookups pass queued graphs without starving either group.
     activeNavigation = afterLookup ? graphs.shift() ?? lookups.shift() : lookups.shift() ?? graphs.shift();
-    if (activeNavigation) reader.postMessage(activeNavigation);
+    if (activeNavigation) {
+      navigationWork.start(activeNavigation.id);
+      reader.postMessage(activeNavigation);
+    }
   };
   const commands = createInterface({ input: process.stdin, terminal: false });
   // Both channels belong to the extension host. Neither shutdown path depends on a busy worker.
   commands.once('close', () => process.exit(0));
   process.once('disconnect', () => process.exit(0));
-  const relay = ({ id, bytes }: { id?: number; bytes: Uint8Array }) => {
-    if (id !== undefined) cancellations.delete(id);
-    if (process.connected) process.send!(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  const relay = ({ bytes }: WorkerReply) => {
+    if (!failed && process.connected) process.send!(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
   };
-  const onError = (error: NodeJS.ErrnoException) => {
+  const onError = (error: EngineError) => {
+    if (failed) return;
     failed = true;
-    if (process.connected) process.send!({ error: error.message, code: error.code }, () => process.exit(1));
-    else process.exit(1);
+    if (!process.connected) process.exit(1);
+    setTimeout(() => process.exit(1), 750).unref();
+    process.send!({ error: error.message, code: error.code, stalledNavigation: error.stalledNavigation }, () => process.exit(1));
   };
-  const monitor = (thread: Worker, onMessage = relay) => {
+  startWatchdogTimer((now, interrupted) => {
+    if (failed) return;
+    if (interrupted) {
+      lastPing = now;
+      analysisWork.resetWindow(now);
+      navigationWork.resetWindow(now);
+    }
+    if (now - lastPing >= heartbeatTimeoutMs) {
+      onError(Object.assign(new Error('Dynsight extension host stopped responding.'),
+        { code: 'ERR_DYNSIGHT_HOST_UNRESPONSIVE' }));
+    } else if (analysisWork.expired(now)) {
+      onError(Object.assign(new Error('Dynsight analysis stopped making progress. Run Rebuild Index to retry.'),
+        { code: 'ERR_DYNSIGHT_ANALYSIS_STALLED' }));
+    } else if (activeNavigation && navigationWork.expired(now)) {
+      const { view, operation } = activeNavigation;
+      onError(Object.assign(new Error('Dynsight navigation stopped responding. Run Rebuild Index to retry.'),
+        { code: 'ERR_DYNSIGHT_NAVIGATION_STALLED', stalledNavigation: { view, operation } }));
+    }
+  });
+  const monitor = (thread: Worker, onMessage: (message: WorkerReply) => void) => {
     thread.on('message', onMessage);
     thread.once('error', onError);
     thread.once('exit', code => { if (!failed) process.exit(code || 1); });
   };
-  monitor(worker);
+  monitor(worker, (message: WorkerReply | { workProgress: true }) => {
+    if ('workProgress' in message) { analysisWork.progress(); return; }
+    if (message.id === undefined) analysisWork.progress();
+    else analysisWork.complete(message.id);
+    relay(message);
+  });
   commands.on('line', line => {
-    const request = JSON.parse(line) as { type?: string; id: number; active?: boolean };
+    const request = JSON.parse(line) as { type?: string; id: number; active?: boolean; sequence?: number };
     if (failed) return;
+    if (request.type === 'watchdog-ping') {
+      const { sequence } = request;
+      if (sequence !== undefined && Number.isSafeInteger(sequence) && sequence > received) {
+        received = sequence;
+        lastPing = Date.now();
+        if (process.connected) process.send!({ type: 'watchdog-pong', sequence });
+      }
+      return;
+    }
     if (request.type === 'foreground') {
-      Atomics.store(foreground, 0, request.active ? 1 : 0);
-      if (request.active) Atomics.notify(foreground, 0);
+      const active = !!request.active;
+      const previous = Atomics.exchange(foreground, 0, Number(active));
+      if (active !== Boolean(previous)) {
+        const now = Date.now();
+        analysisWork.setForeground(active, now);
+        navigationWork.setForeground(active, now);
+      }
+      if (active) Atomics.notify(foreground, 0);
       return;
     }
     if (request.type === 'cancel') {
-      const cancellation = cancellations.get(request.id);
-      if (cancellation) Atomics.store(cancellation, 0, 1);
+      analysisWork.cancel(request.id);
       return;
     }
     if (request.type === 'navigation' && navigationEnabled) {
@@ -58,9 +104,10 @@ if (isMainThread) {
         reader = new Worker(__filename, { workerData: { searchPath, foreground: foreground.buffer, navigationReader: true } });
         monitor(reader, reply => {
           relay(reply);
-          const afterLookup = activeNavigation?.operation.kind !== 'graph';
+          const finished = activeNavigation!;
+          navigationWork.complete(finished.id);
           activeNavigation = undefined;
-          sendNavigation(afterLookup);
+          sendNavigation(finished.operation.kind !== 'graph');
         });
       }
       const query = request as NavigationRequest;
@@ -70,9 +117,12 @@ if (isMainThread) {
     }
     if (request.type === 'derive') {
       const cancellation = new Int32Array(new SharedArrayBuffer(4));
-      cancellations.set(request.id, cancellation);
+      analysisWork.start(request.id, cancellation);
       worker.postMessage({ ...request, cancellation: cancellation.buffer });
-    } else worker.postMessage(request);
+    } else {
+      if (Number.isSafeInteger(request.id) && request.type !== 'transfer-ack') analysisWork.start(request.id);
+      worker.postMessage(request);
+    }
   });
 } else if (workerData.navigationReader) {
   void import('./navigation-query-worker');

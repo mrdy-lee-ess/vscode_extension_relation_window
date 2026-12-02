@@ -20,6 +20,8 @@ export function reportFileCounts(files: RebuildRecord['files']) {
 }
 const version = (value: string) => /^\d+\.\d+\.\d+(?:-[\w.]+)?$/.test(value) && value.length < 60 ? value : 'unknown';
 function noticeKind(text: string) {
+  const watchdog = /^ERR_DYNSIGHT_(ENGINE_UNRESPONSIVE|HOST_UNRESPONSIVE|ANALYSIS_STALLED|NAVIGATION_STALLED)\b/.exec(text);
+  if (watchdog) return watchdog[1].toLowerCase().replace('_', '-');
   if (/ERR_WORKER_OUT_OF_MEMORY|heap out of memory/i.test(text)) return 'worker-out-of-memory';
   if (/memory budget/i.test(text)) return 'memory-budget';
   if (/incomplete or unsupported C syntax/i.test(text)) return 'syntax';
