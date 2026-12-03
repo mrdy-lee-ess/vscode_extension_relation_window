@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createWriteStream } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { AnalysisCache, ANALYSIS_CACHE_VERSION } from '../src/analysis-cache';
 import { FileAnalysis, FlowStatement, ReferenceRecord } from '../src/model';
 
@@ -32,6 +36,83 @@ test('disk cache restores raw flow and partial derived notices after reopening',
   assert.equal(second.matches(['file:///main.c']), true);
   assert.equal(second.matches([]), false, 'deleting a dependency invalidates the derived generation');
   assert.equal(second.matches(['file:///main.c', 'file:///added.c']), false);
+}));
+
+test('large repetitive analysis records take less disk space and restore from a new cache instance', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry();
+  const define = 'PIN_가'.repeat(128);
+  record.raw.includes = Array(1024).fill(define);
+  record.derived.includes = record.raw.includes;
+  assert.equal((await cache.save([record])).saved, true);
+  const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  const filename = path.join(directory, manifest.generation, manifest.entries[0].name);
+  assert.ok((await stat(filename)).size < 64 * 1024, 'disk size must reflect compression of repeated analysis data');
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  const restored = await reopened.restore(record.raw.uri, record.raw.text, true, false);
+  assert.deepEqual(restored?.raw, record.raw);
+  assert.equal(restored?.derived.includes, restored?.raw.includes);
+}));
+
+test('raw facts and related results can together exceed one decoded section limit', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry();
+  record.raw.includes = Array(33).fill('a'.repeat(1024 * 1024));
+  record.derived.issues = Array(32).fill('b'.repeat(1024 * 1024));
+  assert.equal((await cache.save([record])).saved, true);
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  const restored = await reopened.restore(record.raw.uri, record.raw.text, true, false);
+  assert.deepEqual(restored?.raw.includes, record.raw.includes);
+  assert.deepEqual(restored?.derived.issues, record.derived.issues);
+}));
+
+test('an existing versioned JSON cache remains readable and is compressed when saved again', async () => temporary(async directory => {
+  const record = entry();
+  const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+  const generation = 'generation-00000000-0000-0000-0000-000000000001';
+  const name = hash(record.raw.uri) + '.json';
+  const data = JSON.stringify({ ...record, derived: { issues: record.derived.issues }, removed: [] });
+  await mkdir(path.join(directory, generation));
+  await writeFile(path.join(directory, generation, name), data);
+  await writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ schema: 2, analysisVersion: ANALYSIS_CACHE_VERSION,
+    key: 'workspace-v1', generation, callbackPolicy: 'manual-stop', entries: [{ uri: record.raw.uri, name,
+      digest: hash(data), source: hash(record.raw.text), skip: true, expandMacros: false }] }));
+
+  const legacy = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.equal(legacy.state, 'ready');
+  const restored = await legacy.restore(record.raw.uri, record.raw.text, true, false);
+  assert.deepEqual(restored?.raw, record.raw);
+  assert.deepEqual(restored?.derived.issues, record.derived.issues);
+  assert.equal((await legacy.save([restored!], new Set([record.raw.uri]))).saved, true);
+  const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.entries[0].name, hash(record.raw.uri) + '.jsonl.gz');
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.deepEqual(await reopened.restore(record.raw.uri, record.raw.text, true, false), restored);
+}));
+
+test('a compressed cache entry still obeys the decoded record size limit', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry();
+  assert.equal((await cache.save([record])).saved, true);
+  const manifestPath = path.join(directory, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const cached = manifest.entries[0];
+  assert.ok(cached.name.endsWith('.jsonl.gz'));
+  const digest = createHash('sha256');
+  function* expandedRecord() {
+    const data = JSON.stringify(record.raw);
+    digest.update(data);
+    yield data;
+    const padding = ' '.repeat(1024 * 1024);
+    for (let n = 0; n < 64; n++) { digest.update(padding); yield padding; }
+    const derived = '\n' + JSON.stringify({ skip: record.skip, expandMacros: record.expandMacros, derived: { issues: record.derived.issues } }) + '\n';
+    digest.update(derived);
+    yield derived;
+  }
+  await pipeline(expandedRecord(), createGzip({ level: 1 }), createWriteStream(path.join(directory, manifest.generation, cached.name)));
+  cached.digest = digest.digest('hex');
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.equal(reopened.state, 'ready');
+  assert.equal(await reopened.restore(record.raw.uri, record.raw.text, true, false), undefined);
+  assert.equal(reopened.state, 'invalid');
 }));
 
 test('old deadline caches retain parsed sources but recompute relationships under manual stop', async () => temporary(async directory => {

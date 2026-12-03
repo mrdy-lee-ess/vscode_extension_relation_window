@@ -48,12 +48,15 @@ export class AnalysisProcess extends EventEmitter {
       this.child = fork(path.join(assets, 'analysis-worker.cjs'), args, {
         execPath, env,
         execArgv: ['--expose-gc'],
+        windowsHide: true,
         // Binary replies originate in the pinned engine and retain their typed arrays.
         serialization: 'advanced',
-        stdio: ['pipe', 'ignore', 'inherit', 'ipc']
+        // Windows can skip console creation only when no stdio descriptor is inherited.
+        stdio: ['pipe', 'ignore', process.platform === 'win32' ? 'pipe' : 'inherit', 'ipc']
       });
     } catch (error) { cleanup(); throw error; }
     const child = this.child;
+    child.stderr?.pipe(process.stderr, { end: false });
     let sent = 0, acknowledged = 0, lastPong = Date.now();
     this.stopWatchdog = startWatchdogTimer((now, interrupted) => {
       if (interrupted) { lastPong = now; acknowledged = sent; }

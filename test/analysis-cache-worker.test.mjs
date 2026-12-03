@@ -295,25 +295,24 @@ test('a dead cache writer is reclaimed while a live writer and published generat
     const [directory, key, uri] = process.argv.slice(1);
     const { AnalysisCache } = requireTs('./src/analysis-cache.ts', import.meta.url);
     const cache = await AnalysisCache.open(directory, key);
-    const raw = { uri, text: '/*'+ 'x'.repeat(128 * 1024) + '*/', symbols: [], references: [], includes: [], issues: [] };
-    let checkpoints = 0;
-    await cache.save([{ raw, derived:raw, skip:true, expandMacros:false }], new Set(), () => {
-      if (++checkpoints === 2) {
-        writeSync(1, 'first chunk written\\n');
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
-      }
-    });
+    const raw = { uri, text: 'void staged(void){}', symbols: [], references: [], includes: [], issues: [] };
+    function* interrupted() {
+      yield { raw, derived:raw, skip:true, expandMacros:false };
+      writeSync(1, 'first record written\\n');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    }
+    await cache.save(interrupted());
   `;
   const child = spawnProcess(process.execPath, ['--input-type=module', '-e', code, scratch, versionKey, file], { stdio: ['ignore', 'pipe', 'inherit'] });
   const exited = once(child, 'exit');
   const events = createInterface({ input: child.stdout });
   try {
     const [line] = await once(events, 'line', { signal: AbortSignal.timeout(3000) });
-    assert.equal(line, 'first chunk written');
+    assert.equal(line, 'first record written');
     const dirs = (await readdir(scratch)).filter(name => name.startsWith('generation-') && name !== JSON.parse(before).generation);
     assert.equal(dirs.length, 1);
     const staged = path.join(scratch, dirs[0]), [name] = await readdir(staged);
-    assert.ok((await stat(path.join(staged, name))).size >= 64 * 1024);
+    assert.ok((await stat(path.join(staged, name))).size > 0);
     assert.equal(await readFile(manifestPath, 'utf8'), before);
     const liveReader = await AnalysisCache.open(scratch, versionKey);
     assert.equal((await liveReader.restore(file, uninterrupted, true, false))?.raw.text, uninterrupted);

@@ -1,12 +1,34 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { Node } from 'web-tree-sitter';
 import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
 before(async () => { analyzer = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm')); });
 const parse = (text: string, uri = 'file:///demo/a.c', skip = true) => analyzer.analyze(uri, text, skip);
+
+test('deep comma expressions reuse parent lookups when collecting references', t => {
+  const length = 256;
+  const pins = Array.from({ length }, (_, i) => `PIN_${i}`).join(',\n');
+  const source = `#ifdef BOARD\n${pins};\n#endif\nint setting = initial_value;\nint run(void) { return sample(setting); }`;
+  const parent = Object.getOwnPropertyDescriptor(Node.prototype, 'parent')!;
+  let lookups = 0;
+  Object.defineProperty(Node.prototype, 'parent', {
+    ...parent,
+    get(this: Node) { lookups++; return parent.get!.call(this); }
+  });
+  t.after(() => Object.defineProperty(Node.prototype, 'parent', parent));
+
+  const file = parse(source);
+  const setting = file.symbols.find(symbol => symbol.name === 'setting')!;
+  const run = file.symbols.find(symbol => symbol.name === 'run')!;
+  assert.equal(file.references.find(ref => ref.name === 'initial_value')?.ownerId, setting.id);
+  assert.equal(file.references.find(ref => ref.kind === 'call' && ref.name === 'sample')?.functionId, run.id);
+  assert.ok(!file.references.some(ref => ref.name.startsWith('PIN_')));
+  assert.ok(lookups <= length * 16, `${lookups} Tree-sitter parent lookups for ${length} comma operands`);
+});
 
 test('a conditional else sharing the following statement keeps valid callback paths and locations',()=>{
   for(const condition of ['BOARD','0','1']){

@@ -1,13 +1,18 @@
 import { FileAnalysis, fileKey } from './model';
 import { unpackRegistrations } from './registration-storage';
 import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { copyFile, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { StringDecoder } from 'node:string_decoder';
+import { createGunzip, createGzip } from 'node:zlib';
 import { processHasExited } from './scratch-directory';
 
 export interface CachedAnalysis { raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
 export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true }
 interface Entry { uri: string; name: string; digest: string; source: string; skip: boolean; expandMacros: boolean }
+type StoredRecord = CachedAnalysis & { removed?: (keyof FileAnalysis)[] };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
 export const ANALYSIS_CACHE_VERSION = 21;
@@ -26,6 +31,42 @@ async function boundedRead(filename: string, limit: number) {
   const data = await readFile(filename, 'utf8');
   if (Buffer.byteLength(data) > limit) throw new Error('Analysis cache size limit');
   return data;
+}
+async function readRecord(filename: string): Promise<{ record: StoredRecord; digest: string }> {
+  if (filename.endsWith('.json')) {
+    const data = await boundedRead(filename, maxRecordBytes);
+    return { record: JSON.parse(data), digest: hash(data) };
+  }
+  if ((await stat(filename)).size > maxRecordBytes) throw new Error('Analysis cache size limit');
+  const digest = createHash('sha256'), decoder = new StringDecoder('utf8');
+  let parts: string[] = [], size = 0;
+  const sections: unknown[] = [];
+  // Each gzip record contains one JSON line for raw facts and one for derived facts and options.
+  await pipeline(createReadStream(filename, { end: maxRecordBytes - 1 }), createGunzip(), async (input: AsyncIterable<Buffer>) => {
+    for await (const bytes of input) {
+      digest.update(bytes);
+      for (let start = 0; start < bytes.length;) {
+        const newline = bytes.indexOf(0x0a, start);
+        const end = newline === -1 ? bytes.length : newline;
+        size += end - start;
+        if (size > maxRecordBytes || sections.length === 2) throw new Error('Analysis cache size limit');
+        parts.push(decoder.write(bytes.subarray(start, end)));
+        if (newline === -1) break;
+        parts.push(decoder.end());
+        sections.push(JSON.parse(parts.join('')));
+        parts = []; size = 0; start = end + 1;
+      }
+    }
+  });
+  if (sections.length !== 2 || size) throw new Error('Invalid analysis cache record');
+  const [raw, derived] = sections as [FileAnalysis, Omit<StoredRecord, 'raw'>];
+  return { record: { ...derived, raw }, digest: digest.digest('hex') };
+}
+function validEntry(entry: Entry) {
+  if (!entry || typeof entry.uri !== 'string' || !digestPattern.test(entry.digest) || !digestPattern.test(entry.source) ||
+      typeof entry.skip !== 'boolean' || typeof entry.expandMacros !== 'boolean') return false;
+  const prefix = hash(entry.uri);
+  return entry.name === prefix + '.json' || entry.name === prefix + '.jsonl.gz';
 }
 function pendingSave(directory: string, pid: number, token: string) {
   const generation = `generation-${token}`;
@@ -97,37 +138,39 @@ async function writeCacheRecord(filename: string, record: Omit<CachedAnalysis, '
   raw: object; derived: Partial<FileAnalysis>; removed: (keyof FileAnalysis)[];
 }, limit: number, checkpoint?: () => void) {
   const digest = createHash('sha256');
-  let size = 0;
-  function* json() {
-    yield '{"raw":';
-    yield* cacheJson(record.raw);
-    yield ',"derived":';
-    yield* cacheJson(record.derived);
-    yield ',' + JSON.stringify({ skip: record.skip, expandMacros: record.expandMacros, removed: record.removed }).slice(1);
-  }
+  const { raw, ...derived } = record;
+  let storedSize = 0;
   function* chunks() {
-    const parts: string[] = [];
-    let pending = 0;
-    for (const part of json()) {
-      const bytes = Buffer.byteLength(part);
-      size += bytes;
-      if (size > limit) throw new CacheSaveLimitError('Analysis cache size limit');
-      parts.push(part); pending += bytes;
-      if (pending < 64 * 1024) continue;
-      const chunk = parts.join('');
-      digest.update(chunk);
-      yield chunk;
-      checkpoint?.();
-      parts.length = 0; pending = 0;
-    }
-    if (parts.length) {
+    for (const section of [raw, derived]) {
+      const parts: string[] = [];
+      let pending = 0, decodedSize = 0;
+      for (const part of cacheJson(section)) {
+        const bytes = Buffer.byteLength(part);
+        decodedSize += bytes;
+        if (decodedSize > maxRecordBytes) throw new CacheSaveLimitError('Analysis cache size limit');
+        parts.push(part); pending += bytes;
+        if (pending < 64 * 1024) continue;
+        const chunk = parts.join('');
+        digest.update(chunk);
+        yield chunk;
+        checkpoint?.();
+        parts.length = 0; pending = 0;
+      }
+      parts.push('\n');
       const chunk = parts.join('');
       digest.update(chunk);
       yield chunk;
     }
   }
-  await writeFile(filename, chunks());
-  return { size, digest: digest.digest('hex') };
+  async function* boundedOutput(output: AsyncIterable<Buffer>) {
+    for await (const bytes of output) {
+      storedSize += bytes.length;
+      if (storedSize > limit) throw new CacheSaveLimitError('Analysis cache size limit');
+      yield bytes;
+    }
+  }
+  await pipeline(chunks(), createGzip({ level: 1 }), boundedOutput, createWriteStream(filename));
+  return { size: storedSize, digest: digest.digest('hex') };
 }
 
 export class AnalysisCache {
@@ -145,9 +188,7 @@ export class AnalysisCache {
       const data = JSON.parse(await boundedRead(path.join(directory, 'manifest.json'), maxManifestBytes)) as Manifest;
       if (!Number.isSafeInteger(data.schema) || data.schema < 1 || typeof data.key !== 'string' || !generationPattern.test(data.generation) ||
         (data.previous !== undefined && (!generationPattern.test(data.previous) || data.previous === data.generation)) ||
-        !Array.isArray(data.entries) || data.entries.length > maxFiles || data.entries.some(entry =>
-          !entry || typeof entry.uri !== 'string' || !digestPattern.test(entry.digest) || !digestPattern.test(entry.source) ||
-          entry.name !== hash(entry.uri) + '.json' || typeof entry.skip !== 'boolean' || typeof entry.expandMacros !== 'boolean') ||
+        !Array.isArray(data.entries) || data.entries.length > maxFiles || data.entries.some(entry => !validEntry(entry)) ||
         new Set(data.entries.map(entry => entry.uri)).size !== data.entries.length) throw new Error('Invalid analysis cache');
       if (data.schema !== 2) { cache.state = 'incompatible'; cache.reason = 'legacy-format'; return cache; }
       if (!Number.isSafeInteger(data.analysisVersion) || data.analysisVersion < 1) throw new Error('Invalid analysis cache version');
@@ -165,9 +206,8 @@ export class AnalysisCache {
     const entry = this.entries.get(uri);
     if (this.state !== 'ready' || !this.manifest || !entry || entry.source !== hash(text) || entry.skip !== skip || entry.expandMacros !== expandMacros) return;
     try {
-      const data = await boundedRead(path.join(this.directory, this.manifest.generation, entry.name), maxRecordBytes);
-      if (hash(data) !== entry.digest) throw new Error('Analysis cache checksum mismatch');
-      const record = JSON.parse(data) as CachedAnalysis & { removed?: (keyof FileAnalysis)[] };
+      const { record, digest } = await readRecord(path.join(this.directory, this.manifest.generation, entry.name));
+      if (digest !== entry.digest) throw new Error('Analysis cache checksum mismatch');
       if (record.raw?.context) { record.raw.text = text; record.raw.context.prepared.text = text; }
       record.derived = { ...record.raw, ...record.derived, text: record.raw?.text,
         programs: undefined, initializers: undefined, argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined, statementConditions: undefined };
@@ -201,8 +241,8 @@ export class AnalysisCache {
         retryable ||= record.derived.callbackDiagnostics?.some(detail => ['cancelled', 'time', 'memory', 'work'].includes(detail.kind)) ?? false;
         retryable ||= record.derived.issues.some(issue => /analysis cancelled|memory budget|analysis (?:time )?budget|work limit/i.test(issue));
         const cached = this.entries.get(fileKey(record.raw));
-        // The Worker proves both raw input and derived identity unchanged.
-        if (reuseUris.has(fileKey(record.raw)) && previous && cached && cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
+        // The Worker proves that the compressed record's input and derived snapshot are unchanged.
+        if (reuseUris.has(fileKey(record.raw)) && previous && cached?.name.endsWith('.gz') && cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
           const source = path.join(this.directory, previous, cached.name), destination = path.join(directory, cached.name);
           const size = (await stat(source)).size; bytes += size;
           if (size > maxRecordBytes || bytes > maxGenerationBytes) throw new CacheSaveLimitError('Analysis cache size limit');
@@ -220,7 +260,7 @@ export class AnalysisCache {
         }
         const unpacked = unpackRegistrations(record.raw);
         const raw = unpacked.context ? {...unpacked, text:undefined, context:{...unpacked.context, prepared:{...unpacked.context.prepared, text:undefined}}} : unpacked;
-        const name = hash(fileKey(record.raw)) + '.json';
+        const name = hash(fileKey(record.raw)) + '.jsonl.gz';
         const { size, digest } = await writeCacheRecord(path.join(directory, name), { ...record, raw, derived, removed },
           Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
         bytes += size;

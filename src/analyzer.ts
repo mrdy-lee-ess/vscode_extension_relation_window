@@ -16,23 +16,6 @@ import { splitStatement, hasUnsupportedSyntax, literalCondition, inactiveSplitHe
 import { RelationIndex } from './relations';
 import { FunctionArguments } from './function-arguments';
 
-function ancestor(node: Node, type: string): Node | null {
-  for (let current = node.parent; current; current = current.parent) if (current.type === type) return current;
-  return null;
-}
-
-function access(node: Node): Access | undefined {
-  if (ancestor(node, 'sizeof_expression') || ancestor(node, 'alignof_expression')) return undefined;
-  let expression = node;
-  while (expression.parent?.type === 'parenthesized_expression') expression = expression.parent;
-  const parent = expression.parent;
-  if (parent?.type === 'assignment_expression' && parent.childForFieldName('left')?.id === expression.id)
-    return parent.childForFieldName('operator')?.text === '=' ? 'write' : 'readwrite';
-  if (parent?.type === 'update_expression') return 'readwrite';
-  if (parent?.type === 'pointer_expression' && parent.childForFieldName('operator')?.text === '&') return 'address';
-  return 'read';
-}
-
 export async function createAnalyzer(runtime: string, grammar: string) {
   await Parser.init({ locateFile: () => runtime });
   const parser = new Parser();
@@ -119,6 +102,34 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const location = (node: Node): Location => ({ uri, start: node.startIndex, end: node.endIndex,
       line: node.startPosition.row, column: node.startPosition.column,
       endLine: node.endPosition.row, endColumn: node.endPosition.column });
+
+    // Tree-sitter searches from the root to find a parent. Share that lookup within this tree.
+    const parents = new Map<number, Node | null>();
+    function parentOf(node: Node) {
+      const cached = parents.get(node.id);
+      if (cached !== undefined) return cached;
+      const parent = node.parent;
+      parents.set(node.id, parent);
+      return parent;
+    }
+    function ancestor(node: Node, type: string): Node | null {
+      for (let current = parentOf(node); current; current = parentOf(current)) if (current.type === type) return current;
+      return null;
+    }
+    function access(node: Node): Access | undefined {
+      if (ancestor(node, 'sizeof_expression') || ancestor(node, 'alignof_expression')) return undefined;
+      let expression = node;
+      let parent = parentOf(expression);
+      while (parent?.type === 'parenthesized_expression') {
+        expression = parent;
+        parent = parentOf(expression);
+      }
+      if (parent?.type === 'assignment_expression' && parent.childForFieldName('left')?.id === expression.id)
+        return parent.childForFieldName('operator')?.text === '=' ? 'write' : 'readwrite';
+      if (parent?.type === 'update_expression') return 'readwrite';
+      if (parent?.type === 'pointer_expression' && parent.childForFieldName('operator')?.text === '&') return 'address';
+      return 'read';
+    }
 
     function visit(node: Node, context: string[], choices: import('./model').MacroBranch[] = []) {
       const shared = sharedContexts.get(node.id);
@@ -360,6 +371,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     file.issues = [...new Set(file.issues)];
     file.statementConditions = nodes.filter(node => (['return_statement', 'expression_statement', 'if_statement'].includes(node.type) || node.parent?.type === 'initializer_list') && conditions.get(node.id)?.length)
       .map(node => ({ start: node.startIndex, conditions: conditions.get(node.id)! }));
+    parents.clear();
     const facts = flowFacts(tree.rootNode, uri, location, conditions, skipInactive, '', node => conditions.get(node.id) ?? [], policy?.propagateCallbacks === false);
     if(policy?.propagateCallbacks === false) { file.registrationPrograms = facts.programs; file.registrationInitializers = facts.initializers; }
     else Object.assign(file, facts);
