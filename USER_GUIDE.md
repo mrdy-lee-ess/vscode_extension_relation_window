@@ -173,7 +173,7 @@ This guide is included with the extension and works offline. You do not need Git
 
 Download the Windows (`-windows.vsix`), macOS (`-macos.vsix`) or WSL (`-wsl.vsix`)
 file from GitHub Releases and use **Extensions: Install from VSIX…** in VS Code.
-From 0.1.103, the first time you open Dynsight after updating, the panel shows **Preparing Dynsight Engine…**. It downloads the runtime for your workspace OS and CPU from the matching GitHub release, verifies its checksum, and starts indexing. Subsequent sessions reuse the installed engine. If the download is interrupted, restore connectivity and run **Rebuild Index**.
+From 0.1.103, the first time you open Dynsight after updating, the panel shows **Preparing Dynsight Engine…**. Starting with 0.1.104, it downloads the runtime for your workspace OS and CPU from the matching [Dynsight release in dyTools](https://github.com/mrdylee/dyTools/releases), verifies its checksum, and starts indexing. Subsequent sessions reuse the installed engine. If the download is interrupted, restore connectivity and run **Rebuild Index**.
 
 All platform filenames contain the same universal JavaScript/WASM package.
 Release CI runs unit and Extension Host tests on Windows, macOS and Ubuntu.

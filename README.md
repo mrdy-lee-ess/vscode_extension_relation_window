@@ -8,7 +8,7 @@ C 소스 폴더만 열어 함수의 호출·참조 관계, 변수의 읽기·쓰
 
 ## 설치와 시작
 
-1. [GitHub Releases](https://github.com/mrdylee/vscode_extension_relation_window/releases/latest)에서 Windows용 `dynsight-<version>-windows.vsix`, macOS용 `dynsight-<version>-macos.vsix`, WSL용 `dynsight-<version>-wsl.vsix` 중 사용 환경에 맞는 파일을 받고 **Extensions: Install from VSIX…**로 설치합니다. WSL은 WSL에 연결된 VS Code 창에서 설치합니다. 세 OS용 파일, 자동 업데이트용 `dynsight-<version>.vsix`와 이전 업데이터 호환 파일은 같은 JavaScript/WASM 패키지입니다.
+1. [dyTools 릴리스](https://github.com/mrdylee/dyTools/releases)에서 `dynsight-v`로 시작하는 Dynsight 정식 릴리스를 열고 Windows용 `dynsight-<version>-windows.vsix`, macOS용 `dynsight-<version>-macos.vsix`, WSL용 `dynsight-<version>-wsl.vsix` 중 사용 환경에 맞는 파일을 받고 **Extensions: Install from VSIX…**로 설치합니다. WSL은 WSL에 연결된 VS Code 창에서 설치합니다. 세 OS용 파일, 자동 업데이트용 `dynsight-<version>.vsix`와 이전 업데이터 호환 파일은 같은 JavaScript/WASM 패키지입니다.
 2. C 소스가 있는 폴더를 엽니다. 빌드, SDK, clangd, `compile_commands.json`은 필요하지 않습니다.
 3. **Dynsight: Open Relation and Context**를 실행합니다.
 4. 메인 편집기에서 함수나 변수 이름을 클릭합니다. 하단에 Context(왼쪽)와 Relation(오른쪽)이 표시됩니다.
@@ -188,9 +188,10 @@ Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를
 - 수동 검사: 명령 팔레트 → **Dynsight: Check for Updates**.
 - 새 릴리스가 게시돼도 즉시 알림이 오는 방식은 아닙니다. 바로 확인하려면 수동 검사를 실행하세요. 수동 검사는 24시간 제한을 건너뛰며, 현재 버전이 최신이면 안내만 표시합니다.
 - 자동 검사 끄기: VS Code 사용자 설정의 **Dynsight → Automatic Updates** 해제 (`dynsight.automaticUpdates`).
-- 업데이트 소스: [GitHub Releases](https://github.com/mrdylee/vscode_extension_relation_window/releases). 커밋만 푸시한 버전과 시험판은 설치하지 않습니다.
+- 0.1.104부터 [dyTools 릴리스](https://github.com/mrdylee/dyTools/releases)의 `dynsight-v<버전>` 정식 태그를 확인합니다. 가장 높은 정식 버전을 찾으면 업데이트를 안내합니다.
+- 0.1.103 이하에서 전환할 때는 0.1.104 이상 VSIX를 한 번 수동 설치합니다. WSL에서는 연결된 VS Code 창에서 설치합니다. 설치 후 창을 다시 열면 후속 버전의 업데이트 확인에 dyTools가 사용됩니다.
 - 릴리스가 없으면 수동 검사에서 안내합니다. 자동 검사 중 오프라인/요청 제한은 조용히 처리하며, 수동 검사 또는 동의 후 설치 실패는 오류를 표시합니다.
-- 버전·릴리스 파일·크기 및 제공된 SHA-256 체크섬을 확인합니다. 자동으로 코드를 보안 심사하는 기능은 아닙니다. 로컬 데스크톱 배포를 대상으로 하며 원격 환경의 자동 설치는 미검증입니다.
+- 버전, 릴리스 파일명, 크기와 SHA-256을 확인한 뒤 설치합니다. 자동으로 코드를 보안 심사하는 기능은 아닙니다. 로컬 데스크톱 배포를 대상으로 하며 원격 환경의 자동 설치는 미검증입니다.
 
 ### 새 버전 배포하기
 

@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { resolveEngineRuntime, type EngineManifest } from '../src/engine-runtime';
-import { REPOSITORY_URL } from '../src/updates';
 
 const version = '0.2.3';
 const raw = Buffer.from('test runtime executable bytes');
@@ -26,7 +25,7 @@ async function storage(t: TestContext) {
 test('installs the verified raw executable and reuses the cache offline', async t => {
   const root = await storage(t);
   const result = await resolveEngineRuntime(root, version, manifest, { ...linux, fetcher: async url => {
-    assert.equal(url, `${REPOSITORY_URL}/releases/download/v${version}/dynsight-engine-linux-x64.gz`);
+    assert.equal(url, `https://github.com/mrdylee/dyTools/releases/download/dynsight-v${version}/dynsight-engine-linux-x64.gz`);
     return new Response(zipped);
   } });
   assert.equal(result, path.join(root, 'engines', version, 'linux-x64', 'node'));

@@ -6,7 +6,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream } from 'node:stream/web';
 import { createGunzip } from 'node:zlib';
-import { REPOSITORY_URL } from './updates';
+import { releaseDownloadUrl } from './updates';
 
 export interface EngineManifest {
   version: string;
@@ -64,7 +64,7 @@ export async function resolveEngineRuntime(storageRoot: string, version: string,
   if (await verifiedCache(file, asset)) return file;
 
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const url = `${REPOSITORY_URL}/releases/download/v${version}/dynsight-engine-${key}.gz`;
+  const url = releaseDownloadUrl(version, `dynsight-engine-${key}.gz`);
   const timeout = AbortSignal.timeout(180_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const response = await (options.fetcher ?? fetch)(url, { signal });

@@ -20,8 +20,8 @@ async function installRelease(release: Release) {
 export function registerUpdates(context: vscode.ExtensionContext) {
   const checker = new UpdateChecker({
     currentVersion: context.extension.packageJSON.version,
-    now: Date.now, lastCheck: () => context.globalState.get<number>('updates.lastCheck', 0),
-    saveCheck: async time => { await context.globalState.update('updates.lastCheck', time); },
+    now: Date.now, lastCheck: () => context.globalState.get<number>('updates.dyToolsLastCheck', 0),
+    saveCheck: async time => { await context.globalState.update('updates.dyToolsLastCheck', time); },
     latest: fetchLatestRelease,
     confirm: async release => {
       const choice = await vscode.window.showInformationMessage(`Dynsight update: v${context.extension.packageJSON.version} → v${release.version}`, {

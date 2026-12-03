@@ -307,7 +307,7 @@ Copilot은 VS Code 모델 API를 사용하고, Claude Code·Codex는 설치된 �
 2. 명령 팔레트에서 **Extensions: Install from VSIX…** 명령을 실행합니다.
 3. 필요하면 **Developer: Reload Window**를 실행하고 Context 옆의 버전을 확인합니다.
 
-0.1.103부터 업데이트한 뒤 Dynsight 패널을 처음 열면 **Preparing Dynsight Engine…**이 표시됩니다. 이때 GitHub 릴리스에서 해당 OS와 CPU의 엔진을 받아 체크섬을 확인한 뒤 C 파일 인덱싱을 시작합니다. 다음 실행에서는 설치한 엔진을 재사용합니다. 다운로드가 끊기면 연결을 확인하고 **Rebuild Index**를 누르세요.
+0.1.103부터 업데이트한 뒤 Dynsight 패널을 처음 열면 **Preparing Dynsight Engine…**이 표시됩니다. 0.1.104 이상은 같은 버전의 [dyTools Dynsight 릴리스](https://github.com/mrdylee/dyTools/releases)에서 해당 OS와 CPU의 엔진을 받아 체크섬을 확인한 뒤 C 파일 인덱싱을 시작합니다. 다음 실행에서는 설치한 엔진을 재사용합니다. 다운로드가 끊기면 연결을 확인하고 **Rebuild Index**를 누르세요.
 
 Windows/macOS/WSL 이름의 파일은 같은 공통 JavaScript/WASM 패키지입니다. VS Code 데스크톱 1.95 이상을 사용하세요. 웹 전용 VS Code는 지원하지 않습니다. WSL은 연결된 창의 WSL 확장 목록에 설치하고 같은 창에서 설정합니다. WSL 원격 연결·자동 설치는 실환경 검증 범위에 포함되지 않았습니다.
 

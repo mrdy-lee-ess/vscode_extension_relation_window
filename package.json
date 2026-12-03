@@ -2,7 +2,7 @@
   "name": "dynsight",
   "displayName": "Dynsight — C Code Explorer",
   "description": "Build-free C references, caller/callee graphs and a linked Context preview.",
-  "version": "0.1.103",
+  "version": "0.1.104",
   "publisher": "dylee",
   "author": "dylee",
   "license": "MIT",
@@ -505,7 +505,7 @@
     "test:ui": "npm run build && tsx test/create-ui-fixture.ts && node test/ui.mjs && node test/scoped-ui.mjs",
     "vscode:prepublish": "npm run build",
     "prepackage": "node scripts/package-engine.mjs --ensure",
-    "package": "vsce package --no-dependencies --allow-missing-repository --skip-license --out artifacts/dynsight-0.1.103.vsix",
+    "package": "vsce package --no-dependencies --allow-missing-repository --skip-license --out artifacts/",
     "test:build-context-performance": "tsx test/build-context-performance.ts"
   },
   "dependencies": {
