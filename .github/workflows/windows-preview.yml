@@ -26,7 +26,7 @@ jobs:
           PREVIEW_ARCH: ${{ matrix.arch }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $vsix = (Resolve-Path 'dynsight-0.1.103-windows-preview.vsix').Path
+          $vsix = (Resolve-Path 'dynsight-0.1.103-windows-preview-r2.vsix').Path
           $expected = (Get-Content 'SHA256SUMS.txt' -Raw).Split(' ', 2)[0]
           if ((Get-FileHash $vsix -Algorithm SHA256).Hash -ine $expected) { throw 'VSIX checksum mismatch' }
           $work = Join-Path $env:RUNNER_TEMP 'dynsight-preview-check'

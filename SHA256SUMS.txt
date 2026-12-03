@@ -1,1 +1,1 @@
-b37013142a3d6ddb1395a063febb94909a07370009a130855dcbe55463270d8e  dynsight-0.1.103-windows-preview.vsix
+c35ee574f6a8c939bd1fc2c0b1757aa65b2d0df8edcfd7a662e65785ee0d5f91  dynsight-0.1.103-windows-preview-r2.vsix

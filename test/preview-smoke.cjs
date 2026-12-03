@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { ChildProcess } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
@@ -11,24 +12,39 @@ exports.run = async () => {
   assert.equal(process.arch, process.env.PREVIEW_ARCH);
   const extension = vscode.extensions.getExtension('dylee.dynsight');
   assert.equal(extension?.packageJSON.displayName, 'Dynsight — C Code Explorer (Windows Preview)');
-  const { workspace, view } = await extension.activate();
-  const root = vscode.workspace.workspaceFolders[0].uri;
-  const document = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'caller.c'));
-  await vscode.window.showTextDocument(document);
-  view.setWindowFocused(true);
-  await vscode.commands.executeCommand('dynsight.explorer.focus');
-  const deadline = Date.now() + 60_000;
-  for (;;) {
-    if (workspace.workerError || workspace.cacheBlocked || Date.now() >= deadline) throw new Error(workspace.status);
-    const cache = workspace.indexDiagnostics.cache;
-    if (workspace.stable && workspace.sourceFiles.size === 3 &&
-        (mode === 'cold' ? cache?.saved === 3 : cache?.restored === 3 && cache.state === 'restored')) break;
-    if (!workspace.foreground) {
-      view.setWindowFocused(true);
-      await vscode.commands.executeCommand('dynsight.explorer.focus');
+  const spawn = ChildProcess.prototype.spawn;
+  let engineOptions, workspace;
+  ChildProcess.prototype.spawn = function (options) {
+    if (/node\.exe$/i.test(options.file) && options.args.some(arg => /analysis-worker\.cjs$/i.test(arg))) {
+      engineOptions = {windowsHide: options.windowsHide, stdio: [...options.stdio]};
     }
-    await delay(50);
+    return spawn.call(this, options);
+  };
+  try {
+    const { view, workspace: activeWorkspace } = await extension.activate();
+    workspace = activeWorkspace;
+    const root = vscode.workspace.workspaceFolders[0].uri;
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'caller.c'));
+    await vscode.window.showTextDocument(document);
+    view.setWindowFocused(true);
+    await vscode.commands.executeCommand('dynsight.explorer.focus');
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      if (workspace.workerError || workspace.cacheBlocked || Date.now() >= deadline) throw new Error(workspace.status);
+      const cache = workspace.indexDiagnostics.cache;
+      if (workspace.stable && workspace.sourceFiles.size === 3 &&
+          (mode === 'cold' ? cache?.saved === 3 : cache?.restored === 3 && cache.state === 'restored')) break;
+      if (!workspace.foreground) {
+        view.setWindowFocused(true);
+        await vscode.commands.executeCommand('dynsight.explorer.focus');
+      }
+      await delay(50);
+    }
+  } finally {
+    ChildProcess.prototype.spawn = spawn;
   }
+  assert.equal(engineOptions?.windowsHide, true);
+  assert.deepEqual(engineOptions.stdio, ['pipe', 'ignore', 'pipe', 'ipc']);
   const engine = workspace.worker?.child?.spawnfile;
   assert.ok(engine && /engines[\\/]0\.1\.103[\\/]win32-(x64|arm64)[\\/]node\.exe$/i.test(engine));
   assert.ok(workspace.worker.pid && workspace.worker.pid !== process.pid);
