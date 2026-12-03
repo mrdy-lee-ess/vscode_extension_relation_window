@@ -1,0 +1,44 @@
+name: Verify WSL preview VSIX
+on:
+  push:
+    branches: [codex/wsl-preview-0.1.103-20261203]
+permissions:
+  contents: read
+jobs:
+  installed-extension:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    name: Install and reopen on Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and exercise the installed extension
+        env:
+          PREVIEW_ARCH: ${{ matrix.arch }}
+        run: |
+          sha256sum -c WSL-SHA256SUMS.txt
+          if ! command -v xvfb-run > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb
+          fi
+          work="$(mktemp -d)"
+          mkdir -p "$work/code" "$work/profile/User" "$work/extensions" "$work/fixture" "$work/probe"
+          curl -fsSL --retry 3 "https://update.code.visualstudio.com/1.148.0/linux-$PREVIEW_ARCH/stable" | tar -xz --strip-components=1 -C "$work/code"
+          echo '{"dynsight.automaticUpdates":false,"extensions.autoUpdate":false,"extensions.autoCheckUpdates":false,"telemetry.telemetryLevel":"off","workbench.startupEditor":"none"}' > "$work/profile/User/settings.json"
+          echo 'int callee(void);' > "$work/fixture/api.h"
+          echo 'int callee(void) { return 7; }' > "$work/fixture/callee.c"
+          printf '%s\n' '#include "api.h"' 'int caller(void) { return callee(); }' > "$work/fixture/caller.c"
+          echo '{"name":"dynsight-wsl-preview-probe","publisher":"dylee","version":"0.0.1","engines":{"vscode":"^1.95.0"},"main":"./smoke.cjs"}' > "$work/probe/package.json"
+          cp test/wsl-preview-smoke.cjs "$work/probe/smoke.cjs"
+          "$work/code/bin/code" --user-data-dir "$work/profile" --extensions-dir "$work/extensions" --install-extension dynsight-0.1.103-wsl-preview.vsix --force
+          for mode in cold warm; do
+            export DYNSIGHT_PREVIEW_MODE="$mode"
+            export DYNSIGHT_PREVIEW_RESULT="$work/$mode.json"
+            xvfb-run -a "$work/code/code" --no-sandbox "$work/fixture" --user-data-dir "$work/profile" --extensions-dir "$work/extensions" --extensionDevelopmentPath="$work/probe" --extensionTestsPath="$work/probe/smoke.cjs" --disable-workspace-trust --disable-updates --skip-welcome --skip-release-notes
+            cat "$DYNSIGHT_PREVIEW_RESULT"
+          done
