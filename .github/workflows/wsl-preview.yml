@@ -35,7 +35,7 @@ jobs:
           printf '%s\n' '#include "api.h"' 'int caller(void) { return callee(); }' > "$work/fixture/caller.c"
           echo '{"name":"dynsight-wsl-preview-probe","publisher":"dylee","version":"0.0.1","engines":{"vscode":"^1.95.0"},"main":"./smoke.cjs"}' > "$work/probe/package.json"
           cp test/wsl-preview-smoke.cjs "$work/probe/smoke.cjs"
-          "$work/code/bin/code" --user-data-dir "$work/profile" --extensions-dir "$work/extensions" --install-extension dynsight-0.1.103-wsl-preview.vsix --force
+          "$work/code/bin/code" --user-data-dir "$work/profile" --extensions-dir "$work/extensions" --install-extension dynsight-0.1.103-wsl-preview-r2.vsix --force
           for mode in cold warm; do
             export DYNSIGHT_PREVIEW_MODE="$mode"
             export DYNSIGHT_PREVIEW_RESULT="$work/$mode.json"

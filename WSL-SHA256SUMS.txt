@@ -1,1 +1,1 @@
-76353c9d7261eff6303e5c78e57afed67fbc92743a214cda8ea89f24929b77f7  dynsight-0.1.103-wsl-preview.vsix
+1f4467e8fe251984a3f5d2f33afda1a8cd1dac391e03b0701f89f9a233a76b75  dynsight-0.1.103-wsl-preview-r2.vsix
