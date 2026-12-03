@@ -1,0 +1,60 @@
+name: Verify Windows preview VSIX
+
+on:
+  push:
+    branches: [codex/windows-preview-0.1.103-20261203]
+
+permissions:
+  contents: read
+
+jobs:
+  installed-extension:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: windows-latest }
+          - { arch: arm64, runner: windows-11-arm }
+    name: Install and reopen on ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the archive and exercise the installed extension
+        shell: pwsh
+        env:
+          PREVIEW_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vsix = (Resolve-Path 'dynsight-0.1.103-windows-preview.vsix').Path
+          $expected = (Get-Content 'SHA256SUMS.txt' -Raw).Split(' ', 2)[0]
+          if ((Get-FileHash $vsix -Algorithm SHA256).Hash -ine $expected) { throw 'VSIX checksum mismatch' }
+          $work = Join-Path $env:RUNNER_TEMP 'dynsight-preview-check'
+          $app = Join-Path $work 'code'
+          $archive = Join-Path $work 'code.zip'
+          $profile = Join-Path $work 'profile'
+          $extensions = Join-Path $work 'extensions'
+          $fixture = Join-Path $work 'c-project'
+          $probe = Join-Path $work 'probe'
+          New-Item -ItemType Directory -Force $work, "$profile\User", $extensions, $fixture, $probe | Out-Null
+          Invoke-WebRequest "https://update.code.visualstudio.com/1.148.0/win32-$($env:PREVIEW_ARCH)-archive/stable" -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $app
+          Set-Content "$profile\User\settings.json" '{"dynsight.automaticUpdates":false,"extensions.autoCheckUpdates":false,"extensions.autoUpdate":false,"update.mode":"none","telemetry.telemetryLevel":"off","workbench.startupEditor":"none"}'
+          Set-Content "$fixture\api.h" 'int callee(void);'
+          Set-Content "$fixture\callee.c" 'int callee(void) { return 7; }'
+          Set-Content "$fixture\caller.c" '#include "api.h"','int caller(void) { return callee(); }'
+          Set-Content "$probe\package.json" '{"name":"dynsight-preview-probe","publisher":"dylee","version":"0.0.1","engines":{"vscode":"^1.95.0"},"main":"./smoke.cjs"}'
+          Copy-Item 'test/preview-smoke.cjs' "$probe\smoke.cjs"
+          & "$app\bin\code.cmd" --user-data-dir $profile --extensions-dir $extensions --install-extension $vsix --force
+          if ($LASTEXITCODE -ne 0) { throw "VSIX install failed ($LASTEXITCODE)" }
+          foreach ($mode in @('cold', 'warm')) {
+            $env:DYNSIGHT_PREVIEW_MODE = $mode
+            $env:DYNSIGHT_PREVIEW_RESULT = Join-Path $work "$mode.json"
+            $options = @("`"$fixture`"", "--user-data-dir=`"$profile`"", "--extensions-dir=`"$extensions`"", "--extensionDevelopmentPath=`"$probe`"", "--extensionTestsPath=`"$probe\smoke.cjs`"", '--disable-workspace-trust', '--disable-updates', '--skip-welcome', '--skip-release-notes')
+            $process = Start-Process -FilePath "$app\Code.exe" -ArgumentList $options -PassThru -Wait -RedirectStandardOutput "$work\$mode.stdout.log" -RedirectStandardError "$work\$mode.stderr.log"
+            if ($process.ExitCode -ne 0 -or -not (Test-Path $env:DYNSIGHT_PREVIEW_RESULT)) {
+              Get-Content "$work\$mode.stdout.log", "$work\$mode.stderr.log" -ErrorAction SilentlyContinue
+              throw "$mode installed extension smoke test failed ($($process.ExitCode))"
+            }
+            Get-Content $env:DYNSIGHT_PREVIEW_RESULT
+          }
