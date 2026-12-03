@@ -22,6 +22,93 @@ test('a larger bounded storage budget retains a 700-slot diagnostic table and la
   assert.ok(bounded.issues.some(issue=>/mutation limit: 256/.test(issue)),'budget changes must invalidate completed propagation');
 });
 
+for (const cyclic of [false, true]) test(
+  cyclic ? 'cyclic pointer forwarding reports an incomplete result at the alias work limit'
+    : 'repeated pointer forwarding resolves a shared callback without rewalking every path', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const depth = cyclic ? 18 : 24;
+  const declaration = (n: number) => `static void forward_${n}(struct Ops *a, struct Ops *b)`;
+  const prototypes = Array.from({length: depth + 1}, (_, n) => declaration(n) + ';');
+  const forwarding = Array.from({length: depth}, (_, n) =>
+    `${declaration(n)} { forward_${n + 1}(a, b); forward_${n + 1}(b, a); }`);
+  const source = [
+    'typedef void (*CB)(void); struct Ops { CB cb; };',
+    'static void target(void) {} static struct Ops ops = { target };',
+    ...prototypes, 'void start(void) { forward_0(&ops, &ops); }', ...forwarding,
+    `${declaration(depth)} { ${cyclic ? 'forward_0(a, b); ' : ''}a->cb(); }`
+  ].join('\n');
+  const raw = parser.analyze('file:///shared-pointer-forwarding.c', source);
+  const independent = parser.analyze('file:///independent-callback.c',
+    'typedef void (*CB)(void); static void solo_target(void) {} void solo(void) { CB cb = solo_target; cb(); }');
+  const started = process.cpuUsage();
+  const [result, separate] = parser.derive([raw, independent]);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref =>
+    [ref.name, ref.inference?.incomplete]), [['target', cyclic]]);
+  assert.equal(result.issues.some(issue => issue.includes('alias work limit')), cyclic);
+  assert.deepEqual(separate.references.filter(ref => ref.callKind === 'inferred' || ref.callKind === 'indirect')
+    .map(ref => [ref.name, ref.callKind, ref.inference?.incomplete]), [['solo_target', 'inferred', false]]);
+  const cpu = process.cpuUsage(started);
+  assert.ok(cpu.user + cpu.system < 2_000_000, 'resolving repeated aliases should take less than two CPU seconds');
+});
+
+function deepForwardingSource(result: string, body: string, caller?: string, declarations = '') {
+  const depth = 257;
+  const declaration = (n: number) => `static ${n === depth ? result : 'void'} forward_${n}(struct Ops *x)`;
+  const prototypes = Array.from({length: depth + 1}, (_, n) => declaration(n) + ';');
+  const forwarding = Array.from({length: depth}, (_, n) => {
+    const call = `forward_${n + 1}(x)`;
+    const statement = n === depth - 1 && caller ? caller.replace('CALL', call) : call + ';';
+    return `${declaration(n)} { ${statement} ${n === 1 ? 'forward_2(&fallback);' : ''} }`;
+  });
+  return [
+    'typedef void (*CB)(void); struct Ops { CB cb; };',
+    'static void target(void) {} static void alternate(void) {}',
+    'static struct Ops primary = { target }; static struct Ops fallback = { alternate };',
+    declarations,
+    ...prototypes, 'void start(void) { forward_0(&primary); }', ...forwarding,
+    `${declaration(depth)} { ${body} }`
+  ].join('\n');
+}
+
+test('alias depth limit retains a later concrete callback and marks its forwarded result incomplete', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = deepForwardingSource('CB', 'return x->cb;', 'CB cb = CALL; cb();');
+  const [result] = parser.derive([parser.analyze('file:///deep-pointer-forwarding.c', source)]);
+  const inferred = result.references.filter(ref => ref.callKind === 'inferred');
+  assert.deepEqual(inferred.map(ref => [ref.name, ref.inference?.incomplete]), [['alternate', true]]);
+  assert.ok(inferred[0].inference?.reasons.some(reason => reason.includes('alias work limit')));
+});
+
+for (const [route, write] of [
+  ['direct', '*slot = replacement;'],
+  ['helper', 'replace(slot);'],
+  ['memset', 'memset(slot, 0, sizeof(*slot));']
+]) test(`an alias-limited ${route} write preserves the old callback candidate`, async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = deepForwardingSource('CB *', 'return &x->cb;', `CB *slot = CALL; ${write} fallback.cb();`,
+    'static void replacement(void) {} static void replace(CB *slot) { *slot = replacement; } extern void *memset(void *, int, unsigned long);');
+  const [result] = parser.derive([parser.analyze('file:///deep-pointer-write.c', source)]);
+  const inferred = result.references.filter(ref => ref.callKind === 'inferred' && ref.inference?.expression === 'fallback.cb');
+  const expected = route === 'memset' ? ['alternate'] : ['alternate', 'replacement'];
+  assert.deepEqual(inferred.map(ref => ref.name).sort(), expected);
+  assert.ok(inferred.every(ref => ref.inference?.incomplete));
+});
+
+test('a project propagation limit does not attach a separate read alias limit to independent callbacks', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = deepForwardingSource('void', 'saved = x->cb; saved();', undefined, 'static CB saved;');
+  const independent = 'typedef void (*CB)(void); static void solo_target(void) {} void solo(void) { CB cb = solo_target; cb(); }';
+  const [result, separate] = parser.derive([
+    parser.analyze('file:///deep-pointer-saved.c', source), parser.analyze('file:///independent.c', independent)
+  ]);
+  const alias = result.references.find(ref => ref.callKind === 'inferred' && ref.name === 'alternate');
+  const solo = separate.references.find(ref => ref.callKind === 'inferred' && ref.name === 'solo_target');
+  assert.ok(alias?.inference?.reasons.some(reason => reason.includes('alias work limit')));
+  assert.ok(solo?.inference);
+  assert.ok(solo.inference.reasons.some(reason => reason.includes('propagation limit')));
+  assert.equal(solo.inference.reasons.some(reason => reason.includes('alias work limit')), false);
+});
+
 test('the larger storage budget still reports omitted effects beyond its bound',async()=>{
   const parser=await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
   const source='typedef void(*CB)(void);void target(void){}struct Diag{CB check;};static struct Diag table[1025];void configure(void){'+

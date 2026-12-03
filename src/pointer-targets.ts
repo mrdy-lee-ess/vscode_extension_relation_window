@@ -6,11 +6,12 @@ import { FunctionArguments } from './function-arguments';
 type Evidence = { location: Location; reason: string };
 interface Value {
   readonly targets: ReadonlyMap<string, Evidence[]>; readonly objects: ReadonlySet<string>; readonly params: ReadonlySet<string>; readonly numbers: ReadonlySet<number>;
-  readonly unknown: boolean; readonly nil: boolean; readonly evidence: Evidence[]; readonly reasons: string[];
+  readonly unknown: boolean; readonly nil: boolean; readonly aliasLimited?: boolean; readonly evidence: Evidence[]; readonly reasons: string[];
 }
+type ObjectAliases = Pick<Value, 'objects' | 'aliasLimited'>;
 interface Effect { value: Value; definite: boolean }
 interface RegionEffect { definite: boolean; shallow: boolean }
-interface OrderedChange { stamp: number; definite: boolean; exported?: boolean; shallow?: boolean; context?: string }
+interface OrderedChange { stamp: number; definite: boolean; definiteStamp?: number; exported?: boolean; shallow?: boolean; context?: string }
 interface Summary { params: Value[]; returns: Value; effects: Map<string, Effect>; regions: Map<string, RegionEffect>; omittedRegions?: Set<string>; version: number; incomplete?: boolean }
 interface State { memory: Map<string, Value>; effects: Map<string, Effect>; alive: boolean; incomplete?: boolean; regions?: Map<string, OrderedChange>; writes?: Map<string, OrderedChange>; omittedRegions?: Map<string, boolean> }
 interface Context { program: FlowProgram; locals: Map<string, FlowLocal>; exits: State[]; returned: Value }
@@ -74,6 +75,10 @@ function knownIndices(memory: Map<string, Value>, root: string): Set<string> {
 const empty: Value = { targets: new Map(), objects: new Set(), params: new Set(), numbers: new Set(), unknown: false, nil: false, evidence: [], reasons: [] };
 const blank = (): Value => empty;
 const unknown = (reason: string): Value => ({ ...blank(), unknown: true, reasons: [reason] });
+const aliasWorkLimit = 'Callback alias work limit reached; targets may be incomplete';
+const incompleteAlias: Value = { ...unknown(aliasWorkLimit), aliasLimited: true };
+const withAliasUncertainty = (value: Value, source: Pick<Value, 'aliasLimited'>): Value =>
+  source.aliasLimited && !value.aliasLimited ? union(incompleteAlias, value) : value;
 const frames = (items: Evidence[]) => items.filter((item, i) => items.findIndex(other => other.location.uri === item.location.uri && other.location.start === item.location.start && other.reason === item.reason) === i).slice(-8);
 function union(...values: Value[]): Value {
   if (!values.length) return empty;
@@ -82,7 +87,7 @@ function union(...values: Value[]): Value {
   // freshly constructed object sets before reusing an immutable value.
   if (values.every(value => value === first) && first.targets.size <= 64 && first.objects.size <= 64 && first.params.size <= 64 && first.numbers.size <= 64) return first;
   let targets: Map<string, Evidence[]> | undefined, objects: Set<string> | undefined, params: Set<string> | undefined, numbers: Set<number> | undefined;
-  let unknown = false, nil = false;
+  let unknown = false, nil = false, aliasLimited = false;
   const evidence: Evidence[] = [], reasons: string[] = [];
   for (const value of values) {
     if (value.targets.size) targets ??= new Map();
@@ -100,10 +105,11 @@ function union(...values: Value[]): Value {
       }
     }
     unknown ||= value.unknown; nil ||= value.nil;
+    aliasLimited ||= value.aliasLimited === true;
     evidence.push(...value.evidence); reasons.push(...value.reasons);
   }
   return { targets: targets ?? empty.targets, objects: coalesceObjects(objects ?? empty.objects), params: params ?? empty.params, numbers: numbers ?? empty.numbers,
-    unknown, nil, evidence: frames(evidence), reasons: [...new Set(reasons)].slice(0, 8) };
+    unknown, nil, aliasLimited, evidence: frames(evidence), reasons: [...new Set(aliasLimited ? [aliasWorkLimit, ...reasons] : reasons)].slice(0, 8) };
 }
 function evidence(value: Value, frame: Evidence): Value {
   const out = union(value);
@@ -113,11 +119,11 @@ function evidence(value: Value, frame: Evidence): Value {
 const signatures = new WeakMap<Value, string>();
 function signature(v: Value) {
   let result = signatures.get(v);
-  if (!result) { result = JSON.stringify([[...v.targets.keys()].sort(), [...v.objects].sort(), [...v.params].sort(), [...v.numbers].sort(), v.unknown, v.nil]); signatures.set(v, result); }
+  if (!result) { result = JSON.stringify([[...v.targets.keys()].sort(), [...v.objects].sort(), [...v.params].sort(), [...v.numbers].sort(), v.unknown, v.nil, !!v.aliasLimited]); signatures.set(v, result); }
   return result;
 }
 function covers(a: Value, b: Value) {
-  return (!b.unknown || a.unknown) && (!b.nil || a.nil) &&
+  return (!b.unknown || a.unknown) && (!b.nil || a.nil) && (!b.aliasLimited || a.aliasLimited) &&
     [...b.targets.keys()].every(key => a.targets.has(key)) && [...b.objects].every(key => a.objects.has(key)) &&
     [...b.params].every(key => a.params.has(key)) && [...b.numbers].every(key => a.numbers.has(key));
 }
@@ -209,10 +215,14 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   const details = new Map<string, CallbackDiagnostic>();
   const omitted = new Set<string>();
   const costs = new Map<string, NonNullable<CallbackDiagnostic['costs']>[number]>();
+  const projectNotices = new Set<string>();
   let projectIncomplete = false;
   function notice(message: string, slots?: number, scoped = false, storage?: () => NonNullable<CallbackDiagnostic['storage']>) {
     notices.add(message);
-    if (!scoped && !message.includes('mutation limit')) projectIncomplete = true;
+    if (!scoped && !message.includes('mutation limit')) {
+      projectIncomplete = true;
+      projectNotices.add(message);
+    }
     const key = `${message}:${stage}:${activeSymbol?.id ?? ''}`;
     if (details.has(key)) return;
     if (details.size >= 64) { omitted.add(message); return; }
@@ -339,7 +349,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if (state.regions) for (const root of matchingRegions(state.regions, slot)) {
       const invalidated = state.regions.get(root)!;
       if (invalidated.stamp > written && containsRegion(root, slot)) {
-        if (invalidated.definite) return unknown(opaqueReason);
+        if ((invalidated.definiteStamp ?? 0) > written) return unknown(opaqueReason);
         uncertain = true;
       }
     }
@@ -389,45 +399,53 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       }
       counts.set(context, (counts.get(context) ?? 0) + 1);
     }
-    state.regions.set(root, { stamp: ++stamp, definite, exported, context, shallow: shallow && previous?.shallow !== false });
+    const latest = ++stamp;
+    // A later possible write cannot restore values removed by an earlier definite write.
+    const definiteStamp = definite ? latest : previous?.definiteStamp;
+    state.regions.set(root, { stamp: latest, definite: definiteStamp !== undefined, definiteStamp,
+      exported, context, shallow: shallow && previous?.shallow !== false });
     if (!previous) registerRegion(state.regions, root);
   }
   function invalidate(roots: Iterable<string>, state: State, ctx: Context, definite = true, shallow = false) {
-    const pending = [...roots].map(root => ({ root: physical(root), exported: true, context: undefined as string | undefined })), seen = new Map<string | undefined, Set<string>>([[undefined, new Set()]]), affected: typeof pending = [];
-    const expanded = new Set<string>();
+    const pending = [...roots].map(root => ({ root: physical(root), definite, exported: true, context: undefined as string | undefined })), seen = new Map<string | undefined, Set<string>>([[undefined, new Set()]]), affected: typeof pending = [];
+    const expanded = new Map<string, boolean>();
     // Find pointees before invalidating the slots containing their addresses.
     for (let n = 0; n < pending.length; n++) {
       if (expired()) { state.incomplete = true; return; }
-      const { root, exported, context } = pending[n], identity = root + ':' + exported;
-      if (ignoredStorage.has(root) || expanded.has(identity)) continue;
+      const { root, definite: pathDefinite, exported, context } = pending[n], identity = root + ':' + exported;
+      const earlier = expanded.get(identity);
+      if (ignoredStorage.has(root) || earlier === true || (earlier === false && !pathDefinite)) continue;
       let visited = seen.get(context);
       if (!visited) {
         if (seen.size >= 65) { state.incomplete = true; notice('Callback caller-context limit: 64 supplies; targets may be incomplete'); break; }
         visited = new Set(); seen.set(context, visited);
       }
-      visited.add(identity); expanded.add(identity);
+      visited.add(identity); expanded.set(identity, pathDefinite);
       if (visited.size > storageLimit) { state.incomplete = true; notice(`Callback region limit: ${storageLimit} reachable objects; targets may be incomplete`, undefined, false,
         () => storageDetail('reachable-regions', affected.filter(item => item.context === context).map(item => item.root), root, visited!.size - 1)); break; }
-      affected.push({ root, exported, context });
-      const paths = !shallow && !root.startsWith('$arg:') ? [root] :
-        new Set([root, ...[...objects({ ...blank(), objects: new Set([root]) })].map(path => shallow ? byteDestination(path) : physical(path))]);
-      for (const path of paths) {
-        // Actual supplies help analyze this function, but must not escape into
-        // its symbolic summary and invalidate other callers' objects.
-        if (path !== root) { pending.push({ root: path, exported: false, context: context ?? storageRoot(path) }); continue; }
-        if (shallow) continue;
-        heapShape(path);
-        for (const key of new Set([...descendants(state.memory, path), ...descendants(heap, path)])) {
+      affected.push(pending[n]);
+      const aliases = shallow || root.startsWith('$arg:') ? objects({ ...blank(), objects: new Set([root]) }) : undefined;
+      if (aliases?.aliasLimited) notice(aliasWorkLimit);
+      if (!shallow) {
+        heapShape(root);
+        for (const key of new Set([...descendants(state.memory, root), ...descendants(heap, root)])) {
           if (expired()) { state.incomplete = true; return; }
           for (const reference of read(key, state).objects) {
             const object = physical(reference);
-            if (object !== key && !containsRegion(path, object)) pending.push({ root: object, exported, context });
+            if (object !== key && !containsRegion(root, object)) pending.push({ root: object, definite: pathDefinite, exported, context });
           }
         }
       }
+      if (aliases) {
+        const actuals = new Set([...aliases.objects].map(shallow ? byteDestination : physical));
+        const actualDefinite = pathDefinite && !aliases.aliasLimited && actuals.size === 1;
+        // Actual supplies help analyze this function without exporting changes to other callers' objects.
+        for (const path of actuals) if (path !== root)
+          pending.push({ root: path, definite: actualDefinite, exported: false, context: context ?? storageRoot(path) });
+      }
     }
-    for (const { root, exported, context } of affected) {
-      markRegion(root, state, definite, exported, shallow, context);
+    for (const { root, definite: pathDefinite, exported, context } of affected) {
+      markRegion(root, state, pathDefinite, exported, shallow, context);
       if (exported && !root.startsWith('$arg:') && !localSlot(root, ctx) && !heapRegions.has(root)) {
         heapRegions.add(root); registerRegion(heapRegions, root); changed = true;
       }
@@ -492,22 +510,61 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const objects = new Set<string>();
     for (const object of result.objects) {
       const part = formal(object);
-      if (part?.fn === fn) for (const actual of args[part.index]?.objects ?? []) objects.add(composeObject(actual, part.suffix));
-      else objects.add(object);
+      if (part?.fn === fn) {
+        const arg = args[part.index];
+        if (arg) {
+          result = withAliasUncertainty(result, arg);
+          for (const actual of arg.objects) objects.add(composeObject(actual, part.suffix));
+        }
+      } else objects.add(object);
     }
     return { ...result, objects: coalesceObjects(objects) };
   }
-  function objects(value: Value, seen = new Set<string>()): Set<string> {
-    const output = new Set<string>();
-    for (const object of materialize(value).objects) {
-      const part = formal(object), arg = part && summaries.get(part.fn)?.params[part.index];
-      if (part) depend(part.fn);
-      if (part && arg && !seen.has(part.token)) {
-        for (const target of objects(arg, new Set(seen).add(part.token))) output.add(composeObject(target, part.suffix));
-      } else output.add(object);
-      if (output.size >= 64) break;
+  function mutationRoots(root: string, fn: string, args: Value[]) {
+    const part = formal(root);
+    if (part?.fn !== fn) return { keys: [root], aliasLimited: false };
+    const arg = args[part.index];
+    if (arg?.aliasLimited) notice(aliasWorkLimit);
+    return { keys: [...(arg?.objects ?? [])].map(actual => physical(composeObject(actual, part.suffix))), aliasLimited: !!arg?.aliasLimited };
+  }
+  function objects(value: Value): ObjectAliases {
+    const active = new Set<string>();
+    const resolved = new Map<Value, Set<string>>();
+    let remaining = 4096, truncated = 0;
+    let aliasLimited = false, hitLimit = false;
+    function resolve(input: Value): Set<string> {
+      const cached = resolved.get(input);
+      if (cached) return cached;
+      const before = truncated;
+      const output = new Set<string>();
+      const material = materialize(input);
+      aliasLimited ||= material.aliasLimited === true;
+      for (const object of material.objects) {
+        const part = formal(object), arg = part && summaries.get(part.fn)?.params[part.index];
+        if (part) depend(part.fn);
+        if (part && arg && !active.has(part.token)) {
+          if (expired()) { truncated++; break; }
+          if (remaining === 0 || active.size >= 256) {
+            hitLimit = true; truncated++; continue;
+          }
+          remaining--;
+          active.add(part.token);
+          for (const target of resolve(arg)) output.add(composeObject(target, part.suffix));
+          active.delete(part.token);
+        } else {
+          if (part && arg) truncated++;
+          output.add(object);
+        }
+        if (output.size >= 64) { truncated++; break; }
+      }
+      const result = new Set(coalesceObjects(output));
+      // An expansion clipped by an active cycle or a limit can depend on the current path.
+      if (truncated === before) resolved.set(input, result);
+      return result;
     }
-    return new Set(coalesceObjects(output));
+    const aliases = resolve(value);
+    if (hitLimit) notice(aliasWorkLimit, undefined, true);
+    return { objects: aliases, aliasLimited: aliasLimited || hitLimit };
   }
   const names = new WeakMap<Expr, SymbolRecord[]>(), types = new WeakMap<Expr, SymbolRecord | undefined>();
   function globalSymbols(expr: Extract<Expr, { kind: 'name' }>) {
@@ -790,28 +847,31 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const record = valueType(expr, ctx), layout = record && index.layout(record)[0];
     if (record && layout?.layers[0] === 'pointer' && layout.layers[1] !== 'function')
       return { ...value, objects: new Set(['$unknown:' + record.id]) };
-    if (layout && (layout.layers[0] === 'array' || (!layout.layers.length && layout.fields.length)))
-      return { ...value, objects: new Set(slots(expr, state, ctx)) };
+    if (layout && (layout.layers[0] === 'array' || (!layout.layers.length && layout.fields.length))) {
+      const targets = slots(expr, state, ctx);
+      return { ...withAliasUncertainty(value, targets), objects: new Set(targets.locations) };
+    }
     return value;
   }
-  function copyStorage(destination: string, sources: ReadonlySet<string>, layout: ReturnType<RelationIndex['layout']>[number], state: State, ctx: Context, depth = 0, record?: SymbolRecord) {
-    sources = new Set([...sources].map(physical));
-    if (depth >= 16) { write(destination, unknown('Aggregate copy depth limit'), state, ctx); return; }
+  function copyStorage(destination: string, sources: ObjectAliases, layout: ReturnType<RelationIndex['layout']>[number], state: State, ctx: Context, depth = 0, record?: SymbolRecord, definite = true) {
+    const roots = new Set([...sources.objects].map(physical));
+    if (depth >= 16) { write(destination, unknown('Aggregate copy depth limit'), state, ctx, definite); return; }
     // Container self-addresses describe storage shape, not mutations. Keep them
     // in memory; only copied leaf values belong in the callee effect summary.
     if (layout.layers[0] === 'array') {
-      write(destination, { ...blank(), objects: new Set([destination]) }, state, ctx, true, false);
+      write(destination, withAliasUncertainty({ ...blank(), objects: new Set([destination]) }, sources), state, ctx, definite, false);
       const indices = new Set<string>();
-      for (const root of sources) {
+      for (const root of roots) {
         heapShape(root);
         for (const suffix of [...knownIndices(heap, root), ...knownIndices(state.memory, root)]) indices.add(suffix);
       }
-      for (const suffix of indices) copyStorage(destination + suffix, new Set([...sources].map(root => root + suffix)), { ...layout, layers: layout.layers.slice(1) }, state, ctx, depth + 1, record);
+      for (const suffix of indices) copyStorage(destination + suffix, { ...sources, objects: new Set([...roots].map(root => root + suffix)) },
+        { ...layout, layers: layout.layers.slice(1) }, state, ctx, depth + 1, record, definite);
     } else if (!layout.layers.length && layout.fields.length) {
-      write(destination, { ...blank(), objects: new Set([destination]) }, state, ctx, true, false);
-      for (const field of layout.fields) copyStorage(destination + '.' + field.name, new Set([...sources].map(root => root + '.' + field.name)),
-        index.layout(field)[0] ?? { id: '', layers: [], conditions: [], fields: [] }, state, ctx, depth + 1, field);
-    } else write(destination, union(...[...sources].map(root => read(root, state))), state, ctx, true, summarize(record));
+      write(destination, withAliasUncertainty({ ...blank(), objects: new Set([destination]) }, sources), state, ctx, definite, false);
+      for (const field of layout.fields) copyStorage(destination + '.' + field.name, { ...sources, objects: new Set([...roots].map(root => root + '.' + field.name)) },
+        index.layout(field)[0] ?? { id: '', layers: [], conditions: [], fields: [] }, state, ctx, depth + 1, field, definite);
+    } else write(destination, withAliasUncertainty(union(...[...roots].map(root => read(root, state))), sources), state, ctx, definite, summarize(record));
   }
   function publish(value: Value, state: State) {
     for (const object of value.objects) for (const key of descendants(state.memory, physical(object))) put(heap, key, read(key, state));
@@ -819,6 +879,8 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   function opaqueRoots(expr: Expr, value: Value, state: State, ctx: Context): ReadonlySet<string> {
     const record = valueType(expr, ctx), layouts = record ? index.layout(record) : [];
     const layout = layouts[0];
+    if (layout?.layers[0] === 'function' || (layout?.layers[0] === 'pointer' && layout.layers[1] === 'function')) return empty.objects;
+    if (value.aliasLimited && (!layout?.scalar || layout.layers.length)) notice(aliasWorkLimit);
     if (layout && !layout.layers.length && layout.fields.length) {
       const roots = new Set<string>();
       const visit = (base: ReadonlySet<string>, fields: SymbolRecord[], depth: number) => {
@@ -832,7 +894,6 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       };
       visit(value.objects, layout.fields, 0); return roots;
     }
-    if (layout?.layers[0] === 'function' || (layout?.layers[0] === 'pointer' && layout.layers[1] === 'function')) return new Set();
     return value.objects;
   }
   function indexSlots(base: ReadonlySet<string>, indices: Value, state: State, writing: boolean): string[] {
@@ -850,29 +911,37 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     return [...result].slice(0, 64);
   }
-  function slots(expr: Expr, state: State, ctx: Context, writing = false, address = false): string[] {
-    if (expr.kind === 'name') return [...(expr.localId ? [expr.localId, ...(expr.alternatives ?? [])] : []),
-      ...(!expr.localId || expr.globalFallback ? globalSymbols(expr).filter(s => s.kind === 'variable').map(s => s.id) : [])];
+  function slots(expr: Expr, state: State, ctx: Context, writing = false, address = false): { locations: string[]; aliasLimited?: boolean } {
+    if (expr.kind === 'name') return { locations: [...(expr.localId ? [expr.localId, ...(expr.alternatives ?? [])] : []),
+      ...(!expr.localId || expr.globalFallback ? globalSymbols(expr).filter(s => s.kind === 'variable').map(s => s.id) : [])] };
     if (expr.kind === 'cast') return slots(expr.object, state, ctx, writing, address);
-    if (expr.kind === 'dereference') { const base = evaluate(expr.object, state, ctx); return [...(writing ? base.objects : objects(base))].map(physical); }
-    if (expr.kind === 'member') { const base = evaluate(expr.object, state, ctx); return [...(writing ? base.objects : objects(base))].map(root => physical(root) + '.' + expr.field); }
-    if (expr.kind === 'index') { const base = evaluate(expr.object, state, ctx); return indexSlots(writing ? base.objects : objects(base), evaluate(expr.index, state, ctx), state, writing || address); }
-    return [];
+    if (expr.kind === 'dereference' || expr.kind === 'member' || expr.kind === 'index') {
+      const base = evaluate(expr.object, state, ctx);
+      const aliases = writing ? base : objects(base);
+      if (expr.kind === 'index') {
+        const indices = evaluate(expr.index, state, ctx);
+        return { locations: indexSlots(aliases.objects, indices, state, writing || address),
+          aliasLimited: aliases.aliasLimited || indices.aliasLimited };
+      }
+      return { locations: [...aliases.objects].map(expr.kind === 'member' ? root => physical(root) + '.' + expr.field : physical),
+        aliasLimited: aliases.aliasLimited };
+    }
+    return { locations: [] };
   }
-  function initializer(slot: string, expr: Expr, layouts: ReturnType<RelationIndex['layout']>, state: State, ctx: Context, record?: SymbolRecord) {
+  function initializer(slot: string, expr: Expr, layouts: ReturnType<RelationIndex['layout']>, state: State, ctx: Context, record?: SymbolRecord, definite = true) {
     rememberStorage(slot, record);
     if (layouts.length > 1) {
-      const variants = layouts.map(layout => { const branch = clone(state); initializer(slot, expr, [layout], branch, ctx, record); return branch; });
+      const variants = layouts.map(layout => { const branch = clone(state); initializer(slot, expr, [layout], branch, ctx, record, definite); return branch; });
       Object.assign(state, variants.slice(1).reduce((a, b) => joinStates(a, b), variants[0])); return;
     }
     if (expr.kind === 'choice') {
-      const variants = expr.values.map(value => { const branch = clone(state); initializer(slot, value, layouts, branch, ctx, record); return branch; });
+      const variants = expr.values.map(value => { const branch = clone(state); initializer(slot, value, layouts, branch, ctx, record, definite); return branch; });
       if (variants.length) Object.assign(state, variants.slice(1).reduce((a, b) => joinStates(a, b), variants[0]));
       return;
     }
     if (expr.kind !== 'initializer') {
       const value = evaluate(expr, state, ctx);
-      write(slot, layouts.length && layouts.every(layout => !layout.layers.length && layout.scalar) ? scalar(value) : value, state, ctx, true, summarize(record)); return;
+      write(slot, layouts.length && layouts.every(layout => !layout.layers.length && layout.scalar) ? scalar(value) : value, state, ctx, definite, summarize(record)); return;
     }
     const layout = layouts[0] ?? { id: '', layers: [], conditions: [], fields: [] };
     // Explicit designators identify storage even when the aggregate definition
@@ -880,10 +949,10 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const designatedOnly = !layout.layers.length && !layout.fields.length && !layout.scalar &&
       expr.entries.some(entry => entry.path.length > 0);
     if (!designatedOnly && layout.layers[0] !== 'array' && (layout.layers.length || !layout.fields.length)) {
-      if (expr.entries[0]) initializer(slot, expr.entries[0].value, [], state, ctx);
+      if (expr.entries[0]) initializer(slot, expr.entries[0].value, [], state, ctx, undefined, definite);
       return;
     }
-    write(slot, { ...blank(), objects: new Set([slot]) }, state, ctx, true, summarize(record));
+    write(slot, { ...blank(), objects: new Set([slot]) }, state, ctx, definite, summarize(record));
     let next = 0;
     for (const entry of expr.entries) {
       if (designatedOnly && !entry.path.length) continue;
@@ -901,7 +970,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           else current = { id: '', layers: [], conditions: [], fields: [] };
         }
       }
-      initializer(target, entry.value, [current], state, ctx, member); next++;
+      initializer(target, entry.value, [current], state, ctx, member, definite); next++;
     }
   }
   function scalar(value: Value): Value {
@@ -936,19 +1005,21 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const destination = record && pointer ? { ...record, type: { name: layouts[0].name ?? '', tag: layouts[0].tag,
       id: layouts[0].id || undefined, layers: layouts[0].layers.slice(1) } } : record;
     const roots = [...args[0].objects].map(byteDestination);
-    const suppliedCallbackStorage = [...objects(args[0])].map(byteDestination).some(root => {
+    const aliases = objects(args[0]);
+    if (aliases.aliasLimited) notice(aliasWorkLimit);
+    const suppliedCallbackStorage = [...aliases.objects].map(byteDestination).some(root => {
       const supplied = storageRecords.get(root);
       return !!supplied && trackedStorage(supplied);
     });
     for (const root of roots) {
-      if (suppliedCallbackStorage) ignoredStorage.delete(root);
+      if (suppliedCallbackStorage || aliases.aliasLimited) ignoredStorage.delete(root);
       else rememberStorage(root, destination);
     }
     // These functions write bytes in the destination object, never through a
     // pointer field inside it. Source objects are read-only. Unknown copied or
     // zero-filled bytes do not establish any callable function pointer value.
-    invalidate(roots, state, ctx, true, true);
-    return evidence(args[0], { location: expr.location, reason: 'Memory function returns its destination' });
+    invalidate(roots, state, ctx, !args[0].aliasLimited && roots.length === 1, true);
+    return withAliasUncertainty(evidence(args[0], { location: expr.location, reason: 'Memory function returns its destination' }), aliases);
   }
   function effectFree(expr: Expr): boolean {
     if (expr.kind === 'call' || expr.kind === 'assign') return false;
@@ -992,20 +1063,23 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         const pointer = evaluate(expr.object.object, state, ctx); if (pointer.targets.size) return pointer;
       }
       const targets = slots(expr.object, state, ctx, false, true);
-      for (const target of targets) rememberStorage(target, valueType(expr.object, ctx));
-      publish({ ...blank(), objects: new Set(targets) }, state);
-      return { ...blank(), objects: new Set(targets.map(target => target + '@')) };
+      for (const target of targets.locations) rememberStorage(target, valueType(expr.object, ctx));
+      publish({ ...blank(), objects: new Set(targets.locations) }, state);
+      return withAliasUncertainty({ ...blank(), objects: new Set(targets.locations.map(target => target + '@')) }, targets);
     }
     if (expr.kind === 'cast') return evaluate(expr.object, state, ctx);
     if (expr.kind === 'dereference') {
       const pointer = evaluate(expr.object, state, ctx);
       if (pointer.targets.size) return pointer;
-      return storedValue(expr, union(...[...objects(pointer)].map(slot => read(physical(slot), state))), state, ctx);
+      const aliases = objects(pointer);
+      const value = union(...[...aliases.objects].map(slot => read(physical(slot), state)));
+      return storedValue(expr, withAliasUncertainty(value, aliases), state, ctx);
     }
     if (expr.kind === 'member' || expr.kind === 'index') {
       const base = evaluate(expr.object, state, ctx);
-      const locations = expr.kind === 'member' ? [...objects(base)].map(root => physical(root) + '.' + expr.field)
-        : indexSlots(objects(base), evaluate(expr.index, state, ctx), state, false);
+      const aliases = objects(base), indices = expr.kind === 'index' ? evaluate(expr.index, state, ctx) : blank();
+      const locations = expr.kind === 'member' ? [...aliases.objects].map(root => physical(root) + '.' + expr.field)
+        : indexSlots(aliases.objects, indices, state, false);
       let value = union(...locations.map(slot => read(slot, state)));
       if (!locations.length || (value.unknown && !value.targets.size && !value.objects.size && !value.params.size)) {
         const reason = !locations.length ? 'Object connection unavailable: ' + expressionText(expr.object)
@@ -1017,8 +1091,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       }
       // Keep the cause of a missing getter/assignment without treating the
       // receiver's own function address as the member's callback target.
-      if (base.reasons.length) value = { ...value, reasons: [...new Set([...base.reasons, ...value.reasons])].slice(0, 8) };
-      return storedValue(expr, value, state, ctx);
+      if (base.reasons.length) {
+        const reasons = value.aliasLimited ? [...value.reasons, ...base.reasons] : [...base.reasons, ...value.reasons];
+        value = { ...value, reasons: [...new Set(reasons)].slice(0, 8) };
+      }
+      return storedValue(expr, withAliasUncertainty(value, { aliasLimited: aliases.aliasLimited || indices.aliasLimited }), state, ctx);
     }
     if (expr.kind === 'choice') {
       const variants = expr.values.map(value => { const branch = clone(state); return { state: branch, value: evaluate(value, branch, ctx) }; });
@@ -1031,11 +1108,13 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       // A discarded numeric result with no callback/storage consumers needs no
       // slot evaluation. Calls and nested assignments must still execute.
       if (discarded && record && !summarize(record) && effectFree(expr.left) && effectFree(expr.right)) return blank();
-      const targets = slots(expr.left, state, ctx, true);
+      const { locations: targets, aliasLimited } = slots(expr.left, state, ctx, true);
+      if (aliasLimited) notice(aliasWorkLimit);
+      const definite = !aliasLimited && targets.length === 1;
       const initializerValue = (value: Expr): boolean => value.kind === 'initializer' ||
         (value.kind === 'choice' && value.values.length > 0 && value.values.every(initializerValue));
       if (initializerValue(expr.right)) {
-        for (const target of targets) initializer(target, expr.right, record ? index.layout(record) : [], state, ctx, record);
+        for (const target of targets) initializer(target, expr.right, record ? index.layout(record) : [], state, ctx, record, definite);
         return union(...targets.map(target => read(target, state)));
       }
       // Compound arithmetic has an unknown value, but its RHS may register a callback.
@@ -1048,12 +1127,13 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         value = { ...value, objects: new Set(['$object:' + locationKey(expr.right.location) + '#' + expr.right.location.start]) };
       value = evidence(value, { location: expr.location, reason: 'Assignment or initialization' });
       if (expr.operator === '=' && layouts[0] && !layouts[0].layers.length && layouts[0].fields.length) {
-        for (const target of targets) copyStorage(target, objects(value), layouts[0], state, ctx, 0, record);
+        const sources = objects(value);
+        for (const target of targets) copyStorage(target, sources, layouts[0], state, ctx, 0, record, definite);
         return union(...targets.map(target => read(target, state)));
       }
       for (const target of targets) {
         rememberStorage(target, record);
-        write(target, value, state, ctx, targets.length === 1, summarize(record));
+        write(target, value, state, ctx, definite, summarize(record));
       }
       return value;
     }
@@ -1097,17 +1177,14 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         });
         returns.push(instantiate(target.returns, fn, args));
         const targetRegions = new Map<string, RegionEffect>();
-        for (const root of target.omittedRegions ?? []) {
-          const part = formal(root);
-          for (const key of part?.fn === fn ? [...(args[part.index]?.objects ?? [])].map(actual => physical(composeObject(actual, part.suffix))) : [root])
-            invalidate([key], state, ctx, false);
-        }
+        for (const root of target.omittedRegions ?? [])
+          for (const key of mutationRoots(root, fn, args).keys) invalidate([key], state, ctx, false);
         for (const [root, change] of target.regions) {
-          const part = formal(root);
-          const keys = part?.fn === fn ? [...(args[part.index]?.objects ?? [])].map(actual => physical(composeObject(actual, part.suffix))) : [root];
+          const { keys, aliasLimited } = mutationRoots(root, fn, args);
+          const definite = change.definite && !aliasLimited && keys.length === 1;
           for (const key of keys.map(key => change.shallow ? byteDestination(key) : key)) {
             const previous = targetRegions.get(key);
-            targetRegions.set(key, { definite: change.definite || previous?.definite === true,
+            targetRegions.set(key, { definite: definite || previous?.definite === true,
               shallow: change.shallow && previous?.shallow !== false });
           }
         }
@@ -1117,8 +1194,9 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
             shallow: (old?.shallow ?? true) && change.shallow });
         }
         for (const [key, effect] of target.effects) {
-          const part = formal(key);
-          const keys = [...coalesceObjects(new Set(part?.fn === fn ? [...(args[part.index]?.objects ?? [])].map(actual => physical(composeObject(actual, part.suffix))) : [key]))];
+          const { keys: roots, aliasLimited } = mutationRoots(key, fn, args);
+          const keys = [...coalesceObjects(new Set(roots))];
+          const definite = effect.definite && !aliasLimited && keys.length === 1;
           for (const key of keys) {
             if (!effects.has(key) && effects.size >= storageLimit) {
               // Only this omitted storage effect is uncertain, not every argument.
@@ -1126,7 +1204,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
               regions.set(key, { count: 0, definite: false, shallow: false }); continue;
             }
             const value = instantiate(effect.value, fn, args), old = effects.get(key);
-            effects.set(key, { value: old ? union(old.value, value) : value, count: (old?.count ?? 0) + 1, definite: (old?.definite ?? true) && effect.definite && keys.length === 1 });
+            effects.set(key, { value: old ? union(old.value, value) : value, count: (old?.count ?? 0) + 1, definite: (old?.definite ?? true) && definite });
           }
         }
       }
@@ -1143,7 +1221,8 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         invalidate(roots, state, ctx);
       }
       for (const [key, effect] of effects) write(key, effect.value, state, ctx, effect.definite && !opaque && effect.count === resolved.targets.size);
-      return returns.length ? union(...returns) : unknown('Return value unavailable: ' + expressionText(expr.callee));
+      const value = returns.length ? union(...returns) : unknown('Return value unavailable: ' + expressionText(expr.callee));
+      return withAliasUncertainty(value, resolved);
     }
     if (expr.kind === 'initializer') return union(...expr.entries.map(entry => evaluate(entry.value, state, ctx)));
     if (expr.kind === 'unknown') for (const child of expr.children ?? []) evaluate(child, state, ctx);
@@ -1252,7 +1331,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
             const branch = layouts.length > 1 ? clone(state) : state;
             if (layout && !layout.layers.length && layout.fields.length) {
               const supplied = target.params[n];
-              copyStorage(local, supplied ? objects(supplied) : new Set(), layout, branch, ctx);
+              copyStorage(local, supplied ? objects(supplied) : blank(), layout, branch, ctx);
             } else {
               const pointer = layout?.layers[0] === 'array' || (layout?.layers[0] === 'pointer' && layout.layers[1] !== 'function');
               const callable = layout?.layers.includes('function');
@@ -1347,7 +1426,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   for (const observation of argumentObservations.values()) for (const [n, observed] of observation.values) {
     const value = materialize(observed);
     functionArguments.add(observation.call, n, new Map([...value.targets].map(([id, chain]) => [id, frames([...chain, ...value.evidence])])),
-      true, value.unknown || value.nil || !converged || projectIncomplete, [...new Set([...value.reasons, ...(projectIncomplete ? notices : [])])]);
+      true, value.unknown || value.nil || !converged || projectIncomplete, [...new Set([...value.reasons, ...projectNotices])]);
   }
   const warningSource = files.find(file => file.references.some(ref => ref.kind === 'call')) ?? files[0];
   const warningFile = warningSource && fileKey(warningSource);
@@ -1360,13 +1439,13 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           (ref.indirect || index.resolveReference(ref).some(symbol => symbol.kind === 'variable'))) {
           modified = true;
           refs.push({ ...ref, inference: { expression: ref.name, evidence: [], incomplete: true,
-            reasons: ['Callback call was not evaluated before analysis stopped; no target resolution is available.', ...notices] } });
+            reasons: ['Callback call was not evaluated before analysis stopped; no target resolution is available.', ...projectNotices] } });
         } else refs.push(ref);
         continue;
       }
       modified = true;
       const value = materialize(observation.value), incomplete = value.unknown || value.nil || !value.targets.size || !converged || projectIncomplete;
-      const inference = { expression: observation.expression, evidence: value.evidence, incomplete, reasons: [...new Set([...value.reasons, ...(projectIncomplete ? notices : []), ...(value.nil ? ['Some paths have a null/non-callable value'] : [])])] };
+      const inference = { expression: observation.expression, evidence: value.evidence, incomplete, reasons: [...new Set([...value.reasons, ...projectNotices, ...(value.nil ? ['Some paths have a null/non-callable value'] : [])])] };
       refs.push({ ...ref, kind: 'reference', indirect: ref.indirect || (observation.kind === 'variable' && index.resolveReference(ref).some(symbol => symbol.kind === 'function')) });
       for (const [targetId, chain] of value.targets) refs.push({
         ...ref, id: ref.id + ':target:' + targetId, name: index.symbol(targetId)?.name ?? ref.name, targetId, indirect: false, callKind: 'inferred',
