@@ -174,6 +174,7 @@ test('legacy unversioned generations require migration while malformed version m
   await writeFile(filename, JSON.stringify({ ...legacy, schema: 1 }));
   const old = await AnalysisCache.open(directory, 'settings');
   assert.equal(old.state, 'incompatible'); assert.equal(old.reason, 'legacy-format');
+  await rm(path.join(directory, 'manifest.backup.json'));
   await writeFile(filename, JSON.stringify({ ...manifest, analysisVersion: 'broken' }));
   assert.equal((await AnalysisCache.open(directory, 'settings')).state, 'invalid');
   await writeFile(filename, JSON.stringify({ ...manifest, key: 'different', entries: [{}] }));
@@ -189,6 +190,7 @@ test('truncated records are cache misses and corrupt manifests require rebuildin
   assert.equal(await reopened.restore('file:///main.c', 'void main(void){}', true, false), undefined);
   assert.equal(reopened.state, 'invalid', 'record corruption is distinct from an ordinary changed-file cache miss');
   await writeFile(path.join(directory, 'manifest.json'), '{');
+  await writeFile(path.join(directory, 'manifest.backup.json'), '{');
   assert.equal((await AnalysisCache.open(directory, 'workspace-v1')).state, 'invalid');
 }));
 
@@ -274,8 +276,8 @@ test('proven unchanged records are reused without serialization while affected d
   const after = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
   assert.equal(before.entries[0].digest, after.entries[0].digest);
   assert.notEqual(before.entries[1].digest, after.entries[1].digest);
-  assert.equal((await stat(path.join(directory, before.generation, before.entries[0].name))).ino,
-    (await stat(path.join(directory, after.generation, after.entries[0].name))).ino, 'same-filesystem cache uses a hard link');
+  assert.notEqual((await stat(path.join(directory, before.generation, before.entries[0].name))).ino,
+    (await stat(path.join(directory, after.generation, after.entries[0].name))).ino, 'independent files isolate damage between generations');
 }));
 
 test('cleanup never removes another window staging a generation', async () => temporary(async directory => {
@@ -305,4 +307,70 @@ test('a cache-save checkpoint can suspend a large record between write chunks', 
   });
   assert.deepEqual(result, { saved: false, reason: 'Error: suspended at the next write chunk' });
   assert.ok(await cache.restore(prior.raw.uri, prior.raw.text, true, false));
+}));
+
+test('reused records recover from truncation or removal and survive loss of the primary manifest', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'settings'), record = entry();
+  const manifest = path.join(directory, 'manifest.json');
+  await cache.save([record]);
+  for (const damage of ['truncate', 'remove']) {
+    const before = JSON.parse(await readFile(manifest, 'utf8'));
+    const filename = path.join(directory, before.generation, before.entries[0].name);
+    if (damage === 'truncate') await writeFile(filename, 'truncated');
+    else await rm(filename);
+    assert.equal((await cache.save([record], new Set([record.raw.uri]))).saved, true);
+    const next = await AnalysisCache.open(directory, 'settings');
+    assert.ok(await next.restore(record.raw.uri, record.raw.text, true, false));
+  }
+  await rm(manifest);
+  const recovered = await AnalysisCache.open(directory, 'settings');
+  assert.ok(await recovered.restore(record.raw.uri, record.raw.text, true, false));
+}));
+
+test('a slow reader survives retirement and settings changes keep only two published generations', async () => temporary(async directory => {
+  const writer = await AnalysisCache.open(directory, 'settings'), record = entry();
+  await writer.save([record]);
+  const reader = await AnalysisCache.open(directory, 'settings');
+  await writer.save([record]);
+  await writer.save([record]);
+  assert.ok(await reader.restore(record.raw.uri, record.raw.text, true, false));
+  for (let i = 0; i < 5; i++) {
+    const changed = await AnalysisCache.open(directory, 'settings-' + i);
+    assert.equal((await changed.save([record])).saved, true);
+  }
+  assert.equal((await readdir(directory)).filter(name => name.startsWith('generation-')).length, 2);
+}));
+
+test('overlapping publishers retain the actual predecessor and an independently readable record', async () => temporary(async directory => {
+  const first = await AnalysisCache.open(directory, 'settings'), second = await AnalysisCache.open(directory, 'settings');
+  const record = entry();
+  const results = await Promise.all([first.save([record]), second.save([record])]);
+  assert.ok(results.every(result => result.saved));
+  const current = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  assert.ok(current.previous);
+  await writeFile(path.join(directory, current.generation, current.entries[0].name), 'broken');
+  const restored = await AnalysisCache.open(directory, 'settings');
+  assert.ok(await restored.restore(record.raw.uri, record.raw.text, true, false));
+  assert.equal(restored.matches([record.raw.uri]), false, 'repair requires republication');
+}));
+
+test('valid JSON with a missing entry table recovers from the backup but still enforces the workspace key', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'settings'), record = entry();
+  await cache.save([record]);
+  await writeFile(path.join(directory, 'manifest.json'), '{}');
+  const recovered = await AnalysisCache.open(directory, 'settings');
+  assert.ok(await recovered.restore(record.raw.uri, record.raw.text, true, false));
+  assert.equal((await AnalysisCache.open(directory, 'different')).state, 'incompatible');
+}));
+
+test('a retired reader treats a different derived record as a miss and never mixes snapshots', async () => temporary(async directory => {
+  const writer = await AnalysisCache.open(directory, 'settings'), original = entry();
+  await writer.save([original]);
+  const slow = await AnalysisCache.open(directory, 'settings');
+  const changed = { ...original, derived: { ...original.derived, issues: ['different relationships'] } };
+  await writer.save([changed]);
+  await writer.save([changed]);
+  assert.equal(await slow.restore(original.raw.uri, original.raw.text, true, false), undefined);
+  assert.equal(slow.state, 'ready');
+  assert.equal(slow.matches([original.raw.uri]), false);
 }));

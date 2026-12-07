@@ -5,8 +5,9 @@ import { CallbackAnalysisOptions, CallbackProgress } from './model';
 import { Access, FileAnalysis, FlowExpression, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { contextualizeFacts } from './build-analysis';
 import { aggregateId, declaredType, declarator, initializerMember, typedExpression } from './type-info';
-import { bindMacroReferences, clearMacroCache, deriveMacroCalls } from './project-analysis';
+import { bindIncludedFunctionTypes, bindMacroReferences, clearMacroCache, deriveMacroCalls, environment, includedSignatures } from './project-analysis';
 import { flowFacts } from './flow-parser';
+import { callTarget, genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
 import { clearPointerCache, inferPointerCalls } from './pointer-targets';
 import { suggestPartialCallbacks } from './partial-callbacks';
 import { suggestExplicitCallbacks } from './explicit-callbacks';
@@ -14,6 +15,7 @@ import { locationIn, tokenizeC } from './c-tokens';
 import { initializerPreprocessor, InitializerRecovery } from './initializer-preprocessor';
 import { splitStatement, hasUnsupportedSyntax, literalCondition, inactiveSplitHeaders } from './split-statements';
 import { RelationIndex } from './relations';
+import { expandSignatures, Signature, signatureSource } from './signature-macros';
 import { FunctionArguments } from './function-arguments';
 
 export async function createAnalyzer(runtime: string, grammar: string) {
@@ -82,14 +84,24 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     tree.delete(); return recovered;
   }
   const statusCache = new WeakMap<FileAnalysis, FileAnalysis>();
-  const analyzer = { analyze(uri: string, text: string, skipInactive = true, policy?: import('./model').FileAnalysisPolicy, context?: FileAnalysis['context']): FileAnalysis {
+  const registrationSources = new WeakMap<FileAnalysis, FileAnalysis>();
+  const resolveSignatures = includedSignatures((file, lookup): FileAnalysis => {
+    const expanded = expandSignatures(parser, file.text, lookup);
+    return expanded.length ? analyzer.analyze(file.uri, file.text, file.pendingSignatures!.skipInactive, file.analysisPolicy, undefined, expanded) : file;
+  });
+  const analyzer = { analyze(uri: string, text: string, skipInactive = true, policy?: import('./model').FileAnalysisPolicy, context?: FileAnalysis['context'], signatures?: Signature[]): FileAnalysis {
     const recovery: InitializerRecovery = { directives: [], inactive: [], contexts: [], separators: [] };
-    const tree = parseSource(skipInactive && context ? context.prepared.maskedText : text, recovery, skipInactive);
+    const source = skipInactive && context ? context.prepared.maskedText : text;
+    const mapped = signatures && signatureSource(source, signatures);
+    const byStart = signatures && new Map(signatures.map(s => [s.start, s]));
+    const original = mapped && locationIn(text, uri);
+    const range = mapped?.range ?? ((start: number, end: number) => ({ start, end }));
+    const tree = parseSource(mapped?.code ?? source, recovery, skipInactive);
     if (!tree) throw new Error('C parser returned no tree');
     const file: FileAnalysis = { uri, text, analysisPolicy: policy, expandMacros: policy?.expandMacros, symbols: [], references: [], includes: [], issues: [] };
     const expandMacros = policy?.expandMacros !== false;
-    if (expandMacros && recovery.directives.length) file.directives = recovery.directives;
-    if (recovery.inactive.length) file.inactive = recovery.inactive;
+    if (expandMacros && recovery.directives.length) file.directives = recovery.directives.map(r => range(r.start, r.end));
+    if (recovery.inactive.length) file.inactive = recovery.inactive.map(r => range(r.start, r.end));
     if (context && skipInactive) file.inactive = [...(file.inactive ?? []), ...context.prepared.inactive];
     const nodes: Node[] = [];
     const conditions = new Map<number, string[]>();
@@ -97,11 +109,20 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const sharedContexts = new Map<number, {context: string[]; choices: import('./model').MacroBranch[]}>();
     const declarationNames = new Set<number>();
     const functionOwners = new Map<number, string>();
+    const entryBounds = new Map<number, Node[]>();
+    const typedefs = new Map<string, {symbol: SymbolRecord; callable?: SymbolRecord['signature']}[]>();
     const initializerOwners = new Map<number, string>();
     const aggregates = new Map<number, SymbolRecord>();
-    const location = (node: Node): Location => ({ uri, start: node.startIndex, end: node.endIndex,
-      line: node.startPosition.row, column: node.startPosition.column,
-      endLine: node.endPosition.row, endColumn: node.endPosition.column });
+    const location = (node: Node): Location => {
+      if (original) {
+        const { start, end } = range(node.startIndex, node.endIndex);
+        return original(start, end);
+      }
+      return { uri, start: node.startIndex, end: node.endIndex,
+        line: node.startPosition.row, column: node.startPosition.column,
+        endLine: node.endPosition.row, endColumn: node.endPosition.column };
+    };
+    const startOf = (node: Node) => mapped ? location(node).start : node.startIndex;
 
     // Tree-sitter searches from the root to find a parent. Share that lookup within this tree.
     const parents = new Map<number, Node | null>();
@@ -117,7 +138,15 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       return null;
     }
     function access(node: Node): Access | undefined {
-      if (ancestor(node, 'sizeof_expression') || ancestor(node, 'alignof_expression')) return undefined;
+      for (let parent = parentOf(node); parent; parent = parentOf(parent)) {
+        if (parent.type === 'alignof_expression') return undefined;
+        if (parent.type === 'generic_expression') {
+          const selected = genericSelection(parent);
+          if (!selected || node.startIndex < selected.startIndex || node.endIndex > selected.endIndex) return undefined;
+        }
+        if (parent.type === 'sizeof_expression' && !sizeofBounds(parent).some(size =>
+          size.startIndex <= node.startIndex && node.endIndex <= size.endIndex)) return undefined;
+      }
       let expression = node;
       let parent = parentOf(expression);
       while (parent?.type === 'parenthesized_expression') {
@@ -131,7 +160,32 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       return 'read';
     }
 
+    let checkSignatures = false;
     function visit(node: Node, context: string[], choices: import('./model').MacroBranch[] = []) {
+      if (node.type === 'function_definition') {
+        const declaration = node.childForFieldName('declarator');
+        // The grammar can read "target(void) { ... }" as a type named
+        // target and a parenthesized variable named void. Never own a body
+        // until a real function declarator is available.
+        if (declaration?.type === 'parenthesized_declarator' && !declarator(declaration).functionLike) {
+          // Inside a function, EACH(item) { ... } can be an iterator macro.
+          // Keep the block scope and attach its references to the outer function.
+          const body = node.childForFieldName('body');
+          if (body && ancestor(node, 'compound_statement')) {
+            parents.set(body.id, parentOf(node));
+            visit(body, context, choices);
+            return;
+          }
+          checkSignatures = true;
+          file.issues.push(`Line ${location(node).line + 1}: unsupported function signature`);
+          return;
+        }
+      }
+      if (node.type === 'macro_type_specifier' || node.type === 'ERROR' && !ancestor(node, 'compound_statement')) checkSignatures = true;
+      if (!checkSignatures && node.type === 'expression_statement') {
+        const parent = parentOf(node)?.type;
+        checkSignatures = parent === 'translation_unit' || !!parent?.startsWith('preproc_') && !ancestor(node, 'compound_statement');
+      }
       const shared = sharedContexts.get(node.id);
       if (shared) { context = shared.context; choices = shared.choices; }
       const recovered = recovery.contexts.find(range => node.startIndex >= range.start && node.startIndex < range.end);
@@ -145,9 +199,9 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         const alternative = node.childForFieldName('alternative');
         const value = condition && ['preproc_if', 'preproc_elif'].includes(node.type) ? literalCondition(condition) : undefined;
         const label = node.text.slice(0, node.text.indexOf('\n')).trim();
-        const branch = {key: `${uri}:${node.startIndex}`, value: true, condition: label};
-        if (skipInactive && value === false) (file.inactive ??= []).push({ start: condition!.endIndex, end: alternative?.startIndex ?? node.endIndex });
-        if (skipInactive && value === true && alternative) (file.inactive ??= []).push({ start: alternative.startIndex, end: split?.embeddedEndif ? split.shared.startIndex : alternative.endIndex });
+        const branch = {key: `${uri}:${startOf(node)}`, value: true, condition: label};
+        if (skipInactive && value === false) (file.inactive ??= []).push(range(condition!.endIndex, alternative?.startIndex ?? node.endIndex));
+        if (skipInactive && value === true && alternative) (file.inactive ??= []).push(range(alternative.startIndex, split?.embeddedEndif ? split.shared.startIndex : alternative.endIndex));
         if (!skipInactive || value !== false) {
           const next = value === true && skipInactive ? context : [...context, label];
           const nextChoices = value === true && skipInactive ? choices : [...choices, branch];
@@ -175,7 +229,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
           split.errors.forEach(id => splitErrors.add(id));
           const condition = children[n].childForFieldName('condition');
           if (expandMacros && (!skipInactive || !condition || literalCondition(condition) === undefined))
-            (file.splitStatements ??= []).push({start: children[n].startIndex, end: children[n].endIndex});
+            (file.splitStatements ??= []).push(range(children[n].startIndex, children[n].endIndex));
         }
       }
     }
@@ -183,7 +237,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const guard = top[0]?.type === 'preproc_ifdef' && top[0].text.startsWith('#ifndef') ? top[0] : undefined;
     const guardName = guard?.childForFieldName('name')?.text;
     if (guard && guardName && !guard.childForFieldName('alternative') && guard.namedChildren.some(node => node.type === 'preproc_def' && node.childForFieldName('name')?.text === guardName))
-      file.guard = { name: guardName, condition: guard.text.slice(0, guard.text.indexOf('\n')).trim(), ...(top.length > 1 ? {end:guard.endIndex} : {}) };
+      file.guard = { name: guardName, condition: guard.text.slice(0, guard.text.indexOf('\n')).trim(), ...(top.length > 1 ? {end:location(guard).end} : {}) };
 
     function aggregateOwner(node: Node) {
       for (let parent = node.parent; parent; parent = parent.parent) {
@@ -193,7 +247,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     }
 
     function addSymbol(name: Node, extent: Node, kind: SymbolRecord['kind'], definition: boolean, pointer = false) {
-      if (declarationNames.has(name.id)) return file.symbols.find(s => s.location.start === name.startIndex)!;
+      if (declarationNames.has(name.id)) return file.symbols.find(s => s.location.start === startOf(name))!;
       declarationNames.add(name.id);
       const enclosingFunction = ancestor(extent, 'function_definition');
       let block = ancestor(extent, 'compound_statement') ?? enclosingFunction;
@@ -208,10 +262,13 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         block = parameters?.id === definitionParameters?.id ? enclosingFunction : parameters;
       }
       const external = extent.namedChildren.some(n => n.type === 'storage_class_specifier' && n.text === 'extern');
-      const scope = block && kind !== 'macro' ? { start: block.startIndex, end: block.endIndex } : undefined;
+      const scope = block && kind !== 'macro' ? range(block.startIndex, block.endIndex) : undefined;
       const storage = external ? 'global' : scope ? 'local' : extent.namedChildren.some(n => n.type === 'storage_class_specifier' && n.text === 'static') ? 'static' : 'global';
-      const symbol: SymbolRecord = { id: `${uri}#${name.startIndex}`, name: name.text, kind,
-        location: location(name), extent: location(extent), definition, pointer, storage, scope,
+      const at = location(name);
+      // Several generated parameters may share the invocation token.
+      const generated = mapped && parameters && text.slice(at.start, at.end) !== name.text;
+      const symbol: SymbolRecord = { id: `${uri}#${at.start}${generated ? ':parameter:' + name.text : ''}`, name: name.text, kind,
+        location: at, extent: location(extent), definition, pointer, storage, scope,
         conditions: conditions.get(extent.id) ?? [] };
       file.symbols.push(symbol);
       const callable = ancestor(name, 'function_declarator'), callableParameters = callable?.childForFieldName('parameters');
@@ -227,20 +284,25 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     }
     for (const node of nodes) {
       if (expandMacros && node.type === 'ERROR' && splitErrors.has(node.id) && /^#\s*endif\s*$/.test(node.text))
-        (file.directives ??= []).push({start:node.startIndex,end:node.endIndex});
+        (file.directives ??= []).push(range(node.startIndex, node.endIndex));
       if (expandMacros && node.type.startsWith('preproc_')) for (const child of node.children) {
         if (child.isMissing || !child.type.startsWith('#') && child.type !== 'preproc_directive') continue;
-        let end = text.indexOf('\n', child.startIndex);
-        while (end >= 0 && /\\\r?$/.test(text.slice(child.startIndex, end))) end = text.indexOf('\n', end + 1);
-        (file.directives ??= []).push({ start: child.startIndex, end: end < 0 ? text.length : end + 1 });
+        const start = startOf(child);
+        let end = text.indexOf('\n', start);
+        while (end >= 0 && /\\\r?$/.test(text.slice(start, end))) end = text.indexOf('\n', end + 1);
+        (file.directives ??= []).push({ start, end: end < 0 ? text.length : end + 1 });
       }
-      if (node.type === 'ERROR' && !splitErrors.has(node.id)) file.issues.push(`Line ${node.startPosition.row + 1}: incomplete or unsupported C syntax`);
+      if (node.type === 'ERROR' && !splitErrors.has(node.id)) file.issues.push(`Line ${location(node).line + 1}: incomplete or unsupported C syntax`);
       const unnamedBitfield = node.isMissing && node.type === 'field_identifier' && node.parent?.type === 'field_declaration' &&
         node.parent.namedChildren.some(child => child.type === 'bitfield_clause' && !child.hasError);
-      if (node.isMissing && !unnamedBitfield) file.issues.push(`Line ${node.startPosition.row + 1}: missing ${node.type}`);
+      if (node.isMissing && !unnamedBitfield) file.issues.push(`Line ${location(node).line + 1}: missing ${node.type}`);
       if (node.type === 'preproc_include') {
         const path = node.childForFieldName('path')?.text;
-        if (path) file.includes.push(path.slice(1, -1));
+        if (path) {
+          file.includes.push(path.slice(1, -1));
+          (file.includeSites ??= []).push({ start: startOf(node), system: path.startsWith('<'),
+            conditional: !!conditions.get(node.id)?.some(c => c !== file.guard?.condition) });
+        }
         if (path?.startsWith('<')) (file.systemIncludes ??= []).push(path.slice(1, -1));
         if (path && /^['"<]/.test(path)) (file.preprocessor ??= []).push({ kind: 'include', location: location(node), conditions: conditions.get(node.id) ?? [], branches: branches.get(node.id), path: path.slice(1, -1), system: path.startsWith('<') });
       }
@@ -262,16 +324,17 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         const name = declaration && declarator(declaration).name;
         if (name) {
           const symbol = addSymbol(name, node, 'function', true); functionOwners.set(node.id, symbol.id);
-          symbol.type = declaredType(node, declaration!, uri);
+          entryBounds.set(node.id, parameterBounds(ancestor(name, 'function_declarator')?.childForFieldName('parameters')));
+          symbol.type = declaredType(node, declaration!, uri, startOf);
           const body = expandMacros ? node.childForFieldName('body') : undefined;
-          if (body) (file.functions ??= []).push({ id: symbol.id, location: symbol.extent, body: location(body) });
+          if (body) (file.functions ??= []).push({ id: symbol.id, location: symbol.extent, body: location(body), signature: byStart?.get(symbol.extent.start) });
         }
       }
       if (['struct_specifier', 'union_specifier', 'enum_specifier'].includes(node.type) &&
         (node.childForFieldName('body') || ['translation_unit', 'compound_statement'].includes(node.parent?.type ?? ''))) {
         const name = node.childForFieldName('name');
         const symbol = addSymbol(name ?? node, node, 'type', !!node.childForFieldName('body'));
-        symbol.id = aggregateId(node, uri);
+        symbol.id = aggregateId(node, uri, startOf);
         symbol.aggregate = node.type.split('_')[0] as SymbolRecord['aggregate'];
         if (!name) {
           const parentName = node.parent?.childrenForFieldName('declarator')[0];
@@ -281,8 +344,8 @@ export async function createAnalyzer(runtime: string, grammar: string) {
             symbol.anonymousMemberOf = owner.id;
             symbol.containerName = owner.anonymousMemberOf ? owner.containerName : owner.name;
           }
-          symbol.name = alias ? (owner ? `${owner.name}.${alias}` : alias) : `anonymous@${node.startPosition.row + 1}:${node.startPosition.column + 1}`;
-          symbol.location = { ...symbol.location, end: node.startIndex + symbol.aggregate!.length, endLine: node.startPosition.row, endColumn: node.startPosition.column + symbol.aggregate!.length };
+          symbol.name = alias ? (owner ? `${owner.name}.${alias}` : alias) : `anonymous@${location(node).line + 1}:${location(node).column + 1}`;
+          symbol.location = { ...symbol.location, end: symbol.location.start + symbol.aggregate!.length, endLine: symbol.location.line, endColumn: symbol.location.column + symbol.aggregate!.length };
         }
         aggregates.set(node.id, symbol);
       }
@@ -295,10 +358,21 @@ export async function createAnalyzer(runtime: string, grammar: string) {
           const target = child.type === 'init_declarator' ? child.childForFieldName('declarator')! : child;
           const info = declarator(target);
           if (!info.name || info.name.isMissing) continue;
-          const kind = node.type === 'type_definition' ? 'type' : info.functionLike && node.type !== 'parameter_declaration' ? 'function' : 'variable';
+          const type = declaredType(node, target, uri, startOf);
+          const alias = type && !type.tag && !type.layers.length && typedefs.get(type.name)?.find(entry =>
+            !entry.symbol.scope || (entry.symbol.scope.start <= startOf(node) && startOf(node) < entry.symbol.scope.end));
+          const inherited = alias && alias.symbol.conditions.every(label => conditions.get(node.id)?.includes(label)) ? alias.callable : undefined;
+          const functionLike = info.functionLike || !!inherited;
+          const kind = node.type === 'type_definition' ? 'type' : functionLike && node.type !== 'parameter_declaration' ? 'function' : 'variable';
           const external = node.namedChildren.some(n => n.type === 'storage_class_specifier' && n.text === 'extern');
-          const symbol = addSymbol(info.name, node, kind, kind !== 'function' && (!external || child.type === 'init_declarator'), info.pointer || (node.type === 'parameter_declaration' && info.functionLike));
-          symbol.type = declaredType(node, target, uri);
+          const symbol = addSymbol(info.name, node, kind, kind !== 'function' && (!external || child.type === 'init_declarator'), info.pointer || (node.type === 'parameter_declaration' && functionLike));
+          symbol.type = type;
+          if (inherited) symbol.signature = inherited;
+          if (node.type === 'type_definition') {
+            const entries = typedefs.get(symbol.name) ?? [];
+            entries.unshift({symbol, callable: functionLike ? symbol.signature : undefined});
+            typedefs.set(symbol.name, entries);
+          }
           if (node.type === 'field_declaration') {
             const owner = aggregateOwner(node);
             symbol.memberOf = owner?.id;
@@ -308,25 +382,42 @@ export async function createAnalyzer(runtime: string, grammar: string) {
           if (kind === 'variable' && child.type === 'init_declarator') {
             const fn = ancestor(node, 'function_definition');
             const functionId = fn ? functionOwners.get(fn.id) : undefined;
-            file.references.push({ id: `${uri}@${info.name.startIndex}`, name: symbol.name, kind: 'reference',
+            file.references.push({ id: `${uri}@${startOf(info.name)}`, name: symbol.name, kind: 'reference',
               location: symbol.location, ownerId: functionId, functionId, targetId: symbol.id, access: 'write', conditions: symbol.conditions });
           }
-          if (kind === 'function' || (kind === 'variable' && !symbol.definition)) file.references.push({ id: `${uri}@${info.name.startIndex}`, name: symbol.name,
+          if (kind === 'function' || (kind === 'variable' && !symbol.definition)) file.references.push({ id: `${uri}@${startOf(info.name)}`, name: symbol.name,
             kind: 'declaration', location: symbol.location, conditions: symbol.conditions });
         }
       }
     }
 
+    if (checkSignatures && !context && file.includes.length) file.pendingSignatures = {skipInactive};
+    if (checkSignatures && !signatures && (context || file.preprocessor?.length)) {
+      const events = context?.prepared.timeline ?? file.preprocessor!.map(value => ({ offset: value.location.start, value }));
+      const guard = file.guard && !file.guard.end ? file.guard.condition : undefined;
+      const visible = events.map(({offset, value}) => ({offset, value: {...value,
+        branches: value.branches?.filter(b => !b.includeGuard && (context || b.condition !== guard))
+      }}));
+      const expanded = expandSignatures(parser, source, environment(visible, new Set()));
+      if (expanded.length) {
+        tree.delete();
+        return analyzer.analyze(uri, text, skipInactive, policy, context, expanded);
+      }
+    }
+
+    const inBound = (node: Node, fn: Node | null) => fn && entryBounds.get(fn.id)?.some(size =>
+      size.startIndex <= node.startIndex && node.endIndex <= size.endIndex);
+    const directCalls = new Map<number, Node>();
     for (const node of nodes) {
       if (node.type === 'call_expression') {
         const expression = node.childForFieldName('function');
-        let callable = expression;
-        while (callable?.type === 'parenthesized_expression') callable = callable.namedChildren[0];
+        const callable = callTarget(expression);
+        if (callable?.type === 'identifier') directCalls.set(callable.id, node);
         const fn = ancestor(node, 'function_definition');
         const body = fn?.childForFieldName('body');
-        if (expression && callable?.type !== 'identifier' && body && node.startIndex >= body.startIndex && access(node)) {
+        if (expression && callable?.type !== 'identifier' && body && (node.startIndex >= body.startIndex || inBound(node, fn)) && access(node)) {
           const functionId = functionOwners.get(fn!.id);
-          file.references.push({ id: `${uri}@${expression.startIndex}:indirect`, name: expression.text, kind: 'call',
+          file.references.push({ id: `${uri}@${startOf(expression)}:indirect`, name: expression.text, kind: 'call',
             location: location(expression), ownerId: functionId, functionId, indirect: true,
             flowKey: `${functionId}:call:${node.startIndex}`,
             access: 'read', conditions: conditions.get(node.id) ?? [] });
@@ -339,30 +430,29 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const value = initializer?.childForFieldName('value');
       const inBody = body && node.startIndex >= body.startIndex;
       const inInitializer = value && node.startIndex >= value.startIndex;
-      if (!inBody && !inInitializer) continue;
+      const inParameterBound = !inBody && inBound(node, fn);
+      if (!inBody && !inInitializer && !inParameterBound) continue;
       if (node.type === 'field_identifier') {
         const designator = node.parent?.type === 'field_designator';
         const expression = designator ? initializerMember(node, location, node => conditions.get(node.id) ?? []) : node.parent?.type === 'field_expression' ? typedExpression(node.parent, location) : undefined;
         if (expression?.kind === 'member') {
           const functionId = fn ? functionOwners.get(fn.id) : undefined;
           const terminal = !designator || node.parent!.parent!.childrenForFieldName('designator').at(-1)?.id === node.parent!.id;
-          file.references.push({ id: `${uri}@${node.startIndex}`, name: node.text, kind: 'reference',
+          file.references.push({ id: `${uri}@${startOf(node)}`, name: node.text, kind: 'reference',
             location: location(node), ownerId: functionId ?? (initializer ? initializerOwners.get(initializer.id) : undefined), functionId,
             access: designator ? terminal && access(node) ? 'write' : undefined : access(node.parent!),
             conditions: conditions.get(node.id) ?? [], member: expression });
         } else if (designator || node.parent?.type === 'field_expression') {
-          file.issues.push(`Line ${node.startPosition.row + 1}: unsupported member receiver or initializer path; relationships may be incomplete`);
+          file.issues.push(`Line ${location(node).line + 1}: unsupported member receiver or initializer path; relationships may be incomplete`);
         }
         continue;
       }
       // Labels, member field names and attributes are not ordinary identifier references.
       if (['labeled_statement', 'goto_statement', 'attribute_specifier', 'attribute_declaration'].includes(node.parent?.type ?? '')) continue;
-      if (ancestor(node, 'parameter_list') && !inInitializer) continue;
-      let callable: Node = node;
-      while (callable.parent?.type === 'parenthesized_expression') callable = callable.parent;
-      const call = callable.parent?.type === 'call_expression' && callable.parent.childForFieldName('function')?.id === callable.id;
-      file.references.push({ id: `${uri}@${node.startIndex}`, name: node.text, kind: call ? 'call' : 'reference',
-        flowKey: call && fn ? `${functionOwners.get(fn.id)}:call:${callable.parent!.startIndex}` : undefined,
+      if (ancestor(node, 'parameter_list') && !inInitializer && !inParameterBound) continue;
+      const call = directCalls.get(node.id);
+      file.references.push({ id: `${uri}@${startOf(node)}`, name: node.text, kind: call ? 'call' : 'reference',
+        flowKey: call && fn ? `${functionOwners.get(fn.id)}:call:${call.startIndex}` : undefined,
         access: access(node), functionId: fn ? functionOwners.get(fn.id) : undefined,
         location: location(node), ownerId: call && fn ? functionOwners.get(fn.id) : inInitializer && initializerOwners.has(initializer!.id)
           ? initializerOwners.get(initializer!.id) : fn ? functionOwners.get(fn.id) : undefined,
@@ -370,7 +460,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     }
     file.issues = [...new Set(file.issues)];
     file.statementConditions = nodes.filter(node => (['return_statement', 'expression_statement', 'if_statement'].includes(node.type) || node.parent?.type === 'initializer_list') && conditions.get(node.id)?.length)
-      .map(node => ({ start: node.startIndex, conditions: conditions.get(node.id)! }));
+      .map(node => ({ start: startOf(node), conditions: conditions.get(node.id)! }));
     parents.clear();
     const facts = flowFacts(tree.rootNode, uri, location, conditions, skipInactive, '', node => conditions.get(node.id) ?? [], policy?.propagateCallbacks === false);
     if(policy?.propagateCallbacks === false) { file.registrationPrograms = facts.programs; file.registrationInitializers = facts.initializers; }
@@ -387,12 +477,27 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     function visit(node: Node, owner?: string) {
       if (node.type === 'function_definition') {
         const body = node.childForFieldName('body'), name = declarator(node.childForFieldName('declarator')!).name;
-        if (body && name) visit(body, `${locationKey(locate(name))}#${locate(name).start}`); return;
+        if (body && name) {
+          const id = `${locationKey(locate(name))}#${locate(name).start}`;
+          let callable = name.parent;
+          while (callable && callable.type !== 'function_declarator') callable = callable.parent;
+          for (const size of parameterBounds(callable?.childForFieldName('parameters'))) visit(size, id);
+          visit(body, id);
+        }
+        return;
       }
-      if (['sizeof_expression', 'alignof_expression', 'attribute_specifier', 'attribute_declaration'].includes(node.type)) return;
+      if (node.type === 'sizeof_expression') {
+        for (const size of sizeofBounds(node)) visit(size, owner);
+        return;
+      }
+      if (node.type === 'generic_expression') {
+        const selected = genericSelection(node);
+        if (selected) visit(selected, owner);
+        return;
+      }
+      if (['alignof_expression', 'attribute_specifier', 'attribute_declaration'].includes(node.type)) return;
       if (owner && node.type === 'call_expression') {
-        const expression = node.childForFieldName('function'); let callable = expression;
-        while (callable?.type === 'parenthesized_expression') callable = callable.namedChildren[0];
+        const expression = node.childForFieldName('function'), callable = callTarget(expression);
         if (expression && callable) {
           const direct = callable.type === 'identifier';
           const name = direct ? callable : expression;
@@ -415,6 +520,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const issues = tree.rootNode.hasError ? ['Expanded initializer has incomplete or unsupported syntax'] : [];
     tree.delete(); return { value, issues };
   }, basic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean) {
+    files = bindIncludedFunctionTypes(resolveSignatures(files, options.shouldCancel, memoryPressure));
     files = bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
     const index = new RelationIndex('bindings'); files.forEach(file=>index.update(file));
     const argumentsFound = new FunctionArguments(files,index);
@@ -423,7 +529,12 @@ export async function createAnalyzer(runtime: string, grammar: string) {
   }, reset() {
     clearMacroCache(analyzer.analyze); clearPointerCache(analyzer.analyze);
   }, expand(files: FileAnalysis[], memoryPressure?: () => boolean, analyzeCallbacks = true, options: CallbackAnalysisOptions = {}): FileAnalysis[] {
-    return deriveMacroCalls(files, analyzer.analyze, analyzer.calls, analyzer.initializer, memoryPressure, analyzeCallbacks, options.shouldCancel, options.workBudget);
+    const sources = bindIncludedFunctionTypes(resolveSignatures(files, options.shouldCancel, memoryPressure));
+    const expanded = deriveMacroCalls(sources, analyzer.analyze, analyzer.calls, analyzer.initializer, memoryPressure, analyzeCallbacks, options.shouldCancel, options.workBudget);
+    // Explicit registrations need the corrected declarations and original
+    // bodies even when the worker supplies previously expanded programs.
+    expanded.forEach((file, i) => { if (sources[i] !== files[i]) registrationSources.set(file, sources[i]); });
+    return expanded;
   }, derive(files: FileAnalysis[], memoryPressure?: () => boolean, phase?: (value: 'macros' | 'callbacks') => void, analyzeCallbacks = true, options: CallbackAnalysisOptions = {}, preparedMacros?: FileAnalysis[]): FileAnalysis[] {
     const now = options.now ?? (() => performance.now()), started = now();
     let outcome: CallbackProgress['outcome'];
@@ -440,7 +551,8 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const derived = inferPointerCalls(expanded, memoryPressure, analyzer.analyze, analyzeCallbacks, control);
     const memoryLimited = memoryPressure?.() === true;
     const partial = !memoryLimited && analyzeCallbacks && !options.shouldCancel?.() ? suggestPartialCallbacks(expanded, derived, memoryPressure, options.shouldCancel, now) : derived;
-    return (memoryLimited ? partial : suggestExplicitCallbacks(files, partial, control, expanded)).map(file => {
+    const sources = macros.map((file, i) => registrationSources.get(file) ?? files[i]);
+    return (memoryLimited ? partial : suggestExplicitCallbacks(sources, partial, control, expanded)).map(file => {
       const cached = statusCache.get(file); if(cached && !options.shouldCancel?.())return cached;
       const buildReasons=file.context?file.issues.filter(issue=>/^(?:Build preprocessing:|Build options are incomplete)/.test(issue)):[];
       const references = file.references.map((ref): ReferenceRecord => {

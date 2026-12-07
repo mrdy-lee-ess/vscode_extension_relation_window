@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { Node } from 'web-tree-sitter';
 import { createAnalyzer } from '../src/analyzer';
+import { bindIncludedFunctionTypes } from '../src/project-analysis';
 import { RelationIndex } from '../src/relations';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
@@ -264,6 +265,181 @@ test('Callees excludes inactive and unevaluated calls and preserves unknown cond
   const groups = value.relations(task.id, 'callees');
   assert.deepEqual(groups.map(g => g.name), ['inner', 'maybe', 'outer']);
   assert.ok(groups.find(g => g.name === 'maybe')!.sites[0].conditions.length);
+});
+test('function typedef declarations bind to definitions across files without converting pointers or shadowed types', () => {
+  const source = 'typedef int Fn(void); typedef Fn Alias; typedef int (*Ptr)(void); Fn target, *p; Alias other; Ptr q;\n' +
+    'int run(Fn cb){ {typedef int Fn; Fn local;} return target()+other()+cb(); }';
+  const raw = [parse(source), parse('int target(void){return 1;} int other(void){return 2;}', 'file:///demo/b.c')];
+  for (const files of [raw, analyzer.derive(raw)]) {
+    const value = new RelationIndex(); files.forEach(file => value.update(file));
+    const run = value.symbolsNamed('run')[0];
+    for (const name of ['target', 'other']) {
+      const declaration = value.symbolsNamed(name).find(s => s.location.uri.endsWith('a.c'))!;
+      assert.deepEqual([declaration.kind, declaration.definition, declaration.signature?.parameters], ['function', false, []]);
+      const definition = value.symbolsNamed(name).find(s => s.definition)!;
+      assert.ok(value.relations(run.id, 'callees').some(group => group.symbol?.id === definition.id));
+      assert.deepEqual(value.relations(definition.id, 'callers').map(group => group.symbol?.id), [run.id]);
+    }
+    for (const name of ['p', 'q', 'cb', 'local']) assert.equal(value.symbolsNamed(name)[0].kind, 'variable', name);
+  }
+});
+test('included function typedefs bind declarations in basic and detailed analysis and track header edits', () => {
+  const caller = parse('#include "types.h"\nFn target; Fn *ptr; int run(void){return target();}');
+  const definition = parse('int target(void){return 2;}', 'file:///demo/b.c');
+  const header = (type: string) => parse('#ifndef TYPES_H\n#define TYPES_H\n' + type + '\n#endif', 'file:///demo/types.h');
+  for (const analyze of [analyzer.basic, analyzer.derive]) {
+    const value = new RelationIndex();
+    const input = [caller, definition, header('typedef int Fn(void);')];
+    const files = analyze(input);
+    files.forEach(file => value.update(file));
+    const run = value.symbolsNamed('run')[0], target = definition.symbols[0];
+    assert.equal(files[0].symbols.find(symbol => symbol.name === 'target')?.kind, 'function');
+    assert.equal(files[0].symbols.find(symbol => symbol.name === 'ptr')?.kind, 'variable');
+    assert.deepEqual(value.relations(run.id, 'callees').map(group => group.symbol?.id), [target.id]);
+    assert.deepEqual(value.relations(target.id, 'callers').map(group => group.symbol?.id), [run.id]);
+    if (analyze === analyzer.derive) assert.equal(analyze(input)[0], files[0], 'unchanged analysis should retain cache identity');
+    const edited = analyze([caller, header('typedef int (*Fn)(void);')]);
+    assert.equal(edited[0].symbols.find(symbol => symbol.name === 'target')?.kind, 'variable');
+  }
+});
+test('later, conditional and ambiguous headers cannot turn variables into function declarations', () => {
+  const late = parse('Fn target;\n#include "types.h"');
+  const optional = parse('#if BOARD\n#include "types.h"\n#endif\nFn target;');
+  const ambiguous = parse('#include <types.h>\nFn target;');
+  const header = parse('typedef int Fn(void);', 'file:///demo/types.h');
+  const other = parse('typedef int (*Fn)(void);', 'file:///other/types.h');
+  for (const file of [late, optional, ambiguous]) {
+    assert.equal(analyzer.basic([file, header, other])[0].symbols.find(s => s.name === 'target')?.kind, 'variable');
+  }
+});
+for (const selfContained of [true, false]) {
+  test(`function typedef aliases follow ${selfContained ? 'nested' : 'preceding'} includes`, () => {
+    const source = (selfContained ? '' : '#include "types.h"\n') + '#include "aliases.h"\n' +
+      'Alias target; Pointer indirect; int run(void){return target();}';
+    const aliases = (selfContained ? '#include "types.h"\n' : '') + 'typedef Fn Alias; typedef Fn *Pointer;';
+    const input = [parse(source), parse(aliases, 'file:///demo/aliases.h'),
+      parse('typedef int Fn(void);', 'file:///demo/types.h'),
+      parse('int target(void){return 2;}', 'file:///demo/b.c')];
+    for (const analyze of [analyzer.basic, analyzer.derive]) {
+      const index = new RelationIndex();
+      for (const file of analyze(input)) index.update(file);
+      const run = index.symbolsNamed('run')[0], target = input[3].symbols[0];
+      assert.deepEqual(index.relations(run.id, 'callees').map(group => group.symbol?.id), [target.id]);
+      assert.deepEqual(index.relations(target.id, 'callers').map(group => group.symbol?.id), [run.id]);
+      assert.equal(index.symbolsNamed('indirect')[0].kind, 'variable');
+    }
+  });
+}
+test('an unconditional include supplies the typedef after an earlier optional include of the same header', () => {
+  const caller = parse('#if BOARD\n#include "types.h"\n#endif\n#include "types.h"\nFn target;');
+  const header = parse('#ifndef TYPES_H\n#define TYPES_H\ntypedef int Fn(void);\n#endif', 'file:///demo/types.h');
+  const [file] = analyzer.basic([caller, header]);
+  assert.equal(file.symbols.find(symbol => symbol.name === 'target')?.kind, 'function');
+});
+test('a deeply nested include chain still supplies a function typedef', () => {
+  const depth = 7_000;
+  const files = [parse('#include "0.h"\nFn target;')];
+  for (let i = 0; i < depth; i++) {
+    const source = i === depth - 1 ? 'typedef int Fn(void);' : `#include "${i + 1}.h"`;
+    files.push(parse(source, `file:///demo/${i}.h`));
+  }
+  const [file] = bindIncludedFunctionTypes(files);
+  assert.equal(file.symbols.find(symbol => symbol.name === 'target')?.kind, 'function');
+});
+test('VLA bounds execute in defining parameters and exclude prototype and nested callback parameters', () => {
+  const source = [
+    '#define FIRST(x) x[0]', 'int bound(void){return 2;} int ignored(void){return 1;}',
+    'int proto(int x[ignored()]);',
+    'int run(int x[static bound()], int (*cb)(int y[ignored()])){return FIRST(x);}'
+  ].join('\n');
+  const raw = parse(source);
+  for (const files of [[raw], analyzer.derive([raw])]) {
+    const value = new RelationIndex(); files.forEach(file => value.update(file));
+    const run = value.symbolsNamed('run')[0], bound = value.symbolsNamed('bound')[0];
+    const site = value.relations(run.id, 'callees').find(group => group.symbol?.id === bound.id);
+    assert.equal(site?.sites[0].location.start, source.lastIndexOf('bound()'));
+    assert.deepEqual(value.relations(bound.id, 'callers').map(group => group.symbol?.id), [run.id]);
+    assert.deepEqual(value.relations(value.symbolsNamed('ignored')[0].id, 'callers'), []);
+  }
+});
+test('sizeof evaluates only the array bounds that contribute to the size, including expanded calls', () => {
+  const source = [
+    '#define DIM() bound()', 'int bound(void){return 3;} int ignored(void){return 1;}',
+    'int run(void){return sizeof(int[bound()][DIM()])+sizeof(int (*)[ignored()])+',
+    'sizeof(int *[bound()])+sizeof(sizeof(int[ignored()]))+_Alignof(int[ignored()]);}'
+  ].join('\n');
+  const raw = parse(source);
+  for (const files of [[raw], analyzer.derive([raw])]) {
+    const value = new RelationIndex(); files.forEach(file => value.update(file));
+    const run = value.symbolsNamed('run')[0], bound = value.symbolsNamed('bound')[0];
+    const sites = value.relations(run.id, 'callees').find(group => group.symbol?.id === bound.id)?.sites;
+    const expected = [source.indexOf('bound()][DIM'), source.lastIndexOf('bound()')];
+    if (files[0] !== raw) expected.splice(1, 0, source.lastIndexOf('DIM()'));
+    assert.deepEqual(sites?.map(site => site.location.start).sort((a,b) => a-b), expected);
+    assert.deepEqual(value.relations(bound.id, 'callers').map(group => group.symbol?.id), [run.id]);
+    assert.deepEqual(value.relations(value.symbolsNamed('ignored')[0].id, 'callers'), []);
+  }
+});
+test('callback flow observes parameter and sizeof bounds and ignores ordinary sizeof side effects', () => {
+  const source = 'int first(void){return 2;} int second(void){return 3;} int (*cb)(void)=first;' +
+    'int run(int x[(cb=second,2)]){cb(); (void)sizeof(int[(cb=first,2)]); (void)sizeof(cb=second); return cb();}';
+  const [file] = analyzer.derive([parse(source)]);
+  assert.deepEqual(file.references.filter(ref => ref.callKind === 'inferred').map(ref => [ref.location.start, ref.name]),
+    [[source.indexOf('cb();'), 'second'], [source.lastIndexOf('cb();'), 'first']]);
+});
+test('C11 generic selection follows the selected function and keeps unevaluated references out of calls', () => {
+  const source = [
+    '#define PICK() _Generic(1, int: selected, default: ignored)()',
+    'int selected(void){return 1;} int ignored(void){return 0;}',
+    'int run(void){return (_Generic((1), int: (selected), default: ignored))()+',
+    '_Generic(1, int: selected(), default: ignored())+_Generic(1, double: ignored, default: selected)()+PICK();}'
+  ].join('\n');
+  const raw = parse(source);
+  for (const files of [[raw], analyzer.derive([raw])]) {
+    const value = new RelationIndex(); files.forEach(file => value.update(file));
+    const run = value.symbolsNamed('run')[0], selected = value.symbolsNamed('selected')[0];
+    const sites = value.relations(run.id, 'callees').find(group => group.symbol?.id === selected.id)?.sites;
+    const expected = [source.indexOf('(selected)')+1, source.indexOf('selected(),'), source.lastIndexOf('selected')];
+    if (files[0] !== raw) expected.push(source.lastIndexOf('PICK()'));
+    assert.deepEqual(sites?.map(site => site.location.start).sort((a,b) => a-b), expected);
+    assert.deepEqual(value.relations(selected.id, 'callers').map(group => group.symbol?.id), [run.id]);
+    assert.deepEqual(value.relations(value.symbolsNamed('ignored')[0].id, 'callers'), []);
+    assert.ok(!value.relations(run.id, 'callees').some(group => group.name.includes('_Generic')));
+  }
+});
+test('generic selection respects scalar parameter and local scope, typed literals and casts', () => {
+  const source = 'int a(void){return 1;} int b(void){return 2;} int run(int x){' +
+    '_Generic(x,int:a,double:b)(); { double x=1.0; _Generic(x,int:a,double:b)(); }' +
+    '_Generic(1U,unsigned:b,int:a)(); _Generic(1.0f,float:a,double:b)(); _Generic((long)x,long:b,int:a)();' +
+    '{int *x=0; _Generic(x,int:a,default:b)();} return 0;}';
+  const raw = parse(source);
+  for (const file of [raw, ...analyzer.derive([raw])]) {
+    const calls = file.references.filter(ref => ref.kind === 'call' && ref.access);
+    assert.deepEqual(calls.map(ref => ref.indirect ? '?' : ref.name), ['a','b','b','a','b','?']);
+  }
+});
+test('unknown generic types stay unresolved and the control expression never executes', () => {
+  const source = 'typedef int Alias; int control(void){return 1;} int a(void){return 1;} int b(void){return 2;}' +
+    'int run(void){return _Generic(control(), int:a, default:b)()+_Generic(1, Alias:a, default:b)();}';
+  const raw = parse(source);
+  for (const file of [raw, ...analyzer.derive([raw])]) {
+    const value = new RelationIndex(); value.update(file);
+    const calls = value.relations(value.symbolsNamed('run')[0].id, 'callees');
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(group => group.callKind === 'indirect' && !group.symbol));
+  }
+});
+test('callback flow follows only the selected generic association', () => {
+  const source = 'int a(void){return 1;} int b(void){return 2;}' +
+    'int run(void){int (*cb)(void)=_Generic(1, int:b, default:a); _Generic(1, int:0, default:(cb=a)); return cb();}';
+  const [file] = analyzer.derive([parse(source)]);
+  assert.deepEqual(file.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['b']);
+});
+test('unresolved generic selection preserves possible callback writes without executing its control', () => {
+  const source = 'int a(void){return 1;} int b(void){return 2;} int c(void){return 3;}' +
+    'int run(void){int (*cb)(void)=a; _Generic((cb=c,1), int:(cb=b), default:cb); return cb();}';
+  const [file] = analyzer.derive([parse(source)]);
+  assert.deepEqual(file.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name).sort(), ['a','b']);
 });
 test('Callers excludes unevaluated sizeof calls while References retains them', () => {
   const source = 'int target(void){return 1;} void unevaluated(void){(void)sizeof((target()));} void actual(void){target();}';

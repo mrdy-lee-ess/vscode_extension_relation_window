@@ -1,6 +1,6 @@
 import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { rmSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { deserialize } from 'node:v8';
 import path from 'node:path';
 import { FileAnalysis, fileKey } from './model';
@@ -30,10 +30,12 @@ export class AnalysisProcess extends EventEmitter {
   private readonly closed: Promise<void>;
   private readonly stopWatchdog: () => void;
   private stopping = false;
+  private readonly directory = createScratchDirectory('worker');
+  get scratchMissing() { return !existsSync(this.directory); }
 
   constructor(assets: string, searchPath?: string, execPath = process.execPath, navigation = false) {
     super();
-    const directory = createScratchDirectory('worker');
+    const directory = this.directory;
     const cleanup = () => {
       try { rmSync(directory, { recursive: true, force: true, maxRetries: 2 }); }
       catch (error) { console.warn('Dynsight could not remove its worker scratch directory', error); }

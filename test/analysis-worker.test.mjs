@@ -24,18 +24,20 @@ function snapshot(worker, accept = () => true) {
   });
 }
 
-test('disk analysis decodes the full Korean Windows code page and detects a UTF-16 BOM', async t => {
+test('disk analysis decodes the Korean Windows code page and indexes BOM files at editor offsets', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'dynsight-encoding-'));
   const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });
   t.after(async () => { await worker.terminate(); await rm(dir, { recursive: true, force: true }); });
   const fixture = '// 한글 주석 똠\nint legacy_var;\n';
-  const euckr = path.join(dir, 'legacy.c'), utf16 = path.join(dir, 'wide.c'), split = path.join(dir, 'split.c');
+  const euckr = path.join(dir, 'legacy.c'), utf16 = path.join(dir, 'wide.c'), utf8 = path.join(dir, 'utf8.c'), split = path.join(dir, 'split.c');
+  const bomSource = 'int legacy_var; // 한글\n';
   await writeFile(euckr, Buffer.concat([Buffer.from('2f2f20c7d1b1db20c1d6bcae208c630a', 'hex'), Buffer.from('int legacy_var;\n')]));
-  await writeFile(utf16, Buffer.from('\uFEFF' + fixture, 'utf16le'));
+  await writeFile(utf16, Buffer.from('\uFEFF' + bomSource, 'utf16le'));
+  await writeFile(utf8, Buffer.from('\uFEFF' + bomSource, 'utf8'));
   const prefix = '// ' + 'a'.repeat(65_532);
   await writeFile(split, Buffer.concat([Buffer.from(prefix), Buffer.from('8c63', 'hex'), Buffer.from('\nint legacy_var;\n')]));
-  for (const [id, file, encoding, text] of [[1, euckr, 'euckr', fixture], [2, utf16, 'utf8', '\uFEFF' + fixture],
-    [3, split, 'euckr', prefix + '똠\nint legacy_var;\n']]) {
+  for (const [id, file, encoding, text] of [[1, euckr, 'euckr', fixture], [2, utf16, 'utf8', bomSource],
+    [3, split, 'euckr', prefix + '똠\nint legacy_var;\n'], [4, utf8, 'euckr', bomSource]]) {
     const result = await new Promise((resolve, reject) => {
       const receive = reply => {
         if (reply.id !== id) return;
@@ -45,8 +47,11 @@ test('disk analysis decodes the full Korean Windows code page and detects a UTF-
       worker.on('message', receive);
       worker.postMessage({ type: 'analyze-disk', id, uri: pathToFileURL(file).href, encoding, skip: true });
     });
+    const symbol = result.symbols[0];
+    assert.equal(symbol?.name, 'legacy_var');
+    assert.equal(symbol.location.start, text.indexOf('legacy_var'));
+    assert.equal(symbol.location.column, 4);
     assert.equal(result.text, text);
-    assert.equal(result.symbols[0]?.name, 'legacy_var');
   }
 });
 
@@ -335,8 +340,11 @@ test('Worker applies macro folder policy without removing raw calls or unchecked
   } finally { await worker.terminate(); }
 });
 
-test('independent macro growth yields partial function arguments without exhausting a small Worker heap', async () => {
-  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') }, resourceLimits: { maxOldGenerationSizeMb: 128 } });
+for (const youngGenerationSize of [undefined, 192]) test(`independent macro growth yields partial function arguments with a ${youngGenerationSize ?? 'default'} MiB young-generation limit`, async () => {
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), {
+    workerData: { assets: path.resolve('dist') },
+    resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: youngGenerationSize }
+  });
   const diagnostics = [];
   worker.on('message', message => { if (message.type === 'diagnostics') diagnostics.push(message.diagnostics); });
   let serial = 0; const pending = new Map();

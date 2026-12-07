@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import fs, { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -346,4 +347,226 @@ test('a popular cross-file call graph does not scan all same-name declarations p
   const scans = statements.mock.calls.filter(call =>
     String(call.arguments[0]).includes('WHERE a.view=? AND r.field=0 AND r.name=?')).length;
   assert.equal(scans, 1, 'reused global definitions must not scan every cross-file declaration for each call');
+});
+
+test('SQLite automatic rollback preserves the capacity error and forgets provisional path IDs', options, async t => {
+  const store = SearchStore.temporary(), index = new RelationIndex('paged', store);
+  t.after(() => { index.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const first = parser.analyze('file:///first.c', 'void first(void){}');
+  const other = parser.analyze('file:///other.c', 'void other(void){}');
+  const pages = store.db.prepare('PRAGMA page_count').get()!.page_count;
+  store.db.exec('PRAGMA max_page_count=' + pages);
+  assert.throws(() => store.write({ symbols: [{ ...first.symbols[0], name: 'x'.repeat(40000) }], references: [] }), /full/i);
+  store.db.exec('PRAGMA max_page_count=10000');
+  index.update(other);
+  assert.equal(index.symbol(first.symbols[0].id), undefined);
+  index.update(first);
+  assert.equal(index.symbol(first.symbols[0].id)?.name, 'first');
+  assert.equal(index.symbol(other.symbols[0].id)?.name, 'other');
+});
+
+test('a killed SQLite writer preserves committed pages and session cleanup removes staged files', options, t => {
+  const store = SearchStore.temporary();
+  t.after(store.cleanup);
+  const prior = store.write({ symbols: [], references: [] }, stage => stage!(Buffer.from('committed')));
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { writeSync } from 'node:fs';
+    import { require as requireTs } from 'tsx/cjs/api';
+    const { SearchStore } = requireTs('./src/search-store.ts', import.meta.url);
+    const writer = new SearchStore(process.argv[1]);
+    writer.write({ symbols: [], references: [] }, stage => {
+      stage(Buffer.from('uncommitted'));
+      writeSync(1, 'staged');
+      process.kill(process.pid, 'SIGKILL');
+    });
+  `, store.filename], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(child.stdout, 'staged', child.stderr);
+  assert.ok(child.signal === 'SIGKILL' || (process.platform === 'win32' && child.status !== 0));
+  assert.equal(store.db.prepare('PRAGMA integrity_check').get()?.integrity_check, 'ok');
+  assert.deepEqual(store.db.prepare('SELECT id FROM revisions').all().map(row => row.id), [prior.id]);
+  assert.equal(fs.readFileSync(store.pageFile(prior.paged!), 'utf8'), 'committed');
+  store.cleanup();
+  assert.equal(existsSync(path.dirname(store.filename)), false);
+});
+
+for (const disk of [false, true]) test(`header calls bind to the including translation unit and survive edits (disk=${disk})`, { skip: disk && !SearchStore.supported }, async t => {
+  const store = disk ? SearchStore.temporary('portable') : undefined;
+  const index = new RelationIndex(disk ? 'paged' : undefined, store);
+  t.after(() => { index.dispose(); store?.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const add = (name: string, source: string) => index.update(parser.analyze('file:///p/' + name, source));
+  add('other.c', 'int helper(void){return 99;}');
+  add('wrap.h', 'static inline int wrapper(void){return helper();}');
+  add('bridge.h', '#include "wrap.h"');
+  add('a.c', 'static int helper(void){return 1;}\n#include "bridge.h"');
+  add('unrelated.c', 'static int helper(void){return 0;}');
+  const wrapper = index.symbolsNamed('wrapper')[0];
+  const destinations = () => index.relations(wrapper.id, 'callees').map(g => g.symbol?.location.uri).sort();
+  const callers = (filename: string) => index.relations(index.symbolsNamed('helper').find(s =>
+    s.definition && s.location.uri.endsWith('/' + filename))!.id, 'callers').map(g => g.name);
+  assert.deepEqual(destinations(), ['file:///p/a.c']);
+  assert.deepEqual(callers('a.c'), ['wrapper']);
+  assert.deepEqual(callers('other.c'), []);
+  add('b.c', 'static int helper(void);\n#include "wrap.h"\nstatic int helper(void){return 2;}');
+  assert.deepEqual(destinations(), ['file:///p/a.c', 'file:///p/b.c']);
+  assert.ok(index.relations(wrapper.id, 'callees').every(g => g.sites.every(s => s.ambiguous)));
+  add('b.c', 'int helper(void);\n#include "wrap.h"');
+  assert.deepEqual(destinations(), ['file:///p/a.c', 'file:///p/other.c']);
+  index.remove('file:///p/b.c');
+  add('a.c', 'int helper(void);\n#include "bridge.h"');
+  assert.deepEqual(destinations(), ['file:///p/other.c']);
+});
+
+test('a directly included C source sees the including test harness private helper', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const index = new RelationIndex();
+  index.update(parser.analyze('file:///p/test.c', 'static void stub(void){}\n#include "module.c"'));
+  index.update(parser.analyze('file:///p/module.c', 'extern void stub(void); void run(void){stub();}'));
+  const run = index.symbolsNamed('run')[0];
+  const stub = index.symbolsNamed('stub').find(s => s.storage === 'static')!;
+  assert.deepEqual(index.relations(stub.id, 'callers').map(g => g.symbol?.id), [run.id]);
+  // The same module can also be compiled independently of the test harness.
+  index.update(parser.analyze('file:///p/other.c', 'void stub(void){}'));
+  const standalone = index.symbolsNamed('stub').find(s => s.location.uri.endsWith('other.c'))!;
+  const calls = index.relations(run.id, 'callees');
+  assert.deepEqual(new Set(calls.map(g => g.symbol?.id)), new Set([stub.id, standalone.id]));
+  assert.ok(calls.every(g => g.sites.every(site => site.ambiguous)));
+  assert.deepEqual(index.relations(standalone.id, 'callers').map(g => g.symbol?.id), [run.id]);
+});
+
+test('a header static prototype binds the later private implementation, never an unrelated global', options, async t => {
+  const store = SearchStore.temporary('portable'), index = new RelationIndex('paged', store);
+  t.after(() => { index.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const add = (name: string, source: string) => index.update(parser.analyze('file:///p/' + name, source));
+  add('inc/w.h', 'static int helper(void); static inline int wrapper(void){return helper();}');
+  add('a.c', '#include <inc/./w.h>\nstatic int helper(void){return 1;}\nint run(void){return wrapper();}');
+  add('other.c', 'int helper(void){return 2;}');
+  const wrapper = index.symbolsNamed('wrapper')[0];
+  assert.deepEqual(index.relations(wrapper.id, 'callers').map(g => g.name), ['run']);
+  assert.deepEqual(index.relations(wrapper.id, 'callees').map(g => g.symbol?.location.uri), ['file:///p/a.c']);
+  const prototype = index.symbolsNamed('helper').find(s => !s.definition)!;
+  assert.deepEqual(index.relations(prototype.id, 'callers').map(g => g.name), ['wrapper']);
+  index.remove('file:///p/a.c');
+  assert.deepEqual(index.relations(wrapper.id, 'callees').map(g => g.symbol?.id), [prototype.id]);
+});
+
+test('declaration queries follow only a unique definition and retain standalone declarations', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const index = new RelationIndex();
+  const add = (name: string, source: string) => index.update(parser.analyze('file:///p/' + name, source));
+  add('a.h', 'int A(void); extern int data;');
+  add('a.c', 'int data; int B(void){return data;} int A(void){return B();} int Caller(void){return A();}');
+  const prototype = index.symbolsNamed('A').find(s => !s.definition)!;
+  const variable = index.symbolsNamed('data').find(s => !s.definition)!;
+  assert.deepEqual(index.relations(prototype.id, 'callees').map(g => g.name), ['B']);
+  assert.deepEqual(index.relations(prototype.id, 'callers').map(g => g.name), ['Caller']);
+  assert.deepEqual(index.relations(variable.id, 'references').map(g => g.name), ['B']);
+  add('other.c', 'int A(void){return 0;}');
+  assert.deepEqual(index.relations(prototype.id, 'callees'), []);
+});
+
+test('graph prioritizes both sets of direct neighbours and shares unused capacity across directions', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const index = new RelationIndex();
+  const leaves = Array.from({ length: 301 }, (_, i) => 'leaf' + i);
+  const calls = (count: number) => leaves.slice(0, count).map(name => name + '();').join('');
+  const defs = leaves.map(name => 'void ' + name + '(void){}').join('');
+  function graph(source: string, depth: number, mode: 'both' | 'callees' = 'both') {
+    index.update(parser.analyze('file:///p/g.c', defs + source));
+    return index.graph(index.symbolsNamed('root')[0].id, mode, depth)!;
+  }
+  const nested = 'void First(void){' + calls(301) + '}void Last(void){}void root(void){First();Last();}void Caller(void){root();}';
+  for (const mode of ['both', 'callees'] as const) {
+    const g = graph(nested, 2, mode);
+    assert.deepEqual(g.root.children.map(n => n.name), ['First', 'Last']);
+    if (mode === 'both') assert.deepEqual(g.callers!.map(n => n.name), ['Caller']);
+    assert.equal(g.truncated, true);
+  }
+  for (const count of [150, 151, 299, 300]) {
+    const g = graph('void root(void){' + calls(count) + '}', 1);
+    assert.equal(g.root.children.length, Math.min(299, count));
+    assert.equal(g.truncated, count > 299);
+  }
+  const wide = 'void root(void){' + calls(200) + '}' + leaves.slice(0, 200).map(name => 'void in_' + name + '(void){root();}').join('');
+  assert.deepEqual(graph(wide, 1).omittedDirect, { callers: 51, callees: 50 });
+  assert.deepEqual(graph('void root(void){' + calls(301) + '}', 1, 'callees').omittedDirect, { callees: 2 });
+});
+
+
+test('include guards and inherited internal linkage cannot redirect a header call to another translation unit', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const index = new RelationIndex();
+  const add = (name: string, source: string) => index.update(parser.analyze('file:///p/' + name, source));
+  add('private.h', '#ifndef PRIVATE_H\n#define PRIVATE_H\nstatic int helper(void);\nstatic inline int wrapper(void){return helper();}\n#endif');
+  add('a.c', '#include "private.h"\nint helper(void){return 1;}');
+  add('b.c', 'int helper(void){return 2;} int public_call(void){return helper();}');
+  add('c.c', 'int helper(void); int external_call(void){return helper();}');
+  const callers = (name: string) => index.relations(index.symbolsNamed('helper').find(s => s.location.uri.endsWith('/' + name) && s.definition)!.id,
+    'callers').map(g => g.name);
+  const wrapper = index.symbolsNamed('wrapper')[0];
+  assert.deepEqual(index.relations(wrapper.id, 'callees').map(g => g.symbol?.location.uri), ['file:///p/a.c']);
+  assert.deepEqual(callers('a.c'), ['wrapper']);
+  assert.deepEqual(callers('b.c'), ['external_call', 'public_call']);
+});
+
+test('a definition in a later include inherits the private prototype of its translation unit', options, async t => {
+  const store = SearchStore.temporary('portable'), index = new RelationIndex('paged', store);
+  t.after(() => { index.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const add = (name: string, source: string) => index.update(parser.analyze('file:///p/' + name, source));
+  add('a.c', 'static int helper(void);\n#include "caller.h"\n#include "impl.h"');
+  add('caller.h', 'static int wrapper(void){return helper();}');
+  add('impl.h', 'int helper(void){return 1;}');
+  add('b.c', 'int helper(void){return 2;}');
+  add('c.c', 'int helper(void); int external_call(void){return helper();}');
+  const wrapper = index.symbolsNamed('wrapper')[0], external = index.symbolsNamed('external_call')[0];
+  const implementation = index.symbolsNamed('helper').find(s => s.location.uri.endsWith('/impl.h'))!;
+  assert.deepEqual(index.relations(wrapper.id, 'callees').map(g => g.symbol?.id), [implementation.id]);
+  assert.deepEqual(index.relations(implementation.id, 'callers').map(g => g.symbol?.id), [wrapper.id]);
+  assert.deepEqual(index.relations(external.id, 'callees').map(g => g.symbol?.location.uri), ['file:///p/b.c']);
+
+  add('b.c', '#include "impl.h"\n#include "caller.h"');
+  const calls = index.relations(wrapper.id, 'callees');
+  assert.deepEqual(calls.map(g => g.symbol?.id), [implementation.id]);
+  assert.deepEqual(calls[0].sites.map(site => site.candidates), [[implementation.id]]);
+  assert.deepEqual(index.relations(external.id, 'callees').map(g => g.symbol?.id), [implementation.id]);
+});
+
+test('a later private definition is invisible to an earlier header without a private declaration', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const index = new RelationIndex();
+  index.update(parser.analyze('file:///p/h.h', 'static inline int wrapper(void){return helper();}'));
+  index.update(parser.analyze('file:///p/a.c', '#include "h.h"\nstatic int helper(void){return 1;}'));
+  const wrapper = index.symbolsNamed('wrapper')[0];
+  assert.equal(index.relations(wrapper.id, 'callees')[0].symbol, undefined);
+});
+
+test('a private prototype is never resolved to an unrelated public definition when its implementation is missing', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const index = new RelationIndex();
+  index.update(parser.analyze('file:///p/a.c', 'static void helper(void); void use(void){helper();}'));
+  index.update(parser.analyze('file:///p/b.c', 'void helper(void){}'));
+  const declaration = index.symbolsNamed('helper').find(s => !s.definition)!;
+  assert.deepEqual(index.relations(declaration.id, 'callers').map(g => g.name), ['use']);
+  assert.deepEqual(index.relations(index.symbolsNamed('helper').find(s => s.definition)!.id, 'callers'), []);
+});
+
+test('a conditional private include keeps both possible targets and a definite include hides the global', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const index = new RelationIndex();
+  const add = (name: string, source: string) => index.update(parser.analyze('file:///p/' + name, source));
+  add('private.h', 'static int helper(void){return 1;}');
+  add('nested.h', '#include "private.h"');
+  add('public.c', 'int helper(void){return 2;}');
+  for (const conditional of [true, false]) {
+    add('a.c', (conditional ? '#if PRIVATE\n#include "nested.h"\n#else\nint helper(void);\n#endif' : '#include "nested.h"') +
+      '\nint use(void){return helper();}');
+    const use = index.symbolsNamed('use')[0];
+    const helpers = index.symbolsNamed('helper').filter(s => s.definition && (conditional || s.storage === 'static'));
+    const ids = index.relations(use.id, 'callees').flatMap(g => g.sites.flatMap(s => s.candidates));
+    assert.deepEqual(new Set(ids), new Set(helpers.map(s => s.id)));
+    for (const helper of helpers) assert.deepEqual(index.relations(helper.id, 'callers').map(g => g.name), ['use']);
+  }
 });

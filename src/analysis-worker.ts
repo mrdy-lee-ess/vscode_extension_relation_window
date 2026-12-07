@@ -1,5 +1,5 @@
 import { reviseAnalysis, WorkerReferences } from './worker-references';
-import { parentPort, threadId, workerData } from 'node:worker_threads';
+import { parentPort, resourceLimits, threadId, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -48,7 +48,7 @@ export type RelationTransfer = { requestId: number; buildEpoch?: BuildEpoch } & 
   { type: 'basic-ready' } |
   { type: 'derived-file' | 'build-file'; file: FileAnalysis; stamp: number }
 );
-export type RelationResult = { stale: boolean; discarded?: boolean; cancelled?: boolean; buildVersions?: [string, number][]; buildEpoch?: BuildEpoch };
+export type RelationResult = { stale: boolean; buildCacheFailed?: boolean; discarded?: boolean; cancelled?: boolean; buildVersions?: [string, number][]; buildEpoch?: BuildEpoch };
 let transferAck: { id: number; resolve: (accepted: boolean) => void } | undefined;
 async function transfer(message: RelationTransfer) {
   // Wait until the host has consumed this file before serializing the next one.
@@ -96,10 +96,18 @@ function storeRaw(file: FileAnalysis) {
   return referenceStore ? referenceStore.retain(packed) : packed;
 }
 const stamps = new WeakMap<FileAnalysis, number>(); let serial = 0;
+// Header edits can change a source's declarations without changing its raw version.
+const publishedSymbols = new WeakMap<FileAnalysis, FileAnalysis['symbols']>();
+function sourceStamp(file: FileAnalysis, original: FileAnalysis, version: number) {
+  if (file === original) return -version;
+  let stamp = stamps.get(file);
+  if (stamp === undefined) { stamp = ++serial; stamps.set(file, stamp); }
+  return stamp;
+}
 function forIndex(file: FileAnalysis): FileAnalysis {
   const descriptors = Object.getOwnPropertyDescriptors(file);
   for (const key of ['programs', 'initializers', 'argumentPrograms', 'packedRegistrations', 'registrationPrograms', 'registrationInitializers',
-    'statementConditions', 'preprocessor', 'functions', 'directives', 'splitStatements', 'guard'] as const) delete descriptors[key];
+    'statementConditions', 'preprocessor', 'functions', 'directives', 'splitStatements'] as const) delete descriptors[key];
   const navigation = Object.defineProperties({}, descriptors) as FileAnalysis;
   return workerData.isolated ? encodeNavigation(navigation, searchStore) : navigation;
 }
@@ -122,9 +130,13 @@ function matches(versions: [string, number, number][], snapshot: Snapshot | unde
 }
 let queue = Promise.resolve();
 let run = 0, lastReport = 0;
+const heapBudgetFraction = 0.6;
 function memory() {
   const heap = getHeapStatistics();
-  return { at: Date.now(), heapUsed: heap.used_heap_size, heapLimit: heap.heap_size_limit, external: heap.external_memory };
+  // Leave room for promotion when the old generation is smaller than the combined heap.
+  const oldGenerationLimit = (resourceLimits.maxOldGenerationSizeMb ?? 0) * 1024 * 1024;
+  const heapLimit = oldGenerationLimit > 0 ? Math.min(heap.heap_size_limit, oldGenerationLimit * 0.85 / heapBudgetFraction) : heap.heap_size_limit;
+  return { at: Date.now(), heapUsed: heap.used_heap_size, heapLimit, external: heap.external_memory };
 }
 function freshDiagnostics(): WorkerDiagnostics {
   const sample = memory();
@@ -163,7 +175,7 @@ const memoryPressure = () => {
   waitForForeground();
   report();
   // Reserve room for graph indexes, literal arguments and the next source edit.
-  const limited = diagnostics.sample.heapUsed > diagnostics.sample.heapLimit * 0.6;
+  const limited = diagnostics.sample.heapUsed > diagnostics.sample.heapLimit * heapBudgetFraction;
   if (limited && !diagnostics.firstLimit) {
     diagnostics.firstLimit = { phase: diagnostics.phase, sample: diagnostics.sample }; report(true);
   }
@@ -191,7 +203,9 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const record = !memoryPressure() ? await cache?.restore(request.uri, request.text ?? await readDiskSource(request.uri, request.encoding), request.skip, request.expandMacros !== false, request.propagateCallbacks !== false) : undefined;
         if (!record) { send({ id: request.id, result: { hit: false, ...(cache?.state === 'invalid' ? { invalid: true } : {}) } }); return; }
         remove(request.uri); count(record.raw, 1);
-        raw.set(request.uri, { id: request.id, file: storeRaw(record.raw), skip: record.skip, expandMacros: record.expandMacros });
+        const original = storeRaw(record.raw);
+        raw.set(request.uri, { id: request.id, file: original, skip: record.skip, expandMacros: record.expandMacros });
+        publishedSymbols.set(original, record.derived.symbols);
         referenceStore?.retain(record.derived);
         const stamp = ++serial; stamps.set(record.derived, stamp);
         restored.set(request.uri, { id: request.id, stamp, file: record.derived });
@@ -265,6 +279,15 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const basicFiles: BasicRelationFile[] = [];
         for (const [i, file] of basic.entries()) {
           const [, version, stamp] = request.versions[i];
+          if (workerData.isolated && file.symbols !== (publishedSymbols.get(files[i]) ?? files[i].symbols)) {
+            // A reference patch cannot replace definitions. Send the complete
+            // snapshot and compare the detailed result against its accepted stamp.
+            const next = sourceStamp(file, files[i], version);
+            if (!await transfer({ ...transferScope, type: 'derived-file', file: forIndex(file), stamp: next })) { discard(); return; }
+            publishedSymbols.set(files[i], file.symbols);
+            request.versions[i][2] = next;
+            continue;
+          }
           if (file === files[i] || stamp >= 0) continue;
           waitForForeground();
           const patch = workerData.isolated && shouldPage(file) ? forIndex(file) : { uri: file.uri, projectScoped: file.projectScoped,
@@ -278,7 +301,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           if (!await transfer({ ...transferScope, type: 'basic-ready' })) { discard(); return; }
         } else send({ ...transferScope, type: 'basic-result', inputs: request.versions.map(([uri, id]) => [uri, id]), files: basicFiles });
         diagnostics.callbacks=undefined;
-        let buildFiles: FileAnalysis[] | undefined;
+        let buildFiles: FileAnalysis[] | undefined, buildCacheFailed = false;
         if (request.buildProfile) {
           const scope = request.buildScope ?? { rootUri: request.buildProfile.entry.rootUri, include: [], exclude: [] };
           const match = (pattern: string) => new Minimatch(pattern, { dot: true, nonegate: true, nocomment: true, noext: true, nocase: scope.nocase });
@@ -294,7 +317,10 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           const cached = buildAnalysis.cachedDerived(prepared);
           if (cached) { buildFiles = cached; buildIncremental.seed(prepared, cached, request.analyzeCallbacks); }
           else buildFiles = derive(prepared, buildIncremental, budget);
-          if (!control.shouldCancel() && !memoryPressure()) await buildAnalysis.save(prepared, buildFiles, storageCheckpoint);
+          if (!control.shouldCancel() && !memoryPressure()) {
+            const saved = await buildAnalysis.save(prepared, buildFiles, storageCheckpoint);
+            buildCacheFailed = saved?.saved === false;
+          }
         }
         let derived = buildFiles?.length || request.buildPending ? basic : derive(files, incremental);
         const cancelled = control.shouldCancel();
@@ -320,12 +346,12 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         phase('transfer');
         for (const [i, file] of derived.entries()) {
           const [, version, previousStamp] = request.versions[i];
-          let stamp = file === files[i] ? -version : stamps.get(file);
-          if (stamp === undefined) { stamp = ++serial; stamps.set(file, stamp); }
+          const stamp = sourceStamp(file, files[i], version);
           snapshot.set(file.uri, { id: version, stamp, file });
           if (stamp === previousStamp) continue;
           if (workerData.isolated) {
             if (!await transfer({ ...transferScope, type: 'derived-file', file: forIndex(file), stamp })) { discard(); return; }
+            publishedSymbols.set(files[i], file.symbols);
           } else { changed.push(forIndex(file)); versions.push([file.uri, stamp]); }
         }
         const buildVersions = buildFiles?.map<[string, number]>(file => {
@@ -340,7 +366,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           }
         }
         restored.clear(); derivedSnapshot = snapshot;
-        const result: RelationResult = { stale: false, ...(cancelled && { cancelled }), buildVersions, buildEpoch: request.buildEpoch };
+        const result: RelationResult = { stale: false, ...(buildCacheFailed && { buildCacheFailed }), ...(cancelled && { cancelled }), buildVersions, buildEpoch: request.buildEpoch };
         send({ id: request.id, result: workerData.isolated ? result : { ...result, files: changed, versions, buildFiles: buildFiles?.map(forIndex) } });
         phase('idle');
         if (referenceStore) setImmediate(() => {

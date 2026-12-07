@@ -196,6 +196,14 @@ settings, an older cache format and damaged files have separate Rebuild messages
 only damaged files use the word **damaged**. Pre-versioned caches need one Rebuild
 when adopting this format. Diagnostics shows current and saved analysis versions.
 
+The SQLite lookup database lasts for one session. The saved index has a backup
+manifest. Dynsight can also recover a record from the preceding generation when
+its checksum matches. Recovery or a missing backup can trigger a fresh relation
+pass and save. If **could not be saved** appears, navigation can still work for
+this session. Check free space and write permissions, then run **Resume Local
+Analysis** to retry. Run **Rebuild index** if recovery fails or the session
+database disappears.
+
 Edits, discarded edits and external changes reparse only changed files. A pending
 relation update refreshes changed files and dependent relationships, reusing unrelated analysis,
 index entries and cache records. Sharing an unchanged header alone does not force
@@ -377,7 +385,8 @@ popup, and keyboard Tab reaches Copy.
 
 - **References** shows calls, address references and declarations. **Callers** includes direct, macro-expanded and inferred callback calls. The tree grows toward the code that calls or references the selected symbol.
 - **Callees · Called functions** grows in the opposite direction: from the selected function to the functions it calls. Repeated calls share one node; the popup lists each actual call site. Click a child to preview the call site in Context and expand its outgoing calls. Enter or double-click opens that call site in the editor.
-- **Callers & Callees** shows the selected function between incoming callers and outgoing callees. The default is callers on the left and callees on the right; Settings can reverse them. The whole graph starts at the left edge, with no automatic root centering. The depth selector applies to both sides; click a branch to expand it independently. Variable selections still use the existing R/W filters. Both sides share a 300-node limit, with roughly half reserved for outgoing calls.
+- **Callers & Callees** shows the selected function between incoming callers and outgoing callees. The default is callers on the left and callees on the right; Settings can reverse them. The whole graph starts at the left edge, with no automatic root centering. The depth selector applies to both sides; click a branch to expand it independently. Variable selections still use the existing R/W filters. Both sides share a limit of 300 nodes including the root. The graph shows closer relationships first and gives unused space to the other side. If direct relationships exceed the limit, the footer shows how many were omitted. Select one direction or open a related function as the root to narrow the view.
+- Selecting a declaration in symbol search opens its source location. When it has a unique definition, the graph shows that definition’s relationships. If there are several candidates, check their files and locations before choosing one.
 - **Macro-expanded call** shows a call found after token expansion. **Inferred call** shows a possible function-pointer/callback target, with a dashed candidate icon and evidence. **Macro invocation**, **Indirect call** and **Unresolved call** leaves retain unavailable expansions, unknown indirect targets or names missing from the analyzed scope. Declared functions without an indexed body have no outgoing calls to expand.
 - Variable selections keep their Read/Write filters and incoming caller tree, even when the remembered function mode is Callees. Returning to a function restores that mode.
 - **1 level – 8 levels** controls the initial tree depth. Click a Relation symbol to preview it in Context and expand from that node by the selected depth. The root stays in place; already deeper branches remain open. Repeated clicks do not grow the same node indefinitely.

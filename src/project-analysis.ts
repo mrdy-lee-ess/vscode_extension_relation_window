@@ -1,10 +1,12 @@
 import { reviseAnalysis } from './worker-references';
 import { registrationField } from './registration-storage';
 import { AnalysisWorkBudget } from './analysis-budget';
-import { FileAnalysis, FlowExpression, FlowProgram, GlobalInitializer, Location, MacroBranch, PreprocessorEvent, ReferenceRecord, fileKey, locationKey } from './model';
+import { FileAnalysis, FlowExpression, FlowProgram, GlobalInitializer, Location, MacroBranch, PreprocessorEvent, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { identifier, joinTokens, locationIn, tokenizeC } from './c-tokens';
 import { MacroChoice, MacroExpander, macroMemoryLimit } from './macro-expansion';
 import { combineBranches, outsideBranches } from './preprocessor-branches';
+import { signatureSource } from './signature-macros';
+import { includeSuffix } from './include-path';
 
 type Analyze = (uri: string, text: string, skip?: boolean) => FileAnalysis;
 interface Event { offset: number; value: PreprocessorEvent }
@@ -24,9 +26,14 @@ function includeLookup(files: Map<string, FileAnalysis>) {
     paths.push(uri); byName.set(name, paths);
     if (file.guard) guards.add(file.guard.name);
   }
-  return { files, byName, guards };
+  function includeMatches(current: FileAnalysis, event: Extract<PreprocessorEvent,{kind:'include'}>) {
+    const relative = new URL(event.path, current.uri).href;
+    const suffix = includeSuffix(event.path);
+    return !event.system && files.has(relative) ? [relative] : (byName.get(encodeURIComponent(suffix.split('/').pop()!)) ?? []).filter(uri => decodeURIComponent(uri).endsWith('/' + suffix));
+  }
+  return { files, includeMatches, guards };
 }
-function timeline(file: FileAnalysis, { files, byName, guards }: ReturnType<typeof includeLookup>, issues: Set<string>, dependencies: Set<FileAnalysis>, memoryPressure?: () => boolean, shouldCancel?: () => boolean, referenceNames?: Set<string>, summaries?: Map<string, IncludeSummary>): Event[] {
+function timeline(file: FileAnalysis, { files, includeMatches, guards }: ReturnType<typeof includeLookup>, issues: Set<string>, dependencies: Set<FileAnalysis>, memoryPressure?: () => boolean, shouldCancel?: () => boolean, referenceNames?: Set<string>, summaries?: Map<string, IncludeSummary>): Event[] {
   if (file.context) { dependencies.add(file); return file.context.prepared.timeline; }
   const result: Event[] = [];
   const defined = new Set<string>();
@@ -61,10 +68,6 @@ function timeline(file: FileAnalysis, { files, byName, guards }: ReturnType<type
   let visits = 0;
   let definitionRevision = 0;
   const lastDefinitions = new Map<string, string>(), completedIncludes = new Map<string, number>();
-  function includeMatches(current: FileAnalysis, event: Extract<PreprocessorEvent,{kind:'include'}>) {
-    const relative = new URL(event.path, current.uri).href;
-    return !event.system && files.has(relative) ? [relative] : (byName.get(encodeURIComponent(event.path.split('/').pop()!)) ?? []).filter(uri => decodeURIComponent(uri).endsWith('/' + event.path));
-  }
   function visit(current: FileAnalysis, offset: number | undefined, stack: Set<string>, inherited: string[], inheritedBranches: MacroBranch[] = []) {
     if (shouldCancel?.()) { issues.add(macroCancelled); return; }
     if (issues.has(macroMemoryLimit)) return;
@@ -229,6 +232,117 @@ export function environment(events: Event[], issues: Set<string>, bindingsOnly =
       entry.choices = choices;
     }
     return entry.choices;
+  };
+}
+const typedFiles = new WeakMap<FileAnalysis, {aliases: Map<SymbolRecord, SymbolRecord>; result: FileAnalysis}>();
+
+// A bare file-scope declaration can be a prototype when its type comes from
+// a header. Only promote it if the visible typedef is unambiguous.
+export function bindIncludedFunctionTypes(raw: FileAnalysis[]) {
+  const callable = (s: SymbolRecord) => s.signature && (!s.type?.layers.length || s.type.layers[0] === 'function');
+  const aliasBase = (s: SymbolRecord) => s.type && !s.type.tag && !s.type.layers.length ? s.type.name : undefined;
+  const types = new Map<FileAnalysis, SymbolRecord[]>(), aliasesByBase = new Map<string, string[]>(), names = new Set<string>();
+  for (const file of raw) {
+    const declarations = file.symbols.filter(s => s.kind === 'type' && !s.scope && !s.aggregate);
+    if (declarations.length) types.set(file, declarations);
+    for (const declaration of declarations) {
+      if (callable(declaration)) names.add(declaration.name);
+      const base = aliasBase(declaration);
+      if (!base) continue;
+      const aliases = aliasesByBase.get(base) ?? [];
+      aliases.push(declaration.name);
+      aliasesByBase.set(base, aliases);
+    }
+  }
+  if (!names.size) return raw;
+  for (const name of names) for (const alias of aliasesByBase.get(name) ?? []) names.add(alias);
+  const {files, includeMatches} = includeLookup(new Map(raw.map(file => [fileKey(file), file])));
+  function includes(current: FileAnalysis) {
+    return current.context ? current.context.prepared.resolvedIncludes.map(event =>
+      ({start:event.start, keys:event.key ? [event.key] : [], conditional:false})) :
+      (current.preprocessor ?? []).flatMap(event => event.kind === 'include' ?
+        [{start:event.location.start, keys:includeMatches(current, event), conditional:event.conditions.some(c => c !== current.guard?.condition)}] : []);
+  }
+  return raw.map(file => {
+    if (!file.includes.length && !file.context) return file;
+    const candidates = file.symbols.filter(s => s.kind === 'variable' && !s.scope && !s.memberOf && names.has(aliasBase(s) ?? ''));
+    if (!candidates.length) return file;
+    const aliases = new Map<SymbolRecord, SymbolRecord>();
+    const visible = new Map<string, { declaration: SymbolRecord; target?: SymbolRecord; uncertain: boolean } | undefined>();
+    const seen = new Map<FileAnalysis, boolean>();
+    // Follow textual include order so a typedef uses the bindings at its own declaration.
+    function frame(current: FileAnalysis, uncertain: boolean) {
+      const declarations = (types.get(current) ?? []).filter(s => names.has(s.name));
+      const events = [...includes(current), ...declarations, ...(current === file ? candidates : [])];
+      const start = (event: typeof events[number]) => 'keys' in event ? event.start : event.location.start;
+      events.sort((a, b) => start(a) - start(b));
+      return { current, uncertain, events, next: 0 };
+    }
+    const stack = [frame(file, false)];
+    while (stack.length) {
+      const active = stack[stack.length - 1];
+      const { current, uncertain } = active;
+      if (!active.next) {
+        const prior = seen.get(current);
+        if (prior === false || prior === uncertain) { stack.pop(); continue; }
+        seen.set(current, uncertain);
+      }
+      const event = active.events[active.next++];
+      if (!event) { stack.pop(); continue; }
+      if ('keys' in event) {
+        for (const key of [...event.keys].reverse()) {
+          const header = files.get(key);
+          if (header) stack.push(frame(header, uncertain || event.conditional || event.keys.length > 1));
+        }
+        continue;
+      }
+      const inherited = visible.get(aliasBase(event) ?? '')?.target;
+      if (event.kind === 'type') {
+        const conditional = uncertain || event.conditions.some(c => c !== current.guard?.condition);
+        const previous = visible.get(event.name);
+        if (!visible.has(event.name) || (previous?.declaration === event && previous.uncertain && !conditional)) {
+          visible.set(event.name, { declaration: event, target: conditional ? undefined : callable(event) ? event : inherited, uncertain: conditional });
+        } else if (previous?.declaration !== event) visible.set(event.name, undefined);
+      } else if (inherited) {
+        aliases.set(event, inherited);
+      }
+    }
+    if (!aliases.size) return file;
+    const previous = typedFiles.get(file);
+    if (previous?.aliases.size === aliases.size && [...aliases].every(([symbol, alias]) => previous.aliases.get(symbol) === alias)) return previous.result;
+    const declarations: ReferenceRecord[] = [];
+    const symbols = file.symbols.map(symbol => {
+      const alias = aliases.get(symbol);
+      if (!alias) return symbol;
+      if (symbol.definition) declarations.push({id:`${fileKey(file)}@${symbol.location.start}`, name:symbol.name,
+        kind:'declaration', location:symbol.location, conditions:symbol.conditions});
+      return {...symbol, kind:'function' as const, definition:false, signature:alias.signature};
+    });
+    const result = reviseAnalysis(file, {symbols, references:file.references.concat(declarations)});
+    typedFiles.set(file, {aliases, result});
+    return result;
+  });
+}
+
+// An included declaration macro may be the only evidence that a file has a
+// function body. Resolve it before either analysis skips files without calls.
+export function includedSignatures(reparse: (file: FileAnalysis, lookup: ReturnType<typeof environment>) => FileAnalysis) {
+  const cache = new WeakMap<FileAnalysis, { paths: string; dependencies: Set<FileAnalysis>; result: FileAnalysis }>();
+  return (raw: FileAnalysis[], shouldCancel?: () => boolean, memoryPressure?: () => boolean) => {
+    if (!raw.some(file => file.pendingSignatures)) return raw;
+    const files = new Map(raw.map(file => [fileKey(file), file])), paths = [...files.keys()].join('\n');
+    const includes = includeLookup(files);
+    return raw.map(file => {
+      if (!file.pendingSignatures || shouldCancel?.() || memoryPressure?.()) return file;
+      const previous = cache.get(file);
+      if (previous?.paths === paths && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) return previous.result;
+      const issues = new Set<string>(), dependencies = new Set<FileAnalysis>();
+      const events = timeline(file, includes, issues, dependencies, memoryPressure, shouldCancel);
+      if (issues.size) return file;
+      const result = reparse(file, environment(events, issues));
+      if (!issues.size) cache.set(file, {paths, dependencies, result});
+      return result;
+    });
   };
 }
 export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldCancel?: () => boolean, memoryPressure?: () => boolean): FileAnalysis[] {
@@ -409,10 +523,12 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
       const generatedInitializers: GlobalInitializer[] = [];
       const parsedVariants = new Map<string, ReturnType<typeof parseCalls>>();
       const share = variants.length > 1 ? sharedFlowStructure() : <T>(value: T) => value;
+      const header = file.text.slice(fn.location.start, fn.body.start);
+      const signature = fn.signature && signatureSource(header, [fn.signature], fn.location.start);
+      const prefix = signature?.code ?? header;
       for (const [variantIndex, variant] of variants.entries()) {
         if (shouldCancel?.()) return partial(macroCancelled);
         if (memoryPressure?.()) return partial(macroMemoryLimit);
-        const prefix = file.text.slice(fn.location.start, fn.body.start);
         const offsets: number[] = []; let length = prefix.length;
         for (const token of variant.tokens) { offsets.push(length); length += token.text.length + 1; }
         const previews = new Map<number, string[]>();
@@ -427,7 +543,11 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
         };
         const mapLocation = (start: number, end: number): Location => {
           const first = origin(start), last = origin(Math.max(start, end - 1));
-          if (!first) return sourceLocation(fn.location.start + start, fn.location.start + end);
+          if (!first) {
+            const range = signature?.range(start, end) ?? {start: fn.location.start + start, end: fn.location.start + end};
+            const finish = last?.location.end ?? range.end;
+            return sourceLocation(range.start, finish);
+          }
           const finish = last?.location ?? first.location;
           return { ...first.location, end: Math.max(first.location.end, finish.end), endLine: finish.endLine, endColumn: finish.endColumn };
         };
@@ -445,7 +565,10 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
         if (generated.issues.length) issues.add(`Macro expansion near line ${fn.body.line + 1}: generated C has incomplete or unsupported syntax`);
         for (const ref of generated.references) {
           if (ref.kind !== 'call' || !ref.access) continue;
-          const token = origin(ref.location.start); if (!token) continue;
+          // The unexpanded function prefix can contain evaluated VLA bounds.
+          const token: ReturnType<typeof origin> = origin(ref.location.start) ?? {
+            text: ref.name, space: false, location: mapLocation(ref.location.start, ref.location.end), unexpanded: true
+          };
           const chain = token.chain ?? [];
           const conditions = [...new Set([...variant.conditions, ...(sourceConditions.get(token.location.start) ?? [])])];
           const key = `${ref.name}:${token.location.start}:${ref.location.start}:${chain.map(frame => frame.name).join('/')}:${ref.flowKey}`;

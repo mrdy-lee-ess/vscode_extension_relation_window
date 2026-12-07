@@ -500,7 +500,7 @@ function showSymbolMatches(requestId: number, results: SymbolSearchResult[], una
     option.className = 'symbol-search-option'; option.id = `symbol-match-${index}`; option.tabIndex = -1;
     option.dataset.symbolId = result.id;
     option.setAttribute('role', 'option'); option.setAttribute('aria-selected', 'false');
-    option.append(el('span', 'symbol-name', result.name), el('span', 'muted', kindNames[result.kind]),
+    option.append(el('span', 'symbol-name', result.name), el('span', 'muted', `${kindNames[result.kind]} ${result.definition ? 'definition' : 'declaration'}`),
       el('span', 'symbol-search-path muted', `${result.path}:${result.line + 1}`));
     return option;
   }));
@@ -627,12 +627,15 @@ function render(state: ViewState) {
       }
     }
     if (choices.length) {
-      const label = el('label', '', `${choices.length} ${state.callback ? (choices.length === 1 ? 'candidate' : 'candidates') : 'definitions'}`); label.htmlFor = 'definition-choice';
-      const choice = el('select'); choice.id = 'definition-choice'; choice.setAttribute('aria-label', state.callback ? 'Select callback target' : 'Select definition');
+      const hasDeclarations = !state.callback && choices.some(candidate => candidate.definition === false);
+      const noun = state.callback || hasDeclarations ? 'candidate' : 'definition';
+      const label = el('label', '', `${choices.length} ${noun}${choices.length === 1 ? '' : 's'}`); label.htmlFor = 'definition-choice';
+      const choice = el('select'); choice.id = 'definition-choice'; choice.setAttribute('aria-label', state.callback ? 'Select callback target' : hasDeclarations ? 'Select symbol' : 'Select definition');
       const placeholder = el('option', '', state.callback ? 'Select a callback target' : 'Select a file'); placeholder.value = ''; placeholder.disabled = true; placeholder.selected = true;
       choice.append(placeholder);
       for (const candidate of choices) {
-        const option = el('option', '', `${state.callback ? candidate.name + ' · ' : ''}${decodeURIComponent(candidate.location.uri).replace(/^file:\/\//, '')}:${candidate.location.line + 1}`);
+        const form = hasDeclarations ? (candidate.definition ? 'definition · ' : 'declaration · ') : '';
+        const option = el('option', '', `${state.callback ? candidate.name + ' · ' : form}${decodeURIComponent(candidate.location.uri).replace(/^file:\/\//, '')}:${candidate.location.line + 1}`);
         option.value = candidate.id; choice.append(option);
       }
       choice.onchange = () => send('choose', { id: choice.value });
@@ -672,7 +675,7 @@ function render(state: ViewState) {
     }
     else graph.append(el('div', 'empty', state.callback
       ? state.callback.targets.length ? 'Select a callback target above to explore its relations. Candidates do not prove runtime execution.' : 'No callback targets resolved at this call. Check analysis scope and notices; the pointer value may be unknown.'
-      : state.candidates.length ? 'Select a definition above to show its references.' : 'Click a function or variable name in C source to show its references.'));
+      : state.candidates.length ? 'Select a symbol above to show its references.' : 'Click a function or variable name in C source to show its references.'));
     positionGraph();
     if (rootChanged || directionChanged) resetGraphPosition();
     if (key) (Array.from(graph.querySelectorAll<HTMLButtonElement>('.node-title')).find(b => b.dataset.key === key) ?? graph).focus({ preventScroll: true });
@@ -706,7 +709,11 @@ function render(state: ViewState) {
   if (state.issues.length) {
     const details = el('details', 'warning'); details.append(el('summary', '', `Analysis notices: ${state.issues.length}`), el('pre', '', state.issues.slice(0, 100).join('\n'))); footer.append(details);
   }
-  if (state.graph?.truncated) footer.append(el('span', 'warning', 'Limited to 300 nodes'));
+  if (state.graph?.truncated) {
+    const omitted = state.graph.omittedDirect;
+    const detail = omitted ? ' · Hidden direct ' + Object.entries(omitted).map(([side, count]) => `${side} ${count}`).join(', ') : '';
+    footer.append(el('span', 'warning', 'Limited to 300 nodes' + detail));
+  }
   footer.append(el('span', 'footer-shortcuts muted', 'Backspace Undo · Space Details · → Expand · ← Collapse · Shift+→ Levels · Enter Open source'));
   footer.append(button('Diagnostics', () => diagnostics?.open(), 'Show memory measurements for a screenshot'));
 }

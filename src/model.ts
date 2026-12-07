@@ -67,7 +67,7 @@ export type FlowStatement =
 export interface FlowLocal { id: string; name: string; type?: CType; location: Location; scope: { start: number; end: number }; parameter?: number; conditions?: string[]; persistent?: boolean }
 export interface FlowProgram { id: string; locals: FlowLocal[]; params: string[]; body: FlowStatement[]; incomplete?: string[] }
 export interface GlobalInitializer { id: string; value: FlowExpression; location: Location }
-export interface MacroBranch { key: string; value: boolean; condition: string }
+export interface MacroBranch { key: string; value: boolean; condition: string; includeGuard?: boolean }
 export interface MacroDefinition {
   opaque?: boolean;
   name: string; parameters?: string[]; variadic?: string; body: string;
@@ -77,7 +77,7 @@ export type PreprocessorEvent =
   | { kind: 'define'; location: Location; conditions: string[]; branches?: MacroBranch[]; macro: MacroDefinition }
   | { kind: 'undef'; location: Location; conditions: string[]; branches?: MacroBranch[]; name: string }
   | { kind: 'include'; location: Location; conditions: string[]; branches?: MacroBranch[]; path: string; system: boolean };
-export interface FunctionBody { id: string; location: Location; body: Location }
+export interface FunctionBody { id: string; location: Location; body: Location; signature?: import('./signature-macros').Signature }
 export interface CallbackProgress {
   stage: 'setup' | 'initializers' | 'propagation' | 'registrations';
   elapsedMs: number; round: number; maxRounds: number;
@@ -110,8 +110,9 @@ export interface FileAnalysis {
   context?: { profileId: string; unitId: string; key: string; configurationFingerprint?: string; prepared: import('./preprocessor-context').PreparedOccurrence };
   analysisPolicy?: FileAnalysisPolicy;
   uri: string; text: string; symbols: SymbolRecord[]; references: ReferenceRecord[];
-  includes: string[]; issues: string[]; systemIncludes?: string[];
+  includes: string[]; issues: string[]; systemIncludes?: string[]; includeSites?: { start: number; system: boolean; conditional: boolean }[];
   preprocessor?: PreprocessorEvent[]; functions?: FunctionBody[];
+  pendingSignatures?: { skipInactive: boolean };
   splitStatements?: {start: number; end: number}[];
   inactive?: { start: number; end: number }[];
   directives?: { start: number; end: number }[];
@@ -149,4 +150,4 @@ export interface GraphNode {
   conditions: string[]; sites: Omit<RelationSite, 'candidates'>[]; children: GraphNode[];
   cycle: boolean; expanded: boolean; ambiguous: boolean;
 }
-export interface GraphData { root: GraphNode; callers?: GraphNode[]; truncated: boolean }
+export interface GraphData { root: GraphNode; callers?: GraphNode[]; truncated: boolean; omittedDirect?: Partial<Record<Exclude<RelationMode, 'both'>, number>> }

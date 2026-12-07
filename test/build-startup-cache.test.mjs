@@ -150,13 +150,16 @@ for (const state of ['version', 'settings', 'manifest', 'record']) test('selecte
   const s = await scenario(t), profile = await s.seed(), manifest = s.profileManifest(profile.id);
   if (state === 'version') await updateManifest(manifest, data => { data.analysisVersion = 14; });
   if (state === 'settings') await updateManifest(manifest, data => { data.key = 'different-settings'; });
-  if (state === 'manifest') await writeFile(manifest, 'damaged');
+  if (state === 'manifest') {
+    await writeFile(manifest, 'damaged');
+    await rm(path.join(path.dirname(manifest), 'manifest.backup.json'));
+  }
   if (state === 'record') {
     const data = JSON.parse(await readFile(manifest, 'utf8'));
     await writeFile(path.join(path.dirname(manifest), data.generation, data.entries[0].name), 'damaged');
   }
   const before = await readFile(manifest, 'utf8'), next = s.open(); await next.settle();
-  assert.match(next.workspace.status, state === 'version' ? /14.*22/ : state === 'settings' ? /settings changed/ : /damaged/);
+  assert.match(next.workspace.status, state === 'version' ? /14.*24/ : state === 'settings' ? /settings changed/ : /damaged/);
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   assert.equal(await readFile(manifest, 'utf8'), before, 'restoration must not replace rejected cache data');
@@ -305,16 +308,16 @@ test('partial selected metadata retains warnings and source navigation after res
   assert.deepEqual(targetNames(next.workspace), ['first', 'second']);
 });
 
-test('unselected startup rejects v21 analysis without an extra source discovery', async t => {
+for (const version of [21, 23]) test(`unselected startup rejects v${version} analysis without an extra source discovery`, async t => {
   const s = await scenario(t), first = s.open(); await first.settle(); await first.close();
-  await updateManifest(s.base, data => { data.analysisVersion = 21; });
+  await updateManifest(s.base, data => { data.analysisVersion = version; });
   const next = s.open(); await next.settle();
-  assert.match(next.workspace.status, /21.*22/);
+  assert.match(next.workspace.status, new RegExp(`${version} → 24`));
   assert.equal(next.discoveries, 0);
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   await next.workspace.reindex(); await next.workspace.whenIdle(); await next.close();
   const reopened = s.open(); await reopened.settle();
-  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 22);
+  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 24);
   assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
 });
 
@@ -355,7 +358,7 @@ test('typing cannot replace a rejected selected cache or clear its rebuild requi
   const document = { uri: Uri.parse(root + '/main.c'), isClosed: false, isDirty: true, getText: () => source + '\n' };
   next.adapter.textDocuments = [document]; next.edited.fire({ document, contentChanges: [{}] }); await next.settle();
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
-  assert.match(next.workspace.status, /14.*22/);
+  assert.match(next.workspace.status, /14.*24/);
   assert.equal(await readFile(filename, 'utf8'), before);
 });
 test('discarded unsaved edits do not defer an unchanged selected-build cache after restart', async t => {
@@ -395,4 +398,19 @@ test('saving one selected source retains unrelated build index entries using the
   assert.equal(next.workspace.diagnostics.index.sourceParses, initial.sourceParses + 1);
   assert.ok(progress.length && progress.every(sample => sample.functionsTotal <= 3));
   assert.deepEqual(targetNames(next.workspace), ['second']);
+});
+
+test('a failed build-facts write is visible even when the source cache succeeds', async t => {
+  const s = await scenario(t), profile = await s.seed();
+  const directory = path.join(path.dirname(s.profileManifest(profile.id)), 'build-facts');
+  await rm(directory, { recursive: true });
+  await writeFile(directory, 'blocked');
+  const next = s.open();
+  await next.settle();
+  assert.match(next.workspace.status, /build cache could not be saved/i);
+  await rm(directory);
+  await next.workspace.resumeAnalysis();
+  await next.settle();
+  assert.equal(next.workspace.status, 'Index ready');
+  assert.ok(JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8')).entries.length);
 });

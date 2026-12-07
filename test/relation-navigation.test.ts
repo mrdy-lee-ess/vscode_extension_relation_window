@@ -92,6 +92,135 @@ test('symbol search opens indexed function and variable declarations from the cu
   } finally { h.view.dispose(); }
 });
 
+test('symbol search distinguishes prototypes and opens their source while showing both sides of the definition', async () => {
+  const h = await harness();
+  try {
+    await h.update('int A(void);\nint B(void){return 2;}\nint A(void){return B();}\nint Caller(void){return A();}');
+    h.view.state.mode = 'both';
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'A' });
+    const results = h.messages.find(m => m.type === 'symbolSearchResults').results;
+    const declaration = results.find((s: any) => s.line === 0), definition = results.find((s: any) => s.line === 2);
+    assert.equal(declaration.definition, false);
+    assert.equal(definition.definition, true);
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: declaration.id });
+    assert.equal(h.opened.at(-1).options.selection.start, 0);
+    assert.equal(h.view.state.graph.root.symbolId, definition.id);
+    assert.equal(h.view.state.graph.callers[0].symbolId, h.index.symbolsNamed('Caller')[0].id);
+    assert.equal(h.view.state.graph.root.children[0].symbolId, h.index.symbolsNamed('B')[0].id);
+  } finally { h.view.dispose(); }
+});
+
+test('searching an extern opens the header and shows references at the variable definition', async () => {
+  const h = await harness(), header = 'file:///state.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'extern int value;'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.opened.at(-1).uri, header);
+    assert.equal(h.view.state.graph.root.symbolId, h.index.symbolsNamed('value').find(s => s.definition)!.id);
+    assert.equal(h.view.state.graph.root.children[0].sites[0].access, 'readwrite');
+  } finally { h.view.dispose(); }
+});
+
+test('searching an ambiguous prototype preserves a pin or offers the actual definitions when following', async () => {
+  const h = await harness(), header = 'file:///api.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'void D(void);'));
+    h.index.update(analyzer.analyze('file:///other.c', 'void D(void){}'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    const ids = h.index.symbolsNamed('D').filter(s => s.definition).map(s => s.id);
+    const open = async (requestId: number) => {
+      await h.view.handleMessage({ type: 'searchSymbols', requestId, query: 'D' });
+      await h.view.handleMessage({ type: 'openSearchSymbol', requestId, id: decl.id });
+    };
+    h.view.state.locked = true;
+    await open(1);
+    assert.equal(h.opened.at(-1).uri, header);
+    assert.equal(h.view.state.graph.root.name, 'A');
+    assert.equal(h.view.state.candidates.length, 0);
+    h.view.state.locked = false;
+    await open(2);
+    assert.equal(h.view.state.graph, undefined);
+    assert.deepEqual(Array.from(h.view.state.candidates, (s: any) => s.id).sort(), ids.sort());
+    await h.view.handleMessage({ type: 'choose', id: ids[1] });
+    assert.equal(h.view.state.graph.root.symbolId, ids[1]);
+    assert.equal(h.opened.at(-1).uri, header);
+  } finally { h.view.dispose(); }
+});
+
+test('a search candidate replaced at the same offset cannot select a different symbol kind', async () => {
+  const h = await harness(), header = 'file:///api.h', other = 'file:///other.c';
+  try {
+    h.index.update(analyzer.analyze(header, 'void D(void);'));
+    h.index.update(analyzer.analyze(other, 'void D(void){}'));
+    const decl = h.index.fileAt(header)!.symbols[0], old = h.index.fileAt(other)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'D' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    h.index.update(analyzer.analyze(other, 'int  D;'));
+    assert.equal(h.index.fileAt(other)!.symbols[0].id, old.id);
+    await h.view.handleMessage({ type: 'choose', id: old.id });
+    assert.equal(h.view.state.graph, undefined);
+    assert.equal(h.view.state.candidates.length, 1);
+    assert.equal(h.view.state.candidates[0].location.uri, uri);
+  } finally { h.view.dispose(); }
+});
+
+test('a static prototype with an implementation in only one including file still needs a choice', async () => {
+  const h = await harness(), header = 'file:///api.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'static void local(void);'));
+    h.index.update(analyzer.analyze('file:///one.c', '#include "api.h"\nstatic void local(void){}'));
+    h.index.update(analyzer.analyze('file:///two.c', '#include "api.h"\n'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'local' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph, undefined);
+    assert.deepEqual(Array.from(h.view.state.candidates, (s: any) => s.location.uri).sort(), [header, 'file:///one.c']);
+  } finally { h.view.dispose(); }
+});
+
+test('search keeps the selected declaration when no matching definition exists', async () => {
+  const h = await harness(), header = 'file:///missing.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'int missing(void);\nint missing(void);'));
+    const decl = h.index.fileAt(header)!.symbols[1];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'missing' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph.root.symbolId, decl.id);
+    assert.equal(h.view.state.candidates.length, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('a declaration replaced while opening the editor cannot redirect the relation', async () => {
+  const h = await harness(), header = 'file:///api.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'void D(void);'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'D' });
+    h.opening(async () => { h.index.update(analyzer.analyze(header, 'void B(void);')); });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph?.root.name, 'A');
+  } finally { h.view.dispose(); }
+});
+
+test('search resolves a prototype in the selected paged build context', async () => {
+  const h = await harness(), build = new RelationIndex('paged');
+  try {
+    const text = 'static int f(void);\nstatic int f(void){return 0;}';
+    h.liveText.set(uri, text);
+    for (const key of ['first', 'second']) build.update(contextualizeFacts(analyzer.analyze(uri, text),
+      { profileId: 'p', unitId: key, key, prepared: { resolvedIncludes: [] } as any }));
+    h.workspace.index = build;
+    h.workspace.indexFor = () => build;
+    const [decl, definition] = build.fileAt(uri, 'second')!.symbols;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'f' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph?.root.symbolId, definition.id);
+    assert.equal(h.opened.at(-1).options.selection.start, 0);
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
 test('symbol search refuses stale editor coordinates and opens the refreshed symbol', async () => {
   const h = await harness();
   try {

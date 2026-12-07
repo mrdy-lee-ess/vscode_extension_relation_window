@@ -126,8 +126,8 @@ test('changed file reparses while restored raw flow recomputes dependent callbac
   assert.equal((await second.request({ type: 'cache-save', versions: changed }).promise).saved, true);
   const after = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
   const previousRecord = before.entries.find(entry => entry.uri === sources[2][0]), retained = after.entries.find(entry => entry.uri === sources[2][0]);
-  assert.equal((await stat(path.join(directory, before.generation, previousRecord.name))).ino,
-    (await stat(path.join(directory, after.generation, retained.name))).ino, 'unchanged raw and derived records reuse stored bytes');
+  assert.deepEqual(await readFile(path.join(directory, before.generation, previousRecord.name)),
+    await readFile(path.join(directory, after.generation, retained.name)), 'unchanged raw and derived records reuse stored bytes');
   assert.notEqual(before.entries.find(entry => entry.uri === sources[0][0]).digest, after.entries.find(entry => entry.uri === sources[0][0]).digest,
     'changed cross-file callback results rewrite their record even when source text is unchanged');
   changed[0][1] = -1;
@@ -347,4 +347,55 @@ test('recovering a dead cache marker keeps the generations named by the manifest
   assert.equal((await restored.restore(file, updated, true, false))?.raw.text, updated);
   for (const generation of generations) assert.ok((await stat(path.join(directory, generation))).isDirectory());
   for (const marker of markers) await assert.rejects(stat(marker), { code: 'ENOENT' }, 'published recovery markers should be retired');
+}));
+
+test('restart completes backup rotation after the publisher dies just after replacing the primary', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, versionKey);
+  for (let i = 0; i < 2; i++) assert.ok((await cache.save([record(uninterrupted)])).saved);
+  const child = spawnProcess(process.execPath, ['--input-type=module', '-e', `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { require as requireTs } from 'tsx/cjs/api';
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to.endsWith('manifest.json')) process.kill(process.pid, 'SIGKILL');
+    };
+    syncBuiltinESMExports();
+    const { AnalysisCache } = requireTs('./src/analysis-cache.ts', import.meta.url);
+    const cache = await AnalysisCache.open(process.argv[1], process.argv[2]);
+    await cache.save([JSON.parse(process.argv[3])]);
+  `, directory, versionKey, JSON.stringify(record(updated))], { stdio: 'inherit' });
+  const [code, signal] = await once(child, 'exit');
+  assert.ok(signal === 'SIGKILL' || (process.platform === 'win32' && code !== 0));
+  const restored = await AnalysisCache.open(directory, versionKey);
+  assert.equal((await restored.restore(file, updated, true, false))?.raw.text, updated);
+  const primary = await readFile(path.join(directory, 'manifest.json'), 'utf8');
+  assert.equal(await readFile(path.join(directory, 'manifest.backup.json'), 'utf8'), primary);
+  const { generation, previous } = JSON.parse(primary);
+  assert.deepEqual((await readdir(directory)).filter(name => name.startsWith('generation-')).sort(), [generation, previous].sort());
+  assert.ok((await restored.save([record(updated)])).saved, 'the dead publisher must release its lock');
+}));
+
+test('independent processes publish into one cache without losing the previous generation', async () => temporary(async directory => {
+  await Promise.all(Array.from({ length: 4 }, async (_, writer) => {
+    const child = spawnProcess(process.execPath, ['--input-type=module', '-e', `
+      import { require as requireTs } from 'tsx/cjs/api';
+      const { AnalysisCache } = requireTs('./src/analysis-cache.ts', import.meta.url);
+      const cache = await AnalysisCache.open(process.argv[1], process.argv[2]);
+      for (let i = 0; i < 6; i++) {
+        const result = await cache.save([JSON.parse(process.argv[3])]);
+        if (!result.saved) throw new Error(result.reason);
+      }
+    `, directory, 'writer-' + writer, JSON.stringify(record(updated))], { stdio: 'inherit' });
+    assert.equal((await once(child, 'exit'))[0], 0);
+  }));
+  const primary = await readFile(path.join(directory, 'manifest.json'), 'utf8');
+  assert.equal(await readFile(path.join(directory, 'manifest.backup.json'), 'utf8'), primary);
+  const { key, generation, previous } = JSON.parse(primary);
+  const names = await readdir(directory);
+  assert.deepEqual(names.filter(name => name.startsWith('generation-')).sort(), [generation, previous].sort());
+  assert.ok(!names.some(name => name.startsWith('pending-')));
+  const restored = await AnalysisCache.open(directory, key);
+  assert.equal((await restored.restore(file, updated, true, false))?.raw.text, updated);
 }));

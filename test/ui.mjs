@@ -382,8 +382,8 @@ try {
   await page.exposeFunction('bridge', async message => {
     if (message.type === 'searchSymbols') {
       const results = searchReady && message.query === 'count' ? [
-        { id: 'function', name: 'count', kind: 'function', path: 'src/task.c', line: 3 },
-        ...(includeVariableMatch ? [{ id: 'variable', name: 'counter', kind: 'variable', path: 'src/state.c', line: 6 }] : []),
+        { id: 'function', name: 'count', kind: 'function', definition: false, path: 'src/task.c', line: 3 },
+        ...(includeVariableMatch ? [{ id: 'variable', name: 'counter', kind: 'variable', definition: true, path: 'src/state.c', line: 6 }] : []),
       ] : [];
       await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })),
         { type: 'symbolSearchResults', requestId: message.requestId, results });
@@ -452,7 +452,8 @@ try {
   }
   await searchToggle.click();
   await search.fill('count');
-  await page.getByRole('option', { name: /counter.*Variable.*state.c:7/ }).waitFor();
+  await page.getByRole('option', { name: /counter.*Variable definition.*state.c:7/ }).waitFor();
+  assert.ok(await page.getByRole('option', { name: /count.*Function declaration.*task.c:4/ }).isVisible());
   await search.press('ArrowDown');
   await search.press('Enter');
   await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'variable'));
@@ -512,7 +513,7 @@ try {
   const requestId = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').at(-1).requestId);
   await page.evaluate(requestId => window.dispatchEvent(new MessageEvent('message', { data: {
     type: 'symbolSearchResults', requestId, results: Array.from({ length: 30 }, (_, n) =>
-      ({ id: String(n), name: `count_${n}`, kind: 'variable', path: 'src/state.c', line: n }))
+      ({ id: String(n), name: `count_${n}`, kind: 'variable', definition: true, path: 'src/state.c', line: n }))
   } })), requestId);
   const shortOverlay = await page.locator('.symbol-search').boundingBox(), shortFooter = await page.locator('footer').boundingBox();
   assert.ok(shortOverlay.y + shortOverlay.height <= shortFooter.y, 'search results fit above the footer in a short panel');
@@ -1180,6 +1181,12 @@ try {
   await page.keyboard.press('Escape');
   await chooser.selectOption('port-1');
   assert.ok(await page.evaluate(() => window.sent.some(m => m.type === 'choose' && m.id === 'port-1')));
+  await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } })),
+    { ...state, graph: undefined, candidates: [{ ...manyCandidates[0], definition: false }, { ...manyCandidates[1], definition: true }] });
+  const mixed = page.getByRole('combobox', { name: 'Select symbol', exact: true });
+  assert.equal(await mixed.count(), 1);
+  assert.match(await mixed.locator('option').nth(1).textContent(), /declaration/);
+  assert.match(await mixed.locator('option').nth(2).textContent(), /definition/);
   await page.setViewportSize({ width: 520, height: 700 });
   const narrowSlots = await savedSymbols.boundingBox();
   assert.ok(narrowSlots && narrowSlots.x >= 0 && narrowSlots.x + narrowSlots.width <= 520, 'five slots remain together in a narrow toolbar');

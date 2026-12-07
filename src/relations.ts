@@ -1,6 +1,7 @@
 import { AccessFilter, CallbackTargets, CalleeSort, FileAnalysis, GraphData, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
 import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
+import { includeSuffix } from './include-path';
 import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys } from './navigation-pages';
 
 const callsiteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
@@ -80,6 +81,12 @@ export class RelationIndex {
   private load = <T extends SymbolRecord | ReferenceRecord>(row: Stored<T>): T =>
     typeof row === 'number' ? this.pages!.get<T>(row) : row;
   dispose(prune = true) { this.clear(prune); this.pages?.dispose(); }
+  get scratchMissing() { return this.pages?.scratchMissing; }
+  discardStore() {
+    this.search = undefined;
+    this.store = undefined;
+    this.dispose();
+  }
   private byName = new FileBuckets<SymbolRecord>(this.load);
   private functionNames = new Map<string, string>();
   private byId = new Map<string, Stored<SymbolRecord>>();
@@ -92,6 +99,7 @@ export class RelationIndex {
   private anonymousMembers = new Map<string, Stored<SymbolRecord>[]>();
   private filesByName = new Map<string, Set<string>>();
   private visibility = new Map<string, Set<string>>();
+  private includers?: Map<string, Set<string>>;
   private layouts = new Map<string, { type: SymbolRecord['type']; value: ReturnType<MemberResolver['layout']> }>();
   private memberResolver = new MemberResolver({
     symbols: name => this.symbolsNamed(name),
@@ -103,7 +111,8 @@ export class RelationIndex {
   });
   private fileOrder = new Map<string, number>();
   private nextOrder = 0;
-  private targets = new Map<string, { definitions: SymbolRecord[]; headerStatics: SymbolRecord[]; declarations: SymbolRecord[] }>();
+  private targets = new Map<string, { definitions: SymbolRecord[]; statics: SymbolRecord[]; declarations: SymbolRecord[];
+    inheritedRoots: Map<string, Set<string>> }>();
   clear(prune = true) {
     this.search?.clear(prune);
     this.generation++;
@@ -113,6 +122,7 @@ export class RelationIndex {
     this.functionArguments.clear(); this.outgoingArguments.clear();
     this.callbackRegistrations.clear();
     this.members.clear(); this.anonymousMembers.clear(); this.filesByName.clear(); this.visibility.clear();
+    this.includers = undefined;
     this.layouts.clear();
   }
   updateRelations(current: FileAnalysis, patch: Partial<Omit<FileAnalysis, 'text'>>) {
@@ -155,7 +165,7 @@ export class RelationIndex {
     const first = starts?.symbols;
     for (const [i, symbol] of symbolKeys.entries()) {
       const row = first === undefined ? symbols[i] : first + i;
-      this.byId.set(symbol.id, row); this.targets.delete(symbol.name);
+      this.byId.set(symbol.id, row);
       if (symbol.kind === 'function' && (symbol.definition || this.mode === 'bindings')) this.functionNames.set(symbol.id, symbol.name);
       if (symbol.anonymousMemberOf) {
         const members = this.anonymousMembers.get(symbol.anonymousMemberOf) ?? [];
@@ -197,6 +207,8 @@ export class RelationIndex {
     this.generation++;
   }
   private remember(key: string, current: FileAnalysis) {
+    this.includers = undefined;
+    this.targets.clear();
     const previous = this.files.get(key);
     if (previous) this.unindex(previous);
     this.layouts.clear(); this.visibility.clear();
@@ -225,6 +237,8 @@ export class RelationIndex {
     this.observedVersion = version;
   }
   private unindex(file: FileAnalysis) {
+    this.includers = undefined;
+    this.targets.clear();
     this.layouts.clear();
     this.visibility.clear();
     const basename = file.uri.split('/').pop()!;
@@ -241,7 +255,6 @@ export class RelationIndex {
       this.members.delete(id); this.anonymousMembers.delete(id);
     }
     const names = keys?.symbols ?? new Set(file.symbols.map(s => s.name));
-    for (const name of names) this.targets.delete(name);
     this.byName.remove(fileKey(file), names);
     if (this.mode === 'bindings') return;
     const entries = keys ?? removalKeys(file);
@@ -306,31 +319,106 @@ export class RelationIndex {
     const value = this.memberResolver.layout(symbol);
     this.layouts.set(symbol.id, { type: symbol.type, value }); return value;
   }
+  private includesOf(key: string): { key: string; start: number; conditional?: boolean }[] {
+    const file = this.files.get(key);
+    if (!file) return [];
+    if (file.context) return file.context.prepared.resolvedIncludes.flatMap(include =>
+      include.key ? [{ key: include.key, start: include.start }] : []);
+    return file.includes.flatMap((include, i) => {
+      const relative = new URL(include, key).href, suffix = includeSuffix(include);
+      const site = file.includeSites?.[i];
+      const matches = !(site?.system ?? file.systemIncludes?.includes(include)) && this.files.has(relative) ? [relative]
+        : [...(this.filesByName.get(encodeURIComponent(suffix.split('/').pop()!)) ?? [])]
+          .filter(candidate => decodeURIComponent(candidate).endsWith('/' + suffix));
+      return matches.map(key => ({ key, start: site?.start ?? -1, conditional: site?.conditional || matches.length > 1 }));
+    });
+  }
   private visibleFiles(uri: string): Set<string> {
     const cached = this.visibility.get(uri);
     if (cached) return cached;
     const visible = new Set([uri]), queue = [uri];
     for (let i = 0; i < queue.length; i++) {
-      const context = this.files.get(queue[i])?.context;
-      if (context) { for (const include of context.prepared.resolvedIncludes) if (include.key && !visible.has(include.key)) { visible.add(include.key); queue.push(include.key); } continue; }
-      for (const include of this.files.get(queue[i])?.includes ?? []) {
-        const relative = new URL(include, queue[i]).href;
-        const quoted = !this.files.get(queue[i])?.systemIncludes?.includes(include);
-        const matches = quoted && this.files.has(relative) ? [relative] : [...(this.filesByName.get(encodeURIComponent(include.split('/').pop()!)) ?? [])]
-          .filter(candidate => decodeURIComponent(candidate).endsWith('/' + include));
-        for (const candidate of matches) if (!visible.has(candidate)) { visible.add(candidate); queue.push(candidate); }
-      }
+      for (const { key } of this.includesOf(queue[i])) if (!visible.has(key)) { visible.add(key); queue.push(key); }
     }
     this.visibility.set(uri, visible);
     return visible;
+  }
+  private translationRoots(key: string) {
+    // Test harnesses can include implementation files directly.
+    if (!this.includers) {
+      this.includers = new Map();
+      for (const parent of this.files.keys()) for (const child of this.includesOf(parent)) {
+        let parents = this.includers.get(child.key);
+        if (!parents) this.includers.set(child.key, parents = new Set());
+        parents.add(parent);
+      }
+    }
+    const seen = new Set([key]), roots: string[] = [];
+    for (const file of seen) {
+      const parents = this.includers.get(file);
+      const source = this.files.get(file);
+      // Without compile commands an included .c may also be compiled on its own.
+      if (!parents || (source && !source.context && /\.c$/i.test(source.uri))) roots.push(file);
+      if (parents) for (const parent of parents) seen.add(parent);
+    }
+    return roots.length ? roots : [key];
+  }
+  // Follow textual include order up to the reference. A later implementation can
+  // satisfy a visible static prototype, but cannot introduce visibility by itself.
+  private declarationLimits(root: string, key: string, offset: number) {
+    const limits = new Map<string, { end: number; conditional: boolean }>();
+    const stack = [{ key: root, includes: this.includesOf(root), next: 0 }];
+    limits.set(root, { end: Infinity, conditional: false });
+    while (stack.length) {
+      const file = stack[stack.length - 1], child = file.includes[file.next++];
+      const limit = limits.get(file.key)!;
+      if (file.key === key && (!child || child.start >= offset)) {
+        limit.end = offset;
+        break;
+      }
+      if (!child) { limit.end = Infinity; stack.pop(); continue; }
+      if (limits.has(child.key)) continue;
+      limit.end = child.start;
+      limits.set(child.key, { end: Infinity, conditional: limit.conditional || !!child.conditional });
+      stack.push({ key: child.key, includes: this.includesOf(child.key), next: 0 });
+    }
+    return limits;
+  }
+  private unconditional(symbol: SymbolRecord) {
+    const guard = this.files.get(locationKey(symbol.location))?.guard;
+    return symbol.conditions.every(condition => condition === guard?.condition);
   }
   private targetsFor(name: string, cache = this.pages ? undefined : this.targets) {
     let targets = cache?.get(name);
     if (!targets) {
       const all = this.symbolsNamed(name).filter(s => !s.memberOf);
-      targets = {
-        definitions: all.filter(s => s.storage === 'global' && s.definition && s.kind !== 'type'),
-        headerStatics: all.filter(s => s.storage === 'static' && /\.h$/i.test(s.location.uri)),
+      const statics = all.filter(s => s.storage === 'static' && !s.scope);
+      const prototypes = statics.filter(s => !s.definition && s.kind === 'function' && this.unconditional(s));
+      const inheritedRoots = new Map<string, Set<string>>();
+      // C function definitions without a storage specifier inherit the linkage
+      // of an earlier prototype in each translation unit that includes them.
+      const definitions = all.filter(s => {
+        if (s.storage !== 'global' || !s.definition || s.kind === 'type') return false;
+        if (s.kind !== 'function' || !prototypes.length) return true;
+        const key = locationKey(s.location);
+        const hasPrivatePrototype = (root: string) => {
+          const visible = this.visibleFiles(root);
+          if (!prototypes.some(p => visible.has(locationKey(p.location)))) return false;
+          const limits = this.declarationLimits(root, key, s.location.start);
+          return prototypes.some(p => {
+            const limit = limits.get(locationKey(p.location));
+            return limit && !limit.conditional && p.location.start < limit.end;
+          });
+        };
+        const roots = this.translationRoots(key);
+        const privateRoots = hasPrivatePrototype(key) ? roots : roots.filter(hasPrivatePrototype);
+        if (privateRoots.length) {
+          inheritedRoots.set(s.id, new Set(privateRoots));
+          statics.push(s);
+        }
+        return privateRoots.length < roots.length;
+      });
+      targets = { definitions, statics, inheritedRoots,
         declarations: all.filter(s => (s.kind === 'function' || s.kind === 'variable') && !s.definition && !s.scope)
       };
       if (cache !== this.targets || all.length) cache?.set(name, targets);
@@ -372,12 +460,26 @@ export class RelationIndex {
     const sameFile = here.filter(s => s.storage === 'global' && s.definition && s.kind !== 'type');
     if (sameFile.some(s => s.conditions.length === 0)) return [...localTargets, ...statics, ...sameFile];
     const targets = this.targetsFor(ref.name, targetsCache);
-    const definitions = targets.definitions.filter(active), { headerStatics, declarations } = targets;
-    // A header-local static is only a candidate in files that include that header.
-    const included = headerStatics.filter(s => this.visibleFiles(locationKey(ref.location)).has(locationKey(s.location)));
-    if (definitions.length || included.length) return [...localTargets, ...statics, ...definitions, ...included];
-    return [...localTargets, ...externDeclarations, ...statics, ...declarations.filter(s =>
-      (s.storage !== 'static' || s.location.uri === ref.location.uri))];
+    const definitions = targets.definitions.filter(active), { declarations } = targets;
+    const local = new Map(statics.map(s => [s.id, s]));
+    let external = true;
+    if (targets.statics.length) {
+      external = false;
+      for (const root of this.translationRoots(key)) {
+        const visible = this.visibleFiles(root);
+        const candidates = targets.statics.filter(s =>
+          targets.inheritedRoots.get(s.id)?.has(root) ?? visible.has(locationKey(s.location)));
+        if (!candidates.length) { external = true; continue; }
+        const limits = this.declarationLimits(root, key, ref.location.start);
+        const declared = candidates.filter(s => s.location.start <= (limits.get(locationKey(s.location))?.end ?? -1));
+        if (!declared.some(s => this.unconditional(s) && !limits.get(locationKey(s.location))!.conditional)) external = true;
+        if (!declared.length) continue;
+        const implementations = candidates.filter(s => s.definition);
+        for (const s of implementations.length ? implementations : declared) local.set(s.id, s);
+      }
+    }
+    if (external && !definitions.length) localTargets.push(...externDeclarations, ...declarations.filter(s => s.storage !== 'static'));
+    return [...localTargets, ...local.values(), ...(external ? definitions.filter(s => !local.has(s.id)) : [])];
   }
   fileAt(uri: string, context?: string) { return this.files.get(context ?? uri) ?? [...this.files.values()].find(file => file.uri === uri && (!context || file.context?.unitId === context)); }
   contextsAt(uri: string) { return [...this.files.values()].filter(file => file.uri === uri); }
@@ -483,6 +585,11 @@ export class RelationIndex {
   relations(id: string, mode: RelationMode, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false): RelationGroup[] {
     const target = this.symbol(id);
     if (!target) return [];
+    if (!target.definition && (target.kind === 'function' || target.kind === 'variable')) {
+      const candidates = this.resolve({ id: '', name: target.name, kind: 'declaration', location: target.location, conditions: target.conditions, macroIds: [] });
+      if (candidates.length === 1 && candidates[0].definition && candidates[0].kind === target.kind)
+        return this.relations(candidates[0].id, mode, filter, sort, includeFunctionArguments);
+    }
     if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments);
     const groups = new Map<string, RelationGroup>();
     const argumentsFound = includeFunctionArguments && target.kind === 'function' && (mode === 'callers' || mode === 'both')
@@ -522,8 +629,9 @@ export class RelationIndex {
     if (!rootSymbol) return undefined;
     if (rootSymbol.kind === 'variable' && (mode === 'callees' || mode === 'both')) mode = 'callers';
     const both = mode === 'both';
-    let count = 0, truncated = false;
-    const make = (symbol: SymbolRecord | undefined, group: RelationGroup | undefined, key: string, remaining: number, path: Set<string>, direction: Exclude<RelationMode, 'both'>, limit: number): GraphNode => {
+    type Direction = Exclude<RelationMode, 'both'>;
+    const pending: { node: GraphNode; levels: number; path: Set<string>; direction: Direction }[] = [];
+    const make = (symbol: SymbolRecord | undefined, group: RelationGroup | undefined, key: string, remaining: number, path: Set<string>, direction: Direction): GraphNode => {
       const cycle = !!symbol && path.has(symbol.id);
       const node: GraphNode = { key, symbolId: symbol?.id, name: symbol?.memberOf ? `${symbol.containerName}.${symbol.name}` : symbol?.name ?? group!.name,
         kind: symbol?.kind ?? group!.kind, location: symbol?.location ?? group!.sites[0].location,
@@ -535,29 +643,42 @@ export class RelationIndex {
         // Candidate IDs are resolver metadata; the view only needs ambiguity and actual sites.
         conditions: symbol?.conditions ?? [], sites: group?.sites.map(({ candidates, ...site }) => site) ?? [], children: [], cycle,
         expanded: false, ambiguous: group?.sites.some(s => s.ambiguous) ?? false };
-      count++;
       const levels = key in expanded ? expanded[key] : remaining;
       if (symbol && levels > 0 && !cycle && (direction !== 'callees' || symbol.kind === 'function')) {
         node.expanded = true;
         const nextPath = new Set(path).add(symbol.id);
-        for (const child of this.relations(symbol.id, direction, key === 'root' ? filter : 'all', sort, includeFunctionArguments)) {
-          if (count >= limit) { truncated = true; break; }
-          const childKey = both && key === 'root' ? `${direction}:${child.key}` : child.key;
-          node.children.push(make(child.symbol, child, `${key}/${encodeURIComponent(childKey)}`, levels - 1, nextPath, direction, limit));
-        }
+        pending.push({ node, levels, path: nextPath, direction });
       }
       return node;
     };
     const levels = Math.max(0, Math.min(8, depth));
-    const root = make(rootSymbol, undefined, 'root', levels, new Set(), mode === 'both' ? 'callees' : mode, both ? 151 : 300);
+    const root = make(rootSymbol, undefined, 'root', levels, new Set(), mode === 'both' ? 'callees' : mode);
     const callers: GraphNode[] | undefined = both ? [] : undefined;
-    if (callers && (expanded.root ?? levels) > 0) {
-      for (const child of this.relations(id, 'callers', 'all', 'name', includeFunctionArguments)) {
-        if (count >= 300) { truncated = true; break; }
-        callers.push(make(child.symbol, child, `root/${encodeURIComponent('callers:' + child.key)}`,
-          (expanded.root ?? levels) - 1, new Set([id]), 'callers', 300));
+    const graph: GraphData = { root, callers, truncated: false };
+    let remaining = 299;
+    // Fill each level before expanding its children. Share the root budget only
+    // when both directions actually need it.
+    for (let i = 0; i < pending.length; i++) {
+      const { node, direction, levels, path } = pending[i];
+      const groups = this.relations(node.symbolId!, direction, node === root ? filter : 'all', sort, includeFunctionArguments);
+      const incoming = node === root && callers ? this.relations(id, 'callers', 'all', 'name', includeFunctionArguments) : [];
+      const add = (items: RelationGroup[], output: GraphNode[], side: Direction, limit: number) => {
+        const count = Math.min(items.length, limit);
+        for (let n = 0; n < count; n++) {
+          const child = items[n], key = both && node === root ? `${side}:${child.key}` : child.key;
+          output.push(make(child.symbol, child, `${node.key}/${encodeURIComponent(key)}`, levels - 1, path, side));
+        }
+        remaining -= count;
+        return items.length - count;
+      };
+      const omitted = add(groups, node.children, direction, remaining - Math.min(incoming.length, 149));
+      const omittedCallers = callers ? add(incoming, callers, 'callers', remaining) : 0;
+      if (omitted || omittedCallers) {
+        graph.truncated = true;
+        if (node === root) graph.omittedDirect = both ? { callers: omittedCallers, callees: omitted } : { [direction]: omitted };
+        break;
       }
     }
-    return { root, callers, truncated };
+    return graph;
   }
 }

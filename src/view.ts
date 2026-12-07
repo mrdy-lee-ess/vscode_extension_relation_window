@@ -228,16 +228,19 @@ export class RelationView implements vscode.Disposable {
     }
     if (!candidates.length) { this.pendingTrack = true; return false; }
     if (candidates.length > 1) {
-      this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
-      this.callbackFocus = undefined; this.state.callback = undefined;
-      this.state.graph = undefined; this.state.context = undefined;
-      this.state.candidates = candidates; await this.refresh(); return true;
+      await this.showCandidates(candidates); return true;
     }
     // Cursor movement inside an unchanged symbol must not resend a large graph to WSL.
     if (this.root?.id === candidates[0].id && this.state.graph) return false;
     this.activity.fire('editor-selection');
     await this.setRoot(candidates[0]);
     return true;
+  }
+  private showCandidates(candidates: SymbolRecord[]) {
+    this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
+    this.callbackFocus = undefined; this.state.callback = undefined;
+    this.state.graph = undefined; this.state.context = undefined;
+    this.state.candidates = candidates; return this.refresh();
   }
   private setRoot(symbol: SymbolRecord) {
     this.selectionRequest++;
@@ -627,7 +630,7 @@ export class RelationView implements vscode.Disposable {
           search.matches.sort((a, b) => symbolNameRank(a.symbol.name, text, folded) - symbolNameRank(b.symbol.name, text, folded));
           search.matches.length = Math.min(search.matches.length, limit);
         }
-        const results: SymbolSearchResult[] = search.matches.map(({ symbol: { id, name, kind, location } }) => ({ id, name, kind,
+        const results: SymbolSearchResult[] = search.matches.map(({ symbol: { id, name, kind, definition, location } }) => ({ id, name, kind, definition,
           path: vscode.workspace.asRelativePath(vscode.Uri.parse(location.uri)), line: location.line }));
         await view.webview.postMessage({ type: 'symbolSearchResults', requestId: search.requestId, results, unavailable: !current });
         break;
@@ -659,10 +662,21 @@ export class RelationView implements vscode.Disposable {
           return;
         }
         this.activity.fire('open');
-        const location = current.location;
+        const location = current.location, documentVersion = document.version;
         await this.openSource(bom ? { ...location, column: location.column - (location.line === 0 ? bom : 0),
           endColumn: location.endColumn - (location.endLine === 0 ? bom : 0) } : location);
-        if (!this.disposed && !this.state.locked && this.selectionRequest === selectionRequest && this.slotRecallRequest === slotRequest) await this.setRoot(current);
+        const following = () => !this.disposed && this.workspace.foreground && !this.state.locked &&
+          this.selectionRequest === selectionRequest && this.slotRecallRequest === slotRequest && document.version === documentVersion &&
+          this.workspace.indexFor(loc.uri) === index && index.fileAt(location.uri, location.context) === file;
+        if (!following()) break;
+        if (current.definition) { await this.setRoot(current); break; }
+        const version = index.version;
+        const reply = await this.query(index, { kind: 'selection', uri: location.uri, key: locationKey(location), offset: location.start });
+        if (!reply || !following() || index.version !== version) break;
+        const candidates = reply.value.candidates.filter(s => s.kind === current.kind && s.name === current.name);
+        if (!candidates.some(s => s.definition)) await this.setRoot(current);
+        else if (candidates.length > 1) await this.showCandidates(candidates);
+        else await this.setRoot(candidates[0]);
         break;
       }
       case 'preview': if (typeof m.id === 'string' && this.locations.has(m.id)) { this.preview(m.id); this.publish(); } break;
@@ -706,15 +720,23 @@ export class RelationView implements vscode.Disposable {
         break;
       }
       case 'choose': if (typeof m.id === 'string') {
-        let choices = this.state.candidates;
         if (this.callbackFocus) {
           const focus = this.callbackFocus, index = this.index, version = index.version;
           const reply = await this.query(index, { kind: 'selection', uri: focus.uri, key: this.contextKey(focus.uri, index), offset: focus.offset });
           if (!reply || this.callbackFocus !== focus || this.index !== index || index.version !== version) break;
-          choices = reply.value.callbackText === focus.text ? reply.value.callback?.targets ?? [] : [];
+          const symbol = reply.value.callbackText === focus.text ? reply.value.callback?.targets.find(s => s.id === m.id) : undefined;
+          if (symbol) await this.setRoot(symbol); else await this.refresh();
+          break;
         }
-        const symbol = choices.find(s => s.id === m.id);
-        if (symbol) await this.setRoot(symbol); else if (this.callbackFocus) await this.refresh();
+        const choices = this.state.candidates, selected = choices.find(s => s.id === m.id);
+        if (!selected) break;
+        const index = this.index, version = index.version, request = ++this.selectionRequest;
+        const reply = await this.query(index, { kind: 'symbol', id: selected.id });
+        if (!reply || this.disposed || !this.workspace.foreground || this.state.locked || this.selectionRequest !== request ||
+            this.state.candidates !== choices || this.index !== index || index.version !== version) break;
+        const current = reply.value;
+        if (current && current.name === selected.name && current.kind === selected.kind && current.definition === selected.definition) await this.setRoot(current);
+        else { this.state.candidates = choices.filter(s => s !== selected); await this.refresh(); }
       } break;
       case 'mode': if (m.value === 'references' || m.value === 'callers' || m.value === 'callees' || m.value === 'both') { this.slotRecallRequest++; this.clearHistory(); this.state.mode = m.value; this.expanded = {}; await this.refresh(); } break;
       case 'access': if (m.value === 'all' || m.value === 'read' || m.value === 'write' || m.value === 'readwrite' || m.value === 'address') {

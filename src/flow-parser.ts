@@ -2,6 +2,7 @@ import { Node } from 'web-tree-sitter';
 import { FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement as Statement, GlobalInitializer, Location, locationKey } from './model';
 import { literalCondition, splitStatement, SplitStatement } from './split-statements';
 import { declaredType, declarator } from './type-info';
+import { genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
 
 type Locate = (node: Node) => Location;
 function ancestor(node: Node, type: string): Node | undefined {
@@ -10,8 +11,14 @@ function ancestor(node: Node, type: string): Node | undefined {
 export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick<ReadonlySet<number>, 'has'>, skipInactive = true, namespace = '', context?: (node: Node) => string[], basic = false) {
   const programs: FlowProgram[] = [], initializers: GlobalInitializer[] = [];
   const present = (node: Node) => !active || active.has(node.id);
+  const associations = (node: Node) => node.namedChildren.filter(child => child.type !== 'comment').filter((_, i) => i > 0 && i % 2 === 0);
   function hasSideEffects(node: Node | null): boolean {
-    if (!node || !present(node) || ['sizeof_expression','alignof_expression','attribute_specifier','attribute_declaration'].includes(node.type)) return false;
+    if (!node || !present(node) || ['alignof_expression','attribute_specifier','attribute_declaration'].includes(node.type)) return false;
+    if (node.type === 'sizeof_expression') return sizeofBounds(node).some(hasSideEffects);
+    if (node.type === 'generic_expression') {
+      const selected = genericSelection(node);
+      return selected ? hasSideEffects(selected) : associations(node).some(hasSideEffects);
+    }
     return ['call_expression','assignment_expression','update_expression'].includes(node.type) || node.namedChildren.some(hasSideEffects);
   }
   function expression(node: Node | null | undefined, locals: FlowLocal[], ranges: Map<string, {start:number;end:number; declaration:number}>, fn: string, depth = 0): Expr {
@@ -20,9 +27,19 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     if (!node || !present(node) || depth >= 48) return unknown();
     const expr = (value: Node | null | undefined) => expression(value, locals, ranges, fn, depth + 1);
     const field = (name: string) => expr(node.childForFieldName(name));
-    // Unevaluated operands have no side effects, but their result is not zero.
-    // Without ABI/layout sizes retain an unknown value (not a zero-byte write).
-    if (['sizeof_expression','alignof_expression','attribute_specifier','attribute_declaration'].includes(node.type)) return unknown();
+    // A VLA bound can have side effects even though the byte count is unknown.
+    if (node.type === 'sizeof_expression') {
+      const sizes = sizeofBounds(node).filter(hasSideEffects);
+      return sizes.length ? {kind:'unknown',children:sizes.map(expr),location} : unknown();
+    }
+    if (['alignof_expression','attribute_specifier','attribute_declaration'].includes(node.type)) return unknown();
+    if (node.type === 'generic_expression') {
+      const selected = genericSelection(node);
+      if (selected) return expr(selected);
+      // Preserve possible writes without guessing a callable result.
+      const choices = associations(node);
+      return choices.some(hasSideEffects) ? {kind:'unknown',children:[{kind:'choice',values:choices.map(expr),location}],location} : unknown();
+    }
     if (node.type === 'identifier') {
       const candidates = locals.filter(local => { const range = ranges.get(local.id)!; return local.name === node.text && range.start <= node.startIndex && range.end > node.startIndex && (local.parameter !== undefined || range.declaration <= node.startIndex); });
       candidates.sort((a,b) => { const x=ranges.get(a.id)!,y=ranges.get(b.id)!; return (x.end-x.start)-(y.end-y.start) || y.declaration-x.declaration; });
@@ -77,7 +94,9 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     }
     const effects:Node[]=[];
     function sideEffects(current:Node){
-      if(['sizeof_expression','alignof_expression'].includes(current.type))return;
+      if(current.type==='alignof_expression')return;
+      if(current.type==='sizeof_expression'){sizeofBounds(current).forEach(sideEffects);return;}
+      if(current.type==='generic_expression'){if(hasSideEffects(current))effects.push(current);return;}
       // Preserve conditional execution inside otherwise unmodeled arithmetic
       // or unary expressions instead of flattening their writes and calls.
       if(['call_expression','assignment_expression','update_expression'].includes(current.type) ||
@@ -128,7 +147,7 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
       };
       function statements(current:Node|null|undefined):Statement[] {
         if(!current||!present(current)||current.type==='function_definition')return[];
-        if(['sizeof_expression','alignof_expression','type_definition','preproc_def','preproc_function_def','preproc_include','preproc_call'].includes(current.type))return[];
+        if(['alignof_expression','type_definition','preproc_def','preproc_function_def','preproc_include','preproc_call'].includes(current.type))return[];
         if(current.type==='return_statement')return guarded(current,[{kind:'return',value:expr(current.namedChildren[0])}]);
         if(current.type==='declaration')return current.childrenForFieldName('declarator').flatMap(child=>{
           const value=child.childForFieldName('value'), target=child.childForFieldName('declarator'),name=target&&declarator(target).name;
@@ -188,7 +207,8 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         if(skipInactive && typeof literal==='boolean')return literal?yes:no;
         return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:yes,otherwise:no}];
       }
-      programs.push({id,locals,params,body:statements(body)});return;
+      const entry: Statement[] = parameterBounds(outerParams).filter(hasSideEffects).map(size => ({kind:'expression',value:expr(size)}));
+      programs.push({id,locals,params,body:entry.concat(statements(body))});return;
     }
     if(node.type==='declaration' && !ancestor(node,'function_definition'))for(const child of node.childrenForFieldName('declarator')){
       const value=child.childForFieldName('value'),target=child.childForFieldName('declarator'),name=target&&declarator(target).name;

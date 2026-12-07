@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { navigationFields, type NavigationKeys } from './navigation-pages';
@@ -21,10 +21,13 @@ function sqlite() {
 export class SearchStore {
   static get supported() { return !!sqlite()?.StatementSync?.prototype.iterate; }
   private directory?: string;
+  private identity?: { dev: number; ino: number; schema: number };
   static temporary(navigationFormat?: 'portable') {
     const dir = createScratchDirectory('search');
     try {
       const store = new SearchStore(path.join(dir, 'lookup.sqlite'), navigationFormat);
+      const { dev, ino } = statSync(store.filename);
+      store.identity = { dev, ino, schema: store.schemaVersion() };
       store.directory = dir; process.once('exit', store.cleanup);
       return store;
     } catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
@@ -37,6 +40,19 @@ export class SearchStore {
       this.directory = undefined;
     }
   };
+  private schemaVersion() { return Number(this.db.prepare('PRAGMA schema_version').get()?.schema_version); }
+  usableForRebuild() {
+    try {
+      const current = statSync(this.filename);
+      if (!this.identity || current.dev !== this.identity.dev || current.ino !== this.identity.ino ||
+          this.schemaVersion() !== this.identity.schema) return false;
+      return this.db.prepare('PRAGMA quick_check(1)').get()?.quick_check === 'ok';
+    } catch { return false; }
+  }
+  rollback() {
+    // FULL and IOERR can end the transaction before control returns to JS.
+    try { this.db.exec('ROLLBACK'); } catch { /* Preserve the original write error. */ }
+  }
   readonly db: DatabaseSync;
   private statements = new Map<string, StatementSync>();
   private paths = new Map<string, number>();
@@ -129,7 +145,7 @@ export class SearchStore {
       this.db.exec('COMMIT');
       return paged ? { id: rev, hints, paged } : { id: rev, hints };
     } catch (error) {
-      this.db.exec('ROLLBACK'); this.paths.clear();
+      this.rollback(); this.paths.clear();
       if (paged) this.unlinkPages(paged);
       throw error;
     }
@@ -181,7 +197,7 @@ export class SearchView {
       if (previous !== undefined) retired = this.detach(previous);
       this.publishVersion();
       this.store.db.exec('COMMIT');
-    } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    } catch (error) { this.store.rollback(); throw error; }
     this.version++;
     if (retired) this.store.unlinkPages(retired);
     this.observe(key, rev, file, first);
@@ -211,7 +227,7 @@ export class SearchView {
     let retired: string | undefined;
     this.store.db.exec('BEGIN IMMEDIATE');
     try { retired = this.detach(rev); this.publishVersion(); this.store.db.exec('COMMIT'); }
-    catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    catch (error) { this.store.rollback(); throw error; }
     this.version++;
     if (retired) this.store.unlinkPages(retired);
     this.forget(key);
@@ -225,7 +241,7 @@ export class SearchView {
       this.store.statement('DELETE FROM active WHERE view=?').run(this.view);
       this.publishVersion();
       this.store.db.exec('COMMIT');
-    } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    } catch (error) { this.store.rollback(); throw error; }
     this.version++;
     for (const row of retired ?? []) if (typeof row.paged === 'string') this.store.unlinkPages(row.paged);
     this.files.clear(); this.versions.clear();

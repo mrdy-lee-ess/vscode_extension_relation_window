@@ -19,13 +19,13 @@ export function declarator(node: Node): { name?: Node; functionLike: boolean; po
   };
 }
 
-export function aggregateId(node: Node, uri: string) {
+export function aggregateId(node: Node, uri: string, start = (n: Node) => n.startIndex) {
   const name = node.childForFieldName('name');
-  return name ? `${uri}#${name.startIndex}` : `${uri}#${node.startIndex}:aggregate`;
+  return name ? `${uri}#${start(name)}` : `${uri}#${start(node)}:aggregate`;
 }
 
 // Layers run from the declared identifier outwards: *items[2] is array, pointer.
-export function declaredType(declaration: Node, declarator: Node, uri: string): CType | undefined {
+export function declaredType(declaration: Node, declarator: Node, uri: string, start?: (node: Node) => number): CType | undefined {
   const base = declaration.childForFieldName('type');
   if (!base) return undefined;
   const layers: CType['layers'] = [];
@@ -38,17 +38,17 @@ export function declaredType(declaration: Node, declarator: Node, uri: string): 
   }
   if (['struct_specifier', 'union_specifier', 'enum_specifier'].includes(base.type)) {
     return { name: base.childForFieldName('name')?.text ?? '', tag: base.type.split('_')[0] as CType['tag'],
-      id: base.childForFieldName('body') ? aggregateId(base, uri) : undefined, layers };
+      id: base.childForFieldName('body') ? aggregateId(base, uri, start) : undefined, layers };
   }
   return { name: base.text, layers };
 }
 
 function writtenType(declaration: Node, target: Node, location: (node: Node) => Location): TypedExpression | undefined {
-  const at = location(declaration), type = declaredType(declaration, target, locationKey(at));
+  const at = location(declaration), type = declaredType(declaration, target, locationKey(at), node => location(node).start);
   if (!type) return undefined;
   let block = declaration.parent;
   while (block && !['compound_statement', 'for_statement'].includes(block.type)) block = block.parent;
-  return { kind: 'type', type, location: at, scope: block ? { start: block.startIndex, end: block.endIndex } : undefined };
+  return { kind: 'type', type, location: at, scope: block ? { start: location(block).start, end: location(block).end } : undefined };
 }
 
 export function typedExpression(node: Node, location: (node: Node) => Location, depth = 0): TypedExpression | undefined {

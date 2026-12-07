@@ -1,4 +1,5 @@
 import { registrationField } from './registration-storage';
+import { includeSuffix } from './include-path';
 import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 import { cIdentifierNames, identifier, tokenizeC } from './c-tokens';
@@ -179,8 +180,9 @@ export class IncrementalAnalysis {
       for (const include of file.includes) {
         const relative = uris.get(new URL(include, file.uri).href);
         if (!file.systemIncludes?.includes(include) && relative !== undefined) { context[i].add(relative); continue; }
-        for (const candidate of names.get(encodeURIComponent(include.split('/').pop()!)) ?? []) {
-          if (decodeURIComponent(files[candidate].uri).endsWith('/' + include)) context[i].add(candidate);
+        const suffix = includeSuffix(include);
+        for (const candidate of names.get(encodeURIComponent(suffix.split('/').pop()!)) ?? []) {
+          if (decodeURIComponent(files[candidate].uri).endsWith('/' + suffix)) context[i].add(candidate);
         }
       }
     });
