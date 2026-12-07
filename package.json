@@ -509,6 +509,7 @@
     "test:build-context-performance": "tsx test/build-context-performance.ts"
   },
   "dependencies": {
+    "iconv-lite": "0.6.3",
     "minimatch": "10.2.6",
     "tree-sitter-c": "0.24.1",
     "tree-sitter-make": "1.1.1",

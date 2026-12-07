@@ -7,13 +7,15 @@ export type NavigationQuery =
   | { kind: 'symbol'; id: string }
   | { kind: 'graph'; root: { id: string; name: string; uri: string }; mode: RelationMode; depth: number;
       expanded: Record<string, number>; filter: AccessFilter; sort: CalleeSort; includeFunctionArguments: boolean }
-  | { kind: 'functions'; text: string; limit: number };
+  | { kind: 'functions'; text: string; limit: number }
+  | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] };
 
 interface NavigationResults {
   selection: { candidates: SymbolRecord[]; callback?: CallbackTargets; callbackText?: string };
   symbol: SymbolRecord | undefined;
   graph: { symbol?: SymbolRecord; graph?: GraphData };
   functions: SymbolRecord[];
+  symbols: SymbolRecord[];
 }
 
 export type NavigationResult<Q extends NavigationQuery> = NavigationResults[Q['kind']];
@@ -40,6 +42,7 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
     }
     case 'symbol': return index.symbol(query.id);
     case 'functions': return index.findFunctions(query.text, query.limit);
+    case 'symbols': return index.findSymbols(query.text, query.limit, query.excludeUris);
     case 'graph': {
       const root = query.root;
       let symbol = index.symbol(root.id);

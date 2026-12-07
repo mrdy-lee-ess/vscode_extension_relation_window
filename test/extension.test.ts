@@ -374,6 +374,15 @@ export async function run() {
   assert.equal(vscode.window.activeTextEditor?.document.uri.toString(), faultDocument.uri.toString(), 'Context can navigate into a different file');
   assert.ok(vscode.window.activeTextEditor?.selection.active.isEqual(countPosition));
   assert.equal(api.view.state.graph?.root.name, 'fault_count', 'Context variable click switches to variable relations');
+  for (const [requestId, name, query] of [[1, 'background_task', 'BACKGROUND'], [2, 'fault_count', 'FAULT_COU']] as const) {
+    await api.view.handleMessage({ type: 'searchSymbols', requestId, query });
+    const match = api.view.symbolSearch?.matches.find(({ symbol }: { symbol: { name: string } }) => symbol.name === name)?.symbol;
+    assert.ok(match, `the index supplies a ${name} search result`);
+    await api.view.handleMessage({ type: 'openSearchSymbol', requestId, id: match.id });
+    assert.equal(vscode.window.activeTextEditor?.document.uri.toString(), requestId === 1 ? document.uri.toString() : faultDocument.uri.toString());
+    assert.equal(vscode.window.activeTextEditor?.document.getText(vscode.window.activeTextEditor.selection), name);
+    assert.equal(api.view.state.graph?.root.name, name);
+  }
   const excludedDocument = await vscode.workspace.openTextDocument(excludedUri);
   if (process.platform === 'win32') {
     assert.equal(api.workspace.eligible(excludedUri.with({ path: excludedUri.path.toLowerCase() })), false, 'Windows exclusions ignore path casing');

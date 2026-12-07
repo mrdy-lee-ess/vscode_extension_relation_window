@@ -1,5 +1,5 @@
 import type { Access, GraphNode, Kind } from '../src/model';
-import type { ViewState } from '../src/view-state';
+import type { SymbolSearchResult, ViewState } from '../src/view-state';
 import { nodePreviewId, canExpandNode } from '../src/view-state';
 import type { Diagnostics } from '../src/diagnostics';
 import type { SlotSummary } from '../src/relation-slots';
@@ -425,11 +425,123 @@ goToPin.setAttribute('aria-label', 'Go to pinned symbol'); goToPin.hidden = true
 const skipLabel = el('label', 'skip'); const skip = el('input'); skip.type = 'checkbox';
 skipLabel.title = 'Skip branches disabled by literal #if/#elif 0 or 1. Macro conditions (#ifdef, #ifndef, defined) are kept; #define and #undef are not evaluated.';
 skip.onchange = () => send('skip', { value: skip.checked }); skipLabel.append(skip, document.createTextNode('Skip inactive branches'));
-const userGuide = button('Help · 사용법', () => send('help'), '한국어 / English · Quick start, settings and troubleshooting · 오프라인 사용 설명서');
+const userGuide = button('Help', () => send('help'), '한국어 / English · Quick start, settings and troubleshooting · 오프라인 사용 설명서');
+userGuide.setAttribute('aria-label', 'Help · 사용법');
 userGuide.classList.add('user-guide');
+const toolbarHelp = el('div', 'toolbar-help');
+const symbolSearch = el('div', 'symbol-search');
+symbolSearch.id = 'symbol-search'; symbolSearch.hidden = true;
+const symbolInput = el('input');
+symbolInput.placeholder = 'Search functions and variables…';
+symbolInput.maxLength = 256;
+symbolInput.autocomplete = 'off'; symbolInput.spellcheck = false;
+symbolInput.setAttribute('role', 'combobox');
+symbolInput.setAttribute('aria-label', 'Search symbols');
+symbolInput.setAttribute('aria-autocomplete', 'list');
+symbolInput.setAttribute('aria-expanded', 'false');
+const searchPopup = el('div', 'symbol-search-popup'); searchPopup.hidden = true;
+const searchStatus = el('div', 'symbol-search-status'); searchStatus.setAttribute('role', 'status');
+const searchOptions = el('div'); searchOptions.id = 'symbol-search-results';
+searchOptions.setAttribute('role', 'listbox'); searchOptions.setAttribute('aria-label', 'Matching symbols');
+symbolInput.setAttribute('aria-controls', searchOptions.id);
+const searchToggle = button('', () => {
+  if (!symbolSearch.hidden) { hideSymbolSearch(true); return; }
+  positionSymbolSearch();
+  symbolSearch.hidden = false; searchToggle.setAttribute('aria-expanded', 'true'); symbolInput.focus(); symbolInput.select();
+}, 'Search symbols');
+searchToggle.className = 'symbol-search-toggle';
+searchToggle.setAttribute('aria-label', 'Search symbols');
+searchToggle.setAttribute('aria-controls', symbolSearch.id); searchToggle.setAttribute('aria-expanded', 'false');
+const searchIcon = el('span', 'symbol-search-icon'); searchIcon.setAttribute('aria-hidden', 'true'); searchToggle.append(searchIcon);
+toolbarHelp.append(userGuide, searchToggle);
+searchPopup.append(searchStatus, searchOptions); symbolSearch.append(symbolInput, searchPopup);
+let searchRequest = 0, activeMatch = 0;
+let searchTimer: ReturnType<typeof setTimeout>;
+let symbolSearchActive = true;
+let preferredSymbol: string | undefined;
+function positionSymbolSearch() {
+  symbolSearch.style.setProperty('--symbol-search-left', `${toolbarHelp.offsetLeft}px`);
+}
+function clearSymbolMatches() {
+  clearTimeout(searchTimer); searchRequest++;
+  searchOptions.replaceChildren(); searchPopup.hidden = true;
+  symbolInput.setAttribute('aria-expanded', 'false'); symbolInput.removeAttribute('aria-activedescendant');
+}
+function hideSymbolSearch(returnFocus = false) {
+  if (symbolSearch.hidden) return;
+  symbolSearch.hidden = true; searchToggle.setAttribute('aria-expanded', 'false'); clearSymbolMatches();
+  if (returnFocus) searchToggle.focus();
+}
+function requestSymbols(preserveSelection = false) {
+  const selected = searchOptions.children[activeMatch] as HTMLButtonElement | undefined;
+  preferredSymbol = preserveSelection ? selected?.dataset.symbolId ?? preferredSymbol : undefined;
+  clearSymbolMatches();
+  const query = symbolInput.value.trim(), requestId = searchRequest;
+  if (!query) return;
+  searchPopup.hidden = false;
+  searchStatus.textContent = symbolSearchActive ? 'Searching symbols…' : 'Search resumes when Dynsight is active.';
+  if (!symbolSearchActive) return;
+  searchTimer = setTimeout(() => send('searchSymbols', { requestId, query }), 120);
+}
+function highlightSearchMatch(index: number) {
+  searchOptions.children[activeMatch]?.setAttribute('aria-selected', 'false');
+  activeMatch = index;
+  const option = searchOptions.children[activeMatch];
+  option.setAttribute('aria-selected', 'true'); symbolInput.setAttribute('aria-activedescendant', option.id);
+}
+function showSymbolMatches(requestId: number, results: SymbolSearchResult[], unavailable: boolean) {
+  if (requestId !== searchRequest) return;
+  searchStatus.textContent = unavailable ? 'Symbol search is temporarily unavailable.' : results.length ? '' : 'No matching functions or variables.';
+  searchOptions.replaceChildren(...results.map((result, index) => {
+    const option = button('', () => {
+      hideSymbolSearch(true);
+      send('openSearchSymbol', { requestId, id: result.id });
+    }, `${result.name} · ${result.path}:${result.line + 1}`);
+    option.className = 'symbol-search-option'; option.id = `symbol-match-${index}`; option.tabIndex = -1;
+    option.dataset.symbolId = result.id;
+    option.setAttribute('role', 'option'); option.setAttribute('aria-selected', 'false');
+    option.append(el('span', 'symbol-name', result.name), el('span', 'muted', kindNames[result.kind]),
+      el('span', 'symbol-search-path muted', `${result.path}:${result.line + 1}`));
+    return option;
+  }));
+  symbolInput.setAttribute('aria-expanded', String(results.length > 0));
+  const selected = preferredSymbol ? results.findIndex(result => result.id === preferredSymbol) : 0;
+  activeMatch = -1;
+  if (results.length && selected >= 0) {
+    highlightSearchMatch(selected);
+    searchOptions.children[selected].scrollIntoView({ block: 'nearest' });
+  }
+}
+symbolInput.oninput = symbolInput.onfocus = () => requestSymbols();
+app.addEventListener('focusout', event => {
+  const next = event.relatedTarget as Node | null;
+  if (next !== searchToggle && !symbolSearch.contains(next)) hideSymbolSearch();
+});
+document.addEventListener('pointerdown', event => {
+  const target = event.target as Node;
+  if (!searchToggle.contains(target) && !symbolSearch.contains(target)) hideSymbolSearch();
+});
+app.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.isComposing || symbolSearch.hidden) return;
+  event.preventDefault(); event.stopPropagation(); hideSymbolSearch(true);
+});
+window.addEventListener('resize', () => { if (!symbolSearch.hidden) positionSymbolSearch(); });
+symbolInput.onkeydown = event => {
+  if (event.isComposing || searchPopup.hidden) return;
+  const count = searchOptions.children.length;
+  if (count && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    event.preventDefault();
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    highlightSearchMatch(activeMatch < 0 ? (step > 0 ? 0 : count - 1) : (activeMatch + step + count) % count);
+    searchOptions.children[activeMatch].scrollIntoView({ block: 'nearest' });
+  } else if (count && activeMatch >= 0 && event.key === 'Enter') {
+    event.preventDefault(); (searchOptions.children[activeMatch] as HTMLButtonElement).click();
+  }
+};
 toolbar.append(brand, mode, depth, lock, symbolSlots, goToPin, skipLabel, button('Rebuild index', () => send('refresh')),
   button('Settings', () => send('settings'), 'Configure layout, sorting, call graph direction and analysis scope'),
-  userGuide);
+  toolbarHelp);
+panes.prepend(symbolSearch);
 let variableMode: boolean | undefined;
 let candidateSignature: string | undefined;
 function renderContext(preview: ViewState['context']) {
@@ -599,6 +711,11 @@ function render(state: ViewState) {
   footer.append(button('Diagnostics', () => diagnostics?.open(), 'Show memory measurements for a screenshot'));
 }
 window.addEventListener('message', event => {
+  if (event.data?.type === 'symbolSearchIndex' && !contextOnly) {
+    symbolSearchActive = event.data.active === true;
+    if (!symbolSearch.hidden) requestSymbols(true);
+  }
+  if (event.data?.type === 'symbolSearchResults' && !contextOnly) showSymbolMatches(event.data.requestId, event.data.results, event.data.unavailable);
   if (event.data?.type === 'mascotAvailability') mascot?.setAvailable(event.data.available === true);
   if (event.data?.type === 'diagnostics') { diagnostics?.update(event.data.diagnostics); renderCopilot(event.data.diagnostics?.copilot); renderLocal(event.data.diagnostics); }
   if (event.data?.type === 'state' && !contextOnly) render(event.data.state);

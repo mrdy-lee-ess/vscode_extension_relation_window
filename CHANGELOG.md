@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.104
+
+- Find indexed C functions and variables from the magnifying glass next to Help in the Relation view. Open a result with a click or Enter. The search opens over the panel without adding a toolbar row.
+- Refresh open searches as the index becomes ready or VS Code returns to the foreground. Prefer exact spelling and case, retain the selected result during refreshes, and verify its source location before opening it.
+- Index C sources using their configured file encoding, including EUC-KR and CP949, and detect UTF-16 files with a byte-order mark.
+- Move automatic updates and engine downloads to dyTools. Reduce repeated pointer traversal during callback analysis and update the analysis cache compatibility version to 22.
+
 ## 0.1.103
 
 - Run the C analyzer in a dedicated local Node.js engine. Opening the Dynsight panel installs the matching runtime and verifies its SHA-256. Future sessions reuse it.

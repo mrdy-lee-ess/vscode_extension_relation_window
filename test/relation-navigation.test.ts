@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
+import { contextualizeFacts } from '../src/build-analysis';
 import { RelationIndex } from '../src/relations';
 import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 
@@ -24,6 +25,7 @@ async function harness(saved = new Map<string, unknown>()) {
   const changed = new Emitter(), settings = new Emitter(), diagnosticsChanged = new Emitter();
   const index = new RelationIndex(); index.update(analyzer.analyze(uri, source));
   const opened: any[] = [], messages: any[] = [], notices: string[] = [];
+  const liveText = new Map<string, string>();
   const config = new Map<string, unknown>(); let writing: (() => Promise<void>) | undefined, notifying: (() => Promise<void>) | undefined,
     opening: (() => Promise<void>) | undefined, input: string | undefined, activeEditor: unknown;
   const storage = { get: (key: string) => saved.get(key), update: async (key: string, value: unknown) => {
@@ -33,7 +35,11 @@ async function harness(saved = new Map<string, unknown>()) {
     Range: class { constructor(public start: number, public column: number, public end: number, public endColumn: number) {} },
     ViewColumn: { One: 1 }, Uri: { parse: (value: string) => ({ toString: () => value, path: value }) },
     workspace: { getConfiguration: () => ({ get: (key: string, fallback: unknown) => config.get(key) ?? fallback }),
-      onDidChangeConfiguration: settings.event, asRelativePath: (value: unknown) => String(value) },
+      onDidChangeConfiguration: settings.event, asRelativePath: (value: unknown) => String(value),
+      openTextDocument: async (document: { toString(): string }) => ({ getText: (range?: { start: number; column: number; endColumn: number }) => {
+        const key = document.toString(), text = liveText.get(key) ?? index.fileAt(key)?.text ?? '';
+        return range ? text.split(/\r?\n/)[range.start]?.slice(range.column, range.endColumn) : text;
+      } }) },
     window: { state: { focused: true }, get activeTextEditor() { return activeEditor; }, showTextDocument: async (document: any, options: any) => {
       opened.push({ uri: document.toString(), options }); await opening?.(); return { document: { uri: document } };
     },
@@ -42,23 +48,166 @@ async function harness(saved = new Map<string, unknown>()) {
   const module = { exports: {} as any };
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, setTimeout, clearTimeout,
     require: (name: string) => name === 'vscode' ? vscode : require(name) });
-  const workspace = { foreground: true, index, indexFor: () => index, changed, diagnosticsChanged, failures: new Map(), skipInactive: true,
+  const workspace = { foreground: true, setForeground(active: boolean) { this.foreground = active; },
+    index, basicIndex: index, indexFor: (_uri: string) => index, changed, diagnosticsChanged, failures: new Map(), skipInactive: true,
     analyzeCallbacks: true, status: 'Index ready', buildMembership: () => 'included', buildProfile: undefined as any,
     navigate: async <Q extends NavigationQuery>(target: RelationIndex, query: Q) => ({ value: runNavigation(target, query) }) };
   const view = new module.exports.RelationView(workspace, {}, undefined, storage);
-  view.webview = { webview: { postMessage: async (message: any) => { messages.push(message); } } };
+  view.webview = { visible: true, webview: { postMessage: async (message: any) => { messages.push(message); } } };
   view.state.mode = 'callees';
   const root = (name = 'A') => view.setRoot(index.symbols().find(s => s.name === name && s.definition));
   await root();
   const node = (name: string, direction?: string) => [...view.nodes.values()].find((n: any) => n.name === name && (!direction || n.direction === direction)) as any;
   const update = (text: string) => { index.update(analyzer.analyze(uri, text)); return view.refresh(); };
-  return { view, workspace, index, root, node, opened, notices, messages, saved, update,
+  return { view, workspace, index, root, node, opened, notices, messages, saved, update, liveText,
     activateEditor: (editor: unknown) => { activeEditor = editor; },
     writing: (action?: () => Promise<void>) => { writing = action; }, notifying: (action?: () => Promise<void>) => { notifying = action; }, input: (value?: string) => { input = value; },
     opening: (action?: () => Promise<void>) => { opening = action; },
     preference: (key: string, value: unknown) => { config.set(key, value); settings.fire({ affectsConfiguration: (name: string) => name === 'dynsight.' + key }); } };
 }
 const graph = (view: any) => JSON.stringify(view.state.graph);
+
+test('symbol search opens indexed function and variable declarations from the current results', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: '  VAL ' });
+    const values = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 1)?.results;
+    assert.equal(values?.[0]?.name, 'value');
+    assert.equal(values?.[0]?.kind, 'variable');
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: values[0].id });
+    assert.equal(h.opened.at(-1)?.uri, uri);
+    assert.equal(h.opened.at(-1)?.options.selection.column, source.indexOf('value'));
+    assert.equal(h.view.state.graph.root.name, 'value');
+
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 2, query: 'D' });
+    const functions = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 2)?.results;
+    assert.equal(functions?.[0]?.kind, 'function');
+    assert.equal(functions?.[0]?.name, 'D');
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: functions[0].id });
+    assert.equal(h.opened.length, 1, 'an older search cannot open a result');
+    h.view.state.locked = true;
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 2, id: functions[0].id });
+    assert.equal(h.opened.at(-1)?.options.selection.column, source.indexOf('D(void)'));
+    assert.equal(h.view.state.graph.root.name, 'value', 'explicit source navigation preserves a pinned relation');
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search refuses stale editor coordinates and opens the refreshed symbol', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    const edited = '// a line inserted before the declaration\n' + source;
+    h.liveText.set(uri, edited);
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.length, 0, 'the index can lag an unsaved edit');
+
+    h.index.update(analyzer.analyze(uri, edited));
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 2, query: 'value' });
+    const refreshed = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 2)!.results[0];
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 2, id: refreshed.id });
+    assert.equal(h.opened.at(-1)?.options.selection.start, 1);
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search can open a result after an unrelated file changes the index revision', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    h.index.update(analyzer.analyze('file:///unrelated.c', 'int changed;'));
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.at(-1)?.uri, uri);
+    assert.equal(h.opened.at(-1)?.options.selection.column, source.indexOf('value'));
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search revalidates a build result in the basic index after an unrelated save', async () => {
+  const h = await harness(), build = new RelationIndex();
+  try {
+    build.update(contextualizeFacts(analyzer.analyze(uri, source), { profileId: 'p', unitId: 'unit', key: 'context-key', prepared: {} as any }));
+    h.workspace.index = build;
+    h.workspace.indexFor = () => h.workspace.index;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    assert.match(result.id, /^context-key#/);
+    h.index.update(analyzer.analyze('file:///unrelated.c', 'int changed;'));
+    h.workspace.index = h.index;
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.at(-1)?.uri, uri);
+    assert.equal(h.view.state.graph.root.name, 'value');
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('symbol search acknowledges a valid request sent as the extension loses foreground', async () => {
+  const h = await harness();
+  try {
+    h.workspace.foreground = false;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const reply = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 1);
+    assert.equal(reply?.unavailable, true);
+    assert.equal(reply?.results.length, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search receives an index update and foreground transitions without duplicate notifications', async () => {
+  const h = await harness();
+  try {
+    h.view.setWindowFocused(false);
+    h.view.setWindowFocused(true);
+    h.workspace.changed.fire();
+    h.index.update(analyzer.analyze('file:///fresh.c', 'int newly_indexed;'));
+    h.workspace.changed.fire();
+    assert.deepEqual(h.messages.filter(m => m.type === 'symbolSearchIndex').map(m => m.active), [false, true, true]);
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search includes source-only files and keeps the build projection for covered files', async () => {
+  const h = await harness(), uncovered = 'file:///outside-build.c', build = new RelationIndex();
+  try {
+    h.index.update(analyzer.analyze(uncovered, 'int candidate;'));
+    h.index.update(analyzer.analyze(uri, 'int candidate_inactive;\n' +
+      Array.from({ length: 35 }, (_, n) => `int candidate_covered_${n};`).join('\n')));
+    build.update(analyzer.analyze(uri, 'int candidate_built;'));
+    h.workspace.index = build;
+    h.workspace.indexFor = target => target === uri ? build : h.index;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'candidate' });
+    const results = h.messages.find(m => m.type === 'symbolSearchResults')!.results;
+    assert.deepEqual(Array.from(results, (result: { name: string }) => result.name), ['candidate', 'candidate_built']);
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: results[0].id });
+    assert.equal(h.opened.at(-1)?.uri, uncovered);
+    assert.equal(h.view.state.graph.root.name, 'candidate');
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('symbol search refuses a symbol disabled by a refreshed build configuration', async () => {
+  const h = await harness(), build = new RelationIndex();
+  const buildSource = '#if MODE\nint candidate;\n#endif\nint always;';
+  try {
+    const file = analyzer.analyze(uri, buildSource);
+    h.index.update(file); build.update(file);
+    h.workspace.index = build;
+    h.workspace.indexFor = () => build;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'candidate' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    build.update({ ...file, symbols: file.symbols.filter(symbol => symbol.name !== 'candidate') });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.length, 0, 'an updated build can exclude a symbol without editing its source');
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('symbol search adjusts the first line when VS Code decodes a source BOM', async () => {
+  const h = await harness();
+  try {
+    h.index.update(analyzer.analyze(uri, '\uFEFFint candidate;\r\nint always;\n'));
+    h.liveText.set(uri, 'int candidate;\nint always;\n');
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'candidate' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.at(-1)?.options.selection.column, 4);
+    assert.equal(h.opened.at(-1)?.options.selection.endColumn, 13);
+  } finally { h.view.dispose(); }
+});
 
 test('a late engine selection cannot replace the latest cursor result', async () => {
   const h = await harness(), calls: number[] = [];

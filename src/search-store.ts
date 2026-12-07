@@ -48,6 +48,7 @@ export class SearchStore {
   private open = true;
   constructor(readonly filename: string, readonly navigationFormat?: 'portable' | 'native', readOnly = false) {
     this.db = new (sqlite()!.DatabaseSync)(filename, { readOnly });
+    this.db.function('fold_symbol_name', { deterministic: true }, name => String(name).toLowerCase());
     if (readOnly) {
       this.db.exec('PRAGMA busy_timeout=10000; PRAGMA cache_size=-4096');
       return;
@@ -259,6 +260,16 @@ export class SearchView {
   }
   functions(text: string, limit: number) {
     return this.rows<SymbolRecord>('r.folded IS NOT NULL AND instr(r.folded,?)>0', [text, limit], 'a.arrival,r.pos LIMIT ?');
+  }
+  *matchingSymbols(text: string, folded: string) {
+    // SQLite's built-in lower() handles ASCII only. Keep ASCII names on the SQL fast path.
+    const cursor = this.store.statement(`WITH symbols AS (
+      SELECT r.rev,r.field,r.pos,a.arrival,r.name,COALESCE(r.folded,
+        CASE WHEN length(r.name)=length(CAST(r.name AS BLOB)) THEN lower(r.name) ELSE fold_symbol_name(r.name) END) AS folded
+      FROM active a CROSS JOIN rows r ON r.rev=a.rev AND r.field=0 WHERE a.view=?
+    ) SELECT rev,field,pos FROM symbols WHERE instr(folded,?)>0
+      ORDER BY CASE WHEN name=? THEN 0 WHEN folded=? THEN 1 WHEN instr(folded,?)=1 THEN 2 ELSE 3 END,arrival DESC,pos`);
+    for (const row of cursor.iterate(this.view, folded, text, folded, folded)) yield this.load<SymbolRecord>(row as unknown as RowAddress);
   }
   members(id: string, name?: string) {
     return name === undefined ? this.rows<SymbolRecord>('r.member=?', [this.store.key(id)]) : this.rows<SymbolRecord>('r.member=? AND r.name=?', [this.store.key(id), name]);

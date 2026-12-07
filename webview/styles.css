@@ -7,15 +7,39 @@ body { font: 12px var(--vscode-font-family, -apple-system, BlinkMacSystemFont, s
 button, select { font: inherit; color: inherit; border: 1px solid var(--border); border-radius: 4px; background: var(--vscode-dropdown-background, #242a34); padding: 3px 6px; }
 button { cursor: pointer; } button:hover { background: var(--vscode-toolbar-hoverBackground, #334052); }
 button:focus-visible, select:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
-.toolbar { display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.toolbar { position: relative; display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .toolbar .user-guide { border-color: var(--accent); font-weight: 600; white-space: nowrap; }
+.toolbar-help { display: inline-flex; flex-shrink: 0; }
+.toolbar-help .user-guide { border-radius: 4px 0 0 4px; }
+.symbol-search-toggle { display: grid; place-items: center; width: 24px; margin-inline-start: -1px; padding: 0;
+  border-color: var(--accent); border-radius: 0 4px 4px 0; }
+.symbol-search-toggle:focus-visible { position: relative; }
+.symbol-search-toggle[aria-expanded=true] { background: var(--vscode-toolbar-activeBackground, #334052); }
+.symbol-search-icon { position: relative; width: 9px; height: 9px; border: 1.5px solid currentColor; border-radius: 50%; transform: translate(-1px, -1px); }
+.symbol-search-icon::after { content: ''; position: absolute; width: 5px; height: 1.5px; top: 6px; left: 6px;
+  border-radius: 1px; background: currentColor; transform: rotate(45deg); transform-origin: left center; }
+.symbol-search { position: absolute; z-index: 20; top: 2px; left: clamp(8px, var(--symbol-search-left), max(8px, 100% - 368px));
+  display: flex; flex-direction: column; width: min(360px, calc(100% - 16px)); max-height: calc(100% - 4px);
+  padding: 4px; border: 1px solid var(--border); border-radius: 4px; background: var(--vscode-quickInput-background, var(--bg)); box-shadow: 0 4px 12px #0005; }
+.symbol-search input { flex-shrink: 0; width: 100%; padding: 4px 6px; border: 1px solid var(--vscode-input-border, var(--border)); border-radius: 4px;
+  background: var(--vscode-input-background, var(--bg)); color: var(--vscode-input-foreground, var(--fg)); font: inherit; }
+.symbol-search input:focus { outline: 1px solid var(--accent); outline-offset: -1px; }
+.symbol-search-popup { margin-top: 4px; max-height: 220px; overflow: auto; }
+.symbol-search-status { padding: 6px; color: var(--muted); }
+.symbol-search-status:empty { display: none; }
+.symbol-search-option { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; white-space: nowrap;
+  border: 0; border-radius: 0; background: transparent; }
+.symbol-search-option[aria-selected=true], .symbol-search-option:hover { background: var(--vscode-quickInputList-focusBackground, #334052);
+  color: var(--vscode-quickInputList-focusForeground, #fff); }
+.symbol-search-option[aria-selected=true] .muted, .symbol-search-option:hover .muted { color: inherit; }
+.symbol-search-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .symbol-slots { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .symbol-slot { position: relative; display: inline-flex; width: 24px; flex-shrink: 0; }
 .slot-recall { width: 100%; min-width: 0; }.slot-lock { position: absolute; top: 0; right: 0; width: 11px; height: 11px; padding: 0; border: 0; font-size: 8px; line-height: 11px; }
 button:disabled { cursor: default; opacity: .5; }
 .brand { margin-right: 8px; letter-spacing: .3px; }.skip { display: flex; align-items: center; gap: 4px; margin-left: auto; white-space: nowrap; }
 button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
-.panes { display: grid; grid-template-columns: minmax(180px, var(--split, 42%)) 5px minmax(200px, 1fr); flex: 1; min-height: 0; }
+.panes { position: relative; display: grid; grid-template-columns: minmax(180px, var(--split, 42%)) 5px minmax(200px, 1fr); flex: 1; min-height: 0; }
 .divider { cursor: col-resize; background: var(--border); touch-action: none; }.divider:hover, .divider:focus-visible { background: var(--accent); }
 .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }.context { border-right: 1px solid var(--border); }
 .relation { position: relative; }

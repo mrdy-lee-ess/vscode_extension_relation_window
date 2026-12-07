@@ -1,4 +1,4 @@
-import { AccessFilter, CallbackTargets, CalleeSort, FileAnalysis, GraphData, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey } from './model';
+import { AccessFilter, CallbackTargets, CalleeSort, FileAnalysis, GraphData, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
 import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
 import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys } from './navigation-pages';
@@ -272,6 +272,25 @@ export class RelationIndex {
       if (name.toLowerCase().includes(text)) results.push(this.symbol(id)!);
     }
     return results;
+  }
+  findSymbols(text: string, limit: number, excludeUris?: string[]) {
+    text = text.trim();
+    if (!text || limit <= 0) return [];
+    const folded = text.toLowerCase(), ranked = this.search?.matchingSymbols(text, folded);
+    const excluded = excludeUris && new Set(excludeUris);
+    const groups: SymbolRecord[][] = [[], [], [], []];
+    const seen = new Set<string>();
+    for (const symbol of ranked ?? this.symbolRecords()) {
+      if ((symbol.kind !== 'function' && symbol.kind !== 'variable') || seen.has(symbol.id) || excluded?.has(symbol.location.uri)) continue;
+      const rank = symbolNameRank(symbol.name, text, folded);
+      if (rank < 0) continue;
+      const group = groups[rank];
+      if (group.length >= limit) continue;
+      seen.add(symbol.id);
+      group.push(symbol);
+      if ((ranked && seen.size === limit) || groups[0].length === limit) break;
+    }
+    return groups.flat().slice(0, limit);
   }
   symbol(id: string) {
     if (this.search) return this.search.symbol(id);

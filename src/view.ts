@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import type { WorkspaceIndex } from './workspace';
-import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey } from './model';
-import { ViewState, nodePreviewId, canExpandNode } from './view-state';
+import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
+import { ViewState, nodePreviewId, canExpandNode, type SymbolSearchResult } from './view-state';
 import { analysisNotices } from './analysis-notices';
 import type { CallbackActions } from './copilot-service';
 import { highlightC, SyntaxToken } from './syntax';
@@ -11,6 +11,7 @@ import type { NavigationQuery, NavigationResult } from './navigation-query';
 
 type GraphQuery = Extract<NavigationQuery, { kind: 'graph' }>;
 type SlotRecall = { sequence: number; selectionRequest: number; editor?: vscode.TextEditor; selection?: vscode.Selection };
+type SymbolSearchMatch = { symbol: SymbolRecord; index: WorkspaceIndex['index']; file: FileAnalysis };
 
 const panelAlignments: Partial<Record<ViewState['contextLayout'], string>> = {
   'combined-full-width': 'Justify', 'combined-center': 'Center',
@@ -60,6 +61,8 @@ export class RelationView implements vscode.Disposable {
   private historyContext?: { key: string; index?: WorkspaceIndex['index']; version?: number };
   private selectionRequest = 0;
   private slotRecallRequest = 0;
+  private symbolSearch?: { requestId: number; build?: string; matches: SymbolSearchMatch[] };
+  private symbolSearchRevision?: string;
   private refreshRequest = 0;
   private disposed = false;
   constructor(private workspace: WorkspaceIndex, private extensionUri: vscode.Uri, private callbackActions?: CallbackActions,
@@ -67,6 +70,7 @@ export class RelationView implements vscode.Disposable {
     this.savedSlots = readSlots(storage?.get('relationSlots-v1'));
     this.slotSummaries();
     this.diagnosticsListener = workspace.diagnosticsChanged.event(() => {
+      this.publishSymbolSearchIndex();
       if (!workspace.foreground) return;
       this.state.diagnostics = workspace.diagnostics;
       void this.webview?.webview.postMessage({ type: 'diagnostics', diagnostics: this.state.diagnostics });
@@ -97,6 +101,7 @@ export class RelationView implements vscode.Disposable {
       }
     });
     this.listener = workspace.changed.event(() => {
+      this.publishSymbolSearchIndex();
       clearTimeout(this.refreshTimer);
       if (!workspace.foreground) return;
       this.refreshTimer = setTimeout(async () => {
@@ -137,7 +142,7 @@ export class RelationView implements vscode.Disposable {
     view.webview.onDidReceiveMessage(message => { void this.handleMessage(message).catch(error => vscode.window.showErrorMessage(`Dynsight: ${String(error)}`)); });
     view.onDidDispose(() => {
       if (contextOnly && this.contextView === view) this.contextView = undefined;
-      if (!contextOnly && this.webview === view) { this.webview = undefined; this.updateForeground(); }
+      if (!contextOnly && this.webview === view) { this.webview = undefined; this.symbolSearch = undefined; this.updateForeground(); }
     });
     if (!contextOnly) {
       view.onDidChangeVisibility(() => { if (this.webview === view) this.updateForeground(); });
@@ -156,7 +161,17 @@ export class RelationView implements vscode.Disposable {
     this.workspace.setForeground(active);
     if (!active) { this.selectionRequest++; this.refreshRequest++; this.pendingGraph = undefined; }
     if (resumed) void this.track(vscode.window.activeTextEditor).then(changed => { if (!changed) void this.refresh(); });
+    this.publishSymbolSearchIndex();
     this.publishMascotAvailability();
+  }
+  private publishSymbolSearchIndex(force = false) {
+    const view = this.webview;
+    if (!view) return;
+    const { index, basicIndex, foreground: active, basicReady } = this.workspace;
+    const revision = `${active}:${basicReady}:${index === basicIndex}:${index.version}:${basicIndex.version}`;
+    if (!force && revision === this.symbolSearchRevision) return;
+    this.symbolSearchRevision = revision;
+    void view.webview.postMessage({ type: 'symbolSearchIndex', active });
   }
   publishMascotAvailability() {
     const view = this.webview;
@@ -579,10 +594,77 @@ export class RelationView implements vscode.Disposable {
       case 'copilotStop': await vscode.commands.executeCommand('dynsight.stopAiAnalysis'); break;
       case 'localStop': this.workspace.stopAnalysis(); break;
       case 'localResume': await this.workspace.resumeAnalysis(); break;
-      case 'ready': await this.refresh(); await this.track(vscode.window.activeTextEditor); this.publishMascotAvailability(); break;
+      case 'ready': this.publishSymbolSearchIndex(true); await this.refresh(); await this.track(vscode.window.activeTextEditor); this.publishMascotAvailability(); break;
       case 'readyContext': void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context }); break;
       case 'settings': await vscode.commands.executeCommand('dynsight.openSettings'); break;
       case 'help': await vscode.commands.executeCommand('dynsight.help'); break;
+      case 'searchSymbols': {
+        const view = this.webview;
+        if (!view || typeof m.requestId !== 'number' || !Number.isSafeInteger(m.requestId) ||
+            typeof m.query !== 'string' || !m.query.trim() || m.query.length > 256) return;
+        if (!this.workspace.foreground) {
+          await view.webview.postMessage({ type: 'symbolSearchResults', requestId: m.requestId, results: [], unavailable: true });
+          return;
+        }
+        const index = this.workspace.index, basic = this.workspace.basicIndex;
+        const version = index.version, basicVersion = basic.version;
+        const text = m.query.trim(), folded = text.toLowerCase(), limit = 30;
+        const search: NonNullable<RelationView['symbolSearch']> = { requestId: m.requestId, build: this.workspace.buildProfile?.fingerprint, matches: [] };
+        this.symbolSearch = search;
+        const operation = { kind: 'symbols', text, limit } as const;
+        const [active, fallback] = await Promise.all([this.query(index, operation), index === basic ? undefined :
+          this.query(basic, { ...operation, excludeUris: [...new Set([...index.files.values()].map(file => file.uri))] })]);
+        if (this.disposed || this.webview !== view || this.symbolSearch !== search) return;
+        const current = active && this.workspace.index === index && index.version === version &&
+          (index === basic || (fallback && basic.version === basicVersion));
+        if (current) {
+          for (const [scope, reply] of [[index, active], [basic, fallback]] as const) {
+            for (const symbol of reply?.value ?? []) {
+              const file = scope.fileAt(symbol.location.uri, symbol.location.context);
+              if (file) search.matches.push({ symbol, index: scope, file });
+            }
+          }
+          search.matches.sort((a, b) => symbolNameRank(a.symbol.name, text, folded) - symbolNameRank(b.symbol.name, text, folded));
+          search.matches.length = Math.min(search.matches.length, limit);
+        }
+        const results: SymbolSearchResult[] = search.matches.map(({ symbol: { id, name, kind, location } }) => ({ id, name, kind,
+          path: vscode.workspace.asRelativePath(vscode.Uri.parse(location.uri)), line: location.line }));
+        await view.webview.postMessage({ type: 'symbolSearchResults', requestId: search.requestId, results, unavailable: !current });
+        break;
+      }
+      case 'openSearchSymbol': {
+        const search = this.symbolSearch;
+        if (!search || m.requestId !== search.requestId || !this.workspace.foreground) return;
+        const match = search.matches.find(result => result.symbol.id === m.id);
+        if (!match) return;
+        const { symbol } = match, loc = symbol.location;
+        const selectionRequest = ++this.selectionRequest, slotRequest = ++this.slotRecallRequest;
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(loc.uri));
+        if (this.disposed || !this.workspace.foreground || this.symbolSearch !== search ||
+            this.selectionRequest !== selectionRequest || this.slotRecallRequest !== slotRequest) return;
+        this.symbolSearch = undefined;
+        const index = this.workspace.indexFor(loc.uri);
+        const sameIndex = index === match.index;
+        const basicFallback = !sameIndex && index === this.workspace.basicIndex && search.build === this.workspace.buildProfile?.fingerprint;
+        const file = sameIndex || basicFallback ? index.fileAt(loc.uri, sameIndex ? loc.context : undefined) : undefined;
+        const source = match.file.text, live = document.getText();
+        const bom = source.startsWith('\uFEFF') && !live.startsWith('\uFEFF') ? 1 : 0;
+        const sameText = source === live || source.slice(bom).replace(/\r\n/g, '\n') === live.replace(/\r\n/g, '\n');
+        // Build IDs carry the preprocessing context; a switch to basic keeps the physical source range.
+        const current = file === match.file ? symbol : file?.text === source ? file.symbols.find(candidate =>
+          candidate.name === symbol.name && candidate.kind === symbol.kind && (sameIndex ? candidate.id === symbol.id :
+            candidate.location.uri === loc.uri && candidate.location.start === loc.start && candidate.location.end === loc.end)) : undefined;
+        if (!current || !sameText) {
+          void vscode.window.showInformationMessage('Dynsight: The source or analysis changed. Reopen symbol search for the current location.');
+          return;
+        }
+        this.activity.fire('open');
+        const location = current.location;
+        await this.openSource(bom ? { ...location, column: location.column - (location.line === 0 ? bom : 0),
+          endColumn: location.endColumn - (location.endLine === 0 ? bom : 0) } : location);
+        if (!this.disposed && !this.state.locked && this.selectionRequest === selectionRequest && this.slotRecallRequest === slotRequest) await this.setRoot(current);
+        break;
+      }
       case 'preview': if (typeof m.id === 'string' && this.locations.has(m.id)) { this.preview(m.id); this.publish(); } break;
       case 'back': {
         await this.queueTreeAction(async current => {

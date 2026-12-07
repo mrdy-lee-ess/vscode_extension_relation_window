@@ -3,7 +3,6 @@ import { parentPort, threadId, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { open } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { StringDecoder } from 'node:string_decoder';
 import { getHeapStatistics, serialize } from 'node:v8';
 import { createAnalyzer } from './analyzer';
 import { FileAnalysis, ReferenceRecord, fileKey } from './model';
@@ -16,6 +15,7 @@ import { IncrementalAnalysis } from './incremental-analysis';
 import { BuildAnalysis } from './build-analysis';
 import { BuildEpoch, BuildProfile, BuildSourceScope, fingerprintBuildInput, canonicalBuildUri } from './build-context';
 import { AnalysisWorkBudget } from './analysis-budget';
+import { sourceDecoder } from './source-encoding';
 import { Minimatch } from 'minimatch';
 const analyzer = createAnalyzer(path.join(workerData.assets, 'web-tree-sitter.wasm'), path.join(workerData.assets, 'tree-sitter-c.wasm'));
 const foreground = workerData.foreground ? new Int32Array(workerData.foreground) : undefined;
@@ -57,22 +57,23 @@ async function transfer(message: RelationTransfer) {
   finally { transferAck = undefined; }
 }
 
-async function readDiskSource(uri: string) {
+async function readDiskSource(uri: string, encoding?: string) {
   const file = await open(new URL(uri), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
     const limit = 2_000_000, byteLimit = 3 * limit;
     const stat = await file.stat();
     if (!stat.isFile()) throw new Error('Source is not a regular file');
     if (stat.size <= byteLimit) {
-      const decoder = new StringDecoder('utf8');
+      let decoder: ReturnType<typeof sourceDecoder> | undefined;
       let text = '', bytes = 0;
       for await (const chunk of file.createReadStream({ end: byteLimit, autoClose: false })) {
         storageCheckpoint();
         bytes += chunk.length;
+        decoder ??= sourceDecoder(chunk, encoding);
         text += decoder.write(chunk);
         if (bytes > byteLimit || text.length > limit) break;
       }
-      text += decoder.end();
+      text += decoder?.end() ?? '';
       if (bytes <= byteLimit && text.length <= limit) return text;
     }
     throw new Error('File exceeds the 2,000,000 character analysis limit');
@@ -80,10 +81,10 @@ async function readDiskSource(uri: string) {
 }
 
 type Request = { id: number; uri: string; text: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean; type?: 'analyze'; reuseSourceText?: boolean }
-  | { type: 'analyze-disk'; id: number; uri: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
+  | { type: 'analyze-disk'; id: number; uri: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][] }
   | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[] }
-  | { type: 'cache-restore'; id: number; uri: string; text?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
+  | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean }
   | { type: 'cache-save'; id: number; versions: [string, number, number][] }
   | { type: 'remove'; uri: string } | { type: 'reset' } | { type: 'diagnostics' };
@@ -187,7 +188,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           ...(cache.reason ? { reason: cache.reason } : {}), ...(cache.savedVersion === undefined ? {} : { savedVersion: cache.savedVersion }) } }); return;
       }
       if (request.type === 'cache-restore') {
-        const record = !memoryPressure() ? await cache?.restore(request.uri, request.text ?? await readDiskSource(request.uri), request.skip, request.expandMacros !== false, request.propagateCallbacks !== false) : undefined;
+        const record = !memoryPressure() ? await cache?.restore(request.uri, request.text ?? await readDiskSource(request.uri, request.encoding), request.skip, request.expandMacros !== false, request.propagateCallbacks !== false) : undefined;
         if (!record) { send({ id: request.id, result: { hit: false, ...(cache?.state === 'invalid' ? { invalid: true } : {}) } }); return; }
         remove(request.uri); count(record.raw, 1);
         raw.set(request.uri, { id: request.id, file: storeRaw(record.raw), skip: record.skip, expandMacros: record.expandMacros });
@@ -349,7 +350,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         restored.clear(); derivedSnapshot = undefined;
         phase('sources');
         if (memoryPressure()) throw new Error('Source analysis memory budget reached. Narrow Include/Exclude, then Rebuild index.');
-        const text = request.type === 'analyze-disk' ? await readDiskSource(request.uri) : request.text;
+        const text = request.type === 'analyze-disk' ? await readDiskSource(request.uri, request.encoding) : request.text;
         waitForForeground();
         const result = { ...parser.analyze(request.uri, text, request.skip, { expandMacros: request.expandMacros !== false, propagateCallbacks: request.propagateCallbacks !== false }), expandMacros: request.expandMacros };
         remove(request.uri); count(result, 1);

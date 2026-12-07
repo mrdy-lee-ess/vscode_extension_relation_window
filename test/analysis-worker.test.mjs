@@ -5,6 +5,9 @@ import { fork } from 'node:child_process';
 import { deserialize } from 'node:v8';
 import { inflateRawSync } from 'node:zlib';
 import path from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 
 function sendCommand(child, message) {
   child.stdin.write(JSON.stringify(message) + '\n');
@@ -20,6 +23,32 @@ function snapshot(worker, accept = () => true) {
     worker.on('message', listener); worker.postMessage({ type: 'diagnostics' });
   });
 }
+
+test('disk analysis decodes the full Korean Windows code page and detects a UTF-16 BOM', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'dynsight-encoding-'));
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });
+  t.after(async () => { await worker.terminate(); await rm(dir, { recursive: true, force: true }); });
+  const fixture = '// 한글 주석 똠\nint legacy_var;\n';
+  const euckr = path.join(dir, 'legacy.c'), utf16 = path.join(dir, 'wide.c'), split = path.join(dir, 'split.c');
+  await writeFile(euckr, Buffer.concat([Buffer.from('2f2f20c7d1b1db20c1d6bcae208c630a', 'hex'), Buffer.from('int legacy_var;\n')]));
+  await writeFile(utf16, Buffer.from('\uFEFF' + fixture, 'utf16le'));
+  const prefix = '// ' + 'a'.repeat(65_532);
+  await writeFile(split, Buffer.concat([Buffer.from(prefix), Buffer.from('8c63', 'hex'), Buffer.from('\nint legacy_var;\n')]));
+  for (const [id, file, encoding, text] of [[1, euckr, 'euckr', fixture], [2, utf16, 'utf8', '\uFEFF' + fixture],
+    [3, split, 'euckr', prefix + '똠\nint legacy_var;\n']]) {
+    const result = await new Promise((resolve, reject) => {
+      const receive = reply => {
+        if (reply.id !== id) return;
+        worker.off('message', receive);
+        if (reply.error) reject(new Error(reply.error)); else resolve(reply.result);
+      };
+      worker.on('message', receive);
+      worker.postMessage({ type: 'analyze-disk', id, uri: pathToFileURL(file).href, encoding, skip: true });
+    });
+    assert.equal(result.text, text);
+    assert.equal(result.symbols[0]?.name, 'legacy_var');
+  }
+});
 
 test('host navigation receives macro bindings without worker-only parse tables', async t => {
   const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });

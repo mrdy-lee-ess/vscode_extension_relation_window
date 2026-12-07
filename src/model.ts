@@ -129,6 +129,11 @@ export interface FileAnalysis {
 }
 export const fileKey = (file: FileAnalysis) => file.context?.key ?? file.uri;
 export const locationKey = (location: Location) => location.context ?? location.uri;
+export function symbolNameRank(name: string, query: string, foldedQuery: string) {
+  if (name === query) return 0;
+  const folded = name.toLowerCase(), start = folded.indexOf(foldedQuery);
+  return folded === foldedQuery ? 1 : start === 0 ? 2 : start > 0 ? 3 : -1;
+}
 export interface RelationSite extends ReferenceRecord { ambiguous: boolean; candidates: string[] }
 export interface RelationGroup {
   key: string; symbol?: SymbolRecord; name: string; kind: Kind; sites: RelationSite[]; callKind?: CallKind;

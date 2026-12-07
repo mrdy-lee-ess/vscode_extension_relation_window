@@ -244,14 +244,14 @@ try {
         const gaps = [cat.left - panel.left, panel.right - cat.right, cat.top - panel.top, panel.bottom - cat.bottom].map(Math.abs);
         travel.currentTime = (index + .88) * beat;
         const hidden = node.getBoundingClientRect();
-        const outside = hidden.right <= panel.left || hidden.left >= panel.right ||
-          hidden.bottom <= panel.top || hidden.top >= panel.bottom;
+        const edge = [hidden.right <= panel.left, hidden.left >= panel.right,
+          hidden.bottom <= panel.top, hidden.top >= panel.bottom].indexOf(true);
         const height = Math.round((cat.top + cat.height / 2 - panel.top) / panel.height * 100);
-        return { edge: gaps.indexOf(Math.min(...gaps)), outside, height };
+        return { edge, gap: gaps[edge], height };
       });
     });
     assert.deepEqual(edges.map(({ edge }) => edge), value === 0 ? [0, 1, 2, 1] : [1, 2, 1, 0]);
-    assert.ok(edges.every(({ outside }) => outside), 'each pop hides before the next edge');
+    assert.ok(edges.every(({ gap }) => gap <= 2), 'each pop peeks through the same edge it hides behind');
     assert.deepEqual(edges.filter(({ edge }) => edge === 1).map(({ height }) => height).sort(), [44, 82],
       'the two right-edge peeks include the lower spot that replaced the bottom peek');
     await setAvailable(false);
@@ -378,7 +378,16 @@ try {
     state.context = { location, text: file.text, tokens: file.tokens, firstLine: 0, path: file.uri.split('/').pop(), label: 'Preview' };
   }
   preview(fixture.graph.root.symbolId);
+  let searchReady = true, includeVariableMatch = true;
   await page.exposeFunction('bridge', async message => {
+    if (message.type === 'searchSymbols') {
+      const results = searchReady && message.query === 'count' ? [
+        { id: 'function', name: 'count', kind: 'function', path: 'src/task.c', line: 3 },
+        ...(includeVariableMatch ? [{ id: 'variable', name: 'counter', kind: 'variable', path: 'src/state.c', line: 6 }] : []),
+      ] : [];
+      await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })),
+        { type: 'symbolSearchResults', requestId: message.requestId, results });
+    }
     if (message.type === 'preview') preview(message.id);
     if (message.type === 'selectNode') {
       const find = node => node.key === message.key ? node : node.children.map(find).find(Boolean);
@@ -411,6 +420,109 @@ try {
   });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('[data-node-name="check_fault"]').waitFor({ timeout: 3000 });
+  const search = page.getByRole('combobox', { name: 'Search symbols', exact: true });
+  const searchToggle = page.getByRole('button', { name: 'Search symbols', exact: true });
+  const help = page.getByRole('button', { name: 'Help · 사용법', exact: true });
+  for (const width of [320, 390, 520, 760, 1450]) {
+    await page.setViewportSize({ width, height: 700 });
+    const [actual, legacy] = await page.locator('.toolbar').evaluate(toolbar => {
+      const current = toolbar.getBoundingClientRect().height;
+      const help = toolbar.querySelector('.user-guide');
+      const control = help.closest('.toolbar-help') ?? help;
+      const oldHelp = help.cloneNode(); oldHelp.textContent = 'Help · 사용법';
+      const search = toolbar.parentElement.querySelector('.symbol-search'), hidden = search.hidden;
+      search.hidden = true; control.replaceWith(oldHelp);
+      const original = toolbar.getBoundingClientRect().height;
+      oldHelp.replaceWith(control); search.hidden = hidden;
+      return [current, original];
+    });
+    assert.ok(actual <= legacy, `${width}px: toolbar grew from ${legacy}px to ${actual}px`);
+    assert.ok(await search.isHidden(), 'search is initially closed');
+    const panes = await page.locator('.panes').boundingBox();
+    await searchToggle.press('Enter');
+    const box = await search.boundingBox(), helpBox = await help.boundingBox();
+    assert.ok(box && box.y >= helpBox.y + helpBox.height && box.x <= helpBox.x + helpBox.width &&
+      box.x + box.width >= helpBox.x && box.x >= 0 && box.x + box.width <= width,
+      'search opens below Help inside the viewport');
+    assert.deepEqual(await page.locator('.panes').boundingBox(), panes, 'opening search does not move or shrink the panes');
+    assert.equal(await search.evaluate(input => input === document.activeElement), true);
+    await search.press('Escape');
+    assert.ok(await search.isHidden());
+    assert.equal(await searchToggle.evaluate(button => button === document.activeElement), true);
+  }
+  await searchToggle.click();
+  await search.fill('count');
+  await page.getByRole('option', { name: /counter.*Variable.*state.c:7/ }).waitFor();
+  await search.press('ArrowDown');
+  await search.press('Enter');
+  await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'variable'));
+  assert.ok(await search.isHidden(), 'choosing a symbol closes the overlay');
+  await searchToggle.click();
+  assert.equal(await search.inputValue(), 'count', 'reopening search refreshes the previous query');
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).click();
+  await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'function'));
+  await searchToggle.click();
+  await search.fill('no_such_symbol');
+  await page.getByText('No matching functions or variables.').waitFor();
+  await searchToggle.click();
+  assert.ok(await search.isHidden(), 'the trigger can close the overlay');
+  searchReady = false;
+  await searchToggle.click(); await search.fill('count');
+  await page.getByText('No matching functions or variables.').waitFor();
+  searchReady = true;
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor({ timeout: 1500 });
+  const beforePause = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').at(-1).requestId);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: false } })));
+  assert.ok(await page.getByText('Search resumes when Dynsight is active.').isVisible());
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor({ timeout: 1500 });
+  await page.evaluate(requestId => window.dispatchEvent(new MessageEvent('message', { data: {
+    type: 'symbolSearchResults', requestId, unavailable: true, results: []
+  } })), beforePause);
+  assert.ok(await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).isVisible(), 'a reply from before suspension cannot replace the resumed search');
+  await search.press('ArrowDown');
+  const selectedCount = page.getByRole('option', { name: /counter.*Variable/ });
+  assert.equal(await selectedCount.getAttribute('aria-selected'), 'true');
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true, ready: true } })));
+  await selectedCount.waitFor({ timeout: 1500 });
+  assert.equal(await selectedCount.getAttribute('aria-selected'), 'true', 'an index refresh preserves the keyboard-selected symbol');
+  includeVariableMatch = false;
+  const openCount = await page.evaluate(() => window.sent.filter(m => m.type === 'openSearchSymbol').length);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor({ timeout: 1500 });
+  await search.press('Enter');
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'openSearchSymbol').length), openCount,
+    'if an index refresh removes the selected symbol, Enter never opens a different result');
+  includeVariableMatch = true;
+  await search.press('Escape');
+  const requestsBeforeClosedUpdate = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').length);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.waitForTimeout(200);
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').length), requestsBeforeClosedUpdate,
+    'closed search ignores index events');
+  await searchToggle.click();
+  await help.click();
+  assert.ok(await search.isHidden(), 'clicking Help closes the overlay');
+  assert.ok(await page.evaluate(() => window.sent.some(m => m.type === 'help')), 'Help still opens the guide directly');
+
+  await page.setViewportSize({ width: 320, height: 240 });
+  await searchToggle.click(); await search.fill('count');
+  await page.getByRole('option', { name: /counter.*Variable/ }).waitFor();
+  const requestId = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').at(-1).requestId);
+  await page.evaluate(requestId => window.dispatchEvent(new MessageEvent('message', { data: {
+    type: 'symbolSearchResults', requestId, results: Array.from({ length: 30 }, (_, n) =>
+      ({ id: String(n), name: `count_${n}`, kind: 'variable', path: 'src/state.c', line: n }))
+  } })), requestId);
+  const shortOverlay = await page.locator('.symbol-search').boundingBox(), shortFooter = await page.locator('footer').boundingBox();
+  assert.ok(shortOverlay.y + shortOverlay.height <= shortFooter.y, 'search results fit above the footer in a short panel');
+  await search.press('ArrowUp');
+  const lastMatch = page.getByRole('option', { name: /count_29 / });
+  assert.equal(await lastMatch.getAttribute('aria-selected'), 'true');
+  assert.ok(await lastMatch.evaluate(option => option.getBoundingClientRect().bottom <= option.closest('.symbol-search-popup').getBoundingClientRect().bottom),
+    'keyboard navigation scrolls the last search result into the visible panel');
+  await search.press('Escape');
+  await page.setViewportSize({ width: 1450, height: 700 });
   const savedSymbols = page.getByRole('group', { name: 'Saved symbols', exact: true });
   assert.equal(await savedSymbols.locator('.slot-recall').count(), 5);
   assert.equal(await savedSymbols.getByRole('button', { name: 'Slot 1: empty', exact: true }).isDisabled(), true);
@@ -1021,6 +1133,8 @@ try {
   await contextPage.goto(`http://127.0.0.1:${server.address().port}/context`);
   await contextPage.evaluate(context => window.dispatchEvent(new MessageEvent('message', { data: { type: 'context', context } })), state.context);
   assert.equal(await contextPage.locator('.relation').count(), 0);
+  assert.equal(await contextPage.getByRole('combobox', { name: 'Search symbols', exact: true }).count(), 0);
+  assert.equal(await contextPage.getByRole('button', { name: 'Search symbols', exact: true }).count(), 0);
   assert.ok(await contextPage.locator('.syntax-function').count() > 0, 'separate Context retains syntax colors');
   await contextPage.locator('.code-line.highlight .syntax-function').first().click();
   assert.ok(await contextPage.evaluate(() => window.sent.some(m => m.type === 'navigateContext')), 'separate Context navigates with the shared protocol');
@@ -1070,7 +1184,7 @@ try {
   const narrowSlots = await savedSymbols.boundingBox();
   assert.ok(narrowSlots && narrowSlots.x >= 0 && narrowSlots.x + narrowSlots.width <= 520, 'five slots remain together in a narrow toolbar');
   const narrowHelp = await page.getByRole('button', { name: 'Help · 사용법', exact: true }).boundingBox();
-  assert.ok(narrowHelp && narrowHelp.x >= 0 && narrowHelp.x + narrowHelp.width <= 520, 'bilingual help remains visible in a narrow toolbar');
+  assert.ok(narrowHelp && narrowHelp.x >= 0 && narrowHelp.x + narrowHelp.width <= 520, 'Help remains visible in a narrow toolbar');
   assert.ok(await page.locator('.context').isVisible());
   assert.ok(await page.locator('.relation').isVisible());
   assert.equal(await divider.isVisible(), false);

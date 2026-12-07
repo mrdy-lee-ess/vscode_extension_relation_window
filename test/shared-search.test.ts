@@ -7,8 +7,48 @@ import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
 import { encodeNavigation, isNavigationPacket, recordsFromPacket } from '../src/navigation-pages';
 import { SearchStore } from '../src/search-store';
+import { runNavigation } from '../src/navigation-query';
 
 const options = { skip: !SearchStore.supported };
+
+test('symbol search prioritizes case-exact C identifiers before other case variants', options, async t => {
+  const store = SearchStore.temporary(), paged = new RelationIndex('paged', store), memory = new RelationIndex();
+  t.after(() => { paged.dispose(); memory.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const file = parser.analyze('file:///case.c', 'int LIMIT; int Limit; int limits; int limit;');
+  for (const index of [paged, memory]) {
+    index.update(file);
+    assert.equal(runNavigation(index, { kind: 'symbols', text: ' limit ', limit: 1 })[0]?.name, 'limit');
+    assert.equal(runNavigation(index, { kind: 'symbols', text: 'Limit', limit: 1 })[0]?.name, 'Limit');
+  }
+});
+
+test('symbol search uses the same Unicode case folding in SQLite and in memory', options, async t => {
+  const store = SearchStore.temporary(), paged = new RelationIndex('paged', store), memory = new RelationIndex();
+  t.after(() => { paged.dispose(); memory.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const file = parser.analyze('file:///unicode.c', 'int État; void Φ_Init(void){} int Kelvin; int 상태;');
+  paged.update(file); memory.update(file);
+  for (const [text, name] of [['état', 'État'], ['φ_init', 'Φ_Init'], ['kel', 'Kelvin'], ['상태', '상태']]) {
+    const query = { kind: 'symbols', text, limit: 30 } as const;
+    assert.deepEqual(runNavigation(memory, query).map(symbol => symbol.name), [name]);
+    assert.deepEqual(runNavigation(paged, query).map(symbol => symbol.name), [name]);
+  }
+});
+
+test('paged symbol search ranks exact, prefix, and partial names across files', options, async t => {
+  const store = SearchStore.temporary(), index = new RelationIndex('paged', store);
+  t.after(() => { index.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  index.update(parser.analyze('file:///first.c', 'int before_count; int counter; void count(void){}'));
+  index.update(parser.analyze('file:///second.c', '#define COUNT 5\nstatic int count; void example(void){int later_count;}'));
+  const results = runNavigation(index, { kind: 'symbols', text: ' COUNT ', limit: 5 });
+  assert.deepEqual(results?.map(({ name }) => name).slice(0, 3), ['count', 'count', 'counter']);
+  assert.deepEqual(new Set(results.map(({ name }) => name)), new Set(['count', 'counter', 'before_count', 'later_count']));
+  assert.equal(new Set(results.filter(({ name }) => name === 'count').map(({ location }) => location.uri)).size, 2);
+  assert.equal(runNavigation(index, { kind: 'symbols', text: 'count', limit: 2 }).length, 2);
+  assert.deepEqual(runNavigation(index, { kind: 'symbols', text: ' ', limit: 5 }), []);
+});
 
 test('shared page packets carry descriptors and retained snapshots survive replacement and writer exit', options, async t => {
   const reader = SearchStore.temporary(), writer = new SearchStore(reader.filename);

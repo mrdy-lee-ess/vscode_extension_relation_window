@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { ANALYSIS_CACHE_VERSION, CacheIncompatibility, CacheSaveResult } from './analysis-cache';
 import { CallbackProgress, FileAnalysis, fileKey } from './model';
 import { RelationIndex } from './relations';
+import { sourceDecoder } from './source-encoding';
 import { runNavigation, sameNavigationQuery, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
 import { Minimatch } from 'minimatch';
 import { getHeapStatistics } from 'node:v8';
@@ -34,6 +35,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   buildPending = false;
   buildStatus?: { label: string; state: 'discovering' | 'ready' | 'partial' | 'error'; candidates: number; resolved: number; unresolved: number };
   get index() { return this.skipInactive && this.buildCurrent && this.buildIndex && (this.buildIndex.files.size || this.selectedBuild?.coverage === 'complete') ? this.buildIndex : this.sourceIndex; }
+  get basicIndex() { return this.sourceIndex; }
   get callbackIndexes() { return this.index===this.sourceIndex?[this.sourceIndex]:[this.sourceIndex,this.index]; }
   get sourceFiles(): ReadonlyMap<string, FileAnalysis> { return this.sourceIndex.files; }
   get buildSourceUris() { return this.startupSourceUris ?? [...this.sourceIndex.files.keys()]; }
@@ -323,6 +325,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         const affects = (key: string) => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`);
         const settings = ['skipInactive', 'include', 'exclude', 'macroExpansionFolders', 'detailedAnalysisFolders', 'smartAnalysis.include', 'smartAnalysis.exclude', 'smartAnalysis.macro'].filter(affects);
         if (settings.length) { this.sourceChanged.fire('configuration'); void this.reconcile(); }
+        else if (event.affectsConfiguration('files.encoding')) { this.sourceChanged.fire('configuration'); void this.reconcile(false); }
         else if (affects('analyzeCallbacks')) {
           this.analysisPaused = false;
           this.sourceChanged.fire('configuration'); void this.reconcile(false);
@@ -375,7 +378,14 @@ export class WorkspaceIndex implements vscode.Disposable {
     const scope = this.scope(folder);
     const policy = resolveAnalysisPolicy(vscode.workspace.asRelativePath(uri, false), scope.detailed, scope.legacy ?
       { macroFolders: scope.macros.map(matcher => matcher.pattern), analyzeCallbacks: scope.callbacks } : undefined, process.platform === 'win32', scope.smartExcluded, scope.macro);
-    return { skip: this.skipInactive, ...policy };
+    const encoding = vscode.workspace.getConfiguration('files', uri).get<string>('encoding') ?? 'utf8';
+    return { skip: this.skipInactive, ...policy, encoding };
+  }
+  private async readSource(uri: vscode.Uri, encoding: string) {
+    const data = await vscode.workspace.fs.readFile(uri);
+    const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    const decoder = sourceDecoder(bytes, encoding);
+    return decoder.write(bytes) + (decoder.end() ?? '');
   }
   private async discover() {
     const seen = new Map<string, vscode.Uri>(); let searchResults = 0;
@@ -424,10 +434,10 @@ export class WorkspaceIndex implements vscode.Disposable {
         if (this.workerError) throw this.workerError;
         const key = uri.toString(), version = this.versions.get(key) ?? 0;
         try {
-          const text = uri.scheme === 'file' ? undefined : Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
+          const options = this.options(uri);
+          const text = uri.scheme === 'file' ? undefined : await this.readSource(uri, options.encoding);
           if (this.disposed || epoch !== this.epoch) return;
           if (version !== (this.versions.get(key) ?? 0)) { if (!this.deleted.has(key)) await this.enqueue(uri); continue; }
-          const options = this.options(uri);
           const request = this.request<{ hit: boolean; invalid?: boolean; file?: FileAnalysis; stamp?: number }>({ type: 'cache-restore', uri: key, text, ...options });
           const result = await request.promise;
           if (!this.foreground && !await this.waitForForeground()) return;
@@ -633,13 +643,13 @@ export class WorkspaceIndex implements vscode.Disposable {
       // Opening every file as an editor document causes cache eviction and close/reopen loops.
       const doc = vscode.workspace.textDocuments.find(document => !document.isClosed && document.uri.toString() === key);
       const readByEngine = !doc && uri.scheme === 'file' && !this.rawVersions.has(key);
-      const text = readByEngine ? undefined : doc ? doc.getText() : Buffer.from(await vscode.workspace.fs.readFile(uri)).toString('utf8');
+      const options = this.options(uri);
+      const text = readByEngine ? undefined : doc ? doc.getText() : await this.readSource(uri, options.encoding);
       if (!this.foreground && !await this.waitForForeground()) return;
       if (this.disposed || epoch !== this.epoch || version !== this.versions.get(key)) return;
       if (this.workerError) throw this.workerError;
       // Closing an unchanged editor or receiving a duplicate watcher event must
       // preserve the existing raw input and its derived callback results.
-      const options = this.options(uri);
       if (this.rawVersions.has(key) && this.sourceIndex.files.get(key)?.text === text && this.rawOptions.get(key) === JSON.stringify(options)) return;
       if (changedAt !== undefined) this.deferRelations(key, changedAt);
       if (text !== undefined && text.length > 2_000_000) throw new Error('File exceeds the 2,000,000 character analysis limit');
