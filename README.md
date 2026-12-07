@@ -188,8 +188,8 @@ Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를
 - 수동 검사: 명령 팔레트 → **Dynsight: Check for Updates**.
 - 새 릴리스가 게시돼도 즉시 알림이 오는 방식은 아닙니다. 바로 확인하려면 수동 검사를 실행하세요. 수동 검사는 24시간 제한을 건너뛰며, 현재 버전이 최신이면 안내만 표시합니다.
 - 자동 검사 끄기: VS Code 사용자 설정의 **Dynsight → Automatic Updates** 해제 (`dynsight.automaticUpdates`).
-- 0.1.104부터 [dyTools 릴리스](https://github.com/mrdylee/dyTools/releases)의 `dynsight-v<버전>` 정식 태그를 확인합니다. 가장 높은 정식 버전을 찾으면 업데이트를 안내합니다.
-- 0.1.102·0.1.103 설치는 기존 저장소의 공개 전환 릴리스가 제공되는 동안 **Dynsight: Check for Updates**로 0.1.104를 받을 수 있습니다. 이 기간을 놓친 경우 dyTools의 VSIX를 수동 설치합니다. WSL에서는 연결된 VS Code 창에서 설치합니다. 전환 후 창을 다시 열면 후속 업데이트를 dyTools에서 확인합니다.
+- 0.1.105부터 [dyTools 릴리스](https://github.com/mrdylee/dyTools/releases)의 `dynsight-v<버전>` 정식 태그를 확인합니다. 가장 높은 정식 버전을 찾으면 업데이트를 안내합니다.
+- 0.1.102·0.1.103 설치는 기존 저장소의 공개 전환 릴리스가 제공되는 동안 **Dynsight: Check for Updates**로 0.1.105를 받을 수 있습니다. 이 기간을 놓친 경우 dyTools의 VSIX를 수동 설치합니다. WSL에서는 연결된 VS Code 창에서 설치합니다. 전환 후 창을 다시 열면 후속 업데이트를 dyTools에서 확인합니다.
 - 릴리스가 없으면 수동 검사에서 안내합니다. 자동 검사 중 오프라인/요청 제한은 조용히 처리하며, 수동 검사 또는 동의 후 설치 실패는 오류를 표시합니다.
 - 버전, 릴리스 파일명, 크기와 SHA-256을 확인한 뒤 설치합니다. 자동으로 코드를 보안 심사하는 기능은 아닙니다. 로컬 데스크톱 배포를 대상으로 하며 원격 환경의 자동 설치는 미검증입니다.
 

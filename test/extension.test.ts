@@ -619,6 +619,8 @@ export async function run() {
   assert.equal(api.view.state.graph.root.children[0].name, 'include_target');
   assert.equal(api.view.state.graph.root.children[0].sites[0].ambiguous, true);
   await vscode.workspace.getConfiguration('dynsight').update('includeFunctionArguments', true, vscode.ConfigurationTarget.Workspace);
+  await waitFor(() => api.view.state.graph?.root.children.some((node: any) => node.name === 'include_argument') === true,
+    'the graph includes the partial function argument after the setting changes');
   const partialArgument = api.view.state.graph.root.children.find((node: any) => node.name === 'include_argument');
   assert.ok(partialArgument); assert.ok(partialArgument.sites[0].argument);
   assert.ok(partialArgument.sites[0].ambiguous && partialArgument.sites[0].inference.incomplete);
@@ -637,7 +639,8 @@ export async function run() {
   assert.equal(api.workspace.index.files.get(includeUri.toString()).issues.some((issue: string) => /Macro include.*limit/.test(issue)), false);
   assert.equal(api.view.state.graph.root.children.find((node: any) => node.name === 'include_argument').sites[0].inference?.incomplete, undefined);
   await vscode.workspace.getConfiguration('dynsight').update('includeFunctionArguments', false, vscode.ConfigurationTarget.Workspace);
-  assert.equal(api.view.state.graph.root.children.some((node: any) => node.name === 'include_argument'), false);
+  await waitFor(() => api.view.state.graph?.root.children.some((node: any) => node.name === 'include_argument') === false,
+    'the graph removes the function argument after the setting changes');
   await vscode.workspace.fs.writeFile(includeUri, Buffer.from(includeSource.replace('include_target();', 'include_other();')));
   await includeIdle();
   assert.equal(api.view.state.graph.root.children[0].name, 'include_other', 'later source edits still update Relation');

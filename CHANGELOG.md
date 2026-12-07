@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.104
+## 0.1.105
 
 - Find indexed C functions and variables from the magnifying glass next to Help in the Relation view. Open a result with a click or Enter. The search opens over the panel without adding a toolbar row.
 - Refresh open searches as the index becomes ready or VS Code returns to the foreground. Prefer exact spelling and case, retain the selected result during refreshes, and verify its source location before opening it.
