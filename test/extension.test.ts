@@ -890,7 +890,15 @@ export async function run() {
   assert.equal(api.view.state.contextLayout, 'combined');
   await vscode.workspace.getConfiguration('dynsight').update('calleeSort', 'name', vscode.ConfigurationTarget.Workspace);
   assert.equal(api.view.state.calleeSort, 'name', 'Settings changes synchronize the controller');
-  await vscode.commands.executeCommand('dynsight.openSettings');
+  const beforeSettings = vscode.window.tabGroups.activeTabGroup.activeTab?.label;
+  let settingsError: unknown;
+  void vscode.commands.executeCommand('dynsight.openSettings').then(undefined, error => { settingsError = error; });
+  await waitFor(() => {
+    const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+    return !!settingsError || !!active && active.label !== beforeSettings;
+  }, 'the native Settings editor opens');
+  if (settingsError) throw settingsError;
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
   await vscode.commands.executeCommand('dynsight.explorer.focus');
   api.view.setWindowFocused(true);
   await waitFor(() => api.workspace.foreground, 'returning from Settings resumes Dynsight analysis');
@@ -1028,7 +1036,8 @@ export async function run() {
   const slotUri = vscode.Uri.joinPath(root, 'saved-slots.c');
   const slotSource = 'void slot_D(void){}\nvoid slot_C(void){slot_D();}\nvoid slot_B(void){slot_C();}\nvoid slot_SideLeaf(void){}\nvoid slot_Side(void){slot_SideLeaf();}\nvoid slot_A(void){slot_B();slot_Side();}\n';
   await vscode.workspace.fs.writeFile(slotUri, Buffer.from(slotSource));
-  await new Promise(resolve => setTimeout(resolve, 500)); await api.workspace.whenIdle();
+  await waitFor(() => api.workspace.sourceFiles.has(slotUri.toString()), 'saved slots source is indexed');
+  await updateRelations();
   const slotDocument = await vscode.workspace.openTextDocument(slotUri), slotEditor = await vscode.window.showTextDocument(slotDocument);
   const slotPosition = slotDocument.positionAt(slotSource.indexOf('slot_A('));
   slotEditor.selection = new vscode.Selection(slotPosition, slotPosition);
