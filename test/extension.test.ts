@@ -891,6 +891,9 @@ export async function run() {
   await vscode.workspace.getConfiguration('dynsight').update('calleeSort', 'name', vscode.ConfigurationTarget.Workspace);
   assert.equal(api.view.state.calleeSort, 'name', 'Settings changes synchronize the controller');
   await vscode.commands.executeCommand('dynsight.openSettings');
+  await vscode.commands.executeCommand('dynsight.explorer.focus');
+  api.view.setWindowFocused(true);
+  await waitFor(() => api.workspace.foreground, 'returning from Settings resumes Dynsight analysis');
   await api.view.handleMessage({ type: 'mode', value: 'references' });
   await vscode.workspace.fs.delete(layoutUri);
   const argumentsUri = vscode.Uri.joinPath(root, 'function-arguments.c');

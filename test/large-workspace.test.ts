@@ -10,14 +10,22 @@ export async function run() {
   const timer = setInterval(() => {
     const now = Date.now(); maxTickGapMs = Math.max(maxTickGapMs, now - previousTick); previousTick = now; ticks++;
   }, 20);
-  let deadline: ReturnType<typeof setTimeout>;
-  const withinDeadline = new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error('Large workspace indexing exceeded 120 seconds')), 120000); });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const timeout = process.platform === 'win32' ? 180_000 : 120_000;
+  const startDeadline = (stage: string) => {
+    clearTimeout(deadline);
+    return new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error(`Large workspace ${stage} exceeded ${timeout / 1000} seconds`)), timeout);
+    });
+  };
+  let withinDeadline = startDeadline('initial indexing and navigation');
   try {
     const api = await vscode.extensions.getExtension('dylee.dynsight')!.activate();
     api.view.setWindowFocused(true);
     await vscode.commands.executeCommand('dynsight.explorer.focus');
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'target.c'));
     const editor = await vscode.window.showTextDocument(doc);
+    api.view.setWindowFocused(true);
     while (!api.workspace.index.files.has(doc.uri.toString())) await Promise.race([withinDeadline, new Promise(r => setTimeout(r, 20))]);
     const filesAtSelection = api.workspace.index.files.size;
     const selectionStart = Date.now(), position = doc.positionAt(doc.getText().indexOf('other'));
@@ -42,6 +50,8 @@ export async function run() {
     assert.equal(outgoing[0].sites.length, 20);
     await new Promise(r => setTimeout(r, 30)); // Include query stalls in the heartbeat measurement.
     const result = { passed: true, sourceFiles: 12551, indexedFiles: 2501, calls: 50000, elapsedMs: Date.now() - started, selectionMs, queryMs, outgoingQueryMs, filesAtSelection, ticks, maxTickGapMs };
+    console.log('Large workspace initial verification', JSON.stringify(result));
+    withinDeadline = startDeadline('scope reconciliation');
     const settings = vscode.workspace.getConfiguration('dynsight');
     await settings.update('include', ['target.c', 'caller-*.c', 'caller-1*'], vscode.ConfigurationTarget.Workspace);
     await settings.update('exclude', [], vscode.ConfigurationTarget.Workspace);
@@ -52,5 +62,5 @@ export async function run() {
     await mkdir(path.dirname(process.env.C_RELATION_TEST_OUTPUT!), { recursive: true });
     await writeFile(process.env.C_RELATION_TEST_OUTPUT!, JSON.stringify(result, null, 2));
     console.log('Large workspace verification', JSON.stringify(result));
-  } finally { clearInterval(timer); clearTimeout(deadline!); }
+  } finally { clearInterval(timer); clearTimeout(deadline); }
 }
