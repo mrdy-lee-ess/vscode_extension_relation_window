@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-const DISTRIBUTION_REPOSITORY = 'mrdylee/dyTools';
+const DISTRIBUTION_REPOSITORY = 'mrdy-lee-ess/dyTools';
 const DISTRIBUTION_URL = `https://github.com/${DISTRIBUTION_REPOSITORY}`;
 const RELEASE_API = `https://api.github.com/repos/${DISTRIBUTION_REPOSITORY}/releases`;
 const tagPrefix = 'dynsight-v';

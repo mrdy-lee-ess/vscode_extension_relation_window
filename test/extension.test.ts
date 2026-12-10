@@ -19,7 +19,7 @@ export async function run() {
   const originalFetch = globalThis.fetch;
   let automaticReleaseChecks = 0;
   globalThis.fetch = async (input, init) => {
-    if (String(input).includes('/repos/mrdylee/dyTools/releases')) {
+    if (String(input).includes('/repos/mrdy-lee-ess/dyTools/releases')) {
       automaticReleaseChecks++;
       return new Response('', { status: 404 });
     }

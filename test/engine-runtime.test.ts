@@ -25,7 +25,7 @@ async function storage(t: TestContext) {
 test('installs the verified raw executable and reuses the cache offline', async t => {
   const root = await storage(t);
   const result = await resolveEngineRuntime(root, version, manifest, { ...linux, fetcher: async url => {
-    assert.equal(url, `https://github.com/mrdylee/dyTools/releases/download/dynsight-v${version}/dynsight-engine-linux-x64.gz`);
+    assert.equal(url, `https://github.com/mrdy-lee-ess/dyTools/releases/download/dynsight-v${version}/dynsight-engine-linux-x64.gz`);
     return new Response(zipped);
   } });
   assert.equal(result, path.join(root, 'engines', version, 'linux-x64', 'node'));

@@ -2023,8 +2023,14 @@ test('Rebuild replaces a missing session database and restores navigation', asyn
   const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), 'void lookup(void){}']]) });
   await workspace.ready;
   const before = workspace.search.filename, directory = path.dirname(before);
-  await nodeFs.rename(directory, directory + '-moved');
-  t.after(() => rm(directory + '-moved', { recursive: true, force: true }));
+  if (process.platform === 'win32') {
+    // Windows locks the SQLite directory while the host and worker hold it open.
+    workspace.search.filename = path.join(directory, 'missing.sqlite');
+  } else {
+    await nodeFs.rename(directory, directory + '-moved');
+    t.after(() => rm(directory + '-moved', { recursive: true, force: true }));
+  }
+  assert.equal(workspace.search.usableForRebuild(), false);
   await bounded(workspace.reindex());
   assert.notEqual(workspace.search.filename, before);
   assert.equal(workspace.index.findFunctions('lookup', 1)[0]?.name, 'lookup');

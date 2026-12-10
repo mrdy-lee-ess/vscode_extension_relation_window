@@ -2,8 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { selectRelease, UpdateChecker, CHECK_INTERVAL, type UpdateHost } from '../src/updates';
 
-const dyTools = 'https://github.com/mrdylee/dyTools';
-const releaseApi = 'https://api.github.com/repos/mrdylee/dyTools/releases';
+const dyTools = 'https://github.com/mrdy-lee-ess/dyTools';
+const releaseApi = 'https://api.github.com/repos/mrdy-lee-ess/dyTools/releases';
 const latest = (version = '0.2.0') => ({ tag_name: `dynsight-v${version}`, body: '변수 분석 개선', draft: false, prerelease: false,
   assets: [{ name: `dynsight-${version}.vsix`, size: 200,
     browser_download_url: `${dyTools}/releases/download/dynsight-v${version}/dynsight-${version}.vsix`, digest: `sha256:${'a'.repeat(64)}` }] });
@@ -26,6 +26,11 @@ test('release selection uses numeric stable versions and only the expected repos
   assert.throws(() => selectRelease(foreign, '0.1.9'));
   const wrong = latest(); wrong.assets[0].name='another-extension.vsix';
   assert.throws(() => selectRelease(wrong, '0.1.9'));
+});
+test('release selection accepts the current DyTools owner in GitHub asset URLs', () => {
+  const release = latest();
+  release.assets[0].browser_download_url = 'https://github.com/mrdy-lee-ess/dyTools/releases/download/dynsight-v0.2.0/dynsight-0.2.0.vsix';
+  assert.equal(selectRelease(release, '0.1.105')?.downloadUrl, release.assets[0].browser_download_url);
 });
 test('automatic checks are daily and dismissal never downloads or installs', async () => {
   const f=fixture(); assert.equal(await f.checker.check(), 'declined');
