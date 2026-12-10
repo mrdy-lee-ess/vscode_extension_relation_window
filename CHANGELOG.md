@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.106
+
+- Preserve the current index when source discovery fails and recover from interrupted index saves or damaged cache files when a verified copy is available.
+- Open the selected declaration in the editor and show the matching definition's callers and callees. Improve C call resolution across headers, typedefs and macro-generated signatures.
+- Show nearby relationships first in large graphs and report omitted direct links when the node limit is reached.
+- Align symbol positions in files with a byte-order mark and return partial results before a memory-constrained worker stops.
+- Update the analysis cache compatibility version to 24. Run **Rebuild Index** when prompted after upgrading.
+
 ## 0.1.105
 
 - Find indexed C functions and variables from the magnifying glass next to Help in the Relation view. Open a result with a click or Enter. The search opens over the panel without adding a toolbar row.

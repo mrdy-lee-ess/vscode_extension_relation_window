@@ -2,7 +2,7 @@
   "name": "dynsight",
   "displayName": "Dynsight — C Code Explorer",
   "description": "Build-free C references, caller/callee graphs and a linked Context preview.",
-  "version": "0.1.105",
+  "version": "0.1.106",
   "publisher": "dylee",
   "author": "dylee",
   "license": "MIT",
