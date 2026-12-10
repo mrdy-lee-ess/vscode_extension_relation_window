@@ -55,9 +55,14 @@ test('disk analysis decodes the Korean Windows code page and indexes BOM files a
   }
 });
 
-test('host navigation receives macro bindings without worker-only parse tables', async t => {
+test('basic-only navigation publishes macro and callback facts once without worker-only tables', async t => {
   const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });
   t.after(() => worker.terminate());
+  let registrationPasses = 0;
+  worker.on('message', message => {
+    if (message.type === 'callback-progress' && message.progress.stage === 'registrations' &&
+        message.progress.outcome === 'completed') registrationPasses++;
+  });
   const request = data => new Promise((resolve, reject) => {
     const receive = message => {
       if (message.id !== data.id) return;
@@ -66,7 +71,7 @@ test('host navigation receives macro bindings without worker-only parse tables',
     };
     worker.on('message', receive); worker.postMessage(data);
   });
-  const uri = 'file:///projection.c', text = '#define VALUE 1\nint get(void){return VALUE;}';
+  const uri = 'file:///projection.c', text = '#define VALUE 1\ntypedef void (*CB)(void); void target(void){} void take(CB); static CB cb=target; int get(void){take(target); cb(); return VALUE;}';
   const raw = await request({ id: 1, uri, text, skip: true, expandMacros: false, propagateCallbacks: false });
   const derived = await request({ id: 2, type: 'derive', versions: [[uri, 1, -1]], analyzeCallbacks: false });
   for (const file of [raw, ...derived.files]) {
@@ -74,6 +79,9 @@ test('host navigation receives macro bindings without worker-only parse tables',
     assert.equal(file.functions, undefined, 'function body ranges belong to the worker');
     assert.equal(file.text, text);
   }
+  assert.equal(registrationPasses, 1, 'basic-only projects resolve registrations once');
+  assert.ok(derived.files[0].callbackRegistrations.some(registration => registration.name === 'target'));
+  assert.ok(derived.files[0].functionArguments.some(argument => argument.name === 'target'));
   assert.ok(derived.files[0].references.some(ref => ref.name === 'VALUE' && ref.macroIds?.length));
 });
 

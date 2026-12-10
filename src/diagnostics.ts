@@ -38,7 +38,7 @@ export interface IndexDiagnostics {
   callbackAnalysis?: { paused: boolean; running: boolean; limited?: boolean; progress?: CallbackProgress };
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
-  cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
+  cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'partial' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
     reason?: CacheIncompatibility | 'size-limit' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {

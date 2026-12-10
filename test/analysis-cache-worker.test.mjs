@@ -97,6 +97,35 @@ test('unchanged restart restores full callback results without source or relatio
   assert.equal((await second.request({ type: 'cache-validate', versions: restored.slice(0, 1) }).promise).valid, false, 'deleted dependencies cannot restore the old graph');
 }));
 
+test('a retryable cache restores raw pages without retaining a second reference table', async () => temporary(async (directory, spawn) => {
+  const uri = 'file:///large.c', text = 'void target(void){} void run(void){' + 'target();'.repeat(140) + '}';
+  const first = spawn();
+  await first.request({ type: 'cache-init', directory, key: 'retryable' }).promise;
+  const raw = first.request({ uri, text, skip: true });
+  await raw.promise;
+  const versions = [[uri, raw.id, -raw.id]];
+  const derived = await first.request({ type: 'derive', versions }).promise;
+  if (derived.versions.length) versions[0][2] = derived.versions[0][1];
+  assert.equal((await first.request({ type: 'cache-save', versions }).promise).saved, true);
+  const manifestPath = path.join(directory, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  manifest.retryable = true;
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await writeFile(path.join(directory, 'manifest.backup.json'), JSON.stringify(manifest));
+
+  const pages = await mkdtemp(path.join(directory, 'pages-')), second = spawn(pages);
+  await second.request({ type: 'cache-init', directory, key: 'retryable' }).promise;
+  const job = second.request({ type: 'cache-restore', uri, text, skip: true });
+  const restored = await job.promise;
+  assert.equal(restored.hit, true);
+  assert.ok(restored.file.references.length >= 140);
+  assert.equal((await readdir(pages)).filter(name => /^\d+$/.test(name)).length, 1, 'only the raw reference table is needed for a new relation pass');
+  const restoredVersions = [[uri, job.id, restored.stamp]];
+  assert.equal((await second.request({ type: 'cache-validate', versions: restoredVersions }).promise).valid, false);
+  const rebuilt = await second.request({ type: 'derive', versions: restoredVersions }).promise;
+  assert.deepEqual(rebuilt.files[0].references, restored.file.references);
+}));
+
 test('changed file reparses while restored raw flow recomputes dependent callbacks', async () => temporary(async (directory, spawn) => {
   const first = spawn(); await first.request({ type: 'cache-init', directory, key: 'v1' }).promise;
   const versions = await build(first); await first.request({ type: 'cache-save', versions }).promise;

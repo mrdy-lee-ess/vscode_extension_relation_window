@@ -222,6 +222,32 @@ test('cache stops serializing oversized record rows and keeps the previous gener
   assert.equal((await readdir(directory)).filter(name => name.startsWith('generation-')).length, 1);
 }));
 
+test('an oversized file leaves the other records restorable in a partial generation', async () => temporary(async directory => {
+  const first = entry('file:///first.c'), last = entry('file:///last.c'), large = entry('file:///large.c');
+  large.raw.includes = Array(65).fill('a'.repeat(1024 * 1024));
+  large.derived.includes = large.raw.includes;
+  const cache = await AnalysisCache.open(directory, 'workspace-v1');
+  const result = await cache.save([first, large, last]);
+  assert.deepEqual(result, { saved: true, skipped: 1, limitReached: true });
+
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.equal(reopened.state, 'ready');
+  assert.equal(reopened.matches([first.raw.uri, last.raw.uri]), false, 'a subset cannot validate a graph computed using an omitted file');
+  for (const record of [first, last]) assert.ok(await reopened.restore(record.raw.uri, record.raw.text, true, false));
+  assert.equal(await reopened.restore(large.raw.uri, large.raw.text, true, false), undefined);
+  const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  assert.equal((await readdir(path.join(directory, manifest.generation))).length, 2);
+}));
+
+test('a record that cannot fit in the manifest leaves room for a following record', async () => temporary(async directory => {
+  const large = entry('file:///' + 'a'.repeat(4 * 1024 * 1024) + '.c'), small = entry();
+  const cache = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.deepEqual(await cache.save([large, small]), { saved: true, skipped: 1, limitReached: true });
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.ok(await reopened.restore(small.raw.uri, small.raw.text, true, false));
+  assert.equal(reopened.matches([small.raw.uri]), false);
+}));
+
 test('cache enforces the record size limit inside one function body', async () => temporary(async directory => {
   const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry();
   const location = { uri: record.raw.uri, start: 0, end: 1, line: 0, column: 0, endLine: 0, endColumn: 1 };

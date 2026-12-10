@@ -175,7 +175,15 @@ const memoryPressure = () => {
   waitForForeground();
   report();
   // Reserve room for graph indexes, literal arguments and the next source edit.
-  const limited = diagnostics.sample.heapUsed > diagnostics.sample.heapLimit * heapBudgetFraction;
+  const budget = diagnostics.sample.heapLimit * heapBudgetFraction;
+  let limited = diagnostics.sample.heapUsed > budget;
+  if (limited && !diagnostics.firstLimit && referenceStore) {
+    // Restoring and decoding pages can leave garbage above the budget even
+    // when the live index fits. Measure again before truncating analysis.
+    referenceStore.trimMemory(true);
+    report();
+    limited = diagnostics.sample.heapUsed > budget;
+  }
   if (limited && !diagnostics.firstLimit) {
     diagnostics.firstLimit = { phase: diagnostics.phase, sample: diagnostics.sample }; report(true);
   }
@@ -206,9 +214,11 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const original = storeRaw(record.raw);
         raw.set(request.uri, { id: request.id, file: original, skip: record.skip, expandMacros: record.expandMacros });
         publishedSymbols.set(original, record.derived.symbols);
-        referenceStore?.retain(record.derived);
         const stamp = ++serial; stamps.set(record.derived, stamp);
-        restored.set(request.uri, { id: request.id, stamp, file: record.derived });
+        if (cache?.canValidateRelations) {
+          referenceStore?.retain(record.derived);
+          restored.set(request.uri, { id: request.id, stamp, file: record.derived });
+        }
         send({ id: request.id, result: { hit: true, file: forIndex(record.derived), stamp } }); report(true); return;
       }
       if (request.type === 'cache-validate') {
@@ -218,6 +228,9 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           savedVersions = new Map(request.versions.map(([uri, id, stamp]) => [uri, { id, stamp }]));
           incremental.seed(request.versions.map(([uri]) => raw.get(uri)!.file), request.versions.map(([uri]) => restored.get(uri)!.file), request.analyzeCallbacks);
           basicIncremental.seed(request.versions.map(([uri]) => raw.get(uri)!.file), request.versions.map(([uri]) => restored.get(uri)!.file), false);
+        } else {
+          restored.clear();
+          referenceStore?.trimMemory(true);
         }
         send({ id: request.id, result: { valid } }); return;
       }
@@ -268,7 +281,10 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             report();
           }
         };
-        const basic = basicIncremental.derive(files, dirty => parser.basic(dirty, control, memoryPressure), false);
+        // With no detailed work configured, the final pass already computes the basic facts.
+        const basicOnly = files.length > 0 && request.analyzeCallbacks === false && !request.buildProfile && !request.buildPending &&
+          files.every(file => file.expandMacros === false);
+        const basic = basicOnly ? undefined : basicIncremental.derive(files, dirty => parser.basic(dirty, control, memoryPressure), false);
         const derive = (inputs: FileAnalysis[], cache: IncrementalAnalysis, budget = new AnalysisWorkBudget(undefined, true)) => {
           phase('macros');
           const expanded = parser.expand(inputs, memoryPressure, request.analyzeCallbacks, { ...control, workBudget: budget });
@@ -277,7 +293,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             { ...control, workBudget: budget }, dirty.map(file => byKey.get(fileKey(file))!)), request.analyzeCallbacks, expanded);
         };
         const basicFiles: BasicRelationFile[] = [];
-        for (const [i, file] of basic.entries()) {
+        for (const [i, file] of (basic ?? []).entries()) {
           const [, version, stamp] = request.versions[i];
           if (workerData.isolated && file.symbols !== (publishedSymbols.get(files[i]) ?? files[i].symbols)) {
             // A reference patch cannot replace definitions. Send the complete
@@ -297,9 +313,11 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             if (!await transfer({ ...transferScope, type: 'basic-file', file: patch, version })) { discard(); return; }
           } else basicFiles.push(patch);
         }
-        if (workerData.isolated) {
-          if (!await transfer({ ...transferScope, type: 'basic-ready' })) { discard(); return; }
-        } else send({ ...transferScope, type: 'basic-result', inputs: request.versions.map(([uri, id]) => [uri, id]), files: basicFiles });
+        if (basic) {
+          if (workerData.isolated) {
+            if (!await transfer({ ...transferScope, type: 'basic-ready' })) { discard(); return; }
+          } else send({ ...transferScope, type: 'basic-result', inputs: request.versions.map(([uri, id]) => [uri, id]), files: basicFiles });
+        }
         diagnostics.callbacks=undefined;
         let buildFiles: FileAnalysis[] | undefined, buildCacheFailed = false;
         if (request.buildProfile) {
@@ -322,9 +340,9 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             buildCacheFailed = saved?.saved === false;
           }
         }
-        let derived = buildFiles?.length || request.buildPending ? basic : derive(files, incremental);
+        let derived = basic && (buildFiles?.length || request.buildPending) ? basic : derive(files, incremental);
         const cancelled = control.shouldCancel();
-        if(cancelled||derived.some(file=>file.issues.some(issue=>/memory budget/i.test(issue)))){
+        if(basic && (cancelled||derived.some(file=>file.issues.some(issue=>/memory budget/i.test(issue))))){
           let remaining=64-basic.reduce((total,file)=>total+(file.callbackDiagnostics?.filter(detail=>detail.kind==='cancelled').length??0),0);
           derived=derived.map((file,n)=>{
           const key=(ref:ReferenceRecord)=>`${ref.location.uri}:${ref.location.start}:${ref.location.end}:${ref.targetId}`;

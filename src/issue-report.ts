@@ -90,7 +90,7 @@ export function createIssueReport(input: IssueReportInput): string {
       functionsTotal: number(index.callbackAnalysis.progress?.functionsTotal)
     } : null,
     workerError: diagnostics.workerError ? noticeKind(diagnostics.workerError) : 'none',
-    diskCache: index?.cache ? { state: choice(index.cache.state, ['disabled', 'checking', 'restored', 'updated', 'missing', 'incompatible', 'invalid', 'deferred', 'error']),
+    diskCache: index?.cache ? { state: choice(index.cache.state, ['disabled', 'checking', 'restored', 'updated', 'partial', 'missing', 'incompatible', 'invalid', 'deferred', 'error']),
       reason: choice(index.cache.reason ?? '', ['analysis-version', 'workspace-settings', 'legacy-format', 'size-limit', 'write-failed']),
       version: number(index.cache.version), savedVersion: number(index.cache.savedVersion),
       restored: number(index.cache.restored), saved: number(index.cache.saved) } : null,

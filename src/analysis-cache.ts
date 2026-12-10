@@ -10,7 +10,7 @@ import { createGunzip, createGzip } from 'node:zlib';
 import { processHasExited } from './scratch-directory';
 
 export interface CachedAnalysis { raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
-export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true }
+export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true; skipped?: number }
 interface Entry { uri: string; name: string; digest: string; source: string; skip: boolean; expandMacros: boolean }
 type StoredRecord = CachedAnalysis & { removed?: (keyof FileAnalysis)[] };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
@@ -314,10 +314,13 @@ export class AnalysisCache {
       return record;
     } catch { this.state = 'invalid'; return; }
   }
+  get canValidateRelations() {
+    // Recompute relationships from partial and old fixed-deadline caches while retaining IR.
+    return !this.needsRepair && this.state === 'ready' && this.manifest?.callbackPolicy === 'manual-stop' && !this.manifest.retryable;
+  }
   matches(uris: string[]) {
-    // Recompute relationships from old fixed-deadline caches while retaining IR.
-    return !this.needsRepair && this.state === 'ready' && this.manifest?.callbackPolicy === 'manual-stop' && !this.manifest.retryable &&
-      uris.length === this.entries.size && new Set(uris).size === uris.length && uris.every(uri => this.entries.has(uri));
+    return this.canValidateRelations && uris.length === this.entries.size &&
+      new Set(uris).size === uris.length && uris.every(uri => this.entries.has(uri));
   }
   async save(records: Iterable<CachedAnalysis>, reuseUris: ReadonlySet<string> = new Set(), checkpoint?: () => void): Promise<CacheSaveResult> {
     const pending = pendingSave(this.directory, process.pid, randomUUID());
@@ -329,7 +332,12 @@ export class AnalysisCache {
       await mkdir(this.directory, { recursive: true });
       await writeFile(marker, '', { flag: 'wx', mode: 0o600 });
       await mkdir(directory);
-      const entries: Entry[] = [], seen = new Set<string>(); let bytes = 0, retryable = false;
+      const entries: Entry[] = [], seen = new Set<string>();
+      const base = { legacyRoots: this.legacyRoots, schema: 2, analysisVersion: this.analysisVersion,
+        key: this.key, generation, entries, callbackPolicy: 'manual-stop' };
+      // Reserve space for a previous generation ID and the longer boolean spelling.
+      let manifestBytes = Buffer.byteLength(JSON.stringify({ ...base, previous: generation, retryable: false }));
+      let bytes = 0, retryable = false, skipped = 0;
       for (const record of records) {
         checkpoint?.();
         if (seen.has(fileKey(record.raw)) || seen.size >= maxFiles || fileKey(record.derived) !== fileKey(record.raw) || record.derived.text !== record.raw.text)
@@ -337,34 +345,48 @@ export class AnalysisCache {
         seen.add(fileKey(record.raw));
         retryable ||= record.derived.callbackDiagnostics?.some(detail => ['cancelled', 'time', 'memory', 'work'].includes(detail.kind)) ?? false;
         retryable ||= record.derived.issues.some(issue => /analysis cancelled|memory budget|analysis (?:time )?budget|work limit/i.test(issue));
-        const cached = this.entries.get(fileKey(record.raw));
-        // The Worker proves that the compressed record's input and derived snapshot are unchanged.
-        if (reuseUris.has(fileKey(record.raw)) && previous && cached?.name.endsWith('.gz') && cached.source === hash(record.raw.text) && cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
-          const source = path.join(this.directory, previous, cached.name), destination = path.join(directory, cached.name);
-          const size = await copyVerified(source, destination, cached.digest, checkpoint);
-          if (size !== undefined) {
-            bytes += size;
-            if (bytes > maxGenerationBytes) throw new CacheSaveLimitError('Analysis cache size limit');
-            entries.push(cached); continue;
+        const uri = fileKey(record.raw), name = hash(uri) + '.jsonl.gz', source = hash(record.raw.text);
+        const entry: Entry = { uri, name, digest: '', source, skip: record.skip, expandMacros: record.expandMacros };
+        const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + 64 + (entries.length ? 1 : 0);
+        if (manifestBytes + entryBytes > maxManifestBytes || bytes === maxGenerationBytes) { skipped++; continue; }
+        const filename = path.join(directory, name);
+        try {
+          const cached = this.entries.get(uri);
+          let size: number | undefined;
+          // The Worker proves that the compressed record's input and derived snapshot are unchanged.
+          if (reuseUris.has(uri) && previous && cached?.name.endsWith('.gz') && cached.source === source &&
+              cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
+            size = await copyVerified(path.join(this.directory, previous, cached.name), filename, cached.digest, checkpoint);
+            if (size !== undefined) entry.digest = cached.digest;
           }
+          if (size === undefined) {
+            // Preserve shared arrays between raw and derived data when hydrating.
+            const derived: Partial<FileAnalysis> = {}, removed: (keyof FileAnalysis)[] = [];
+            for (const key of Object.keys(record.derived) as (keyof FileAnalysis)[]) {
+              if (workerFields.has(key)) continue;
+              const value = record.derived[key];
+              if (value === record.raw[key]) continue;
+              if (value === undefined) removed.push(key);
+              else (derived as Record<string, unknown>)[key] = value;
+            }
+            const unpacked = unpackRegistrations(record.raw);
+            const raw = unpacked.context ? {...unpacked, text:undefined, context:{...unpacked.context, prepared:{...unpacked.context.prepared, text:undefined}}} : unpacked;
+            const written = await writeCacheRecord(filename, { ...record, raw, derived, removed },
+              Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
+            size = written.size;
+            entry.digest = written.digest;
+          }
+          if (size > maxGenerationBytes - bytes) throw new CacheSaveLimitError('Analysis cache size limit');
+          bytes += size;
+          manifestBytes += entryBytes;
+          entries.push(entry);
+        } catch (error) {
+          if (!(error instanceof CacheSaveLimitError)) throw error;
+          await rm(filename, { force: true });
+          skipped++;
         }
-        // Preserve shared arrays between raw and derived data when hydrating.
-        const derived: Partial<FileAnalysis> = {}, removed: (keyof FileAnalysis)[] = [];
-        for (const key of Object.keys(record.derived) as (keyof FileAnalysis)[]) {
-          if (workerFields.has(key)) continue;
-          const value = record.derived[key];
-          if (value === record.raw[key]) continue;
-          if (value === undefined) removed.push(key);
-          else (derived as Record<string, unknown>)[key] = value;
-        }
-        const unpacked = unpackRegistrations(record.raw);
-        const raw = unpacked.context ? {...unpacked, text:undefined, context:{...unpacked.context, prepared:{...unpacked.context.prepared, text:undefined}}} : unpacked;
-        const name = hash(fileKey(record.raw)) + '.jsonl.gz';
-        const { size, digest } = await writeCacheRecord(path.join(directory, name), { ...record, raw, derived, removed },
-          Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
-        bytes += size;
-        entries.push({ uri: fileKey(record.raw), name, digest, source: hash(record.raw.text), skip: record.skip, expandMacros: record.expandMacros });
       }
+      if (skipped && !entries.length) throw new CacheSaveLimitError('Analysis cache size limit');
       checkpoint?.();
       withPublicationLock(this.directory, () => {
         let prior: Manifest | undefined;
@@ -375,7 +397,8 @@ export class AnalysisCache {
         }
         const previous = prior?.generation;
         retired = prior?.previous;
-        const manifest: Manifest = { legacyRoots: this.legacyRoots, schema: 2, analysisVersion: this.analysisVersion, key: this.key, generation, previous, entries, callbackPolicy: 'manual-stop', retryable };
+        // Omitted files may affect relationships in every saved record.
+        const manifest: Manifest = { ...base, previous, retryable: retryable || skipped > 0 };
         const serialized = JSON.stringify(manifest);
         if (Buffer.byteLength(serialized) > maxManifestBytes) throw new CacheSaveLimitError('Analysis cache manifest size limit');
         writeFileSync(temporary, serialized, { flush: true });
@@ -388,7 +411,7 @@ export class AnalysisCache {
         this.needsRepair = false; this.replacementGeneration = undefined; this.reason = undefined; this.savedVersion = this.analysisVersion;
       });
       if (retired) await rm(path.join(this.directory, retired), { recursive: true, force: true }).catch(() => {});
-      return { saved: true };
+      return skipped ? { saved: true, skipped, limitReached: true } : { saved: true };
     } catch (error) {
       return { saved: false, reason: String(error),
         ...(error instanceof CacheSaveLimitError && { limitReached: true }) };

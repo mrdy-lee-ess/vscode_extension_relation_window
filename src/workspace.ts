@@ -490,8 +490,9 @@ export class WorkspaceIndex implements vscode.Disposable {
         if (this.disposed || epoch !== this.epoch || revision !== this.revision) return;
         if (result.saved) {
           this.savedRevision = revision;
-          this.indexDiagnostics.cache = { state: 'updated', restored: this.indexDiagnostics.cache?.restored ?? 0,
-            saved: this.sourceIndex.files.size, version: ANALYSIS_CACHE_VERSION, savedVersion: ANALYSIS_CACHE_VERSION };
+          this.indexDiagnostics.cache = { state: result.skipped ? 'partial' : 'updated',
+            ...(result.skipped && { reason: 'size-limit' as const }), restored: this.indexDiagnostics.cache?.restored ?? 0,
+            saved: this.rawVersions.size - (result.skipped ?? 0), version: ANALYSIS_CACHE_VERSION, savedVersion: ANALYSIS_CACHE_VERSION };
         } else {
           this.cacheWriteFailed(result.limitReached);
         }
@@ -801,6 +802,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       return 'Partial index: analysis limits reached. See Analysis notices.';
     if (this.buildCacheFailed) return 'Navigation available · Build cache could not be saved.';
     if (this.indexDiagnostics.cache?.state === 'error') return 'Navigation available · Disk cache could not be saved. See Diagnostics.';
+    if (this.indexDiagnostics.cache?.state === 'partial') return 'Navigation available · Disk cache partially saved (size limit). See Diagnostics.';
     return 'Index ready';
   }
   private derive(): Promise<void> {
@@ -919,7 +921,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       record.finishedAt = Date.now();
       record.outcome = epoch !== this.epoch || this.disposed ? 'superseded'
         : failed || this.workerError || /^(Index error|Analysis unavailable|Analysis stopped)/.test(this.status) ? 'failed'
-        : this.status.startsWith('Partial index') || this.buildCacheFailed || this.indexDiagnostics.cache?.state === 'error' ? 'partial' : 'completed';
+        : this.status.startsWith('Partial index') || this.buildCacheFailed || this.indexDiagnostics.cache?.state === 'error' || this.indexDiagnostics.cache?.state === 'partial' ? 'partial' : 'completed';
       if (!this.disposed) this.diagnosticsChanged.fire();
     }
   }
