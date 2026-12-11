@@ -30,7 +30,7 @@
 4. Wait for indexing to finish, then click a function name in a `.c` or `.h` editor.
 5. Read the **Relation** tree and the code in **Context**. Click a tree node to preview it; double-click or press **Enter** to open its location in the main editor.
 
-Automatic indexing and relationship analysis run while the **Dynsight** panel is visible in the focused VS Code window. Switching to **Terminal**, **Ports**, or another app pauses analysis. Returning to Dynsight resumes using the existing index.
+Opening the **Dynsight** panel for the first time starts index preparation. Once preparation or **Rebuild Index** starts, it runs through cache saving while the VS Code window stays open, even when you switch panels or apps. You can start **Dynsight: Rebuild Index** from the Command Palette with the panel hidden. Check the VS Code status bar for progress. Automatic updates between these jobs resume when the Dynsight panel is visible in the active window.
 
 **First useful example:** Select `main`, choose **Callees · Called functions**, and start with **1 level**. You can expand an individual branch later by clicking it.
 

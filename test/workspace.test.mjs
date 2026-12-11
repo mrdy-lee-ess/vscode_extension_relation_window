@@ -112,6 +112,86 @@ test('hidden Rebuild starts directly and coalesces the same request until cache 
   assert.equal(JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8')).entries.length, 1);
 });
 
+test('a scope change before first activation is consumed by the first hidden Rebuild', async t => {
+  const file = uri('new-scope.c');
+  const { workspace, adapter, configuration } = fixture(t, [file], { foreground: false, sources: new Map([[file.toString(), 'void scoped(void){}']]) });
+  let scans = 0;
+  adapter.findFiles = async () => { scans++; return [file]; };
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.include' });
+  await bounded(workspace.reindex());
+  assert.equal(scans, 1);
+  assert.equal(workspace.stable, true);
+  assert.equal(workspace.analysisRunnable, false);
+});
+
+test('hidden Rebuild waits for the replacement cache save after an unchanged watcher event', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-background-cache-retry-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('cache-retry.c');
+  const { workspace, changed } = fixture(t, [file], { storage, sources: new Map([[file.toString(), 'void unchanged(void){}']]) });
+  await bounded(workspace.ready);
+  workspace.setForeground(false);
+  const previous = deferred(), firstSave = deferred(), secondSave = deferred(), release = deferred();
+  const request = workspace.request.bind(workspace);
+  let saves = 0;
+  workspace.request = message => {
+    if (message.type !== 'cache-save') return request(message);
+    if (++saves === 1) { firstSave.resolve(); return { id: -1, promise: previous.promise }; }
+    secondSave.resolve();
+    return { id: -2, promise: release.promise.then(() => request(message).promise) };
+  };
+  const rebuilding = workspace.reindex();
+  try {
+    await bounded(firstSave.promise);
+    changed.fire(file);
+    await bounded((async () => { while (!workspace.deferredSources.size) await new Promise(resolve => setTimeout(resolve, 10)); })());
+    previous.resolve({ saved: false, reason: 'Cache save cancelled' });
+    await bounded(secondSave.promise);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(workspace.analysisRunnable, true, 'the replacement cache save owns the background job');
+  } finally {
+    previous.resolve({ saved: false, reason: 'Cache save cancelled' });
+    release.resolve();
+  }
+  await bounded(rebuilding);
+  assert.equal(workspace.diagnostics.index.cache.state, 'updated');
+  assert.equal(workspace.analysisRunnable, false);
+});
+
+test('changing the build profile during hidden Rebuild saves only the current profile', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-background-profile-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('profile.c');
+  const { workspace } = fixture(t, [file], { storage, sources: new Map([[file.toString(), 'void profile(void){}']]) });
+  await bounded(workspace.ready);
+  workspace.setForeground(false);
+  const manifest = path.join(storage, 'analysis-cache', 'manifest.json');
+  const previous = await readFile(manifest, 'utf8');
+  const entered = deferred(), send = workspace.worker.postMessage.bind(workspace.worker);
+  const queued = [];
+  workspace.worker.postMessage = message => {
+    if (queued.length || message.type === 'cache-save') { queued.push(message); entered.resolve(); }
+    else send(message);
+  };
+  const profile = { id: 'review-build', fingerprint: 'current', entry: { id: 'review-build', rootUri: 'file:///review',
+    entryUri: 'file:///review/Makefile', cwdUri: 'file:///review', dialect: 'make', args: [], evidence: [] },
+    units: [], coverage: 'partial', dependencies: [], relevantEnvironment: [], issues: [] };
+  const rebuilding = workspace.reindex();
+  let selecting;
+  try {
+    await bounded(entered.promise);
+    selecting = workspace.setBuildProfile(profile);
+  } finally {
+    workspace.worker.postMessage = send;
+    queued.forEach(send);
+  }
+  await bounded(Promise.all([rebuilding, selecting]));
+  assert.equal(await readFile(manifest, 'utf8'), previous, 'the superseded save cannot publish its cache');
+  const current = JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'profiles', profile.id, 'manifest.json'), 'utf8'));
+  assert.deepEqual(current.entries.map(entry => entry.uri), [file.toString()]);
+  assert.equal(workspace.analysisRunnable, false);
+});
+
 test('Stop during hidden Rebuild discovery leaves the last published cache intact', async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-background-stop-'));
   t.after(() => rm(storage, { recursive: true, force: true }));

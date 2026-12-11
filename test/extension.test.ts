@@ -1075,8 +1075,8 @@ export async function run() {
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(JSON.stringify(api.view.state.graph), slotExpanded, 'delayed source events preserve the full recalled tree');
   const leafPosition = slotDocument.positionAt(slotSource.indexOf('slot_D('));
-  slotEditor.selection = new vscode.Selection(leafPosition, leafPosition); await api.view.track(slotEditor, true);
-  assert.equal(api.view.state.graph.root.name, 'slot_D', 'following still tracks editor selections after recall');
+  vscode.window.activeTextEditor!.selection = new vscode.Selection(leafPosition, leafPosition);
+  await waitFor(() => api.view.state.graph?.root.name === 'slot_D', 'following still tracks editor selections after recall');
   await api.view.handleMessage({ type: 'pinNode', key: 'root' });
   await api.view.handleMessage({ type: 'recallSlot', slot: 0 });
   assert.equal(api.view.state.locked, true, 'native recall also retains an existing pin');
@@ -1173,6 +1173,23 @@ export async function run() {
   await waitFor(() => !api.workspace.index.files.has(foregroundUri.toString()), 'the temporary source is removed from the saved index');
   await api.workspace.resumeAnalysis();
   console.log('Native foreground tab suspension and warm resume passed');
+  await vscode.commands.executeCommand('workbench.action.terminal.focus');
+  await waitFor(() => !api.view.webview?.visible && !api.workspace.foreground, 'hide Dynsight before a command Rebuild');
+  const beforeBackground = api.workspace.diagnostics.index.rebuildCount;
+  let backgroundProgress = false, panelReopened = false;
+  const background = api.workspace.changed.event(() => {
+    panelReopened ||= !!api.view.webview?.visible;
+    backgroundProgress ||= !!api.workspace.indexProgress && !api.workspace.foreground;
+  });
+  try {
+    await Promise.all([vscode.commands.executeCommand('dynsight.reindex'), vscode.commands.executeCommand('dynsight.reindex')]);
+  } finally { background.dispose(); }
+  assert.equal(panelReopened, false, 'the command leaves the panel hidden');
+  assert.equal(backgroundProgress, true, 'a hidden command reports active index progress');
+  assert.equal(api.workspace.analysisRunnable, false, 'the background job releases the engine after saving');
+  assert.equal(api.workspace.diagnostics.index.rebuildCount, beforeBackground + 1, 'identical native commands share a Rebuild');
+  assert.equal(api.workspace.diagnostics.index.cache.saved, api.workspace.sourceFiles.size);
+  console.log('Native hidden Rebuild command, duplicate requests and cache publication passed');
   const output = process.env.C_RELATION_TEST_OUTPUT!;
   await mkdir(path.dirname(output), { recursive: true });
   await writeFile(path.join(path.dirname(output), 'diagnostic-report.md'), report);

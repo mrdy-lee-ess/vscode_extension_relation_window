@@ -62,6 +62,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const pending=this.buildPending;
     this.buildPending = false;
     if (!pending&&this.selectedBuild?.fingerprint === profile?.fingerprint) return;
+    this.cancelCacheSave();
     this.cancelActiveAnalysis(); this.selectedBuild = profile; this.contextRevision++;
     if (!this.initializing) this.releaseRelationDelay();
     this.buildIndex?.clear();
@@ -70,8 +71,12 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.revision++; this.savedRevision = -1; this.derivedRevision = -1;
     this.sourceChanged.fire('configuration'); this.changed.fire();
     if (this.initializing) return;
-    if (this.storagePath) await this.initCache();
-    await this.deriving; await this.derive();
+    const refresh = async () => {
+      if (this.storagePath) await this.initCache();
+      await this.deriving; await this.derive();
+    };
+    if (this.indexWork) await this.runIndexWork(refresh);
+    else await refresh();
   }
   readonly changed = new vscode.EventEmitter<void>();
   readonly diagnosticsChanged = new vscode.EventEmitter<void>();
@@ -199,7 +204,10 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.indexWork++;
     this.updateAnalysisAvailability();
     this.changed.fire();
-    try { await task(); }
+    try {
+      await task();
+      while (this.saving) await this.saving;
+    }
     finally {
       this.indexWork--;
       if (!this.disposed) {
@@ -605,7 +613,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private reconcile(rediscover = true): Promise<void> {
     this.manualRebuild = undefined;
     this.cancelCacheSave();
-    if (this.initializing && this.indexWork) {
+    if (this.initializing) {
       if (this.restoringCache || this.rebuilding) return this.reindex('configuration').catch(() => { /* The rebuild reports its own error. */ });
       this.startupConfigRevision++;
       this.scopes.clear();

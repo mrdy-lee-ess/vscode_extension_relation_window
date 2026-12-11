@@ -8,6 +8,7 @@ import { RelationIndex } from '../src/relations';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
 import { IncrementalAnalysis } from '../src/incremental-analysis';
 import { FileAnalysis } from '../src/model';
+import { readdirSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { buildFixture } from './build-fixtures';
@@ -69,6 +70,21 @@ async function fixture() {
   const profile: BuildProfile = { id: 'A', entry, fingerprint: 'A-config', units, coverage: 'partial', dependencies: [], relevantEnvironment: [], issues: [] };
   return { raw, profile };
 }
+test('cancelling a build cache publication preserves the previous build facts', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-cache-cancel-'));
+  try {
+    const { raw, profile } = await fixture(), build = new BuildAnalysis();
+    await build.setCache(directory, 'profile-key');
+    const prepared = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    const derived = parser.derive(prepared);
+    assert.equal((await build.save(prepared, derived))?.saved, true);
+    const manifest = path.join(directory, 'manifest.json'), previous = await readFile(manifest);
+    const cancelled = () => readdirSync(directory).some(name => name.endsWith('.tmp.backup'));
+    assert.equal((await build.save(prepared, derived, undefined, cancelled))?.saved, false);
+    assert.deepEqual(await readFile(manifest), previous);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('same header has independent static storage and callback targets in each translation unit', async () => {
   const { raw, profile } = await fixture(), build = new BuildAnalysis();
   const input = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());

@@ -272,6 +272,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           phase('idle');
         };
         const cancellation = request.cancellation && new Int32Array(request.cancellation);
+        const isCancelled = () => !!cancellation && Atomics.load(cancellation, 0) !== 0;
         diagnostics.callbacks = undefined;
         const control = {
           // Whole-project diagnostic tables can export hundreds of exact slots.
@@ -280,7 +281,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           now: () => performance.now() - pausedMs,
           shouldCancel: () => {
             waitForForeground();
-            return !!cancellation && Atomics.load(cancellation, 0) !== 0;
+            return isCancelled();
           },
           onProgress: (progress: NonNullable<WorkerDiagnostics['callbacks']>) => {
             diagnostics.callbacks = progress;
@@ -343,8 +344,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           if (cached) { buildFiles = cached; buildIncremental.seed(prepared, cached, request.analyzeCallbacks); }
           else buildFiles = derive(prepared, buildIncremental, budget);
           if (!control.shouldCancel() && !memoryPressure()) {
-            const saved = await buildAnalysis.save(prepared, buildFiles, storageCheckpoint);
-            buildCacheFailed = saved?.saved === false;
+            const saved = await buildAnalysis.save(prepared, buildFiles, storageCheckpoint, isCancelled);
+            buildCacheFailed = saved?.saved === false && !isCancelled();
           }
         }
         let derived = basic && (buildFiles?.length || request.buildPending) ? basic : derive(files, incremental);
