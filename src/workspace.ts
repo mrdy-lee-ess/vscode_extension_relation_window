@@ -617,12 +617,12 @@ export class WorkspaceIndex implements vscode.Disposable {
       saved: 0, state: 'error', reason: limitReached ? 'size-limit' : 'write-failed' };
   }
   private reconcile(rediscover = true): Promise<void> {
+    this.scopes.clear();
     this.manualRebuild = undefined;
     this.cancelCacheSave();
     if (this.initializing) {
       if (this.restoringCache || this.rebuilding) return this.reindex('configuration').catch(() => { /* The rebuild reports its own error. */ });
       this.startupConfigRevision++;
-      this.scopes.clear();
       return Promise.resolve();
     }
     return this.indexWork ? this.runIndexWork(() => this.reconcileIndex(rediscover)) : this.reconcileIndex(rediscover);
@@ -634,7 +634,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.cancelActiveAnalysis();
     this.releaseRelationDelay();
     const epoch = this.advanceEpoch();
-    this.indexing = true; this.scopes.clear();
+    this.indexing = true;
     const reconciling = (async () => {
       try {
         for (const key of this.rawVersions.keys()) if (!this.eligible(vscode.Uri.parse(key))) this.remove(vscode.Uri.parse(key));

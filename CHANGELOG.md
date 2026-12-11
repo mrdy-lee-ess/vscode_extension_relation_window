@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.108
+
+- Update the panel’s analysis setting when the setting changes while VS Code is unfocused.
+
 ## 0.1.107
 
 - Finish Rebuild Index and the initial index restore when the Dynsight panel is hidden or VS Code loses focus. Follow file discovery, analysis and cache saving in the status bar.

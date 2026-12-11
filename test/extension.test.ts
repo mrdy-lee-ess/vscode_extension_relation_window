@@ -706,8 +706,11 @@ export async function run() {
   assert.deepEqual(api.view.state.callback?.targets.map((s: any) => s.name), ['pointer_target'],
     'selecting a callback member exposes its inferred target');
   for (const enabled of [false, true]) {
+    api.view.setWindowFocused(false);
     await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.macro', enabled, vscode.ConfigurationTarget.Workspace);
-    await new Promise(resolve => setTimeout(resolve, 100)); await updateRelations();
+    await waitFor(() => api.view.state.analyzeCallbacks === enabled, 'callback setting updates while the window is unfocused');
+    api.view.setWindowFocused(true);
+    await updateRelations();
     await api.view.track(pointerEditor, true); await api.view.refresh();
     assert.equal(api.view.state.analyzeCallbacks, enabled);
     assert.equal(!!api.view.state.callback, enabled, 'callback selection follows its independent setting');

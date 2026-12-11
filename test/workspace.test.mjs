@@ -112,6 +112,27 @@ test('hidden Rebuild starts directly and coalesces the same request until cache 
   assert.equal(JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8')).entries.length, 1);
 });
 
+test('callback settings reflect a configuration change while indexing is dormant', async t => {
+  const file = uri('callback-setting.c');
+  const { workspace, adapter, configuration } = fixture(t, [file]);
+  await bounded(workspace.ready);
+  const getConfiguration = adapter.getConfiguration;
+  let macro = true;
+  adapter.getConfiguration = () => {
+    const config = getConfiguration();
+    return { ...config, get: (key, fallback) => key === 'smartAnalysis.macro' ? macro : config.get(key, fallback) };
+  };
+  assert.equal(workspace.analyzeCallbacks, true);
+  workspace.setForeground(false);
+  macro = false;
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.smartAnalysis.macro' });
+  assert.equal(workspace.analyzeCallbacks, false);
+  assert.equal(workspace.analysisRunnable, false);
+  workspace.setForeground(true);
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.analyzeCallbacks, false);
+});
+
 test('a scope change before first activation is consumed by the first hidden Rebuild', async t => {
   const file = uri('new-scope.c');
   const { workspace, adapter, configuration } = fixture(t, [file], { foreground: false, sources: new Map([[file.toString(), 'void scoped(void){}']]) });
