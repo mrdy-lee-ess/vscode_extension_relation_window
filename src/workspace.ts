@@ -206,7 +206,8 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.changed.fire();
     try {
       await task();
-      while (this.saving) await this.saving;
+      // A replacement requested during startup owns its own job and waits for ready.
+      if (!this.startupRebuild) await this.whenIdle();
     }
     finally {
       this.indexWork--;
@@ -215,6 +216,11 @@ export class WorkspaceIndex implements vscode.Disposable {
         this.changed.fire();
       }
     }
+  }
+  private advanceEpoch() {
+    // Late reads check their epoch before sending or applying results.
+    this.jobs.clear();
+    return ++this.epoch;
   }
   get stable() { return !this.pendingRelations.size && !this.deferredSources.size && !this.buildPending && !this.disposed && !this.analysisPaused && !this.cacheBlocked && !this.workerError && !this.indexing && !this.jobs.size && !this.timers.size && this.derivedRevision === this.revision; }
   private get relationsWaiting() { return this.relationUpdateAt !== undefined && Date.now() < this.relationUpdateAt; }
@@ -627,7 +633,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.disposed || this.cacheBlocked) return;
     this.cancelActiveAnalysis();
     this.releaseRelationDelay();
-    const epoch = ++this.epoch;
+    const epoch = this.advanceEpoch();
     this.indexing = true; this.scopes.clear();
     const reconciling = (async () => {
       try {
@@ -989,7 +995,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       this.cancelActiveAnalysis();
       this.status = 'Stopping local analysis…';
     } else {
-      this.epoch++;
+      this.advanceEpoch();
       this.indexing = false;
       this.cacheBlocked = true;
       this.status = 'Partial index: local analysis stopped. Run Rebuild Index to retry.';
@@ -1018,7 +1024,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.initializing) {
       this.startupRebuild = intent;
       if (this.restoringCache || this.rebuilding) {
-        this.epoch++;
+        this.advanceEpoch();
         this.indexing = true;
         this.cancelActiveAnalysis();
         this.cancelCacheSave();
@@ -1049,7 +1055,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const record: RebuildRecord = { number: ++this.indexDiagnostics.rebuildCount, at: Date.now(), reason, settings, outcome: 'running' };
     this.indexDiagnostics.rebuilds.push(record);
     if (this.indexDiagnostics.rebuilds.length > 5) this.indexDiagnostics.rebuilds.shift();
-    const epoch = ++this.epoch;
+    const epoch = this.advanceEpoch();
     let failed = false;
     const rebuilding = this.rebuild(epoch, record);
     this.rebuilding = rebuilding;

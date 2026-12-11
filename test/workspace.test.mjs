@@ -124,12 +124,18 @@ test('a scope change before first activation is consumed by the first hidden Reb
   assert.equal(workspace.analysisRunnable, false);
 });
 
-test('hidden Rebuild waits for the replacement cache save after an unchanged watcher event', async t => {
+for (const mode of ['fast Rebuild', 'debounced Rebuild', 'Resume']) test(`hidden ${mode} waits for a replacement cache save`, async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-background-cache-retry-'));
   t.after(() => rm(storage, { recursive: true, force: true }));
   const file = uri('cache-retry.c');
-  const { workspace, changed } = fixture(t, [file], { storage, sources: new Map([[file.toString(), 'void unchanged(void){}']]) });
+  const sources = new Map([[file.toString(), 'void unchanged(void){}']]);
+  const { workspace, changed } = fixture(t, [file], { storage, sources });
   await bounded(workspace.ready);
+  if (mode === 'Resume') {
+    sources.set(file.toString(), 'void edited(void){}');
+    changed.fire(file);
+    await bounded(workspace.whenIdle());
+  }
   workspace.setForeground(false);
   const previous = deferred(), firstSave = deferred(), secondSave = deferred(), release = deferred();
   const request = workspace.request.bind(workspace);
@@ -140,11 +146,13 @@ test('hidden Rebuild waits for the replacement cache save after an unchanged wat
     secondSave.resolve();
     return { id: -2, promise: release.promise.then(() => request(message).promise) };
   };
-  const rebuilding = workspace.reindex();
+  const rebuilding = mode === 'Resume' ? workspace.resumeAnalysis() : workspace.reindex();
   try {
     await bounded(firstSave.promise);
     changed.fire(file);
-    await bounded((async () => { while (!workspace.deferredSources.size) await new Promise(resolve => setTimeout(resolve, 10)); })());
+    if (mode === 'debounced Rebuild') {
+      await bounded((async () => { while (!workspace.deferredSources.size) await new Promise(resolve => setTimeout(resolve, 10)); })());
+    }
     previous.resolve({ saved: false, reason: 'Cache save cancelled' });
     await bounded(secondSave.promise);
     await new Promise(resolve => setImmediate(resolve));
@@ -1417,8 +1425,9 @@ for (const action of ['delete', 'rebuild']) test(`a disk read pending across ${a
   workspace.request = function (message) { if (message.uri) parsed.push(message.uri); return request.call(this, message); };
   adapter.fs.readFile = () => read.promise;
   const old = workspace.enqueue(file);
-  if (action === 'delete') deleted.fire(file); else await workspace.reindex();
-  read.resolve(Buffer.from('void obsolete(void){}'));
+  try {
+    if (action === 'delete') deleted.fire(file); else await bounded(workspace.reindex());
+  } finally { read.resolve(Buffer.from('void obsolete(void){}')); }
   await old; await workspace.derive();
   assert.equal(workspace.index.files.has(file.toString()), false);
   assert.equal(parsed.length, 0, 'discarded reads must never reach the real Worker');
