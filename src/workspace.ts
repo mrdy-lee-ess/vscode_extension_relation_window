@@ -24,6 +24,8 @@ const builtInExcludes = ['**/node_modules/**', '**/.git/**', '**/.vscode-test/**
 const maxFiles = 10_000;
 const relationUpdateDelay = 60 * 60 * 1000;
 
+interface RebuildIntent { reason: RebuildReason; settings?: string[]; started: boolean }
+
 export class WorkspaceIndex implements vscode.Disposable {
   private search?: SearchStore;
   private readonly sourceIndex = new RelationIndex('paged');
@@ -80,6 +82,13 @@ export class WorkspaceIndex implements vscode.Disposable {
   private enginePath?: string;
   private readonly engineAbort = new AbortController();
   private initializing = true;
+  private restoringCache = false;
+  private startupConfigRevision = 0;
+  private startupRebuild?: RebuildIntent;
+  private manualRebuild?: { key: string; promise: Promise<void> };
+  private indexWork = 0;
+  private stopVersion = 0;
+  private activeCacheSave?: { id: number; cancelled: boolean };
   private buildInitializer?: () => Promise<void>;
   private startupSourceUris?: string[];
   status = 'Preparing C index…';
@@ -103,6 +112,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private activeAnalysis?: { id: number; revision: number; epoch: number; key: string; cancelled?: boolean };
   private callbackProgress?: CallbackProgress;
   private foregroundWait?: { promise: Promise<void>; resume: () => void };
+  private analysisWait?: { promise: Promise<void>; resume: () => void };
   private indexing = false;
   private jobs = new Set<Promise<void>>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -128,29 +138,75 @@ export class WorkspaceIndex implements vscode.Disposable {
   copilotDiagnostics?: Diagnostics['copilot'];
   get generation() { return this.revision; }
   get foreground() { return !this.foregroundWait; }
+  get analysisRunnable() { return !this.analysisWait; }
+  get indexProgress() {
+    if (!this.indexWork || this.disposed) return;
+    if (this.saving) return 'Saving index cache…';
+    const files = this.indexDiagnostics.rebuilds.at(-1)?.files;
+    if (this.status === 'Indexing C sources…') {
+      return 'Indexing C sources… ' + this.sourceIndex.files.size + (files?.selected ? '/' + files.selected : '');
+    }
+    if (this.rebuilding && this.indexing && !files?.discoveryComplete) return 'Discovering C sources…';
+    if (this.status === 'Checking saved index…') return this.status + ' ' + (this.indexDiagnostics.cache?.restored ?? 0);
+    return this.status;
+  }
   setForeground(active: boolean) {
     if (this.disposed || active === this.foreground) return;
-    this.worker?.postMessage({ type: 'foreground', active });
     if (active) {
       const waiting = this.foregroundWait!;
       this.foregroundWait = undefined;
       waiting.resume();
+    } else {
+      let resume!: () => void;
+      const promise = new Promise<void>(resolve => { resume = resolve; });
+      this.foregroundWait = { promise, resume };
+    }
+    this.updateAnalysisAvailability();
+    if (active) {
       this.drainDeferredSources();
       this.scheduleRelationUpdate();
       if (this.pendingRelationsDirty) this.persistPendingRelations();
       this.settled.fire();
     } else {
-      let resume!: () => void;
-      const promise = new Promise<void>(resolve => { resume = resolve; });
-      this.foregroundWait = { promise, resume };
       clearTimeout(this.relationTimer); this.relationTimer = undefined;
     }
     this.foregroundChanged.fire(active);
     this.changed.fire();
   }
+  private updateAnalysisAvailability() {
+    const runnable = !this.disposed && (this.foreground || this.indexWork > 0);
+    if (runnable === this.analysisRunnable) return;
+    this.worker?.postMessage({ type: 'foreground', active: runnable });
+    if (runnable) {
+      const waiting = this.analysisWait!;
+      this.analysisWait = undefined;
+      waiting.resume();
+    } else {
+      let resume!: () => void;
+      const promise = new Promise<void>(resolve => { resume = resolve; });
+      this.analysisWait = { promise, resume };
+    }
+  }
   async waitForForeground() {
     while (this.foregroundWait && !this.disposed) await this.foregroundWait.promise;
     return !this.disposed;
+  }
+  async waitForAnalysis() {
+    while (this.analysisWait && !this.disposed) await this.analysisWait.promise;
+    return !this.disposed;
+  }
+  private async runIndexWork(task: () => Promise<void>) {
+    this.indexWork++;
+    this.updateAnalysisAvailability();
+    this.changed.fire();
+    try { await task(); }
+    finally {
+      this.indexWork--;
+      if (!this.disposed) {
+        this.updateAnalysisAvailability();
+        this.changed.fire();
+      }
+    }
   }
   get stable() { return !this.pendingRelations.size && !this.deferredSources.size && !this.buildPending && !this.disposed && !this.analysisPaused && !this.cacheBlocked && !this.workerError && !this.indexing && !this.jobs.size && !this.timers.size && this.derivedRevision === this.revision; }
   private get relationsWaiting() { return this.relationUpdateAt !== undefined && Date.now() < this.relationUpdateAt; }
@@ -248,7 +304,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const { requestId, buildEpoch } = message;
     let accepted = false;
     try {
-      if (!this.foreground && !await this.waitForForeground()) return;
+      if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       const active = this.activeAnalysis, expected = this.buildEpoch;
       if (this.disposed || this.worker !== worker || this.workerError || active?.id !== requestId ||
           active.revision !== this.revision || active.epoch !== this.epoch || active.key !== this.analysisKey ||
@@ -337,38 +393,59 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.ready = Promise.resolve().then(() => this.initialize());
   }
   private async initialize(rebuildReason?: RebuildReason, settings?: string[]) {
-    try {
-      if (!this.foreground && !await this.waitForForeground()) return;
-      if (this.disposed) return;
-      void reclaimAbandonedScratchDirectories();
-      this.scopes.clear();
-      if (!this.worker) {
-        if (this.resolveEngine) {
-          this.status = 'Preparing Dynsight Engine…'; this.changed.fire();
-          this.enginePath = await this.resolveEngine(this.engineAbort.signal);
-          if (!await this.waitForForeground()) return;
-        }
-        this.startWorker();
-        this.cacheBlocked = false;
-      }
-      if (this.buildInitializer) {
-        const { uris } = await this.discover();
-        if (this.disposed) return;
-        this.startupSourceUris = uris.map(uri => uri.toString());
-        await this.buildInitializer();
-      }
-      if (this.disposed || this.workerError) return;
-      if (this.storagePath && this.selectedBuild) this.restoreLegacyPolicy(path.join(this.storagePath, 'analysis-cache', 'profiles', this.selectedBuild.id));
-      if (rebuildReason) await this.rebuildIndex(rebuildReason, settings);
-      else if (this.storagePath) await this.restoreCache(); else await this.rebuildIndex('startup');
-    } catch (error) {
-      if (!this.disposed && !this.workerError) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = `Index error: ${String(error)}. Run Rebuild Index.`; this.changed.fire(); }
-    } finally {
+    if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
+    if (this.disposed || (this.analysisPaused && this.cacheBlocked && !this.startupRebuild && !rebuildReason)) {
       this.initializing = false;
-      this.drainDeferredSources();
-      this.scheduleRelationUpdate();
-      if (!this.cacheBlocked) this.startupSourceUris = undefined;
+      return;
     }
+    const stopping = this.stopVersion;
+    await this.runIndexWork(async () => {
+      try {
+        void reclaimAbandonedScratchDirectories();
+        this.scopes.clear();
+        if (!this.worker) {
+          if (this.resolveEngine) {
+            this.status = 'Preparing Dynsight Engine…'; this.changed.fire();
+            if (this.disposed || stopping !== this.stopVersion) return;
+            this.enginePath = await this.resolveEngine(this.engineAbort.signal);
+            if (!await this.waitForAnalysis() || stopping !== this.stopVersion) return;
+          }
+          this.startWorker();
+          this.cacheBlocked = false;
+        }
+        if (this.buildInitializer) {
+          let configuration;
+          do {
+            configuration = this.startupConfigRevision;
+            const { uris } = await this.discover();
+            if (this.disposed || stopping !== this.stopVersion) return;
+            this.startupSourceUris = uris.map(uri => uri.toString());
+            await this.buildInitializer();
+          } while (!this.disposed && stopping === this.stopVersion && configuration !== this.startupConfigRevision);
+        }
+        if (this.disposed || this.workerError || stopping !== this.stopVersion) return;
+        if (this.storagePath && this.selectedBuild) this.restoreLegacyPolicy(path.join(this.storagePath, 'analysis-cache', 'profiles', this.selectedBuild.id));
+        const intent = this.startupRebuild;
+        if (intent) {
+          this.startupRebuild = undefined;
+          intent.started = true;
+        }
+        if (intent || rebuildReason) await this.rebuildIndex(intent?.reason ?? rebuildReason!, intent?.settings ?? settings);
+        else if (this.storagePath) {
+          this.restoringCache = true;
+          try { await this.restoreCache(); } finally { this.restoringCache = false; }
+        } else await this.rebuildIndex('startup');
+      } catch (error) {
+        if (!this.disposed && !this.workerError && stopping === this.stopVersion) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = `Index error: ${String(error)}. Run Rebuild Index.`; this.changed.fire(); }
+      } finally {
+        this.initializing = false;
+        this.drainDeferredSources();
+        this.scheduleRelationUpdate();
+        if (!this.cacheBlocked) this.startupSourceUris = undefined;
+        await this.drainingSources;
+        await this.deriving;
+      }
+    });
   }
   get analysisKey() {
     return createHash('sha256').update(JSON.stringify({ analysisVersion: ANALYSIS_CACHE_VERSION, schema: 2, build:this.selectedBuild?.fingerprint, remote: vscode.env.remoteName ?? '', skip: this.skipInactive, callbacks: this.analyzeCallbacks,
@@ -393,7 +470,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       const scope = this.scope(folder), exclude = `{${scope.exclude.join(',')}}`;
       for (const include of scope.include.length ? scope.include : ['**/*.{c,h}']) {
-        if (!this.foreground && !await this.waitForForeground()) return { uris: [], searchResults };
+        if (!this.analysisRunnable && !await this.waitForAnalysis()) return { uris: [], searchResults };
         const found = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, include), exclude, scope.include.length ? undefined : maxFiles + 1 - seen.size);
         if (this.disposed || epoch !== this.epoch) return { uris: [], searchResults };
         searchResults += found.length;
@@ -431,7 +508,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       if (initialized.state === 'invalid') { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = 'Saved index is damaged. Run Rebuild Index.'; return; }
       const { uris } = await this.discover();
       for (const uri of uris) {
-        if (!this.foreground && !await this.waitForForeground()) return;
+        if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         if (this.disposed || epoch !== this.epoch) return;
         if (this.workerError) throw this.workerError;
         const key = uri.toString(), version = this.versions.get(key) ?? 0;
@@ -442,7 +519,7 @@ export class WorkspaceIndex implements vscode.Disposable {
           if (version !== (this.versions.get(key) ?? 0)) { if (!this.deleted.has(key)) await this.enqueue(uri); continue; }
           const request = this.request<{ hit: boolean; invalid?: boolean; file?: FileAnalysis; stamp?: number }>({ type: 'cache-restore', uri: key, text, ...options });
           const result = await request.promise;
-          if (!this.foreground && !await this.waitForForeground()) return;
+          if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
           if (this.disposed || epoch !== this.epoch) return;
           if (result.invalid) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.sourceIndex.clear(); this.indexDiagnostics.cache.state = 'invalid'; this.status = 'Saved index is damaged. Run Rebuild Index.'; return; }
           if (version !== (this.versions.get(key) ?? 0)) { this.rawVersions.delete(key); if (!this.deleted.has(key)) await this.enqueue(uri); continue; }
@@ -466,10 +543,11 @@ export class WorkspaceIndex implements vscode.Disposable {
         await this.enqueue(document.uri, this.pendingRelations.has(document.uri.toString()) ? undefined : Date.now());
       if (valid) this.indexDiagnostics.cache.state = 'restored';
       await this.derive();
+      if (this.disposed || epoch !== this.epoch) return;
       this.status = this.completedStatus();
       await this.saveCache();
     } catch {
-      if (this.disposed) return;
+      if (this.disposed || epoch !== this.epoch) return;
       this.indexDiagnostics.cache.state = 'error';
       if (this.workerError) return;
       this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = 'Saved index could not be loaded. Run Rebuild Index.';
@@ -486,8 +564,10 @@ export class WorkspaceIndex implements vscode.Disposable {
     const revision = this.revision, epoch = this.epoch;
     this.saving = (async () => {
       try {
-        const result = await this.request<CacheSaveResult>({ type: 'cache-save', versions: this.workerVersions() }).promise;
-        if (this.disposed || epoch !== this.epoch || revision !== this.revision) return;
+        const request = this.request<CacheSaveResult>({ type: 'cache-save', versions: this.workerVersions() });
+        const save = this.activeCacheSave = { id: request.id, cancelled: false };
+        const result = await request.promise;
+        if (this.disposed || save.cancelled || epoch !== this.epoch || revision !== this.revision) return;
         if (result.saved) {
           this.savedRevision = revision;
           this.indexDiagnostics.cache = { state: result.skipped ? 'partial' : 'updated',
@@ -501,22 +581,41 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
     })().finally(() => {
       this.saving = undefined;
+      this.activeCacheSave = undefined;
       if (!this.disposed && epoch === this.epoch && revision === this.revision && this.stable) {
         this.status = this.completedStatus();
         this.changed.fire();
       }
       this.diagnosticsChanged.fire();
     });
+    this.changed.fire();
     return this.saving;
+  }
+  private cancelCacheSave() {
+    const save = this.activeCacheSave;
+    if (!save || save.cancelled) return;
+    save.cancelled = true;
+    this.worker?.postMessage({ type: 'cancel', id: save.id });
   }
   private cacheWriteFailed(limitReached = false) {
     this.failedSaveRevision = this.revision;
     this.indexDiagnostics.cache = { version: ANALYSIS_CACHE_VERSION, restored: 0, ...this.indexDiagnostics.cache,
       saved: 0, state: 'error', reason: limitReached ? 'size-limit' : 'write-failed' };
   }
-  private async reconcile(rediscover = true) {
+  private reconcile(rediscover = true): Promise<void> {
+    this.manualRebuild = undefined;
+    this.cancelCacheSave();
+    if (this.initializing && this.indexWork) {
+      if (this.restoringCache || this.rebuilding) return this.reindex('configuration').catch(() => { /* The rebuild reports its own error. */ });
+      this.startupConfigRevision++;
+      this.scopes.clear();
+      return Promise.resolve();
+    }
+    return this.indexWork ? this.runIndexWork(() => this.reconcileIndex(rediscover)) : this.reconcileIndex(rediscover);
+  }
+  private async reconcileIndex(rediscover: boolean) {
     if (this.initializing) await this.ready;
-    if (!this.foreground && !await this.waitForForeground()) return;
+    if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
     if (this.disposed || this.cacheBlocked) return;
     this.cancelActiveAnalysis();
     this.releaseRelationDelay();
@@ -527,7 +626,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         for (const key of this.rawVersions.keys()) if (!this.eligible(vscode.Uri.parse(key))) this.remove(vscode.Uri.parse(key));
         if (this.storagePath) await this.initCache();
         const { uris } = rediscover ? await this.discover() : { uris: [...this.sourceIndex.files.keys()].map(uri => vscode.Uri.parse(uri)) };
-        if (!this.foreground && !await this.waitForForeground()) return;
+        if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         if (this.disposed || epoch !== this.epoch) return;
         const active = new Set(uris.map(uri => uri.toString()));
         for (const key of this.rawVersions.keys()) if (!active.has(key)) this.remove(vscode.Uri.parse(key));
@@ -590,19 +689,20 @@ export class WorkspaceIndex implements vscode.Disposable {
     clearTimeout(this.timers.get(key)); this.timers.delete(key);
     const parse = () => {
       this.timers.delete(key);
-      if (this.initializing || this.rebuilding || !this.foreground || this.drainingSources) {
+      if (this.initializing || this.rebuilding || !this.analysisRunnable || this.drainingSources) {
         this.deferredSources.set(key, { uri, at, deleted });
       } else if (deleted) {
         this.deferRelations(key, at); this.remove(uri);
       } else void this.enqueue(uri, at);
     };
-    if (this.foreground && this.hasDirtySources) this.cancelActiveAnalysis();
-    if (!deleted && !this.initializing && this.foreground && !this.drainingSources) this.timers.set(key, setTimeout(parse, 100)); else parse();
+    if (kind !== 'editor-close') this.cancelCacheSave();
+    if (this.analysisRunnable && this.hasDirtySources) this.cancelActiveAnalysis();
+    if (!deleted && !this.initializing && this.analysisRunnable && !this.drainingSources) this.timers.set(key, setTimeout(parse, 100)); else parse();
   }
   private drainDeferredSources() {
-    if (!this.foreground || this.disposed || this.initializing || !this.worker || this.drainingSources || !this.deferredSources.size) return;
+    if (!this.analysisRunnable || this.disposed || this.analysisPaused || this.initializing || !this.worker || this.drainingSources || !this.deferredSources.size) return;
     this.drainingSources = Promise.resolve().then(async () => {
-      while (this.foreground && !this.disposed && this.deferredSources.size) {
+      while (this.analysisRunnable && !this.disposed && !this.analysisPaused && this.deferredSources.size) {
         const indexing = this.reconciling ?? this.rebuilding;
         if (indexing) {
           await indexing.catch(() => {});
@@ -620,7 +720,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
     }).finally(() => {
       this.drainingSources = undefined;
-      if (!this.foreground || this.disposed) return;
+      if (!this.analysisRunnable || this.disposed || this.analysisPaused) return;
       this.scheduleRelationUpdate();
       if (this.deferredSources.size) this.drainDeferredSources();
       else {
@@ -651,7 +751,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const version = (this.versions.get(key) ?? 0) + 1;
     this.versions.set(key, version);
     try {
-      if (!this.foreground && !await this.waitForForeground()) return;
+      if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       if (this.disposed || epoch !== this.epoch || version !== this.versions.get(key)) return;
       if (this.workerError) throw this.workerError;
       // Opening every file as an editor document causes cache eviction and close/reopen loops.
@@ -659,7 +759,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       const readByEngine = !doc && uri.scheme === 'file' && !this.rawVersions.has(key);
       const options = this.options(uri);
       const text = readByEngine ? undefined : doc ? doc.getText() : await this.readSource(uri, options.encoding);
-      if (!this.foreground && !await this.waitForForeground()) return;
+      if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       if (this.disposed || epoch !== this.epoch || version !== this.versions.get(key)) return;
       if (this.workerError) throw this.workerError;
       // Closing an unchanged editor or receiving a duplicate watcher event must
@@ -676,7 +776,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       const request = this.request<FileAnalysis>(readByEngine ? { type: 'analyze-disk', uri: key, ...options }
         : { uri: key, text, reuseSourceText: true, ...options });
       const result = await request.promise;
-      if (!this.foreground && !await this.waitForForeground()) return;
+      if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       if (this.disposed || epoch !== this.epoch || version !== this.versions.get(key)) return;
       this.rawVersions.set(key, request.id); this.appliedDerived.delete(key); this.revision++;
       this.rawOptions.set(key, JSON.stringify(options));
@@ -695,7 +795,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private request<T>(message: object) {
     const id = ++this.serial;
     const promise = (async () => {
-      if (!this.foreground) await this.waitForForeground();
+      if (!this.analysisRunnable) await this.waitForAnalysis();
       if (this.disposed) throw new Error('Analysis disposed');
       if (this.workerError) throw this.workerError;
       return new Promise<T>((resolve, reject) => {
@@ -741,10 +841,10 @@ export class WorkspaceIndex implements vscode.Disposable {
   private persistPendingRelations() {
     if (!this.storagePath) return;
     this.pendingRelationsDirty = true;
-    if (!this.foreground || this.pendingWrite) return;
+    if (!this.analysisRunnable || this.pendingWrite) return;
     const directory = this.storagePath, filename = path.join(directory, 'pending-analysis.json');
     this.pendingWrite = Promise.resolve().then(async () => {
-      while (this.foreground && this.pendingRelationsDirty) {
+      while (this.analysisRunnable && this.pendingRelationsDirty) {
         this.pendingRelationsDirty = false;
         const text = this.pendingRelations.size ? JSON.stringify({ version: 1, at: this.relationUpdateAt, uris: [...this.pendingRelations] }) : undefined;
         try {
@@ -758,7 +858,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
     }).finally(() => {
       this.pendingWrite = undefined;
-      if (this.foreground && this.pendingRelationsDirty) this.persistPendingRelations();
+      if (this.analysisRunnable && this.pendingRelationsDirty) this.persistPendingRelations();
     });
   }
   private scheduleRelationUpdate() {
@@ -808,7 +908,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private derive(): Promise<void> {
     if (this.deriving) return this.deriving;
     if (this.disposed || this.analysisPaused || this.cacheBlocked || this.workerError || this.indexing || this.jobs.size || this.timers.size || this.deferredSources.size) return Promise.resolve();
-    if (!this.foreground) return this.waitForForeground().then(active => { if (active) return this.derive(); });
+    if (!this.analysisRunnable) return this.waitForAnalysis().then(active => { if (active) return this.derive(); });
     if (this.hasDirtySources || this.relationsWaiting) { this.status = this.completedStatus(); this.changed.fire(); this.diagnosticsChanged.fire(); return Promise.resolve(); }
     if (this.derivedRevision === this.revision) return this.saveCache().then(() => this.settled.fire());
     this.deriving = (async () => {
@@ -826,7 +926,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         let result;
         try {
           result = await request.promise;
-          if (!this.foreground && !await this.waitForForeground()) return;
+          if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         }
         finally { if (this.activeAnalysis?.id === request.id) this.activeAnalysis = undefined; this.diagnosticsChanged.fire(); }
         if (this.disposed || revision !== this.revision || epoch !== this.epoch || key !== this.analysisKey ||
@@ -871,32 +971,71 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.worker.postMessage({ type: 'cancel', id: active.id });
   }
   stopAnalysis() {
-    if (!this.activeAnalysis) return;
-    this.analysisPaused = true; this.cancelActiveAnalysis();
+    if (this.disposed || (!this.activeAnalysis && !this.indexWork)) return;
+    this.stopVersion++;
+    this.startupRebuild = undefined;
+    this.manualRebuild = undefined;
+    this.analysisPaused = true;
+    this.cancelCacheSave();
+    if (this.activeAnalysis) {
+      this.cancelActiveAnalysis();
+      this.status = 'Stopping local analysis…';
+    } else {
+      this.epoch++;
+      this.indexing = false;
+      this.cacheBlocked = true;
+      this.status = 'Partial index: local analysis stopped. Run Rebuild Index to retry.';
+    }
+    const rebuild = this.indexDiagnostics.rebuilds.at(-1);
+    if (rebuild?.outcome === 'running') rebuild.outcome = 'cancelled';
     this.sourceChanged.fire('configuration');
-    this.status = 'Stopping local analysis…'; this.changed.fire(); this.diagnosticsChanged.fire();
+    this.changed.fire(); this.diagnosticsChanged.fire();
   }
   async resumeAnalysis() {
-    if (this.disposed || this.cacheBlocked || this.workerError) return;
-    this.analysisPaused = false; this.revision++;
-    this.sourceChanged.fire('configuration');
-    await this.deriving; await this.whenIdle();
-    this.releaseRelationDelay(); await this.derive();
+    if (this.disposed || !this.worker || this.cacheBlocked || this.workerError) return;
+    await this.runIndexWork(async () => {
+      this.analysisPaused = false; this.revision++;
+      this.sourceChanged.fire('configuration');
+      await this.deriving; await this.whenIdle();
+      this.releaseRelationDelay(); await this.derive();
+    });
   }
-  async reindex(reason: RebuildReason = 'command', settings?: string[]) {
-    if (this.initializing) await this.ready;
-    if (!this.foreground && !await this.waitForForeground()) return;
-    if (this.disposed) return;
-    if (!this.worker) {
-      if (this.initializing) return this.ready;
-      this.initializing = true;
-      this.ready = this.initialize(reason, settings);
-      return this.ready;
+  reindex(reason: RebuildReason = 'command', settings?: string[]): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const manual = reason === 'command' || reason === 'toolbar';
+    const key = manual ? this.analysisKey : undefined;
+    if (manual && this.manualRebuild?.key === key && this.manualRebuild) return this.manualRebuild.promise;
+    const intent: RebuildIntent = { reason, settings, started: false };
+    const stopping = this.stopVersion;
+    if (this.initializing) {
+      this.startupRebuild = intent;
+      if (this.restoringCache || this.rebuilding) {
+        this.epoch++;
+        this.indexing = true;
+        this.cancelActiveAnalysis();
+        this.cancelCacheSave();
+      }
     }
-    return this.rebuildIndex(reason, settings);
+    const promise = this.runIndexWork(async () => {
+      if (this.initializing) await this.ready;
+      if (this.disposed || stopping !== this.stopVersion || intent.started) return;
+      if (this.startupRebuild && this.startupRebuild !== intent) return;
+      if (this.startupRebuild === intent) this.startupRebuild = undefined;
+      if (!this.worker) {
+        this.initializing = true;
+        this.ready = this.initialize(reason, settings);
+        await this.ready;
+      } else await this.rebuildIndex(reason, settings);
+      await this.drainingSources;
+      await this.deriving;
+    }).finally(() => {
+      if (this.manualRebuild?.promise === promise) this.manualRebuild = undefined;
+    });
+    if (manual) this.manualRebuild = { key: key!, promise };
+    return promise;
   }
   private async rebuildIndex(reason: RebuildReason, settings?: string[]) {
-    this.cancelActiveAnalysis(); this.analysisPaused = false;
+    this.cancelActiveAnalysis(); this.cancelCacheSave(); this.analysisPaused = false;
     this.releaseRelationDelay();
     this.sourceChanged.fire('configuration');
     const record: RebuildRecord = { number: ++this.indexDiagnostics.rebuildCount, at: Date.now(), reason, settings, outcome: 'running' };
@@ -919,7 +1058,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
       if (epoch === this.epoch) this.indexing = false;
       record.finishedAt = Date.now();
-      record.outcome = epoch !== this.epoch || this.disposed ? 'superseded'
+      if (record.outcome !== 'cancelled') record.outcome = epoch !== this.epoch || this.disposed ? 'superseded'
         : failed || this.workerError || /^(Index error|Analysis unavailable|Analysis stopped)/.test(this.status) ? 'failed'
         : this.status.startsWith('Partial index') || this.buildCacheFailed || this.indexDiagnostics.cache?.state === 'error' || this.indexDiagnostics.cache?.state === 'partial' ? 'partial' : 'completed';
       if (!this.disposed) this.diagnosticsChanged.fire();
@@ -934,7 +1073,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.indexing = true;
     this.cacheBlocked = false; this.savedRevision = -1;
     await this.saving;
-    if (!this.foreground && !await this.waitForForeground()) return;
+    if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
     if (this.disposed || epoch !== this.epoch) return;
     this.scopes.clear();
     const counts: NonNullable<RebuildRecord['files']> = { searchResults: 0, selected: 0, discoveryComplete: false };
@@ -954,7 +1093,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const replaceStore = this.sourceIndex.scratchMissing || this.buildIndex?.scratchMissing || (this.search && !this.search.usableForRebuild());
     if (replaceStore || this.worker.scratchMissing || this.workerError || this.status.includes('memory budget')) {
       await this.deriving;
-      if (!this.foreground && !await this.waitForForeground()) return;
+      if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       if (this.disposed || epoch !== this.epoch) return;
       for (const request of this.requests.values()) request.reject(new Error('Analysis restarted'));
       this.requests.clear();
@@ -966,10 +1105,10 @@ export class WorkspaceIndex implements vscode.Disposable {
           }
           return;
         }
-        if (!await this.waitForForeground() || epoch !== this.epoch) return;
+        if (!await this.waitForAnalysis() || epoch !== this.epoch) return;
       }
       await this.worker.terminate();
-      if (!await this.waitForForeground() || epoch !== this.epoch) return;
+      if (!await this.waitForAnalysis() || epoch !== this.epoch) return;
       if (replaceStore) {
         this.sourceIndex.discardStore();
         this.buildIndex?.discardStore();
@@ -1018,7 +1157,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   async whenIdle() {
     if (this.initializing) await this.ready;
     while (this.jobs.size || this.timers.size || this.deferredSources.size || this.drainingSources || this.indexing || this.deriving || this.saving || this.reconciling || !this.hasDirtySources && !this.relationsWaiting && this.derivedRevision !== this.revision) {
-      if (this.deferredSources.size && !this.foreground && !await this.waitForForeground()) break;
+      if (this.deferredSources.size && !this.analysisRunnable && !await this.waitForAnalysis()) break;
       this.drainDeferredSources();
       await this.drainingSources;
       await Promise.all([...this.jobs]);
@@ -1033,7 +1172,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.shutdown) return this.shutdown;
     this.disposed = true;
     this.engineAbort.abort();
-    this.foregroundWait?.resume(); this.deferredSources.clear();
+    this.foregroundWait?.resume(); this.analysisWait?.resume(); this.deferredSources.clear();
     clearTimeout(this.relationTimer);
     for (const timer of this.timers.values()) clearTimeout(timer);
     for (const request of this.requests.values()) request.reject(new Error('Analysis disposed'));

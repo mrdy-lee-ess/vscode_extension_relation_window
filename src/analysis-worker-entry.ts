@@ -128,7 +128,7 @@ if (isMainThread) {
       sendNavigation();
       return;
     }
-    if (request.type === 'derive') {
+    if (request.type === 'derive' || request.type === 'cache-save') {
       const cancellation = new Int32Array(new SharedArrayBuffer(4));
       analysisWork.start(request.id, cancellation);
       worker.postMessage({ ...request, cancellation: cancellation.buffer });

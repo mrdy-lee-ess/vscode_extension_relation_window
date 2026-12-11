@@ -86,7 +86,7 @@ type Request = { id: number; uri: string; text: string; skip: boolean; expandMac
   | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[] }
   | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean }
-  | { type: 'cache-save'; id: number; versions: [string, number, number][] }
+  | { type: 'cache-save'; id: number; cancellation?: SharedArrayBuffer; versions: [string, number, number][] }
   | { type: 'remove'; uri: string } | { type: 'reset' } | { type: 'diagnostics' };
 const raw = new Map<string, { id: number; file: FileAnalysis; skip: boolean; expandMacros: boolean }>();
 const searchStore = workerData.searchPath ? new SearchStore(workerData.searchPath, workerData.navigationEnabled ? 'native' : undefined) : undefined;
@@ -245,7 +245,14 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             }
           }
           const reusable = new Set(versions.filter(([uri, id, stamp]) => savedVersions.get(uri)?.id === id && savedVersions.get(uri)?.stamp === stamp).map(([uri]) => uri));
-          result = await cache.save(records(), reusable, storageCheckpoint);
+          const cancellation = request.cancellation && new Int32Array(request.cancellation);
+          const checkCancellation = () => {
+            if (cancellation && Atomics.load(cancellation, 0)) throw new Error('Cache save cancelled');
+          };
+          result = await cache.save(records(), reusable, () => {
+            storageCheckpoint();
+            checkCancellation();
+          }, checkCancellation);
           if (result.saved) savedVersions = new Map(versions.map(([uri, id, stamp]) => [uri, { id, stamp }]));
         }
         send({ id: request.id, result }); return;

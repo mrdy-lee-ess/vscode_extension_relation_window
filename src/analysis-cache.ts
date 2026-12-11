@@ -322,7 +322,8 @@ export class AnalysisCache {
     return this.canValidateRelations && uris.length === this.entries.size &&
       new Set(uris).size === uris.length && uris.every(uri => this.entries.has(uri));
   }
-  async save(records: Iterable<CachedAnalysis>, reuseUris: ReadonlySet<string> = new Set(), checkpoint?: () => void): Promise<CacheSaveResult> {
+  async save(records: Iterable<CachedAnalysis>, reuseUris: ReadonlySet<string> = new Set(),
+    checkpoint?: () => void, beforePublish?: () => void): Promise<CacheSaveResult> {
     const pending = pendingSave(this.directory, process.pid, randomUUID());
     const { generation, directory, temporary, marker } = pending;
     const previous = this.manifest?.generation;
@@ -404,6 +405,8 @@ export class AnalysisCache {
         writeFileSync(temporary, serialized, { flush: true });
         writeFileSync(temporary + '.backup', serialized, { flush: true });
         if (retired) writeFileSync(marker, retired);
+        // A cancellation check can run here, but a foreground wait would hold the lock.
+        beforePublish?.();
         renameSync(temporary, path.join(this.directory, 'manifest.json'));
         committed = true;
         renameSync(temporary + '.backup', path.join(this.directory, 'manifest.backup.json'));

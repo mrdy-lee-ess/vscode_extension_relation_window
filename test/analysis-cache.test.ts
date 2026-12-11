@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
+import { createWriteStream, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -333,6 +333,21 @@ test('a cache-save checkpoint can suspend a large record between write chunks', 
   });
   assert.deepEqual(result, { saved: false, reason: 'Error: suspended at the next write chunk' });
   assert.ok(await cache.restore(prior.raw.uri, prior.raw.text, true, false));
+}));
+
+test('a cancellation immediately before publication preserves both previous manifests', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.equal((await cache.save([entry()])).saved, true);
+  const published = await readdir(directory);
+  const manifests = published.filter(name => name.endsWith('.json'));
+  const previous = await Promise.all(manifests.map(name => readFile(path.join(directory, name))));
+  const result = await cache.save([entry('file:///new.c')], new Set(), undefined, () => {
+    assert.ok(readdirSync(directory).some(name => name.endsWith('.tmp.backup')));
+    throw new Error('cancelled before publication');
+  });
+  assert.deepEqual(result, { saved: false, reason: 'Error: cancelled before publication' });
+  assert.deepEqual(await Promise.all(manifests.map(name => readFile(path.join(directory, name)))), previous);
+  assert.deepEqual(await readdir(directory), published);
 }));
 
 test('reused records recover from truncation or removal and survive loss of the primary manifest', async () => temporary(async directory => {

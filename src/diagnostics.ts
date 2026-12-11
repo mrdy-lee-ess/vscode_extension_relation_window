@@ -25,7 +25,7 @@ export type RebuildReason = 'startup' | 'configuration' | 'workspace-folders' | 
 export type SourceEvent = 'editor-change' | 'editor-save' | 'editor-close' | 'file-create' | 'file-change' | 'file-delete';
 export interface RebuildRecord {
   number: number; at: number; reason: RebuildReason; settings?: string[]; finishedAt?: number;
-  outcome: 'running' | 'completed' | 'partial' | 'failed' | 'superseded';
+  outcome: 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'superseded';
   files?: {
     searchResults: number; selected: number; discoveryComplete: boolean;
     indexed?: number; failed?: number; missing?: number;

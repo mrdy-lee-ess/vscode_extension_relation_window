@@ -8,14 +8,14 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   const missing = (error: unknown) => ['FileNotFound', 'ENOENT'].includes((error as { code?: string }).code ?? '');
   const fs: BuildFileSystem = {
     readText: async uri => {
-      if (workspace.foreground === false && !await workspace.waitForForeground()) return;
+      if (workspace.analysisRunnable === false && !await workspace.waitForAnalysis()) return;
       try {
         const data = await vscode.workspace.fs.readFile(vscode.Uri.parse(uri));
         return data.byteLength > (/\/compile_commands\.json$/i.test(uri) ? 16*1024*1024 : 1_048_576) ? undefined : Buffer.from(data).toString('utf8');
       } catch (error) { if (missing(error)) return; throw error; }
     },
     list: async uri => {
-      if (workspace.foreground === false && !await workspace.waitForForeground()) return [];
+      if (workspace.analysisRunnable === false && !await workspace.waitForAnalysis()) return [];
       try { return (await vscode.workspace.fs.readDirectory(vscode.Uri.parse(uri))).map(([name, type]) => ({ uri: resolveBuildUri(uri, name), kind: type & vscode.FileType.SymbolicLink ? 'link' as const : type & vscode.FileType.Directory ? 'directory' as const : 'file' as const })); }
       catch (error) { if (missing(error)) return []; throw error; }
     }
@@ -29,7 +29,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   const changed = () => workspace.changed.fire();
   async function refresh(force = false, initial = false) {
     if (!initial) await workspace.ready;
-    if (workspace.foreground === false && !await workspace.waitForForeground()) return;
+    if (workspace.analysisRunnable === false && !await workspace.waitForAnalysis()) return;
     if (disposed) return;
     if (force) { cache.clear(); inputKey = ''; }
     const files = sources(), folders = vscode.workspace.workspaceFolders ?? [];

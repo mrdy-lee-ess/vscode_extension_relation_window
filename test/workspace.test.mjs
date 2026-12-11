@@ -95,6 +95,45 @@ test('hidden startup waits for the Dynsight panel before discovering files or st
   assert.equal(workspace.index.symbols()[0].name, 'foreground');
 });
 
+test('hidden Rebuild starts directly and coalesces the same request until cache publication', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-background-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('background.c');
+  const { workspace, adapter } = fixture(t, [file], { storage, foreground: false, sources: new Map([[file.toString(), 'void background(void){}']]) });
+  const find = adapter.findFiles;
+  let scans = 0;
+  adapter.findFiles = async (...args) => { scans++; return find(...args); };
+  await bounded(Promise.all([workspace.reindex(), workspace.reindex('toolbar')]));
+  assert.equal(workspace.foreground, false);
+  assert.equal(scans, 1, 'the initial command skips startup restoration and shares one discovery');
+  assert.equal(workspace.diagnostics.index.rebuildCount, 1);
+  assert.equal(workspace.diagnostics.index.rebuilds.at(-1).reason, 'command');
+  assert.equal(workspace.diagnostics.index.cache.saved, 1);
+  assert.equal(JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8')).entries.length, 1);
+});
+
+test('Stop during hidden Rebuild discovery leaves the last published cache intact', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-background-stop-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('current.c');
+  const { workspace, adapter } = fixture(t, [file], { storage, sources: new Map([[file.toString(), 'void current(void){}']]) });
+  await bounded(workspace.ready);
+  const manifestPath = path.join(storage, 'analysis-cache', 'manifest.json'), manifest = await readFile(manifestPath, 'utf8');
+  const started = deferred(), release = deferred();
+  adapter.findFiles = async () => { started.resolve(); await release.promise; return [file]; };
+  const rebuilding = workspace.reindex();
+  await bounded(started.promise);
+  workspace.setForeground(false);
+  assert.equal(workspace.indexProgress, 'Discovering C sources…');
+  workspace.stopAnalysis();
+  release.resolve();
+  await bounded(rebuilding);
+  assert.match(workspace.status, /stopped.*Rebuild Index/i);
+  assert.equal(workspace.stable, false);
+  assert.equal(await readFile(manifestPath, 'utf8'), manifest);
+  assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'cancelled');
+});
+
 test('disposing a hidden workspace waits for its engine and leaves a second workspace running', async t => {
   const { workspace: first } = fixture(t), { workspace: second } = fixture(t);
   await bounded(Promise.all([first.ready, second.ready]));
@@ -183,7 +222,7 @@ test('closing during Rebuild stops the previous engine before any replacement ca
   } finally { unblock.resolve(); await rebuilding; await terminate(); }
 });
 
-test('runtime installation waits for visibility and cannot start an engine after hiding or disposal', async t => {
+for (const close of [false, true]) test(`runtime installation responds to ${close ? 'window disposal' : 'hiding after activation'}`, async t => {
   const started = deferred(), installed = deferred();
   let calls = 0;
   const { workspace } = fixture(t, [], { foreground: false, resolveEngine: async () => {
@@ -193,12 +232,10 @@ test('runtime installation waits for visibility and cannot start an engine after
   workspace.setForeground(true);
   await bounded(started.promise);
   workspace.setForeground(false);
+  if (close) await workspace.dispose();
   installed.resolve(process.execPath);
-  await new Promise(resolve => setTimeout(resolve, 30));
-  assert.equal(workspace.worker, undefined);
-  workspace.dispose();
   await bounded(workspace.ready);
-  assert.equal(workspace.worker, undefined);
+  assert.equal(!!workspace.worker, !close);
 });
 
 test('a failed engine installation retries on Rebuild and loads the workspace build configuration', async t => {
@@ -265,7 +302,7 @@ test('local unopened files are read by the engine and an open editor supplies it
   assert.equal(workspace.index.symbolsNamed('saved').length, 0);
 });
 
-test('hiding Dynsight during a file read postpones parsing and resumes on the same worker', async t => {
+test('hiding Dynsight during a startup file read keeps indexing on the same worker', async t => {
   const first = uri('first.c'), second = uri('second.c');
   const { workspace, adapter } = fixture(t, [first, second]);
   const reading = deferred(), release = deferred(), reads = [];
@@ -278,16 +315,15 @@ test('hiding Dynsight during a file read postpones parsing and resumes on the sa
   const worker = workspace.worker;
   workspace.setForeground(false);
   release.resolve();
-  await new Promise(resolve => setTimeout(resolve, 125));
-  assert.deepEqual(reads, [first.toString()]);
-  assert.equal(workspace.diagnostics.index.sourceParses, 0);
-  workspace.setForeground(true);
   await bounded(workspace.ready);
+  assert.equal(workspace.foreground, false);
+  assert.deepEqual(reads, [first.toString(), second.toString()]);
+  assert.equal(workspace.diagnostics.index.sourceParses, 2);
   assert.equal(workspace.worker, worker);
   assert.equal(workspace.index.files.size, 2);
 });
 
-for (const stage of ['before derive', 'during transfer']) test(`a relation request resumes without rebuilding after hiding Dynsight ${stage}`, async t => {
+for (const stage of ['before derive', 'during transfer']) test(`a startup relation request completes while hiding Dynsight ${stage}`, async t => {
   const file = uri('foreground-relations.c');
   const source = 'void target(void){}\n' + Array.from({ length: 300 }, (_, n) => `void caller_${n}(void){target();}`).join('\n');
   const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), source]]) });
@@ -310,11 +346,9 @@ for (const stage of ['before derive', 'during transfer']) test(`a relation reque
   }
   await bounded(paused.promise);
   const worker = workspace.worker, before = workspace.diagnostics.index;
-  await new Promise(resolve => setTimeout(resolve, 125));
-  assert.equal(workspace.stable, false);
-  assert.equal(workspace.appliedDerived.size, 0);
-  workspace.setForeground(true);
   await bounded(workspace.ready);
+  assert.equal(workspace.foreground, false);
+  assert.equal(workspace.stable, true);
   assert.equal(workspace.worker, worker);
   assert.equal(workspace.diagnostics.index.relationPasses, before.relationPasses);
   assert.equal(workspace.diagnostics.index.sourceParses, before.sourceParses);
@@ -1716,7 +1750,7 @@ test('unfinished discovery and superseded rebuilds do not claim analyzed file co
   adapter.findFiles = async () => first ? (first = false, entered.resolve(), search.promise) : [uri('current.c')];
   const old = workspace.reindex();
   await bounded(entered.promise);
-  await bounded(workspace.reindex());
+  await bounded(workspace.reindex('configuration', ['include']));
   search.resolve([uri('obsolete.c')]); await old;
   const records = workspace.diagnostics.index.rebuilds;
   assert.equal(records.at(-2).outcome, 'superseded');

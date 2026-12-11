@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { fork, spawn } from 'node:child_process';
 import { once, on } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -102,6 +102,44 @@ test('the native engine queries the accepted view while the analyzer is waiting 
     assert.deepEqual(await query(snapshot, { kind: 'selection', uri: ctrl, key: ctrl, offset }), { stale: true });
     assert.deepEqual(await query(source.navigationView, { kind: 'selection', uri: ctrl, key: ctrl, offset }), { value: { candidates: [] } });
   });
+
+test('cancelling a queued cache save keeps the previous manifest', { timeout: 5000 }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-cancel-save-'));
+  const engine = new AnalysisProcess(path.resolve('dist'));
+  t.after(async () => { await engine.terminate(); await rm(directory, { recursive: true, force: true }); });
+  const waiting = new Map();
+  engine.on('message', message => {
+    if (['basic-file', 'basic-ready', 'derived-file'].includes(message.type)) {
+      engine.postMessage({ type: 'transfer-ack', id: message.requestId, accepted: true });
+      if (message.type === 'derived-file') versions[0][2] = message.stamp;
+    }
+    waiting.get(message.id)?.(message.result);
+  });
+  engine.on('error', error => assert.fail(error));
+  const ask = input => new Promise(resolve => {
+    waiting.set(input.id, reply => { waiting.delete(input.id); resolve(reply); });
+    engine.postMessage(input);
+  });
+  const uri = 'file:///cache.c';
+  let versions;
+  await ask({ id: 1, type: 'cache-init', directory, key: 'cancel-save' });
+  await ask({ id: 2, uri, text: 'void previous(void){}', skip: true });
+  versions = [[uri, 2, -2]];
+  await ask({ id: 3, type: 'derive', versions });
+  assert.equal((await ask({ id: 4, type: 'cache-save', versions })).saved, true);
+  const manifest = path.join(directory, 'manifest.json');
+  const previous = await readFile(manifest, 'utf8');
+
+  await ask({ id: 5, uri, text: 'void replacement(void){}', skip: true });
+  versions = [[uri, 5, -5]];
+  await ask({ id: 6, type: 'derive', versions });
+  engine.postMessage({ type: 'foreground', active: false });
+  const saving = ask({ id: 7, type: 'cache-save', versions });
+  engine.postMessage({ type: 'cancel', id: 7 });
+  engine.postMessage({ type: 'foreground', active: true });
+  assert.equal((await saving).saved, false);
+  assert.equal(await readFile(manifest, 'utf8'), previous);
+});
 
 test('closing the engine command pipe exits even while analysis is paused and IPC stays connected', { timeout: 6000 }, async t => {
   const child = fork(path.resolve('dist/analysis-worker.cjs'), [], { stdio: ['pipe', 'ignore', 'inherit', 'ipc'], serialization: 'advanced' });
