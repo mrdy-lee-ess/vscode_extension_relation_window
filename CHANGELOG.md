@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.107
+
+- Finish Rebuild Index and the initial index restore when the Dynsight panel is hidden or VS Code loses focus. Follow file discovery, analysis and cache saving in the status bar.
+- Compute basic relationships once when detailed analysis is disabled. Preserve cache records that fit when individual files exceed the cache limit.
+- Coalesce duplicate rebuild commands and preserve the last published cache when a save is cancelled or superseded.
+
 ## 0.1.106
 
 - Preserve the current index when source discovery fails and recover from interrupted index saves or damaged cache files when a verified copy is available.
