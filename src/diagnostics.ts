@@ -42,6 +42,7 @@ export interface IndexDiagnostics {
     reason?: CacheIncompatibility | 'size-limit' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {
+  residentFiles?: number; analysisThread?: number;
   run: string;
   phase: AnalysisPhase | 'idle';
   sample: MemorySample;

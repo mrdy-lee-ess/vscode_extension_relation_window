@@ -23,7 +23,10 @@ export function macroArguments(tokens: CToken[], open: number): Arguments | unde
 export class MacroExpander {
   readonly issues = new Set<string>();
   private operations = 0;
-  constructor(private lookup: (name: string, offset: number) => MacroChoice[], private memoryPressure?: () => boolean, private shouldCancel?: () => boolean, private budget?: AnalysisWorkBudget, private scope = 'macros', private alternativeLimit = 32) {}
+  private scans = 0;
+  private spelling = 0;
+  keepSource = false;
+  constructor(private lookup: (name: string, offset: number) => MacroChoice[], private memoryPressure?: () => boolean, private shouldCancel?: () => boolean, private budget?: AnalysisWorkBudget, private scope = 'macros', private alternativeLimit = 32, private factor = false) {}
   expand(input: CToken[], nesting = 0, branches: MacroBranch[] = []): ExpansionVariant[] {
     if (this.shouldCancel?.()) { this.issues.add('Macro analysis cancelled; call relationships may be incomplete.'); return [{ tokens: input, changed: false, conditions: [], branches }]; }
     if (this.memoryPressure?.()) {
@@ -33,29 +36,77 @@ export class MacroExpander {
       this.issues.add('Macro expansion limit: 32 nested expansions or 40,000 tokens');
       return [{ tokens: input.map(token => ({ ...token, unexpanded: true })), changed: false, conditions: [], branches }];
     }
-    const pending = [{ tokens: input, changed: false, conditions: branches.map(branch => branch.condition), branches, index: 0 }];
+    // No macro invocation spans a semicolon outside parentheses. Bound
+    // intermediate replacements independently, then parse the joined C once.
+    if (!nesting && this.factor && input.length >= 256) {
+      let start = 0, depth = 0;
+      const output: ExpansionVariant = { tokens: [], changed:false, conditions:[], branches:[] };
+      for (let i = 0; i < input.length; i++) {
+        if (!input[i].directive) {
+          if (input[i].text === '(') depth++;
+          if (input[i].text === ')') depth--;
+        }
+        if (i + 1 < input.length && (depth || input[i].text !== ';' || i - start < 8)) continue;
+        const segment = input.slice(start, i + 1);
+        const worker = new MacroExpander(this.lookup, this.memoryPressure, this.shouldCancel, this.budget, this.scope, this.alternativeLimit, this.factor);
+        const [part, extra] = worker.scan(segment, 0, []);
+        if (extra || !part) return this.scan(input, nesting, branches);
+        this.keepSource ||= worker.keepSource;
+        worker.issues.forEach(issue => this.issues.add(issue));
+        output.changed ||= part.changed;
+        output.conditions = [...new Set([...output.conditions, ...part.conditions])];
+        for (const token of part.tokens) output.tokens.push(token);
+        start = i + 1;
+      }
+      return [output];
+    }
+    return this.scan(input, nesting, branches);
+  }
+  private scan(input: CToken[], nesting: number, branches: MacroBranch[]): ExpansionVariant[] {
+    const pending = [{ tokens: [...input], changed: false, conditions: branches.map(branch => branch.condition), branches, index: 0 }];
     const output: ExpansionVariant[] = [];
     while (pending.length && output.length < this.alternativeLimit) {
       const variant = pending.pop()!;
       let branched = false;
       while (variant.index < variant.tokens.length) {
-        if (this.budget && this.budget.consume(this.scope, 1, 'macros') !== 'ok') {
+        const current = variant.tokens[variant.index];
+        const passive = this.factor && (current.directive || !identifier.test(current.text) || current.hidden?.includes(current.text));
+        const cost = passive && this.budget?.progressive
+          ? this.budget.consumeProject() : this.budget?.consume(this.scope, 1, 'macros');
+        if (cost && cost !== 'ok') {
           this.issues.add('Macro analysis work limit reached; some calls remain unexpanded');
           variant.tokens = variant.tokens.map(token => ({ ...token, unexpanded: true })); break;
         }
-        if (++this.operations > 80_000 || variant.tokens.length > 40_000) {
+        this.scans++;
+        if (!passive) this.operations++;
+        if (this.operations > 80_000 || variant.tokens.length > 40_000) {
           this.issues.add('Macro expansion work/token limit reached; some calls remain unexpanded');
           variant.tokens = variant.tokens.map((token, i) => i >= variant.index ? { ...token, unexpanded: true } : token); break;
         }
-        if ((this.operations & 255) === 0 && this.shouldCancel?.()) {
+        if ((this.scans & 255) === 0 && this.shouldCancel?.()) {
           this.issues.add('Macro analysis cancelled; call relationships may be incomplete.'); return [{ tokens: input, changed: false, conditions: [], branches }];
         }
-        if ((this.operations & 255) === 0 && this.memoryPressure?.()) {
+        if ((this.scans & 255) === 0 && this.memoryPressure?.()) {
           this.issues.add(macroMemoryLimit); return [{ tokens: input, changed: false, conditions: [], branches }];
         }
         const token = variant.tokens[variant.index];
         if (token.directive || !identifier.test(token.text) || token.hidden?.includes(token.text)) { variant.index++; continue; }
-        const choices = this.lookup(token.text, token.location.start);
+        let choices = this.lookup(token.text, token.location.start);
+        if (choices.length > 1 && (this.factor || choices.some(c => c.branches[0]?.key.startsWith('joined:')))) {
+          if (!choices.some(c => c.macro && (!c.macro.parameters || variant.tokens[variant.index + 1]?.text === '('))) { variant.index++; continue; }
+          const distinct = new Map<string, MacroChoice>();
+          for (const choice of choices) {
+            const m = choice.macro;
+            const key = m && (!m.parameters || variant.tokens[variant.index + 1]?.text === '(') && m.body.trim() !== m.name
+              ? JSON.stringify([tokenizeC(m.body, () => m.location).map(t=>t.text), m.parameters, m.variadic]) : '';
+            if (!distinct.has(key)) distinct.set(key, choice);
+          }
+          // An absent definition keeps the original call and flow as an
+          // alternative. Do not duplicate the whole body at every optional use.
+          if (distinct.size > 1 && distinct.has('')) { this.keepSource = true; distinct.delete(''); }
+          choices = [...distinct.values()].map(c => ({...c,branches:[]}));
+          if (choices.length === 1 && !choices[0].macro) { variant.index++; continue; }
+        }
         if (!choices.length) { variant.index++; continue; }
         const options: typeof pending = [];
         for (const choice of choices) {
@@ -86,16 +137,50 @@ export class MacroExpander {
               index: variant.index, changed: true, branches: replacement.branches, conditions: [...new Set([...conditions, ...macro.conditions, ...replacement.conditions])] });
           }
         }
+        if (!this.spelling && options.length > 1 && (this.factor || choices.some(c => c.branches[0]?.key.startsWith('joined:')))) {
+          const end = macroArguments(variant.tokens, variant.index + 1)?.end ?? variant.index + 1;
+          const parts = options.map(o => o.tokens.slice(variant.index, o.tokens.length - (variant.tokens.length - end)));
+          const type = /^(?:const|volatile|static|inline|unsigned|signed|long|short|char|int|_Bool|void|struct|enum|union|__asm|__inline|__attribute__)$/;
+          const mark = (text: string): CToken => ({...token, text});
+          // Factor independent replacements as choices in the flow IR.
+          // Preserve raw argument spellings through nested # and ##.
+          const joined: CToken[] = [];
+          if (parts.some(part => part.length && type.test(part[0].text)) &&
+            parts.every(part => part.every(t => identifier.test(t.text)))) {
+            // Declaration specifiers do not introduce any calls.
+            joined.push(...parts.find(part => part.length && type.test(part[0].text))!);
+          } else if (parts.some(part => part.some(t => [';', '{', '}'].includes(t.text)))) {
+            for (const [i, part] of parts.entries()) {
+              if (i) joined.push(mark('else'));
+              if (i + 1 < parts.length) joined.push(mark('if'), mark('('), mark('0'), mark(')'));
+              joined.push(mark('{'), ...part, mark(';'), mark('}'));
+            }
+          } else if (!['.', '->'].includes(variant.tokens[variant.index - 1]?.text)) {
+            joined.push(mark('('));
+            for (const [i, part] of parts.entries()) {
+              if (i) joined.push(mark(':'));
+              if (i + 1 < parts.length) joined.push(mark('0'), mark('?'));
+              joined.push(mark('('), ...part.length ? part : [mark('0')], mark(')'));
+            }
+            joined.push(mark(')'));
+          }
+          if (joined.length) {
+            variant.tokens.splice(variant.index, end - variant.index, ...joined);
+            variant.changed = true;
+            variant.conditions = [...new Set([...variant.conditions, 'Possible definitions of ' + token.text])];
+            continue;
+          }
+        }
         if (options.length > 1) {
-          const seen = new Map<string, {first: typeof variant; tokens?: Set<string>}>();
+          const seen = new Map<string, CToken[][]>();
           for (let n = 0; n < options.length;) {
             const option = options[n], key = JSON.stringify([option.branches.map(branch => [branch.key, branch.value]).sort(), option.index]), previous = seen.get(key);
-            if (!previous) { seen.set(key, {first: option}); n++; continue; }
-            // Different paths cannot be duplicates. Compare full token origins
-            // only when two options already have the same condition state.
-            previous.tokens ??= new Set([JSON.stringify(previous.first.tokens)]);
-            const tokens = JSON.stringify(option.tokens);
-            if (previous.tokens.has(tokens)) options.splice(n, 1); else { previous.tokens.add(tokens); n++; }
+            if (!previous) { seen.set(key, [option.tokens]); n++; continue; }
+            // Replacements share the unchanged prefix and tail. Compare full
+            // origins only for tokens that are not the same immutable object.
+            const duplicate = previous.some(tokens => tokens.length === option.tokens.length &&
+              tokens.every((token, i) => token === option.tokens[i] || JSON.stringify(token) === JSON.stringify(option.tokens[i])));
+            if (duplicate) options.splice(n, 1); else { previous.push(option.tokens); n++; }
           }
         }
         if (options.length === 1) Object.assign(variant, options[0]);
@@ -139,10 +224,14 @@ export class MacroExpander {
     for (const [name, tokens] of raw) {
       const used = body.some((token, i) => token.text === name && body[i - 1]?.text !== '#' && body[i - 1]?.text !== '##' && body[i + 1]?.text !== '##');
       const next: typeof variants = [];
+      const spelling = this.factor && used && body.some((part, i) => body[i+1]?.text === '(' && identifier.test(part.text) &&
+        this.lookup(part.text, invocation.location.start).some(c => c.macro?.body.includes('#')));
+      if (spelling) this.spelling++;
       for (const variant of variants) for (const choice of used ? this.expand(tokens, nesting + 1, variant.branches) : [{ tokens, conditions: [], changed: false, branches: variant.branches }]) {
         if (next.length >= this.alternativeLimit) { this.issues.add(`Macro argument alternative limit: ${this.alternativeLimit} candidates`); break; }
         next.push({ args: new Map(variant.args).set(name, choice.tokens), conditions: [...variant.conditions, ...choice.conditions], branches: choice.branches });
       }
+      if (spelling) this.spelling--;
       variants = next;
     }
     return variants.map(variant => {

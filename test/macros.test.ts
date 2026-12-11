@@ -669,3 +669,57 @@ test('bounded expansion reports a limit instead of silently claiming all targets
   assert.ok(index.files.get('file:///demo/main.c')!.issues.some(issue => /Macro expansion limit/.test(issue)));
   assert.equal(calls(index).some(g => g.name === 'foo'), false);
 });
+
+test('duplicate expansion paths compare changed tokens without serializing the common tail', () => {
+  const tokens = tokenizeC('ALIAS + tail', locationIn('ALIAS + tail', 'file:///main.c'));
+  let reads = 0;
+  const at = tokens[2].location;
+  Object.defineProperty(tokens[2], 'location', { enumerable: true, get: () => { reads++; return at; } });
+  const macro = { name: 'ALIAS', location: tokens[0].location, body: 'target', conditions: [] };
+  const variants = new MacroExpander(name => name === 'ALIAS' ? [macro, macro, { ...macro, body: 'other' }].map(macro => ({ macro, branches: [] })) : []).expand(tokens);
+  assert.deepEqual(variants.map(v => v.tokens[0].text).sort(), ['other', 'target']);
+  assert.equal(reads, 2, 'only the two remaining variants look up the tail');
+});
+
+test('a large register block keeps later definitions and token-pasted callees', async () => {
+  const parser = analyzer;
+  const regs = parser.analyze('file:///regs.h', '#define REG_0 0\n#define CB_1() target()\n');
+  const first = regs.preprocessor![0];
+  assert.equal(first.kind,'define');
+  regs.preprocessor = [...Array.from({length: 40001}, (_, n) => ({ ...first, macro: {...first.macro, name: 'REG_' + n} })),regs.preprocessor![1]];
+  const file = parser.analyze('file:///run.c', '#include "regs.h"\n#define CALL(n) CB_##n()\nvoid target(void){} void run(void){CALL(1);}');
+  const [result] = parser.derive([file, regs]);
+  assert.ok(result.references.some(r => r.name === 'target' && r.callKind === 'expanded'));
+  assert.deepEqual(result.issues, []);
+});
+
+test('leading pragma once prevents repeated visits and preserves ordered overrides', async () => {
+  const parser = analyzer;
+  const src = parser.analyze('file:///main.c', '#include "a.h"\n#undef CALL\n#define CALL() right()\n#include "a.h"\nvoid wrong(void){}void right(void){}void run(void){CALL();}');
+  const header = parser.analyze('file:///a.h', '/* portable */\n// once\n# pragma once\n#define CALL() wrong()\n');
+  const [result] = parser.derive([src,header]);
+  assert.deepEqual(result.references.filter(r => r.callKind === 'expanded').map(r=>r.name), ['right']);
+});
+
+test('conditional arguments survive nested token pasting in a large header', async () => {
+  const parser = analyzer;
+  const file = parser.analyze('file:///use.c', '#include "cfg.h"\nvoid chip_a(void){} void chip_b(void){} void run(void){CALL(ID);}');
+  const header = parser.analyze('file:///cfg.h', Array.from({length:100},(_,i)=>'#define P'+i+' 1\n').join('')+
+    '#define IMPL(x) chip_##x()\n#define CALL(x) IMPL(x)\n#if BOARD\n#define ID a\n#else\n#define ID b\n#endif\n');
+  const [result] = parser.derive([file,header]);
+  assert.deepEqual(result.references.filter(r=>r.callKind==='expanded').map(r=>r.name).sort(), ['chip_a','chip_b']);
+  assert.deepEqual(result.issues,[]);
+});
+
+test('independent calls in a compressed header keep all callees past the variant bound', () => {
+  const definitions = Array.from({ length: 6 }, (_, i) =>
+    '#if FEATURE' + i + '\n#define M' + i + '() a' + i + '()\n#else\n#define M' + i + '() b' + i + '()\n#endif\n').join('');
+  const header = analyzer.analyze('file:///opts.h', '#define PAD 0\n'.repeat(64) + definitions);
+  const caller = analyzer.analyze('file:///opt.c', '#include "opts.h"\nvoid run(void){M0();M1();M2();M3();M4();M5();}');
+  const local = analyzer.analyze('file:///local.h', header.text + '\nvoid run(void){M0();M1();M2();M3();M4();M5();}');
+  for (const result of [analyzer.expand([caller, header])[0], analyzer.expand([local])[0]]) {
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual([...new Set(result.references.filter(r => r.callKind === 'expanded').map(r => r.name))].sort(),
+      ['a0','a1','a2','a3','a4','a5','b0','b1','b2','b3','b4','b5']);
+  }
+});

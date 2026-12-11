@@ -1,21 +1,22 @@
-import { FileAnalysis, fileKey } from './model';
+import { FileAnalysis, MacroBranch, SymbolRecord, fileKey } from './model';
 import { unpackRegistrations } from './registration-storage';
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, createReadStream, createWriteStream, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readSync, copyFileSync, mkdtempSync, constants, createReadStream, createWriteStream, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { StringDecoder } from 'node:string_decoder';
-import { createGunzip, createGzip } from 'node:zlib';
+import { createGunzip, createGzip, gunzipSync } from 'node:zlib';
 import { processHasExited } from './scratch-directory';
 
-export interface CachedAnalysis { raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
+export interface CachedAnalysis { flowWeight?: number; raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
 export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true; skipped?: number }
 interface Entry { uri: string; name: string; digest: string; source: string; skip: boolean; expandMacros: boolean }
-type StoredRecord = CachedAnalysis & { removed?: (keyof FileAnalysis)[] };
+export interface PinnedRecord { filename: string; entry: Entry }
+type StoredRecord = CachedAnalysis & { localIds?: true; removed?: (keyof FileAnalysis)[] };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
-export const ANALYSIS_CACHE_VERSION = 24;
+export const ANALYSIS_CACHE_VERSION = 25;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
 const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
@@ -66,27 +67,54 @@ async function readRecord(filename: string): Promise<{ record: StoredRecord; dig
     const data = await boundedRead(filename, maxRecordBytes);
     return { record: JSON.parse(data), digest: hash(data) };
   }
-  if ((await stat(filename)).size > maxRecordBytes) throw new Error('Analysis cache size limit');
-  const digest = createHash('sha256'), decoder = new StringDecoder('utf8');
+  const compressedSize = statSync(filename).size;
+  if (compressedSize > maxRecordBytes) throw new Error('Analysis cache size limit');
+  const digest = createHash('sha256');
+  let decoder: TextDecoder | undefined;
   let parts: string[] = [], size = 0;
   const sections: unknown[] = [];
   // Each gzip record contains one JSON line for raw facts and one for derived facts and options.
-  await pipeline(createReadStream(filename, { end: maxRecordBytes - 1 }), createGunzip(), async (input: AsyncIterable<Buffer>) => {
-    for await (const bytes of input) {
-      digest.update(bytes);
-      for (let start = 0; start < bytes.length;) {
-        const newline = bytes.indexOf(0x0a, start);
-        const end = newline === -1 ? bytes.length : newline;
-        size += end - start;
-        if (size > maxRecordBytes || sections.length === 2) throw new Error('Analysis cache size limit');
-        parts.push(decoder.write(bytes.subarray(start, end)));
-        if (newline === -1) break;
-        parts.push(decoder.end());
-        sections.push(JSON.parse(parts.join('')));
-        parts = []; size = 0; start = end + 1;
+  function consume(bytes: Buffer) {
+    digest.update(bytes);
+    for (let start = 0; start < bytes.length;) {
+      const newline = bytes.indexOf(0x0a, start);
+      const end = newline === -1 ? bytes.length : newline;
+      size += end - start;
+      if (size > maxRecordBytes || sections.length === 2) throw new Error('Analysis cache size limit');
+      const part = bytes.subarray(start, end);
+      // A multibyte sequence may span consecutive gzip output buffers.
+      if (!decoder && !isUtf8(part)) decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+      parts.push(decoder ? decoder.decode(part, { stream: newline === -1 }) : part.toString('utf8'));
+      if (newline === -1) break;
+      sections.push(JSON.parse(parts.join('')));
+      decoder = undefined; parts = []; size = 0; start = end + 1;
+    }
+  }
+  // Keep both compressed and inflated allocations bounded. Gzip's trailer is
+  // only a hint, as it describes just the final member of a concatenated file.
+  let decoded: Buffer | undefined;
+  if (compressedSize >= 18 && compressedSize <= 128 * 1024) {
+    const compressed = Buffer.allocUnsafe(compressedSize + 1);
+    const fd = openSync(filename, 'r');
+    let read: number;
+    try { read = readSync(fd, compressed); }
+    finally { closeSync(fd); }
+    // Short reads and files that grew since stat follow the bounded stream path.
+    const maxOutputLength = 1024 * 1024;
+    const advertised = read === compressedSize ? compressed.readUInt32LE(compressedSize - 4) : Infinity;
+    if (advertised <= maxOutputLength) {
+      try {
+        decoded = gunzipSync(compressed.subarray(0, compressedSize), { maxOutputLength, chunkSize: Math.max(1024, advertised + 1) });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ERR_BUFFER_TOO_LARGE') throw error;
       }
     }
-  });
+  }
+  if (decoded) consume(decoded);
+  else await pipeline(createReadStream(filename, { end: maxRecordBytes - 1 }),
+    createGunzip({ chunkSize: 32 * 1024 }), async (input: AsyncIterable<Buffer>) => {
+      for await (const bytes of input) consume(bytes);
+    });
   if (sections.length !== 2 || size) throw new Error('Invalid analysis cache record');
   const [raw, derived] = sections as [FileAnalysis, Omit<StoredRecord, 'raw'>];
   return { record: { ...derived, raw }, digest: digest.digest('hex') };
@@ -156,61 +184,129 @@ function validFile(value: FileAnalysis, uri: string) {
     Array.isArray(value.references) && Array.isArray(value.includes) && Array.isArray(value.issues);
 }
 // Analysis records contain plain JSON data, including nested function bodies.
-function* cacheJson(value: unknown): Iterable<string> {
-  if (Array.isArray(value)) {
-    yield '[';
-    let separator = '';
-    for (const item of value) {
-      yield separator;
-      yield* cacheJson(item ?? null);
-      separator = ',';
+function* cacheJson(section: object, uri?: string, checkpoint?: () => void): Iterable<string> {
+  // Walk one field at a time, yielding whole chunks instead of passing each
+  // punctuation mark through a stack of recursive generators.
+  type Frame = { fields: Record<string, unknown>; keys?: string[]; index: number; comma: boolean };
+  const stack: Frame[] = [], names: Record<string, { text: string; bytes: number }> = Object.create(null);
+  let chunk = '', pending = 0, total = 0, value: unknown = section;
+  function append(token: string, bytes = token.length) {
+    chunk += token;
+    pending += bytes;
+    if (pending + total > maxRecordBytes) throw new CacheSaveLimitError('Analysis cache size limit');
+  }
+  function* flush() {
+    yield chunk;
+    checkpoint?.();
+    total += pending; chunk = ''; pending = 0;
+  }
+  while (true) {
+    if (value && typeof value === 'object') {
+      const keys = Array.isArray(value) ? undefined : Object.keys(value);
+      stack.push({ fields: value as Record<string, unknown>, keys, index: 0, comma: false });
+      append(keys ? '{' : '[');
+    } else {
+      if (typeof value === 'number' && Number.isFinite(value)) append(String(value));
+      else if (typeof value === 'string' && value === uri) append('"\\u0000u"');
+      else {
+        if (uri && typeof value === 'string') {
+          if (value.startsWith(uri)) value = '\0u' + value.slice(uri.length);
+          else if (value.startsWith('\0')) value = '\0' + value;
+        }
+        // The printable ASCII shortcut excludes both JSON escape characters.
+        if (typeof value === 'string' && !/[^\x20-\x21\x23-\x5b\x5d-\x7e]/.test(value)) append('"' + value + '"');
+        else {
+          const token = JSON.stringify(value);
+          append(token, Buffer.byteLength(token));
+        }
+      }
     }
-    yield ']';
-    return;
+    for (;;) {
+      if (pending >= 64 * 1024) yield* flush();
+      if (!stack.length) { yield chunk + '\n'; return; }
+      const frame = stack[stack.length - 1];
+      const { keys, fields, index } = frame;
+      if (index === (keys ? keys.length : fields.length)) {
+        stack.pop(); append(keys ? '}' : ']'); continue;
+      }
+      frame.index++;
+      if (keys) {
+        const key = keys[index];
+        value = fields[key];
+        if (value === undefined) continue;
+        let encoded = names[key];
+        if (!encoded) {
+          const text = JSON.stringify(key) + ':';
+          names[key] = encoded = { text, bytes: Buffer.byteLength(text) };
+        }
+        if (frame.comma) append(',');
+        append(encoded.text, encoded.bytes);
+      } else if (frame.comma) append(',');
+      frame.comma = true;
+      if (pending >= 64 * 1024) yield* flush();
+      if (!keys) value = fields[index] ?? null;
+      break;
+    }
   }
-  if (value === null || typeof value !== 'object') {
-    yield JSON.stringify(value);
-    return;
-  }
+}
+
+// A location, owner and flow key often repeat the same long path. Keep that
+// prefix in the manifest and reconstruct it only after verifying the digest.
+function restoreLocalIds(value: object, uri: string) {
   const fields = value as Record<string, unknown>;
-  yield '{';
-  let separator = '';
-  for (const key of Object.keys(fields)) {
-    const field = fields[key];
-    if (field === undefined) continue;
-    yield separator + JSON.stringify(key) + ':';
-    yield* cacheJson(field);
-    separator = ',';
+  const keys = Array.isArray(value) ? undefined : Object.keys(fields);
+  const count = keys ? keys.length : (value as unknown[]).length;
+  for (let i = 0; i < count; i++) {
+    const name = keys ? keys[i] : i;
+    const item = fields[name];
+    if (typeof item === 'string' && item.charCodeAt(0) === 0) {
+      fields[name] = item.startsWith('\0u') ? uri + item.slice(2) : item.slice(1);
+    } else if (item && typeof item === 'object') restoreLocalIds(item, uri);
   }
-  yield '}';
+}
+
+// JSON loses the parser's sharing across declarations in the same #if arm.
+// The macro timeline counts adjacent definitions in one arm as a single
+// event, including after a partial restore or a failed private copy.
+function shareMacroContext(file: FileAnalysis) {
+  if (!file.preprocessor?.length) return;
+  const conditions = new Map<string, string[]>(), branches = new Map<string, MacroBranch[]>();
+  const definitions = new Map<number, SymbolRecord>();
+  function share<T>(table: Map<string, T>, value: T) {
+    const key = JSON.stringify(value), previous = table.get(key);
+    if (previous) return previous;
+    table.set(key, value);
+    return value;
+  }
+  for (const symbol of file.symbols) {
+    symbol.conditions = share(conditions, symbol.conditions);
+    if (symbol.kind === 'macro') definitions.set(symbol.location.start, symbol);
+  }
+  for (const event of file.preprocessor) {
+    event.conditions = share(conditions, event.conditions);
+    if (event.branches) event.branches = share(branches, event.branches);
+    if (event.kind !== 'define') continue;
+    const macro = event.macro, symbol = definitions.get(macro.location.start);
+    macro.conditions = share(conditions, macro.conditions);
+    if (macro.branches) macro.branches = share(branches, macro.branches);
+    if (!symbol) continue;
+    if (JSON.stringify(macro.location) === JSON.stringify(symbol.location)) macro.location = symbol.location;
+    if (JSON.stringify(event.location) === JSON.stringify(symbol.extent)) event.location = symbol.extent;
+  }
 }
 
 async function writeCacheRecord(filename: string, record: Omit<CachedAnalysis, 'raw' | 'derived'> & {
-  raw: object; derived: Partial<FileAnalysis>; removed: (keyof FileAnalysis)[];
+  raw: FileAnalysis | Omit<FileAnalysis, 'text' | 'context'>; derived: Partial<FileAnalysis>; removed: (keyof FileAnalysis)[]; localIds?: true;
 }, limit: number, checkpoint?: () => void) {
   const digest = createHash('sha256');
   const { raw, ...derived } = record;
   let storedSize = 0;
   function* chunks() {
     for (const section of [raw, derived]) {
-      const parts: string[] = [];
-      let pending = 0, decodedSize = 0;
-      for (const part of cacheJson(section)) {
-        const bytes = Buffer.byteLength(part);
-        decodedSize += bytes;
-        if (decodedSize > maxRecordBytes) throw new CacheSaveLimitError('Analysis cache size limit');
-        parts.push(part); pending += bytes;
-        if (pending < 64 * 1024) continue;
-        const chunk = parts.join('');
+      for (const chunk of cacheJson(section, record.localIds ? raw.uri : undefined, checkpoint)) {
         digest.update(chunk);
         yield chunk;
-        checkpoint?.();
-        parts.length = 0; pending = 0;
       }
-      parts.push('\n');
-      const chunk = parts.join('');
-      digest.update(chunk);
-      yield chunk;
     }
   }
   async function* boundedOutput(output: AsyncIterable<Buffer>) {
@@ -278,13 +374,51 @@ export class AnalysisCache {
     } catch (error) { cache.state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'invalid'; }
     return cache;
   }
+  // A session can outlive two publications by another window. Preserve
+  // immutable bytes privately before dropping the in-memory source snapshot.
+  pin(scratch: string, checkpoint?: () => void) {
+    if (!this.canValidateRelations || [...this.entries.values()].some(entry => !entry.name.endsWith('.gz'))) return;
+    if (!this.entries.size) return new Map<string, PinnedRecord>();
+    let directory: string | undefined;
+    try {
+      directory = mkdtempSync(path.join(scratch, 'snapshot-'));
+      const pages = new Map<string, PinnedRecord>();
+      let remaining = maxGenerationBytes;
+      for (const entry of this.entries.values()) {
+        checkpoint?.();
+        const filename = path.join(directory, entry.name);
+        const source = path.join(this.directory, this.manifest!.generation, entry.name);
+        const size = statSync(source).size;
+        if (size > maxRecordBytes || size > remaining) throw new CacheSaveLimitError('Analysis cache size limit');
+        copyFileSync(source, filename, constants.COPYFILE_FICLONE);
+        if (statSync(filename).size !== size) throw new Error('Analysis snapshot changed');
+        remaining -= size;
+        pages.set(entry.uri, { filename, entry });
+      }
+      return pages;
+    } catch {
+      if (directory) void rm(directory, { recursive: true, force: true }).catch(() => {});
+      // Low disk space must not invalidate a usable resident index.
+      return;
+    }
+  }
+  private static async readPage({ filename, entry }: PinnedRecord) {
+    const { record, digest } = await readRecord(filename);
+    if (digest !== entry.digest) throw new Error('Analysis cache checksum mismatch');
+    if (record.localIds) {
+      restoreLocalIds(record, entry.uri);
+      delete record.localIds;
+    }
+    return record;
+  }
+  static async loadPinned(page: PinnedRecord) {
+    const record = await AnalysisCache.readPage(page);
+    if (record.raw.context || hash(record.raw.text) !== page.entry.source) throw new Error('Analysis snapshot changed');
+    return AnalysisCache.hydrate(record, page.entry, record.raw.text);
+  }
   private async verifiedRecord(entry: Entry) {
     const manifest = this.manifest!;
-    const read = async (generation: string) => {
-      const { record, digest } = await readRecord(path.join(this.directory, generation, entry.name));
-      if (digest !== entry.digest) throw new Error('Analysis cache checksum mismatch');
-      return record;
-    };
+    const read = (generation: string) => AnalysisCache.readPage({ filename: path.join(this.directory, generation, entry.name), entry });
     if (this.replacementGeneration) return read(this.replacementGeneration).catch(() => undefined);
     try { return await read(manifest.generation); }
     catch {
@@ -305,14 +439,18 @@ export class AnalysisCache {
     try {
       const record = await this.verifiedRecord(entry);
       if (!record) return;
-      if (record.raw?.context) { record.raw.text = text; record.raw.context.prepared.text = text; }
-      record.derived = { ...record.raw, ...record.derived, text: record.raw?.text,
-        programs: undefined, initializers: undefined, argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined, statementConditions: undefined };
-      for (const key of record.removed ?? []) delete record.derived[key];
-      if (!validFile(record.raw, uri) || !validFile(record.derived, uri) || record.raw.text !== text ||
-        record.skip !== skip || record.expandMacros !== expandMacros || (record.raw.analysisPolicy?.propagateCallbacks ?? true) !== propagateCallbacks) throw new Error('Invalid analysis cache record');
-      return record;
+      return AnalysisCache.hydrate(record, entry, text, propagateCallbacks);
     } catch { this.state = 'invalid'; return; }
+  }
+  private static hydrate(record: StoredRecord, { uri, skip, expandMacros }: Entry, text: string, propagateCallbacks = record.raw.analysisPolicy?.propagateCallbacks ?? true) {
+    if (record.raw?.context) { record.raw.text = text; record.raw.context.prepared.text = text; }
+    record.derived = { ...record.raw, ...record.derived, text: record.raw?.text,
+      programs: undefined, initializers: undefined, argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined, statementConditions: undefined };
+    for (const key of record.removed ?? []) delete record.derived[key];
+    if (!validFile(record.raw, uri) || !validFile(record.derived, uri) || record.raw.text !== text ||
+      record.skip !== skip || record.expandMacros !== expandMacros || (record.raw.analysisPolicy?.propagateCallbacks ?? true) !== propagateCallbacks) throw new Error('Invalid analysis cache record');
+    shareMacroContext(record.raw);
+    return record;
   }
   get canValidateRelations() {
     // Recompute relationships from partial and old fixed-deadline caches while retaining IR.
@@ -322,7 +460,7 @@ export class AnalysisCache {
     return this.canValidateRelations && uris.length === this.entries.size &&
       new Set(uris).size === uris.length && uris.every(uri => this.entries.has(uri));
   }
-  async save(records: Iterable<CachedAnalysis>, reuseUris: ReadonlySet<string> = new Set(),
+  async save(records: Iterable<CachedAnalysis | { reuse: PinnedRecord }>, reuseUris: ReadonlySet<string> = new Set(),
     checkpoint?: () => void, beforePublish?: () => void): Promise<CacheSaveResult> {
     const pending = pendingSave(this.directory, process.pid, randomUUID());
     const { generation, directory, temporary, marker } = pending;
@@ -341,6 +479,23 @@ export class AnalysisCache {
       let bytes = 0, retryable = false, skipped = 0;
       for (const record of records) {
         checkpoint?.();
+        if ('reuse' in record) {
+          const { entry, filename } = record.reuse;
+          if (seen.has(entry.uri) || seen.size >= maxFiles || !validEntry(entry) || !entry.name.endsWith('.gz'))
+            throw new Error('Invalid pinned analysis entry');
+          seen.add(entry.uri);
+          const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + (entries.length ? 1 : 0);
+          if (manifestBytes + entryBytes > maxManifestBytes) { skipped++; continue; }
+          const size = await copyVerified(filename, path.join(directory, entry.name), entry.digest, checkpoint);
+          if (size === undefined) throw new Error('Cannot verify pinned analysis entry');
+          if (size > maxGenerationBytes - bytes) {
+            await rm(path.join(directory, entry.name), { force: true }); skipped++; continue;
+          }
+          bytes += size;
+          manifestBytes += entryBytes;
+          entries.push(entry);
+          continue;
+        }
         if (seen.has(fileKey(record.raw)) || seen.size >= maxFiles || fileKey(record.derived) !== fileKey(record.raw) || record.derived.text !== record.raw.text)
           throw new Error('Invalid analysis cache generation');
         seen.add(fileKey(record.raw));
@@ -372,7 +527,8 @@ export class AnalysisCache {
             }
             const unpacked = unpackRegistrations(record.raw);
             const raw = unpacked.context ? {...unpacked, text:undefined, context:{...unpacked.context, prepared:{...unpacked.context.prepared, text:undefined}}} : unpacked;
-            const written = await writeCacheRecord(filename, { ...record, raw, derived, removed },
+            const localIds = !unpacked.context && uri.length >= 32 && unpacked.references.length >= 128 ? true : undefined;
+            const written = await writeCacheRecord(filename, { ...record, raw, derived, removed, localIds },
               Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
             size = written.size;
             entry.digest = written.digest;

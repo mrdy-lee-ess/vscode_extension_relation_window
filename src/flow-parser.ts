@@ -71,7 +71,7 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         {kind:'sequence',values:[field('right'),unknown()],location}],location}],location};
     }
     if (node.type === 'comma_expression') return {kind:'sequence',values:node.namedChildren.map(expr),location};
-    if (node.type === 'call_expression') return {kind:'call',callee:field('function'),args:node.childForFieldName('arguments')!.namedChildren.filter(n=>n.type!=='comment').map(expr),key:`${fn}${namespace}:call:${node.startIndex}`,location};
+    if (node.type === 'call_expression') return {kind:'call',callee:field('function'),args:node.childForFieldName('arguments')!.namedChildren.filter(n=>n.type!=='comment').map(expr),key:`${fn}${namespace}:call:${node.startIndex}:${node.endIndex}`,location};
     if (node.type === 'initializer_list') {
       const hasName = (n: Node): boolean => n.type === 'identifier' || n.namedChildren.some(hasName);
       const children=node.namedChildren.filter(n=>n.type!=='comment'&&present(n) && (!basic || hasName(n.childForFieldName('value') ?? n)));

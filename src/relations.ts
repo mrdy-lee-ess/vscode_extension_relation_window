@@ -4,6 +4,9 @@ import { MemberResolver } from './member-resolver';
 import { includeSuffix } from './include-path';
 import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys } from './navigation-pages';
 
+const maxPrefixEntries = 4_096;
+type DeclarationLimits = Map<string, { end: number; conditional: boolean }>;
+
 const callsiteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
 const callbackTargetKey = (ref: ReferenceRecord) => `${callsiteKey(ref)}:${ref.targetId}`;
 
@@ -99,8 +102,15 @@ export class RelationIndex {
   private anonymousMembers = new Map<string, Stored<SymbolRecord>[]>();
   private filesByName = new Map<string, Set<string>>();
   private visibility = new Map<string, Set<string>>();
+  private includeEdges = new Map<string, { key: string; start: number; conditional?: boolean }[]>();
   private includers?: Map<string, Set<string>>;
-  private layouts = new Map<string, { type: SymbolRecord['type']; value: ReturnType<MemberResolver['layout']> }>();
+  private prefix?: { root: string; key: string; lower: number; upper: number; limits: DeclarationLimits };
+  private clearIncludes() {
+    this.includers = undefined; this.includeEdges.clear();
+    this.prefix = undefined;
+  }
+  // A flow page's temporary locals must not outlive the decoded program.
+  private layouts = new WeakMap<SymbolRecord, { type: SymbolRecord['type']; value: ReturnType<MemberResolver['layout']> }>();
   private memberResolver = new MemberResolver({
     symbols: name => this.symbolsNamed(name),
     symbol: id => this.symbol(id),
@@ -122,8 +132,8 @@ export class RelationIndex {
     this.functionArguments.clear(); this.outgoingArguments.clear();
     this.callbackRegistrations.clear();
     this.members.clear(); this.anonymousMembers.clear(); this.filesByName.clear(); this.visibility.clear();
-    this.includers = undefined;
-    this.layouts.clear();
+    this.clearIncludes();
+    this.layouts = new WeakMap();
   }
   updateRelations(current: FileAnalysis, patch: Partial<Omit<FileAnalysis, 'text'>>) {
     const descriptors = { ...Object.getOwnPropertyDescriptors(current), ...Object.getOwnPropertyDescriptors(patch) };
@@ -207,11 +217,11 @@ export class RelationIndex {
     this.generation++;
   }
   private remember(key: string, current: FileAnalysis) {
-    this.includers = undefined;
+    this.clearIncludes();
     this.targets.clear();
     const previous = this.files.get(key);
     if (previous) this.unindex(previous);
-    this.layouts.clear(); this.visibility.clear();
+    this.layouts = new WeakMap(); this.visibility.clear();
     this.files.set(key, current);
     const basename = current.uri.split('/').pop()!;
     let paths = this.filesByName.get(basename);
@@ -237,9 +247,9 @@ export class RelationIndex {
     this.observedVersion = version;
   }
   private unindex(file: FileAnalysis) {
-    this.includers = undefined;
+    this.clearIncludes();
     this.targets.clear();
-    this.layouts.clear();
+    this.layouts = new WeakMap();
     this.visibility.clear();
     const basename = file.uri.split('/').pop()!;
     const paths = this.filesByName.get(basename);
@@ -314,12 +324,19 @@ export class RelationIndex {
   }
   resolveReference(ref: ReferenceRecord) { return this.resolve(ref); }
   layout(symbol: SymbolRecord) {
-    const previous = this.layouts.get(symbol.id);
+    const previous = this.layouts.get(symbol);
     if (previous && previous.type === symbol.type) return previous.value;
     const value = this.memberResolver.layout(symbol);
-    this.layouts.set(symbol.id, { type: symbol.type, value }); return value;
+    this.layouts.set(symbol, { type: symbol.type, value }); return value;
   }
-  private includesOf(key: string): { key: string; start: number; conditional?: boolean }[] {
+  private includesOf(key: string) {
+    const cached = this.includeEdges.get(key);
+    if (cached) return cached;
+    const edges = this.resolveIncludes(key);
+    this.includeEdges.set(key, edges);
+    return edges;
+  }
+  private resolveIncludes(key: string): { key: string; start: number; conditional?: boolean }[] {
     const file = this.files.get(key);
     if (!file) return [];
     if (file.context) return file.context.prepared.resolvedIncludes.flatMap(include =>
@@ -366,7 +383,15 @@ export class RelationIndex {
   // Follow textual include order up to the reference. A later implementation can
   // satisfy a visible static prototype, but cannot introduce visibility by itself.
   private declarationLimits(root: string, key: string, offset: number) {
-    const limits = new Map<string, { end: number; conditional: boolean }>();
+    const cached = this.prefix;
+    if (cached?.root === root && cached.key === key && offset > cached.lower && offset <= cached.upper) {
+      // Both callers consume the limits synchronously. Between include
+      // directives only the reference file's own declaration cutoff moves.
+      cached.limits.get(key)!.end = offset;
+      return cached.limits;
+    }
+    const limits: DeclarationLimits = new Map();
+    let lower = -Infinity;
     const stack = [{ key: root, includes: this.includesOf(root), next: 0 }];
     limits.set(root, { end: Infinity, conditional: false });
     while (stack.length) {
@@ -374,8 +399,12 @@ export class RelationIndex {
       const limit = limits.get(file.key)!;
       if (file.key === key && (!child || child.start >= offset)) {
         limit.end = offset;
+        if (this.mode === 'bindings' && limits.size <= maxPrefixEntries) {
+          this.prefix = { root, key, lower, upper: child?.start ?? Infinity, limits };
+        }
         break;
       }
+      if (file.key === key && child) lower = Math.max(lower, child.start);
       if (!child) { limit.end = Infinity; stack.pop(); continue; }
       if (limits.has(child.key)) continue;
       limit.end = child.start;

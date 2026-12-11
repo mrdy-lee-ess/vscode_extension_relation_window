@@ -1,3 +1,6 @@
+import { inflateRawSync } from 'node:zlib';
+import { AnalysisWorkBudget } from '../src/analysis-budget';
+import { inferPointerCalls } from '../src/pointer-targets';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deserialize, serialize } from 'node:v8';
@@ -8,7 +11,7 @@ import { ReferenceRecord } from '../src/model';
 import { RelationIndex } from '../src/relations';
 import { SearchStore } from '../src/search-store';
 import * as registration from '../src/registration-storage';
-import { bindMacroReferences, environment } from '../src/project-analysis';
+import { bindMacroReferences, environment, includedSignatures } from '../src/project-analysis';
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -178,7 +181,12 @@ test('paged navigation releases input records and preserves historical file snap
     return { symbol: new WeakRef(file.symbols[0]), ref: new WeakRef(file.references[100]), id: file.symbols[0].id };
   }
   const { symbol, ref, id } = install();
-  await collect();
+  // A collection can finish before V8 drops the last temporary handles.
+  // Each retry crosses a job boundary before checking the same two objects.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await collect();
+    if (!symbol.deref() && !ref.deref()) break;
+  }
   assert.equal(symbol.deref(), undefined, 'lookup tables must release the original symbol');
   assert.equal(ref.deref(), undefined, 'lookup tables must release the original reference');
   ordinary.update(input('first'));
@@ -465,4 +473,355 @@ test('worker raw and derived snapshots release large reference rows while preser
   assert.equal(last.deref(), undefined, 'idle must release the final decoded table');
   assert.deepEqual(actual.map(file => file.references), expected.map(file => file.references));
   assert.ok(actual[0].references.some(ref => ref.name === 'LIMIT' && ref.macroIds?.length));
+});
+
+test('callback setup stops reading reference pages once an indirect site is known', async () => {
+  const parser = await create();
+  const first = parser.analyze('file:///first.c', 'void target(void){} void run(void){void (*cb)(void)=target;(*cb)();}');
+  const other = parser.analyze('file:///other.c', 'int n;');
+  let reads = 0, setupReads = -1;
+  const last = { ...other, get references() { reads++; return other.references; } };
+  const result = inferPointerCalls([first, last], undefined, {}, true, {
+    onProgress: value => { if (value.stage === 'setup' && setupReads < 0) setupReads = reads; }
+  });
+  assert.ok(result[0].references.some(ref => ref.name === 'target' && ref.callKind === 'inferred'));
+  assert.equal(setupReads, 0);
+});
+
+test('static lookup reuses include edges and refreshes them when headers change', async () => {
+  const parser = await create(), index = new RelationIndex('bindings');
+  const header = parser.analyze('file:///defs.h', 'static void handler(void){}');
+  const caller = parser.analyze('file:///caller.c', '#include "defs.h"\nvoid run(void){' + 'handler();'.repeat(100) + '}');
+  let reads = 0;
+  index.update({ ...caller, get includes() { reads++; return caller.includes; } });
+  index.update(header);
+  const refs = caller.references.filter(ref => ref.kind === 'call');
+  assert.equal(refs.length, 100);
+  for (const ref of refs) assert.equal(index.resolveReference(ref)[0]?.location.uri, header.uri);
+  assert.ok(reads <= 2, 'include edges traversed ' + reads + ' times');
+  index.remove(header.uri);
+  assert.deepEqual(index.resolveReference(refs[0]), []);
+  index.update(header);
+  assert.equal(index.resolveReference(refs[0])[0]?.location.uri, header.uri);
+});
+
+test('consecutive definitions in one included branch reuse its resolved condition', async () => {
+  const parser = await create();
+  const header = parser.analyze('file:///regs.h', '#ifdef BOARD\n' +
+    Array.from({ length: 256 }, (_, i) => '#define REG_' + i + ' ' + i).join('\n') + '\n#else\n#define REG_0 99\n#endif');
+  const caller = parser.analyze('file:///run.c', '#include "regs.h"\nint run(void){return REG_0;}');
+  const first = header.preprocessor![0].branches![0];
+  let reads = 0;
+  const key = first.key;
+  Object.defineProperty(first, 'key', { get: () => { reads++; return key; } });
+  const [expanded] = parser.expand([caller, header]);
+  assert.equal(expanded.programs?.length, 2);
+  assert.ok(reads < 10, 'resolved the same branch key ' + reads + ' times');
+});
+
+test('ambiguous headers index unused definitions once across callers', async () => {
+  const parser = await create();
+  const a = parser.analyze('file:///a/defs.h', '#define UNUSED 0\n#define VALUE 1');
+  const b = parser.analyze('file:///b/defs.h', '#define VALUE 2');
+  const unused = a.preprocessor![0];
+  assert.equal(unused.kind, 'define');
+  let reads = 0;
+  Object.defineProperty(unused.macro, 'name', { get: () => { reads++; return 'UNUSED'; } });
+  const sources = Array.from({ length: 32 }, (_, i) => parser.analyze('file:///' + i + '.c', '#include <defs.h>\nint x = VALUE;'));
+  const results = bindMacroReferences([a, b, ...sources], parser.analyze);
+  for (const file of results.slice(2)) assert.equal(file.references.find(ref => ref.name === 'VALUE')?.macroIds?.length, 2);
+  assert.ok(reads <= 2, 'unused directive visited ' + reads + ' times');
+});
+
+test('repeated numeric initializers keep compact callback state and retain selector values', async () => {
+  const parser = await create(), count = 32000;
+  const file = parser.analyze('file:///table.c', 'int table[32000]={0,1};void a(void){} void b(void){}' +
+    'void (*targets[])(void)={a,b};void run(void){targets[table[31999]]();}');
+  const init = file.initializers![0].value;
+  assert.equal(init.kind, 'initializer');
+  const pair = init.entries;
+  init.entries = Array.from({ length: count }, (_, n) => pair[n % 2]);
+  let before = 0, bytes = Infinity;
+  const [result] = inferPointerCalls([file], undefined, {}, true, {
+    onProgress: value => {
+      if (value.stage === 'initializers' && !before) { global.gc!(); before = process.memoryUsage().heapUsed; }
+      if (value.stage === 'propagation' && bytes === Infinity) { global.gc!(); bytes = (process.memoryUsage().heapUsed - before) / count; }
+    }
+  });
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['b']);
+  assert.ok(bytes < 350, 'retained bytes per initialized slot: ' + bytes.toFixed(1));
+});
+
+test('incomplete bodies share one bounded scan of global storage', async t => {
+  const parser = await create();
+  const file = parser.analyze('file:///omitted.c', 'void target(void){} void (*cb)(void)=target;' +
+    Array.from({ length: 24 }, (_, i) => 'void f' + i + '(void){cb();}').join('\n'));
+  for (const program of file.programs!) program.incomplete = ['Macro expansion work limit'];
+  const scans = t.mock.method(RelationIndex.prototype, 'symbolRecords');
+  const [result] = inferPointerCalls([file]);
+  assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.inference?.incomplete));
+  assert.equal(scans.mock.callCount(), 1);
+});
+
+test('opaque calls do not reread every scalar field and still reach a later pointer supply', async () => {
+  const parser = await create();
+  const counts: number[] = [];
+  for (const width of [4, 512]) {
+    const fields = Array.from({ length: width }, (_, i) => 'int n' + i + ';').join('');
+    const source = 'typedef void(*CB)(void);void target(void){}struct Box{' + fields + 'CB *link;};' +
+      'static CB selected;static struct Box box={' + '0,'.repeat(width) + '0};void opaque(struct Box*);' +
+      'void run(void){selected=target;' + 'opaque(&box);'.repeat(20) + 'selected();}void connect(void){box.link=&selected;}';
+    const file = parser.analyze('file:///pointees.c', source);
+    let checks = 0, tracing = false;
+    const [result] = inferPointerCalls([file], undefined, {}, true, {
+      onProgress: p => { tracing = p.stage === 'propagation' && p.symbol === 'run'; },
+      shouldCancel: () => { if (tracing) checks++; return false; }
+    });
+    assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.name === 'selected'));
+    counts.push(checks);
+  }
+  assert.ok(counts[1] < counts[0] * 3, 'opaque traversal checks ' + counts.join(' vs '));
+});
+
+test('overlapping ambiguous includes share the common header directive index', async () => {
+  const parser = await create();
+  const common = parser.analyze('file:///common.h', '#define UNUSED 0\n#define VALUE 1');
+  const unused = common.preprocessor![0];
+  assert.equal(unused.kind, 'define');
+  let reads = 0;
+  Object.defineProperty(unused.macro, 'name', { get: () => { reads++; return 'UNUSED'; } });
+  const inputs = [common];
+  for (let n = 0; n < 32; n++) {
+    inputs.push(parser.analyze('file:///a/' + n + '.h', '#include "../common.h"'),
+      parser.analyze('file:///b/' + n + '.h', '#define VALUE 2'),
+      parser.analyze('file:///' + n + '.c', '#include <' + n + '.h>\nint x = VALUE;'));
+  }
+  for (const file of bindMacroReferences(inputs, parser.analyze).filter(file => file.uri.endsWith('.c'))) {
+    assert.equal(file.references.find(ref => ref.name === 'VALUE')?.macroIds?.length, 2);
+  }
+  assert.ok(reads <= 2, 'common directive was reindexed ' + reads + ' times');
+});
+
+test('basic lookup skips overwritten missing headers and can seek backwards', () => {
+  const location = locationIn('x', 'file:///unknown.c')(0, 1);
+  let reads = 0;
+  const events = Array.from({ length: 2048 }, (_, offset) => ({ offset, value: {
+    kind: 'include' as const, path: 'missing.h', system: false, location, conditions: [],
+    get branches() { reads++; return [{ key: String(offset), value: true, condition: 'Unknown header: missing.h' }]; }
+  } }));
+  const lookup = environment(events, new Set(), true);
+  reads = 0;
+  for (const offset of [1000, 2047, 700]) assert.equal(lookup('F', offset)[0].branches[0].key, String(offset));
+  assert.ok(reads < 10, 'read ' + reads + ' superseded bindings');
+});
+
+test('repeat signature scans reuse a stable include limit and retry after a header edit', async () => {
+  const parser = await create();
+  const pending = parser.analyze('file:///test.c', '#include "defs.h"\n');
+  pending.pendingSignatures = { skipInactive: true };
+  const header = parser.analyze('file:///defs.h', '#define VALUE 1');
+  const directive = header.preprocessor![0];
+  header.preprocessor = Array(40001).fill(directive);
+  let checks = 0, parsed = 0;
+  const resolve = includedSignatures(file => { parsed++; return file; });
+  const scan = () => resolve([pending, header], undefined, () => { checks++; return false; });
+  scan();
+  assert.equal(parsed, 0);
+  checks = 0; scan();
+  assert.ok(checks <= 2, 'repeated timeline checks ' + checks);
+  resolve([pending, parser.analyze(header.uri, '#define VALUE 2')]);
+  assert.equal(parsed, 1);
+});
+
+test('opaque traversal queues a shared pointee only once per call', async () => {
+  const parser = await create(), width = 300;
+  const fields = Array.from({ length: width }, (_, n) => 'CB *p' + n + ';').join('');
+  const file = parser.analyze('file:///fan-in.c', 'typedef void(*CB)(void);void target(void){}static CB selected;' +
+    'struct Links{' + fields + '};static struct Links links={' + '&selected,'.repeat(width) + '};' +
+    'void opaque(struct Links*);void run(void){selected=target;opaque(&links);selected();}');
+  let active = false, checks = 0;
+  const [result] = inferPointerCalls([file], undefined, {}, true, {
+    onProgress: p => { active = p.stage === 'propagation' && p.round === 1 && p.symbol === 'run'; },
+    shouldCancel: () => { if (active) checks++; return false; }
+  });
+  assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.name === 'selected'));
+  assert.ok(checks < width + 64, 'repeated queue visits: ' + checks);
+});
+
+test('raw and expanded flow pages release bodies, locals and large initializers without changing callbacks', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-flow-pages-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder);
+  const text = '#define RUN(cb) cb()\ntypedef void (*CB)(void); void target(void){} CB slot=target;' +
+    'int values[]={' + '17,'.repeat(2048) + '}; void invoke(void){CB cb=target;' + 'RUN(cb);'.repeat(140) + 'slot();}';
+  const input = () => parser.analyze('file:///paged.c', text, true, {expandMacros:true, propagateCallbacks:true});
+  const source = input(), rawBody = new WeakRef(source.programs!.at(-1)!.body);
+  const locals = new WeakRef(source.programs!.at(-1)!.locals), initializers = new WeakRef(source.initializers!);
+  const file = store.retain(source), [expanded] = parser.expand([file]);
+  const body = new WeakRef(expanded.programs!.at(-1)!.body);
+  const revision = reviseAnalysis(expanded, { issues:['edited'] });
+  store.trimMemory(true);
+  await collect();
+  for (const ref of [rawBody, locals, initializers, body]) assert.equal(!!ref.deref(), false, 'retained a decoded flow page');
+  assert.equal(revision.programs![0], file.programs![0], 'unexpanded program identity must survive a reload');
+  const expected = input();
+  assert.deepEqual(file.programs, expected.programs);
+  assert.deepEqual(file.initializers, expected.initializers);
+  assert.deepEqual(revision.programs, parser.expand([expected])[0].programs);
+  const actual = parser.derive([file], undefined, undefined, true, {}, [expanded])[0], baseline = parser.derive([expected])[0];
+  assert.ok(actual.references.some(ref => ref.callKind === 'inferred' && ref.name === 'target'));
+  assert.deepEqual(actual.references, baseline.references);
+  assert.deepEqual(actual.callbackRegistrations, baseline.callbackRegistrations);
+});
+
+test('sparse callback setup reuses parameter reads from argument extraction for each macro variant', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-formals-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder);
+  const source = '#if FEATURE\n#define CALL(a,b) a()\n#else\n#define CALL(a,b) b()\n#endif\n' +
+    'typedef void (*CB)(void);void first(void){}void second(void){}' +
+    'void invoke(CB a,CB b){' + 'int x=0;' + 'x++;'.repeat(120) + 'CALL(a,b);}void run(void){invoke(first,second);}';
+  const raw = store.retain(parser.analyze('file:///formals.c', source));
+  const [file] = parser.expand([raw]);
+  const id = file.symbols.find(s => s.name === 'invoke')!.id;
+  const variants = file.programs!.filter(p => p.id === id);
+  assert.equal(variants.length, 2);
+  let reads = 0;
+  for (const program of variants) {
+    const get = Object.getOwnPropertyDescriptor(program, 'body')!.get!;
+    Object.defineProperty(program, 'body', { get() { reads++; return get.call(program); } });
+  }
+  const [result] = inferPointerCalls([file], undefined, {}, true, { workBudget: new AnalysisWorkBudget({ functionWork: 100000, projectWork: 1 }, true) });
+  const inferred = result.references.filter(r => r.callKind === 'inferred').map(r => r.name).sort();
+  assert.deepEqual(inferred, ['first', 'second']);
+  assert.equal(reads, 2 * variants.length, 'one argument scan and one propagation scan per body');
+});
+
+test('sparse setup uses paged local names and keeps static registrations without scanning all local records', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-flow-locals-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder);
+  const file = store.retain(parser.analyze('file:///sparse.c', 'typedef void (*CB)(void); void target(void){}' +
+    'void run(void){static CB ptr=target;' + 'ptr();'.repeat(160) + '}'));
+  const fn = file.programs!.at(-1)!;
+  const read = Object.getOwnPropertyDescriptor(fn, 'locals')!.get!;
+  let reads = 0;
+  Object.defineProperty(fn, 'locals', { get() { reads++; return read.call(fn); } });
+  const basic = parser.basic([file]);
+  assert.ok(basic[0].callbackRegistrations?.some(r => r.name === 'target'));
+  assert.equal(reads, 0, 'basic registrations loaded all flow locals');
+  let trimmed = 0;
+  const trim = store.trimMemory.bind(store);
+  store.trimMemory = idle => { if (idle) trimmed++; trim(idle); };
+  const [result] = inferPointerCalls([file], undefined, {}, true, { workBudget: new AnalysisWorkBudget({ functionWork: 100000, projectWork: 1 }, true) });
+  assert.ok(result.references.some(r => r.callKind === 'inferred' && r.name === 'target'));
+  assert.equal(reads, 1, 'one scan of locals per sparse function');
+  assert.equal(trimmed, 1, 'release the graph before rebuilding reference tables');
+});
+
+test('sharing conditional flow nodes does not repeatedly serialize source paths as JSON keys', async t => {
+  const parser = await create(), uri = 'file:///flow:with,|delimiters.c';
+  const file = parser.analyze(uri, '#if BOARD\n#define PICK 0\n#else\n#define PICK 1\n#endif\n' +
+    'int result;void run(void){' + 'result=7;'.repeat(200) + 'int local=PICK;result=local;}');
+  const stringify = JSON.stringify;
+  let pathKeys = 0;
+  t.mock.method(JSON, 'stringify', (...args: Parameters<typeof stringify>) => {
+    const text = stringify(...args);
+    if (text?.includes(uri)) pathKeys++;
+    return text;
+  });
+  const [result] = parser.expand([file]);
+  const [first, second] = result.programs!;
+  assert.equal(first.body[0], second.body[0]);
+  assert.notEqual(first.body[0], first.body[1], 'different source ranges');
+  assert.notEqual(first.body[200], second.body[200], 'different choices');
+  assert.notEqual(first.locals[0].id, second.locals[0].id, 'different local identities');
+  assert.ok(pathKeys < 20, 'serialized the same source URI ' + pathKeys + ' times');
+});
+
+test('interleaved source and expanded programs share one file scan even above the flow cache budget', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-flow-scan-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder);
+  function input(uri: string) {
+    const file = parser.analyze(uri, 'void run(void){}');
+    file.programs![0].body = [{ kind: 'return', value: { kind: 'unknown', location: file.symbols[0].location, reason: 'x'.repeat(9 * 1024 ** 2) } }];
+    return file;
+  }
+  const source = store.retain(input('file:///large.c')), raw = source.programs![0];
+  const expanded = reviseAnalysis(source, { programs: [raw, input(source.uri).programs![0]] }).programs![1];
+  const first = raw.body, second = expanded.body;
+  assert.ok(raw.body === first && expanded.body === second, 'reloaded alternating programs from the same file');
+  const other = store.retain(input('file:///other.c')).programs![0];
+  assert.ok(other.body.length);
+  assert.ok(raw.body !== first && expanded.body !== second, 'kept both pages after moving to another file');
+});
+
+test('each binding pass resolves a shared include and checks its header text once across consumers', async () => {
+  const parser = await create();
+  const shared = parser.analyze('file:///shared.h', '#include "config.h"\n');
+  const directive = shared.preprocessor![0];
+  assert.equal(directive.kind, 'include');
+  let paths = 0, scans = 0;
+  const source = shared.text;
+  Object.defineProperty(shared, 'text', { get() { scans++; return source; } });
+  Object.defineProperty(directive, 'path', { get() { paths++; return 'config.h'; } });
+  const consumers = Array.from({ length: 32 }, (_, i) => parser.analyze('file:///' + i + '.c', '#include "shared.h"\nint x = VALUE;'));
+  const config = parser.analyze('file:///config.h', '#define VALUE 1\n');
+  const first = bindMacroReferences([shared, config, ...consumers], parser.analyze);
+  for (const file of first.slice(2)) assert.deepEqual(file.references.find(ref => ref.name === 'VALUE')?.macroIds, [config.symbols[0].id]);
+  assert.ok(paths <= 2 && scans <= 2, 'repeated include lookups ' + paths + ', header scans ' + scans);
+  const edited = parser.analyze(config.uri, '\n#define VALUE 2\n');
+  const next = bindMacroReferences([shared, edited, ...consumers], parser.analyze);
+  for (const file of next.slice(2)) assert.deepEqual(file.references.find(ref => ref.name === 'VALUE')?.macroIds, [edited.symbols[0].id]);
+});
+
+test('worker reference pages share repeated source prefixes without changing external targets', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-reference-size-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder);
+  const uri = 'file:///' + '한글/long-directory/'.repeat(22) + 'caller.c';
+  const file = parser.analyze(uri, 'void run(void){' + 'other();'.repeat(256) + '}');
+  const rows = file.references;
+  rows[0] = { ...rows[0], id: '\0ref', flowKey: '\0call', targetId: 'file:///other.c#2', location: {...rows[0].location, uri:'file:///other.c'} };
+  const initial = serialize(rows).length;
+  const retained = store.retain(file);
+  store.clear();
+  assert.deepEqual(retained.references, rows);
+  const stored = fs.readFileSync(path.join(folder, fs.readdirSync(folder).find(name => /^\d+$/.test(name))!));
+  assert.ok(inflateRawSync(stored).length < initial / 2, 'each row repeated the source path');
+});
+
+test('a raw and derived reference comparison decodes each table only once per file', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-reference-pair-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder);
+  const input = (uri: string) => store.retain(parser.analyze(uri, 'void run(void){' + 'other();'.repeat(160) + '}'));
+  const file = input('file:///a.c'), rows = file.references;
+  const derived = reviseAnalysis(file, { references: rows.slice(0, 150) });
+  const edited = derived.references;
+  assert.ok(file.references === rows);
+  assert.ok(derived.references === edited);
+  void input('file:///b.c').references;
+  assert.ok(file.references !== rows);
+});
+
+test('a binding index releases layouts of discarded flow locals and still caches live symbols', async () => {
+  const parser = await create(), index = new RelationIndex('bindings');
+  const file = parser.analyze('file:///layout.c', 'int global; void run(int x){int y=x;}');
+  index.update(file);
+  const symbol = file.symbols.find(s => s.name === 'global')!;
+  const live = index.layout(symbol);
+  function temporaryLocal() {
+    const local = { ...symbol, id: 'temp', storage: 'local' as const, type: { ...symbol.type! } };
+    const layout = index.layout(local);
+    assert.equal(layout, index.layout(local));
+    return new WeakRef(layout);
+  }
+  const discarded = temporaryLocal();
+  await collect();
+  assert.equal(discarded.deref(), undefined);
+  assert.equal(index.layout(symbol), live);
+  index.update(file);
+  assert.notEqual(index.layout(symbol), live);
 });

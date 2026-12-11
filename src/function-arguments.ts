@@ -1,5 +1,5 @@
 import { registrationField } from './registration-storage';
-import { FileAnalysis, FlowExpression, Location, ReferenceRecord, fileKey, locationKey } from './model';
+import { FileAnalysis, FlowExpression, FlowProgram, Location, ReferenceRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 
 type Call = Extract<FlowExpression, { kind: 'call' }>;
@@ -21,7 +21,9 @@ export class FunctionArguments {
   private files = new Map<string, FileAnalysis>();
   private current?: { key: string; calls: Map<string, ReferenceRecord> };
   private records = new Map<string, Map<string, ReferenceRecord>>();
-  constructor(files: FileAnalysis[], private index: RelationIndex) {
+  private formals?: WeakMap<FlowProgram, number[]>;
+  constructor(files: FileAnalysis[], private index: RelationIndex, trackFormals = false) {
+    if (trackFormals) this.formals = new WeakMap();
     for (const file of files) this.files.set(fileKey(file), file);
     const names = index.functionIdentifiers();
     const direct = (source: ReferenceRecord, value: FlowExpression, call: Call, n: number, conditional = false) => {
@@ -34,22 +36,37 @@ export class FunctionArguments {
       const reasons = [...(conditional ? ['Conditional argument expression'] : []), ...(value.globalFallback ? ['Conditional symbol binding'] : [])];
       this.record(source, call, n, new Map(targets.map(s => [s.id, []])), false, conditional || !!value.globalFallback || candidates.length > 1, reasons);
     };
-    const visit = (value: unknown, key: string) => {
+    const visit = (value: unknown, key: string, program?: FlowProgram) => {
       if (!value || typeof value !== 'object') return;
-      if (Array.isArray(value)) { for (const part of value) visit(part, key); return; }
+      if (Array.isArray(value)) { for (const part of value) visit(part, key, program); return; }
       const node = value as Record<string, unknown>;
+      // The sparse graph needs parameter use before wiring calls. Record it
+      // during this scan so a spilled program need not be decoded again.
+      if (program && node.kind === 'name') {
+        for (const id of [node.localId, ...(node.alternatives as string[] ?? [])]) {
+          const n = program.params.indexOf(id as string);
+          if (n < 0) continue;
+          let used = this.formals!.get(program);
+          if (!used) this.formals!.set(program, used = []);
+          if (!used.includes(n)) used.push(n);
+        }
+        return;
+      }
       if (node.kind === 'call') {
         const call = value as Call, source = this.callsIn(key).get(call.key);
         if (source) call.args.forEach((arg, n) => direct(source, arg, call, n));
       }
-      for (const field of Object.keys(node)) if (field !== 'location' && field !== 'type' && field !== 'path') visit(node[field], key);
+      for (const field of Object.keys(node)) if (field !== 'location' && field !== 'type' && field !== 'path') visit(node[field], key, program);
     };
     for (const file of files) {
       const key = fileKey(file);
-      for (const program of file.programs ?? registrationField(file, 'registrationPrograms') ?? []) visit(program.body, key);
+      const track = trackFormals && file.programs && file.analysisPolicy?.propagateCallbacks !== false;
+      for (const program of file.programs ?? registrationField(file, 'registrationPrograms') ?? [])
+        visit(program.body, key, track && program.params.length ? program : undefined);
       for (const program of file.argumentPrograms ?? []) visit(program.body, key);
     }
   }
+  parametersRead(program: FlowProgram) { return this.formals?.get(program) ?? []; }
   private callsIn(key: string) {
     if (this.current?.key === key) return this.current.calls;
     const calls = new Map<string, ReferenceRecord>();

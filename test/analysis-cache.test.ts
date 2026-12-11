@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createWriteStream, readdirSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -414,4 +414,180 @@ test('a retired reader treats a different derived record as a miss and never mix
   assert.equal(await slow.restore(original.raw.uri, original.raw.text, true, false), undefined);
   assert.equal(slow.state, 'ready');
   assert.equal(slow.matches([original.raw.uri]), false);
+}));
+
+test('file-local URIs share storage on disk and restore identifiers without changing literals', async () => temporary(async directory => {
+  const uri = 'file:///' + 'folder/'.repeat(280) + 'main.c';
+  const record = entry(uri, 'void call(void){}');
+  record.raw.references = Array.from({length:9000}, (_, n) => ({
+    id:uri+'@'+n, ownerId:uri+'#1', functionId:uri+'#1', name:'call', kind:'call',
+    location:{uri,start:n,end:n+1,line:1,endLine:1,column:n,endColumn:n+1}, conditions:[]
+  }));
+  record.derived.references = [...record.raw.references];
+  record.derived.issues = ['\0@0', '\0#1', '\0', uri + 'x', 'foreign.h', 'file:///other.h'];
+  const cache = await AnalysisCache.open(directory, 'long-path');
+  assert.deepEqual(await cache.save([record]), {saved:true});
+  const reopened = await AnalysisCache.open(directory, 'long-path');
+  assert.ok(reopened.matches([uri]));
+  const restored = await reopened.restore(uri,record.raw.text,true,false);
+  assert.deepEqual(restored?.raw.references, record.raw.references);
+  assert.deepEqual(restored?.derived.references, record.derived.references);
+  assert.deepEqual(restored?.derived.issues, record.derived.issues);
+}));
+
+test('a pinned snapshot outlives competing publications and reuses only verified bytes', async () => temporary(async directory => {
+  const uri = 'file:///held.c', first = await AnalysisCache.open(directory, 'pin');
+  const scratch = await mkdtemp(path.join(directory, 'worker-'));
+  assert.equal((await first.save([entry(uri, 'old')])).saved, true);
+  const pinned = first.pin(scratch)!;
+  const other = await AnalysisCache.open(directory, 'pin');
+  for (const text of ['new', 'newer']) assert.equal((await other.save([entry(uri, text)])).saved, true);
+  const page = pinned.get(uri)!;
+  assert.equal((await AnalysisCache.loadPinned(page)).raw.text, 'old');
+  assert.equal((await other.save([{ reuse: page }])).saved, true);
+  assert.equal((await other.restore(uri, 'old', true, false))?.raw.text, 'old');
+  await writeFile(page.filename, 'bad');
+  await assert.rejects(AnalysisCache.loadPinned(page));
+  assert.equal((await other.save([{ reuse: page }])).saved, false);
+  assert.equal((await other.restore(uri, 'old', true, false))?.raw.text, 'old');
+}));
+
+test('a partial generation cannot replace the working set', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'retry');
+  const record = entry(); record.derived.issues = ['Callback function work limit reached'];
+  assert.equal((await cache.save([record])).saved, true);
+  assert.equal(cache.pin(directory), undefined);
+}));
+
+test('repeated cache rows reuse encoded field names and preserve escaped values', async () => temporary(async directory => {
+  const uri = 'file:///' + '문서/'.repeat(32) + 'a"b.c';
+  const record = entry(uri, '/*\\n 가🙂\uD800*/');
+  record.raw.references = Array.from({ length: 250 }, (_, i) => ({
+    id: uri + '@' + i, name: 'quoted"\\\0\n\t🙂', kind: 'call',
+    location: { uri, start: i, end: i + 1, line: 3, column: i, endColumn: i + 1, endLine: 3 },
+    conditions: ['\0u', '\0\0u', 'prefix' + uri, uri + '\n', '\\u0000', '\uD800']
+  }));
+  record.derived.references = record.raw.references;
+  const cache = await AnalysisCache.open(directory, 'shared-keys');
+  let encoded = 0;
+  const stringify = JSON.stringify;
+  JSON.stringify = ((value: unknown, ...rest: []) => {
+    if (value === 'endColumn') encoded++;
+    return stringify(value, ...rest);
+  }) as typeof JSON.stringify;
+  try { assert.deepEqual(await cache.save([record]), { saved: true }); }
+  finally { JSON.stringify = stringify; }
+  const restored = await (await AnalysisCache.open(directory, 'shared-keys')).restore(uri, record.raw.text, true, false);
+  assert.deepEqual(restored?.raw.references, record.raw.references);
+  assert.ok(encoded <= 2, 're-encoded the same field name ' + encoded + ' times');
+}));
+
+test('a nested cancellation checkpoint runs before accessing the next property of a row', async () => temporary(async directory => {
+  const record = entry(), cache = await AnalysisCache.open(directory, 'cancel-row');
+  let started = false;
+  const location = { uri: record.raw.uri, start: 0, end: 1, line: 0, endLine: 0, column: 0, endColumn: 1 };
+  const row: FlowStatement = { kind: 'expression', value: { kind: 'name', name: '', location } };
+  Object.defineProperty(row.value, 'name', { get: () => { started = true; return '한'.repeat(23000); } });
+  Object.defineProperty(row.value, 'location', { get: () => { throw new Error('read a property past the checkpoint'); } });
+  record.raw.programs![0].body = [row];
+  const saved = await cache.save([record], new Set(), () => { if (started) throw new Error('stopped'); });
+  assert.deepEqual(saved, { saved: false, reason: 'Error: stopped' });
+}));
+
+test('legacy plain records stay resident until a compressed generation is published', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'plain');
+  const input = entry();
+  await cache.save([input]);
+  const filename = path.join(directory, 'manifest.json');
+  const manifest = JSON.parse(await readFile(filename, 'utf8'));
+  const page = manifest.entries[0];
+  page.name = page.name.replace(/\.jsonl\.gz$/, '.json');
+  const contents = JSON.stringify(input);
+  page.digest = createHash('sha256').update(contents).digest('hex');
+  await writeFile(path.join(directory, manifest.generation, page.name), contents);
+  await writeFile(filename, JSON.stringify(manifest));
+  await writeFile(path.join(directory, 'manifest.backup.json'), JSON.stringify(manifest));
+  const reopened = await AnalysisCache.open(directory, 'plain');
+  assert.ok(await reopened.restore(input.raw.uri, input.raw.text, true, false));
+  assert.equal(reopened.pin(directory), undefined);
+}));
+
+test('a damaged UTF-8 sequence cannot silently change a cached identifier', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'encoding'), record = entry();
+  assert.equal((await cache.save([record])).saved, true);
+  const manifestPath = path.join(directory, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')), cached = manifest.entries[0];
+  record.raw.programs![0].id = 'invalid-identifier';
+  const metadata = { derived: { issues: [] }, skip: true, expandMacros: false };
+  const data = Buffer.from(JSON.stringify(record.raw) + '\n' + JSON.stringify(metadata) + '\n');
+  data[data.indexOf('invalid-identifier')] = 0xff;
+  cached.digest = createHash('sha256').update(data).digest('hex');
+  await pipeline([data], createGzip(), createWriteStream(path.join(directory, manifest.generation, cached.name)));
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  const reopened = await AnalysisCache.open(directory, 'encoding');
+  assert.equal(await reopened.restore(record.raw.uri, record.raw.text, true, false), undefined);
+  assert.equal(reopened.state, 'invalid');
+}));
+
+test('a small final gzip member does not truncate a large cache record', async () => temporary(async directory => {
+  const { gzipSync } = await import('node:zlib');
+  const cache = await AnalysisCache.open(directory, 'multi-member'), record = entry();
+  assert.equal((await cache.save([record])).saved, true);
+  const manifestPath = path.join(directory, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')), cached = manifest.entries[0];
+  const filename = path.join(directory, manifest.generation, cached.name);
+  const metadata = { derived: { issues: ['한글'] }, skip: true, expandMacros: false };
+  const raw = JSON.stringify(record.raw), tail = '\n' + JSON.stringify(metadata) + '\n';
+  // Split a Korean code point at both a gzip member and an output buffer boundary.
+  const split = 2 * 1024 * 1024;
+  const padding = split - Buffer.byteLength(raw) - Buffer.from(tail).indexOf('한글') - 1;
+  const data = Buffer.from(raw + ' '.repeat(padding) + tail);
+  await writeFile(filename, Buffer.concat([gzipSync(data.subarray(0, split)), gzipSync(data.subarray(split))]));
+  cached.digest = createHash('sha256').update(data).digest('hex');
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  const reopened = await AnalysisCache.open(directory, 'multi-member');
+  assert.deepEqual((await reopened.restore(record.raw.uri, record.raw.text, true, false))?.derived.issues, ['한글']);
+}));
+
+test('pin checks the size of every record before making a private copy', async () => temporary(async directory => {
+  const cache = await AnalysisCache.open(directory, 'size'), first = entry();
+  assert.equal((await cache.save([first, entry('file:///next.c')])).saved, true);
+  const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  await truncate(path.join(directory, manifest.generation, manifest.entries[1].name), 64 * 1024 ** 2 + 1);
+  assert.ok(await cache.restore(first.raw.uri, first.raw.text, true, false));
+  assert.equal(cache.pin(directory), undefined);
+}));
+
+test('reloading private flow pages restores shared macro conditions and spans without merging different branches', async () => temporary(async directory => {
+  const { createAnalyzer } = await import('../src/analyzer');
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const raw = parser.analyze('file:///registers.h', '#if BOARD\n#define A 1\n#define B 2\n#else\n#define C 3\n#endif\n');
+  const cache = await AnalysisCache.open(directory, 'share');
+  assert.equal((await cache.save([{ raw, derived: raw, skip: true, expandMacros: false }])).saved, true);
+  const page = cache.pin(directory)!.get(raw.uri)!;
+  const restored = (await AnalysisCache.loadPinned(page)).raw;
+  assert.deepEqual(restored, JSON.parse(JSON.stringify(raw)));
+  const [a, b, c] = restored.preprocessor!.filter(e => e.kind === 'define');
+  assert.equal(a.branches, b.branches);
+  assert.equal(a.branches, a.macro.branches);
+  assert.notEqual(a.branches, c.branches);
+  assert.notEqual(a.conditions, c.conditions);
+  const symbol = restored.symbols.find(s => s.name === 'A')!;
+  assert.equal(a.conditions, symbol.conditions);
+  assert.equal(a.macro.location, symbol.location);
+  assert.equal(a.location, symbol.extent);
+}));
+
+test('a restored header keeps the same macro event count as a fresh parse without private pages', async () => temporary(async directory => {
+  const { createAnalyzer } = await import('../src/analyzer');
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const header = parser.analyze('file:///large.h', '#if BOARD\n' +
+    Array.from({ length: 512 }, (_, i) => '#define VALUE_' + i + ' ' + i + '\n').join('') + '#endif\n');
+  const source = parser.analyze('file:///main.c', '#include "large.h"\n'.repeat(80) + 'int run(void){return 1;}');
+  const cache = await AnalysisCache.open(directory, 'headers');
+  assert.equal((await cache.save([{ raw: header, derived: header, skip: true, expandMacros: true }])).saved, true);
+  const restored = await cache.restore(header.uri, header.text, true, true);
+  const fresh = parser.expand([source, header])[0];
+  assert.ok(!fresh.issues.includes('Macro include/event limit reached'));
+  assert.deepEqual(parser.expand([source, restored!.raw])[0].issues, fresh.issues);
 }));

@@ -5,7 +5,7 @@ import { fork } from 'node:child_process';
 import { deserialize } from 'node:v8';
 import { inflateRawSync } from 'node:zlib';
 import path from 'node:path';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
@@ -520,4 +520,56 @@ for (const limit of ['region', 'mutation']) test(`Worker scopes ${limit}-limit w
     assert.equal(file.references.some(ref => ref.callKind === 'indirect' && ref.inference?.expression === 'active->cb'), false);
     assert.ok(file.references.some(ref => ref.callKind === 'indirect' && ref.inference?.expression === 'selected' && ref.inference.incomplete));
   } finally { await worker.terminate(); }
+});
+
+test('the isolated engine releases its analysis thread after publication and accepts edits in order', {timeout:15000}, async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'dynsight-release-'));
+  const child = fork(path.resolve('dist/analysis-worker.cjs'), [dir], { serialization:'advanced', stdio:['pipe','ignore','inherit','ipc'] });
+  const closed = new Promise(resolve => child.once('close',resolve));
+  t.after(async()=>{child.kill();await closed;await rm(dir,{recursive:true,force:true});});
+  let next=0, diagnostics;
+  const pending=new Map(), versions=[], output=new Map();
+  child.on('message', data=>{
+    const m=Buffer.isBuffer(data)?deserialize(data):data;
+    if (m.type==='diagnostics') diagnostics=m.diagnostics;
+    if (m.type==='derived-file') {
+      output.set(m.file.uri,m.file);
+      versions.find(row=>row[0]===m.file.uri)[2]=m.stamp;
+    }
+    if (['basic-file','basic-ready','derived-file'].includes(m.type)) sendCommand(child,{type:'transfer-ack',id:m.requestId,accepted:true});
+    const job=pending.get(m.id);
+    if(job){pending.delete(m.id);if(m.error)job.reject(Error(m.error));else job.resolve(m.result);}
+  });
+  const ask = input => new Promise((resolve,reject)=>{
+    const id=++next;pending.set(id,{resolve,reject});sendCommand(child,{...input,id});
+  });
+  const analyze=async(uri,text)=>{
+    const job=ask({uri,text,skip:true,expandMacros:true,propagateCallbacks:true}), id=next;
+    await job;
+    const pos=versions.findIndex(row=>row[0]===uri);
+    versions[pos<0?versions.length:pos]=[uri,id,-id];
+  };
+  const header='file:///select.h', caller='file:///caller.c';
+  await ask({type:'cache-init',directory:path.join(dir,'cache'),key:'idle'});
+  await analyze(header,'#define RUN() first()');
+  await analyze(caller,'#include "select.h"\nvoid first(void){} void second(void){} void run(void){RUN();}');
+  await ask({type:'derive',versions,analyzeCallbacks:true});
+  const thread = diagnostics.analysisThread;
+  const publication = ask({type:'cache-save',versions});
+  sendCommand(child,{type:'diagnostics'});
+  assert.equal((await publication).saved,true);
+  await analyze(header,'#define RUN() second()');
+  await ask({type:'derive',versions,analyzeCallbacks:true});
+  assert.notEqual(diagnostics.analysisThread,thread);
+  assert.ok(output.get(caller).references.some(r=>r.name==='second'&&r.callKind==='expanded'));
+  for (let i=0;i<2;i++) {
+    assert.equal((await ask({type:'cache-save',versions})).saved,true);
+    assert.equal((await readdir(dir)).filter(name=>name.startsWith('snapshot-')).length,1);
+  }
+  const saved = ask({type:'cache-save',versions});
+  const edit = analyze(header,'#define RUN() first()');
+  await Promise.all([saved,edit]);
+  await ask({type:'derive',versions,analyzeCallbacks:true});
+  assert.ok(output.get(caller).references.some(r=>r.name==='first'&&r.callKind==='expanded'));
+  assert.equal(diagnostics.counts.files,2);
 });

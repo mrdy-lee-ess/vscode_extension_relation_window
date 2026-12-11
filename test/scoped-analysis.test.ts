@@ -104,7 +104,8 @@ test('ambiguous header search joins definition candidates once without exploring
   let scans=0;
   const headers=['a','b'].map((name,n)=>{
     const file=parser.analyze(`file:///${name}/defs.h`,`#define CHECK(x) ((x)==${n})\n`,true,off),events=file.preprocessor!;
-    Object.defineProperty(events,Symbol.iterator,{value:function(){scans++;return Array.prototype[Symbol.iterator].call(this);}});return file;
+    // Observe the directive itself for both for-of and indexed iteration.
+    file.preprocessor=new Proxy(events,{get(target,key,receiver){if(key==='0')scans++;return Reflect.get(target,key,receiver);}});return file;
   });
   const unrelated=parser.analyze('file:///unused.h','#define CHECK(x) ((x)>9)',true,off);
   const main=parser.analyze('file:///main.c','#include "defs.h"\n'.repeat(10)+'int run(void){return CHECK(1);}',true,off);

@@ -88,6 +88,7 @@ export interface CallbackProgress {
   workBatches?: number;
 }
 export interface CallbackAnalysisOptions {
+  archivedFlowWeight?: number;
   storageLimit?: number;
   workLimits?: import('./analysis-budget').AnalysisWorkLimits;
   workBudget?: import('./analysis-budget').AnalysisWorkBudget;

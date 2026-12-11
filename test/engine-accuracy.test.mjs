@@ -538,3 +538,25 @@ test('native function search passes waiting graphs without losing their replies'
   assert.deepEqual([...order].sort((a,b) => a-b), [2,3,4,5,6,7]);
   assert.ok(order.indexOf(7) < order.indexOf(6), 'the function search must pass queued graphs: ' + order.join(', '));
 });
+
+test('macOS analysis children use space-efficient allocation unless explicitly configured', { skip: process.platform !== 'darwin' }, async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-engine-env-'));
+  const previous = process.env.MallocSpaceEfficient;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.MallocSpaceEfficient;
+    else process.env.MallocSpaceEfficient = previous;
+    await rm(directory, { recursive: true, force: true });
+  });
+  await writeFile(path.join(directory, 'analysis-worker.cjs'),
+    "process.send(require('node:v8').serialize({ setting: process.env.MallocSpaceEfficient }));");
+  for (const choice of [undefined, '0']) {
+    if (choice === undefined) delete process.env.MallocSpaceEfficient;
+    else process.env.MallocSpaceEfficient = choice;
+    const engine = new AnalysisProcess(directory);
+    try {
+      const [reply] = await once(engine, 'message', { signal: AbortSignal.timeout(3000) });
+      assert.equal(reply.setting, choice ?? '1');
+      assert.equal(process.env.MallocSpaceEfficient, choice);
+    } finally { await engine.terminate(); }
+  }
+});

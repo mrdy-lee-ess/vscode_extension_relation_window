@@ -419,7 +419,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
           const functionId = functionOwners.get(fn!.id);
           file.references.push({ id: `${uri}@${startOf(expression)}:indirect`, name: expression.text, kind: 'call',
             location: location(expression), ownerId: functionId, functionId, indirect: true,
-            flowKey: `${functionId}:call:${node.startIndex}`,
+            flowKey: `${functionId}:call:${node.startIndex}:${node.endIndex}`,
             access: 'read', conditions: conditions.get(node.id) ?? [] });
         }
       }
@@ -452,7 +452,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       if (ancestor(node, 'parameter_list') && !inInitializer && !inParameterBound) continue;
       const call = directCalls.get(node.id);
       file.references.push({ id: `${uri}@${startOf(node)}`, name: node.text, kind: call ? 'call' : 'reference',
-        flowKey: call && fn ? `${functionOwners.get(fn.id)}:call:${call.startIndex}` : undefined,
+        flowKey: call && fn ? `${functionOwners.get(fn.id)}:call:${call.startIndex}:${call.endIndex}` : undefined,
         access: access(node), functionId: fn ? functionOwners.get(fn.id) : undefined,
         location: location(node), ownerId: call && fn ? functionOwners.get(fn.id) : inInitializer && initializerOwners.has(initializer!.id)
           ? initializerOwners.get(initializer!.id) : fn ? functionOwners.get(fn.id) : undefined,
@@ -502,7 +502,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
           const direct = callable.type === 'identifier';
           const name = direct ? callable : expression;
           references.push({ id: `${uri}@${name.startIndex}`, name: name.text, kind: 'call', location: generatedLocation(name),
-            access: 'read', conditions: [], indirect: !direct, flowKey: `${owner}${namespace}:call:${node.startIndex}` });
+            access: 'read', conditions: [], indirect: !direct, flowKey: `${owner}${namespace}:call:${node.startIndex}:${node.endIndex}` });
         }
       }
       for (const child of node.namedChildren) visit(child, owner);

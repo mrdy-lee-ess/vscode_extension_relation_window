@@ -943,3 +943,63 @@ test('initializer separators preserve elif, inactive branches and scalar-express
     'struct Ops{int value;};struct Ops ops={\n#if BOARD\n.value=1 +\n#else\n.value=2\n#endif\n};'
   ]) assert.ok(parse(source).issues.length, source);
 });
+
+test('function typedef binding builds a shared header timeline only once per pass', () => {
+  const types = parse('typedef int Fn(void);', 'file:///demo/types.h');
+  const header = parse('#include "types.h"', 'file:///demo/api.h');
+  const stream = header.preprocessor;
+  let reads = 0;
+  Object.defineProperty(header, 'preprocessor', { get() { reads++; return stream; } });
+  const callers = Array.from({length: 32}, (_, n) => parse('#include "api.h"\nFn target;', 'file:///demo/' + n + '.c'));
+  const result = bindIncludedFunctionTypes([...callers, header, types]);
+  assert.ok(result.slice(0, callers.length).every(file => file.symbols.some(s => s.name === 'target' && s.kind === 'function')));
+  assert.equal(reads, 1);
+});
+
+test('binding lookups reuse an include prefix while preserving source order and invalidation', () => {
+  const index = new RelationIndex('bindings');
+  const header = parse('static void hook(void){}', 'file:///demo/impl.h');
+  const bridge = parse('#include "impl.h"\n', 'file:///demo/api.h');
+  const external = parse('void hook(void){}', 'file:///demo/public.c');
+  const source = parse('void before(void){hook();}\n#include "api.h"\nvoid after(void){hook();hook();}');
+  for (const file of [source, bridge, header, external]) index.update(file);
+  const calls = source.references.filter(ref => ref.name === 'hook');
+  const lookup = (i: number) => index.resolveReference(calls[i]).map(s => s.location.uri);
+  assert.deepEqual(lookup(1), [header.uri]);
+  const edges = index['includesOf'].bind(index);
+  let visits = 0;
+  index['includesOf'] = key => { visits++; return edges(key); };
+  for (let i = 0; i < 30; i++) assert.deepEqual(lookup(1 + i % 2), [header.uri]);
+  assert.ok(visits <= 3, `walked ${visits} include lists for one unchanged prefix`);
+  assert.deepEqual(lookup(0), [external.uri]);
+  assert.deepEqual(lookup(2), [header.uri]);
+  index.update(parse('#if BOARD\n#include "impl.h"\n#endif\n', bridge.uri));
+  assert.deepEqual(lookup(2), [header.uri, external.uri]);
+  index.remove(bridge.uri);
+  assert.deepEqual(lookup(1), [external.uri]);
+  index.clear();
+  for (const file of [source, bridge, header, external]) index.update(file);
+  assert.deepEqual(lookup(1), [header.uri]);
+});
+
+test('binding lookups in one include prefix still honor the exact prototype offset', () => {
+  const index = new RelationIndex('bindings');
+  const source = parse('void before(void){hook();}\nstatic void hook(void);\nvoid after(void){hook();}');
+  const external = parse('void hook(void){}', 'file:///demo/public.c');
+  index.update(source); index.update(external);
+  const calls = source.references.filter(ref => ref.kind === 'call' && ref.name === 'hook');
+  for (const i of [0, 1, 0, 1]) {
+    assert.deepEqual(index.resolveReference(calls[i]).map(s => s.location.uri), [i ? source.uri : external.uri]);
+  }
+});
+
+test('binding prefixes in a shared header remain specific to each translation unit', () => {
+  const index = new RelationIndex('bindings');
+  const header = parse('static inline void run(void){hook();}', 'file:///demo/api.h');
+  const left = parse('static void hook(void){}\n#include "api.h"', 'file:///demo/left.c');
+  const right = parse('#include "api.h"\nstatic void hook(void){}', 'file:///demo/right.c');
+  const external = parse('void hook(void){}', 'file:///demo/public.c');
+  for (const file of [left, right, external, header]) index.update(file);
+  const call = header.references.find(ref => ref.name === 'hook')!;
+  for (let i = 0; i < 2; i++) assert.deepEqual(index.resolveReference(call).map(s => s.location.uri), [left.uri, external.uri]);
+});

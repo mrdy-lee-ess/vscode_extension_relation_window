@@ -1,4 +1,4 @@
-import { reviseAnalysis } from './worker-references';
+import { persistentLocals, reviseAnalysis } from './worker-references';
 import { registrationField } from './registration-storage';
 import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowStatement, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
@@ -134,9 +134,9 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     }
   }
   const persistentOwners = new Map<string, { functionId: string; name: string }>();
-  for (const file of raw) for (const program of registrationField(file, 'registrationPrograms') ?? file.programs ?? []) for (const local of program.locals) {
+  for (const file of raw) for (const program of registrationField(file, 'registrationPrograms') ?? file.programs ?? []) for (const local of persistentLocals(program)) {
     check();
-    if (local.persistent) persistentOwners.set(local.id, { functionId: program.id, name: local.name });
+    persistentOwners.set(local.id, { functionId: program.id, name: local.name });
   }
   for (const file of raw) for (const init of registrationField(file, 'registrationInitializers') ?? file.initializers ?? []) {
     check();
@@ -152,10 +152,13 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
   // local invocation inference on its existing source flow; no propagation runs.
   // Expanded programs can share identity with full flow programs. Packed literal-only
   // bodies are never inputs to macro expansion and need not be retained for this check.
-  const sourcePrograms = new Set(raw.flatMap(file => file.programs ?? []));
-  for (const file of expanded) for (const program of file.programs ?? []) {
-    if (sourcePrograms.has(program)) continue;
-    check(); collectStatements(program.body, program.id);
+  for (const [i, file] of expanded.entries()) {
+    if (!file.programs?.length || file.programs === raw[i]?.programs) continue;
+    const sourcePrograms = new Set(raw[i]?.programs);
+    for (const program of file.programs) {
+      if (sourcePrograms.has(program)) continue;
+      check(); collectStatements(program.body, program.id);
+    }
   }
   function* programsWithCallsites() {
     for (const file of raw) {

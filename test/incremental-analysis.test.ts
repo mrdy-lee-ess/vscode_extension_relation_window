@@ -251,3 +251,165 @@ test('transient analysis limits are retried instead of freezing a partial result
     assert.equal(calls, 2, issue);
   }
 });
+
+import { affectedSources, snapshotDependencies } from '../src/snapshot-dependencies';
+import { deserialize, serialize } from 'node:v8';
+
+function archived(files: FileAnalysis[], updates: (FileAnalysis | string)[]) {
+  const derived = parser.derive(files);
+  const saved = new Map(files.map((f, i) => [f.uri, snapshotDependencies(f, derived[i])]));
+  const edits = new Map(updates.map(f => typeof f === 'string' ? [f, undefined] : [f.uri, snapshotDependencies(f)]));
+  return [...affectedSources(deserialize(serialize(saved)), edits)].sort();
+}
+
+test('cold dependency summaries distinguish common context from changed header consumers', () => {
+  const api = source('inc/api.h', '#define VALUE 42\n');
+  const nested = source('local.h', '#include <api.h>\n');
+  const a = source('a.c', '#include "local.h"\nint alpha(void){return VALUE;}');
+  const b = source('b.c', '#include "local.h"\nint beta(void){return VALUE;}');
+  const other = source('other.c', 'int other(void){return 42;}');
+  const files = [a, b, api, nested, other];
+  assert.deepEqual(archived(files, [source('a.c', a.text.replace('VALUE', 'VALUE+1'))]), [a.uri, api.uri, nested.uri].sort());
+  assert.deepEqual(archived(files, [api.uri]), [a.uri, b.uri, api.uri, nested.uri].sort());
+  assert.deepEqual(archived(files, []), []);
+});
+
+test('cold dependency selection follows removed, added and previously unresolved names', () => {
+  const a = source('app.c', 'void app(void){first();}');
+  const b = source('missing.c', 'void consumer(void){second();}');
+  const other = source('other.c', 'int unrelated;');
+  const first = source('impl.c', 'void first(void){}'), second = source('impl.c', 'void second(void){}');
+  assert.deepEqual(archived([a,b,first,other], [second]), [a.uri,b.uri,first.uri].sort());
+  assert.deepEqual(archived([a,b,other], [first]), [a.uri,first.uri].sort());
+  assert.deepEqual(archived([a,b,first,other], [first.uri]), [a.uri,first.uri].sort());
+});
+
+test('cold dependency selection joins callback callers and matching member accesses', () => {
+  const ops = source('ops.c', 'void first(void){} void second(void){} void run(void){install(first);}');
+  const set = source('set.c', 'void install(void (*f)(void)){table->notify=f;}');
+  const call = source('call.c', 'void dispatch(void){state->notify();}');
+  const other = source('other.c', 'void other(void){state->poll();}');
+  assert.deepEqual(archived([ops,set,call,other], [source('ops.c',ops.text.replace('install(first)','install(second)'))]),
+    [ops.uri,set.uri,call.uri].sort());
+});
+
+test('cold selection finds a provider through a generated target and fails closed on new token pastes', () => {
+  const header = source('api.h', '#define INVOKE() target()\n');
+  const caller = source('caller.c', '#include "api.h"\nvoid caller(void){INVOKE();}');
+  const target = source('target.c', 'void target(void){}');
+  const alternate = source('alt.c', 'void foo_bar(void){}');
+  const files = [header,caller,target,alternate];
+  assert.deepEqual(archived(files,[source('target.c','void target(void){int n;}')]), [caller.uri,header.uri,target.uri].sort());
+  assert.deepEqual(archived(files,[source('api.h','#define JOIN(a,b) a##b\n#define INVOKE() JOIN(foo,_bar)()\n')]),
+    files.map(f => f.uri).sort());
+});
+
+test('cold snapshots include weakly resolved types, omit inactive consumers and follow new include candidates', () => {
+  const type = source('types.h', 'typedef void (*Task)(void);');
+  const a = source('a.c', '#include "config.h"\nTask start;');
+  const config = source('new/config.h', '#define ON 1\n');
+  const other = source('other.c', 'int plain;');
+  assert.deepEqual(archived([type,a,other],[config]), [type.uri,a.uri,config.uri].sort());
+});
+
+test('a changed invocation loads providers that occur only in an included macro body', () => {
+  const api = source('api.h', '#define INSTALL() register_cb(on_start)\n');
+  const app = source('app.c', '#include "api.h"\nvoid start(void){}');
+  const handler = source('handler.c', 'void on_start(void){}');
+  const install = source('install.c', 'void register_cb(void (*fn)(void)){fn();}');
+  const edited = source('app.c', '#include "api.h"\nvoid start(void){INSTALL();}');
+  const other = source('other.c', 'void other(void){}');
+  assert.deepEqual(archived([api, app, handler, install, other], [edited]), [api.uri,app.uri,handler.uri,install.uri].sort());
+});
+
+test('adding a previously unresolved pasted callback cannot reuse its consumer', () => {
+  const api = source('api.h', '#define PICK(name) name##1\n');
+  const app = source('app.c', '#include "api.h"\ntypedef void (*CB)(void);void start(void){CB cb=PICK(target);cb();}');
+  const handler = source('handler.c', 'void target1(void){}');
+  assert.ok(archived([api,app], [handler]).includes(app.uri));
+});
+
+test('inert shared token-pasting helpers do not force reloading every independent consumer', () => {
+  const api = source('common.h', '#define JOIN(a,b) a##b\n');
+  const app = source('app.c', '#include "common.h"\nvoid start(void){}');
+  const other = source('other.c', '#include "common.h"\nvoid other(void){}');
+  assert.deepEqual(archived([api,app,other],[source('app.c',app.text.replace('{}','{ int n; }'))]), [api.uri,app.uri].sort());
+});
+
+test('a private macro with a common name does not pull unrelated source files into an edit', () => {
+  const left = source('left.c', '#define VALUE 1\nint left(void){return VALUE;}');
+  const right = source('right.c', '#define VALUE 2\nint right(void){return VALUE;}');
+  const edit = source('left.c', left.text.replace('VALUE 1', 'VALUE 3'));
+  assert.deepEqual(archived([left,right],[edit]), [left.uri]);
+});
+
+test('cold edits retain all translation units supplying private callbacks to a shared header', () => {
+  const shared = source('run.h', 'static void run(void){cb();}');
+  const wrapper = source('include.h', '#include "run.h"\n');
+  const provider = (name: string) => `static void ${name}(void){} static void (*cb)(void)=${name};\n#include "include.h"`;
+  const a = source('a.c', provider('left')), b = source('b.c', provider('right'));
+  const other = source('other.c', 'static void (*cb)(void); void unrelated(void){cb();}');
+  const edit = source('a.c', provider('changed'));
+  const affected = archived([shared, wrapper, a, b, other], [edit]);
+  const next = [shared, wrapper, edit, b, other];
+  const inferred = (files: FileAnalysis[]) => parser.derive(files)[0].references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name).sort();
+  assert.deepEqual(inferred(next), ['changed', 'right']);
+  assert.deepEqual(inferred(next.filter(file => affected.includes(file.uri))), inferred(next));
+  assert.ok(!affected.includes(other.uri));
+});
+
+test('cold edits follow shared extern callback storage even before the first assignment', () => {
+  const api = source('shared.h', 'extern void (*slot)(void);');
+  const setup = source('write.c', '#include "shared.h"\nstatic void left(void){} static void right(void){} void setup(void){slot=left;}');
+  const caller = source('read.c', '#include "shared.h"\nvoid run(void){slot();}');
+  const other = source('other.c', '#include "shared.h"\nvoid other(void){}');
+  const changed = source('write.c', setup.text.replace('slot=left;', 'slot=right;'));
+  for (const previous of [setup, source('write.c', setup.text.replace('slot=left;', ''))]) {
+    assert.deepEqual(archived([api, previous, caller, other], [changed]), [api.uri, setup.uri, caller.uri].sort());
+  }
+});
+
+test('cold edits follow extern callback writes introduced by included macros', () => {
+  const api = source('shared.h', 'extern void (*slot)(void);');
+  const helpers = source('setup.h', '#include "shared.h"\n#define SET(fn) slot=fn');
+  const writer = source('writer.c', '#include "setup.h"\nstatic void right(void){} void setup(void){}');
+  const caller = source('caller.c', '#include "shared.h"\nvoid run(void){slot();}');
+  const changed = source('writer.c', writer.text.replace('setup(void){}', 'setup(void){SET(right);}'));
+  const next = parser.derive([api, helpers, changed, caller]);
+  assert.ok(next[3].references.some(ref => ref.callKind === 'inferred' && ref.name === 'right'));
+  assert.ok(archived([api, helpers, writer, caller], [changed]).includes(caller.uri));
+});
+
+test('a newly expanded signature can satisfy an unresolved callback in an archived caller', () => {
+  const header = source('sig.h', '#define FN(name) void name(void)');
+  const old = source('impl.c', '#include "sig.h"\nFN(alpha){}');
+  const edit = source('impl.c', '#include "sig.h"\nFN(beta){}');
+  const caller = source('caller.c', 'void use(void){void (*cb)(void)=beta; cb();}');
+  assert.ok(parser.derive([header, edit, caller])[2].references.some(ref => ref.callKind === 'inferred' && ref.name === 'beta'));
+  assert.ok(archived([header, old, caller], [edit]).includes(caller.uri));
+});
+
+test('a new callback reader loads an archived macro writer even without a previous call edge', () => {
+  const api = source('shared.h', 'extern void (*slot)(void);');
+  const helpers = source('setup.h', '#include "shared.h"\n#define SET(fn) slot=fn');
+  const writer = source('writer.c', '#include "setup.h"\nstatic void right(void){} void setup(void){SET(right);}');
+  const caller = source('caller.c', '#include "shared.h"\nvoid run(void){}');
+  const changed = source('caller.c', caller.text.replace('run(void){}', 'run(void){slot();}'));
+  const other = source('unrelated.c', '#include "shared.h"\nvoid unused(void){}');
+  const selected = archived([api, helpers, writer, caller, other], [changed]);
+  const result = parser.derive([api, helpers, writer, changed, other].filter(file => selected.includes(file.uri)));
+  assert.ok(result.find(file => file.uri === caller.uri)!.references.some(ref => ref.callKind === 'inferred' && ref.name === 'right'));
+  assert.ok(!selected.includes(other.uri));
+});
+
+test('an archived paste can write a shared variable absent from every previous reference', () => {
+  const api = source('shared.h', 'extern void (*slot)(void);');
+  const helpers = source('setup.h', '#include "shared.h"\n#define SET(fn) sl##ot=fn');
+  const writer = source('writer.c', '#include "setup.h"\nstatic void right(void){} void setup(void){SET(right);}');
+  const caller = source('caller.c', '#include "shared.h"\nvoid run(void){}');
+  const edit = source('caller.c', caller.text.replace('run(void){}', 'run(void){slot();}'));
+  const other = source('other.c', 'int other(void){return 1;}');
+  const files = [api, helpers, writer, caller, other];
+  assert.ok(archived(files, [edit]).includes(writer.uri));
+  assert.deepEqual(archived(files, [source('other.c', 'int other(void){return 2;}')]), [other.uri]);
+});

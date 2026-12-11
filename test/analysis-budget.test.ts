@@ -1,3 +1,4 @@
+import { inferPointerCalls } from '../src/pointer-targets';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
@@ -266,4 +267,56 @@ test('discarded scalar destinations still execute callback selector side effects
   const source='typedef void(*CB)(void);void first(void){}void second(void){}static CB table[2]={first,second};static unsigned selected,voltage[2];void run(void){selected=0;voltage[(selected=1)]=0;table[selected]();}';
   const [result]=parser.derive([parser.analyze('file:///destination-effect.c',source)]);
   assert.deepEqual([...new Set(result.references.filter(ref=>ref.callKind==='inferred').map(ref=>ref.name))],['second']);
+});
+
+test('a single opaque call charges transitive pointer work to its own function', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = 'typedef void(*CB)(void);void target(void){} struct Links{CB *link[96];};' +
+    'static CB cb=target; static struct Links links={{' + '&cb,'.repeat(96) + '}};void opaque(struct Links*);' +
+    'void busy(void){opaque(&links);}void good(void){CB local=target;local();}';
+  const raw = parser.analyze('file:///fanout.c', source, true, {expandMacros:false,propagateCallbacks:true});
+  const budget = new AnalysisWorkBudget({functionWork:64, projectWork:100000}, true);
+  const [result] = parser.derive([raw], undefined, undefined, true, {workBudget:budget});
+  assert.ok(result.callbackDiagnostics?.some(d => d.symbol === 'busy' && d.message.includes('function work limit')));
+  assert.ok(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'target' && !ref.inference?.incomplete));
+});
+
+test('progressive propagation reaches callbacks beyond two million evaluations in one pass', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = Array.from({ length: 21 }, (_, n) => 'void f' + n + '(void){1;}').join('\n') +
+    'void target(void){} void late(void){void(*callback)(void)=target;callback();}';
+  const raw = parser.analyze('file:///late.c', source, true, { expandMacros: false, propagateCallbacks: true });
+  for (const program of raw.programs!.slice(0, 21)) program.body = Array(96_000).fill(program.body[0]);
+  const budget = new AnalysisWorkBudget(undefined, true);
+  const [result] = parser.derive([raw], undefined, undefined, true, { workBudget: budget });
+  assert.ok(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'target' && !ref.inference?.incomplete));
+  assert.ok(budget.usage().callbacks > 2_000_000);
+  assert.deepEqual(result.issues, []);
+});
+
+test('large connected analysis reaches the far end of a cyclic chain without dropping callers', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const chain = Array.from({length:21}, (_, i) => 'void step'+i+'(CB f){'+(i ? 'step'+(i-1)+'(f);':'f(); step20(f);')+'}').join('\n');
+  const targets = Array.from({length:70}, (_, i) => 'void t'+i+'(void){} void send'+i+'(void){step20(t'+i+');}').join('\n');
+  const file = parser.analyze('file:///wide.c','typedef void (*CB)(void);\n'+chain+'\n'+targets);
+  const [result] = inferPointerCalls([file], undefined, {}, true, {workBudget:new AnalysisWorkBudget({functionWork:100000,projectWork:100},true)});
+  assert.deepEqual(result.issues, []);
+  assert.equal(new Set(result.references.filter(r=> r.callKind === 'inferred').map(r=>r.targetId)).size, 70);
+});
+
+async function sparseRefs(text:string) {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const raw = parser.analyze('file:///fields.c','typedef void (*CB)(void);void first(void){}void other(void){}'+text);
+  const [result] = inferPointerCalls([raw],undefined,{},true,{workBudget:new AnalysisWorkBudget({functionWork:100000,projectWork:1},true)});
+  assert.deepEqual(result.issues,[]);
+  return result.references.filter(r=>r.callKind==='inferred').map(r=>r.name).sort();
+}
+test('unrelated record fields with the same spelling stay separate through a common unused parameter',async()=>{
+  assert.deepEqual(await sparseRefs('struct A{CB run;}; struct B{CB run;};void logp(void*p){} void go(void){struct A a={first}; struct B b={other}; logp(&a); logp(&b); a.run();}'), ['first']);
+});
+test('a callback written through a pointer to a slot can be read by its caller',async()=>{
+  assert.deepEqual(await sparseRefs('void put(CB *p){*p=first;}void go(void){CB fn;put(&fn);fn();}'),['first']);
+});
+test('aggregate field writes and returns reach a call through a pointer',async()=>{
+  assert.deepEqual(await sparseRefs('struct A{CB run;}; CB get(struct A *p){return p->run;} void go(void){struct A a; a.run=first;get(&a)();}'),['first']);
 });

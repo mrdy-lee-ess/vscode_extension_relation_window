@@ -1,4 +1,5 @@
-import { reviseAnalysis } from './worker-references';
+import { callbackGraph, callbackCandidate } from './callback-graph';
+import { localNames, reviseAnalysis, releaseFlowPages } from './worker-references';
 import { CallbackAnalysisOptions, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 import { FunctionArguments } from './function-arguments';
@@ -37,6 +38,7 @@ function coalesceObjects(objects: ReadonlySet<string>): ReadonlySet<string> {
   return new Set([...objects].filter(object => !patterns.some(other => other.object !== object && other.pattern.test(object))));
 }
 const projectCache = new WeakMap<object, { inputs: FileAnalysis[]; results: FileAnalysis[]; analyzeCallbacks: boolean; storageLimit: number; memoryLimited?: boolean; progress?: CallbackProgress }>();
+const callbackCancelled = 'Callback analysis cancelled; targets may be incomplete. Resume local analysis to retry.';
 const callbackMemoryLimit = 'Callback analysis memory budget reached; targets may be incomplete. Narrow Include/Exclude scope.';
 const fileCaches = new WeakMap<object, WeakMap<FileAnalysis, { fingerprint: string; result: FileAnalysis }>>();
 export function clearPointerCache(owner: object) { projectCache.delete(owner); fileCaches.delete(owner); }
@@ -172,14 +174,31 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   let fileCache = fileCaches.get(owner);
   if (!fileCache) fileCaches.set(owner, fileCache = new WeakMap());
   const index = new RelationIndex('bindings'); files.forEach(file => index.update(file));
-  const functionArguments = new FunctionArguments(files, index);
   const outsideScope = new Set(files.filter(file => file.analysisPolicy?.propagateCallbacks === false).map(file => fileKey(file)));
-  const programs = analyzeCallbacks ? files.flatMap(file => file.analysisPolicy?.propagateCallbacks === false ? [] : file.programs ?? []) : [], byFunction = new Map<string, FlowProgram[]>();
-  for (const program of programs) { const list = byFunction.get(program.id) ?? []; list.push(program); byFunction.set(program.id, list); }
-  const references = analyzeCallbacks ? files.flatMap(file => file.references.filter(ref => ref.kind === 'call' && ref.flowKey)) : [];
-  const localNames = new Set(programs.flatMap(program => program.locals.map(local => local.name)));
+  const budget = options.workBudget;
+  const ids = new Set<string>(), localIdentifiers = new Set<string>();
+  let weight = options.archivedFlowWeight ?? 0;
+  if (analyzeCallbacks) for (const file of files) {
+    if (file.analysisPolicy?.propagateCallbacks === false) continue;
+    for (const program of file.programs ?? []) {
+      ids.add(program.id);
+      const locals = localNames(program);
+      weight += 1 + locals.length;
+      for (const name of locals) localIdentifiers.add(name);
+    }
+  }
+  const functionsTotal = ids.size;
+  ids.clear();
+  function hasIndirectSite() {
+    // Reference pages are decoded on demand. Never pin every page for an existence check.
+    return files.some(file => file.references.some(ref => ref.kind === 'call' && ref.flowKey &&
+      (ref.indirect || localIdentifiers.has(ref.name) || index.resolveReference(ref).some(s => s.kind === 'variable'))));
+  }
   const memoryLimited = analyzeCallbacks && memoryPressure?.() === true;
-  if (!analyzeCallbacks || memoryLimited || (!options.shouldCancel?.() && !references.some(ref => ref.indirect || localNames.has(ref.name) || index.resolveReference(ref).some(s => s.kind === 'variable')))) {
+  const directOnly = !analyzeCallbacks || memoryLimited || (!options.shouldCancel?.() && !hasIndirectSite());
+  const sparse = !directOnly && budget?.progressive && weight > Math.min(budget.maximum.projectWork, budget.maximum.functionWork);
+  const functionArguments = new FunctionArguments(files, index, sparse);
+  if (directOnly) {
     const results = files.map(file => {
       const references = uniqueCalls(file.references), argumentsFound = functionArguments.forFile(fileKey(file));
       const warnings = memoryLimited && file === files[0] ? [callbackMemoryLimit] : [];
@@ -193,7 +212,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       fileCache!.set(file, { fingerprint, result }); return result;
     });
     const progress: CallbackProgress = { stage: 'setup', elapsedMs: 0, round: 0, maxRounds: 12, functionsDone: 0,
-      functionsTotal: byFunction.size, evaluations: 0, scopeElapsedMs: 0, scopeEvaluations: 0, outcome: memoryLimited ? 'memory' : 'completed' };
+      functionsTotal, evaluations: 0, scopeElapsedMs: 0, scopeEvaluations: 0, outcome: memoryLimited ? 'memory' : 'completed' };
     options.onProgress?.(progress);
     projectCache.set(owner, { inputs: files, results, analyzeCallbacks, storageLimit, memoryLimited, progress }); return results;
   }
@@ -205,7 +224,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   function progress(force = false, outcome?: CallbackProgress['outcome']) {
     const at = now();
     const value: CallbackProgress = { stage, elapsedMs: Math.max(0, Math.round(at - started)), round: roundNumber, maxRounds: 12,
-      functionsDone, functionsTotal: byFunction.size, evaluations, outcome, symbol: activeSymbol?.name,
+      functionsDone, functionsTotal, evaluations, outcome, symbol: activeSymbol?.name,
       scopeElapsedMs: activeSymbol ? Math.max(0, Math.round(at - functionStart)) : 0,
       scopeEvaluations: activeSymbol ? evaluations - functionStartEvaluations : 0,
       workBatches: options.workBudget?.progressive ? options.workBudget.batches : undefined };
@@ -248,9 +267,21 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     for (const key of keys) { if (sample.length === 8) break; sample.push(label(key)); }
     return { operation, retained, omitted: label(omitted), sample };
   }
+  // Large components need a graph that scales with reachable facts instead
+  // of cloning the entire heap and every caller context on each pass.
+  localIdentifiers.clear();
+  const programs: FlowProgram[] = [], byFunction = new Map<string, FlowProgram[]>();
+  if (!sparse) for (const file of files) {
+    if (file.analysisPolicy?.propagateCallbacks === false) continue;
+    for (const program of file.programs ?? []) {
+      programs.push(program);
+      const list = byFunction.get(program.id) ?? [];
+      list.push(program); byFunction.set(program.id, list);
+    }
+  }
   const parameterLayouts = new Map<string, ReturnType<RelationIndex['layout']>[]>();
   const returnStorage = new Map<string, boolean>();
-  for (const [id, list] of byFunction) {
+  if (!sparse) for (const [id, list] of byFunction) {
     parameterLayouts.set(id, list[0].params.map(id => {
       const local = list[0].locals.find(local => local.id === id)!;
       return index.layout({ ...local, kind: 'variable', definition: true, storage: 'local', conditions: [], pointer: false, extent: local.location });
@@ -264,7 +295,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   let changed = false, steps = 0;
   let timedOut = false, checks = 0;
   function expired(force = false) {
-    if (!timedOut && options.shouldCancel?.()) { timedOut = true; notice('Callback analysis cancelled; targets may be incomplete. Resume local analysis to retry.'); }
+    if (!timedOut && options.shouldCancel?.()) { timedOut = true; notice(callbackCancelled); }
     if (!timedOut && (force || (++checks & 255) === 0)) {
       if (memoryPressure?.()) { timedOut = true; notice(callbackMemoryLimit); }
       if (options.onProgress) progress();
@@ -272,12 +303,38 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     return timedOut;
   }
   interface Dependencies { heap: Map<string, Value | undefined>; functions: Map<string, number>; shapes: Map<string, number>; regions: Map<string, number>; observations: Set<string>; arguments: Set<string> }
-  const completed = new Map<string, { dependencies: Dependencies; params: Value[]; observations: Map<string, Observation>; arguments: Map<string, ArgumentObservation> }>();
+  // Many callers read exactly the same slots. Retain one immutable snapshot
+  // per observed version, without a hash table or copied key per caller.
+  function snapshots<T>() {
+    const latest = new Map<string, [string, T]>();
+    return (reads: Map<string, T>, exhausted?: boolean) => {
+      const result: [string, T][] = [];
+      if (!exhausted) for (const [key, value] of reads) {
+        let pair = latest.get(key);
+        if (!pair || pair[1] !== value) latest.set(key, pair = [key, value]);
+        result.push(pair);
+      }
+      return result;
+    };
+  }
+  const heapReads = snapshots<Value | undefined>(), regionReads = snapshots<number>();
+  const shapeReads = snapshots<number>(), functionReads = snapshots<number>();
+  function snapshot(reads: Dependencies, exhausted?: boolean) {
+    return { heap: heapReads(reads.heap, exhausted), regions: regionReads(reads.regions, exhausted),
+      shapes: shapeReads(reads.shapes, exhausted), functions: functionReads(reads.functions, exhausted) };
+  }
+  const completed = new Map<string, { dependencies: ReturnType<typeof snapshot>; params: Value[]; observations: Map<string, Observation>; arguments: Map<string, ArgumentObservation> }>();
   let dependencies: Dependencies | undefined;
   const depend = (fn: string) => { if (dependencies && !dependencies.functions.has(fn)) dependencies.functions.set(fn, summaries.get(fn)?.version ?? -1); };
   const heapValue = (key: string) => { const value = heap.get(key); if (dependencies && !dependencies.heap.has(key)) dependencies.heap.set(key, value); return value; };
   const heapShapes = new Map<string, number>();
-  const heapShape = (root: string) => { if (dependencies && !dependencies.shapes.has(root)) dependencies.shapes.set(root, heapShapes.get(root) ?? 0); };
+  const heapShape = (root: string) => {
+    if (!dependencies || dependencies.shapes.has(root)) return;
+    // A shape version is only observed relative to a first read. Initializing
+    // an array before any reads needs no version entry for each element.
+    if (!heapShapes.has(root)) heapShapes.set(root, 0);
+    dependencies.shapes.set(root, heapShapes.get(root)!);
+  };
   const heapRegions = new Set<string>(), regionPatterns = new Map<string, RegExp>();
   interface RegionNode { root?: string; children: Map<string, RegionNode> }
   const regionRoots = new WeakMap<object, RegionNode>();
@@ -307,6 +364,20 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     node.root = root;
   }
+  // A single expression can traverse a large cyclic graph. Charge the same
+  // per-function budget for its inner work and stop at the function boundary.
+  const graphLimit = {};
+  let graphScope: string | undefined;
+  function chargeGraph(units: number) {
+    const budget = options.workBudget;
+    if (!units || !graphScope || !budget) return;
+    if (budget.exhausted(graphScope)) throw graphLimit;
+    const result = budget.consume(graphScope, units);
+    if (result === 'ok') return;
+    if (result === 'project-limit') { timedOut = true; notice('Callback project work limit reached'); }
+    else notice('Callback function work limit reached', undefined, true);
+    throw graphLimit;
+  }
   function matchingRegions(regions: Set<string> | Map<string, unknown>, slot: string): Iterable<string> {
     if (!regions.size) return [];
     let index = regionRoots.get(regions);
@@ -317,6 +388,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const matches: string[] = [];
     let nodes = [index];
     for (const part of regionPath(slot)) {
+      chargeGraph(nodes.length);
       const next: RegionNode[] = [];
       for (const node of nodes) {
         const exact = node.children.get(part), wildcard = part.startsWith('[') && part !== '[*]' ? node.children.get('[*]') : undefined;
@@ -330,7 +402,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     return matches;
   }
   function containsRegion(root: string, slot: string) {
-    if (slot === root || slot.startsWith(root + '.') || slot.startsWith(root + '[')) return true;
+    if (slot === root || ((slot[root.length] === '.' || slot[root.length] === '[') && slot.startsWith(root))) return true;
     if (!root.includes('[*]')) return false;
     let pattern = regionPatterns.get(root);
     if (!pattern) {
@@ -344,6 +416,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     return false;
   }
   function rawRead(slot: string, state: State): Value | undefined {
+    chargeGraph(1);
     const written = state.writes?.get(slot)?.stamp ?? 0;
     let uncertain = false;
     if (state.regions) for (const root of matchingRegions(state.regions, slot)) {
@@ -406,21 +479,56 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       exported, context, shallow: shallow && previous?.shallow !== false });
     if (!previous) registerRegion(state.regions, root);
   }
+  // Opaque calls follow object addresses only. Avoid retaining dependencies
+  // on scalar fields. Array reads still need the full wildcard lookup.
+  const pointerFields = new Map<string, string[]>();
+  function heapPointerFields(root: string) {
+    if (!dependencies) return descendants(heap, root);
+    let keys = pointerFields.get(root);
+    if (!keys) {
+      keys = descendants(heap, root).filter(key => key.includes('[') || heap.get(key)!.objects.size);
+      pointerFields.set(root, keys);
+    }
+    return keys;
+  }
+  function pointees(key: string, state: State) {
+    if (key.includes('[')) return read(key, state).objects;
+    const value = state.memory.get(key) ?? heapValue(key);
+    if (!value?.objects.size) return empty.objects;
+    // Possible writes only add uncertainty. A definite write after the
+    // last assignment can actually hide the address.
+    if (state.regions) {
+      const written = state.writes?.get(key)?.stamp ?? 0;
+      for (const root of matchingRegions(state.regions, key)) {
+        if ((state.regions.get(root)!.definiteStamp ?? 0) > written && containsRegion(root, key)) return empty.objects;
+      }
+    }
+    return value.objects;
+  }
   function invalidate(roots: Iterable<string>, state: State, ctx: Context, definite = true, shallow = false) {
-    const pending = [...roots].map(root => ({ root: physical(root), definite, exported: true, context: undefined as string | undefined })), seen = new Map<string | undefined, Set<string>>([[undefined, new Set()]]), affected: typeof pending = [];
-    const expanded = new Map<string, boolean>();
+    const pending: { root: string; definite: boolean; exported: boolean; context?: string }[] = [], affected: typeof pending = [];
+    const seen = new Map<string | undefined, Set<string>>([[undefined, new Set()]]);
+    const exportedPaths = new Map<string, boolean>(), callerPaths = new Map<string, boolean>();
+    function enqueue(root: string, definite: boolean, exported: boolean, context?: string) {
+      const paths = exported ? exportedPaths : callerPaths;
+      const earlier = paths.get(root);
+      // A definite path can strengthen a possible one. Repeated paths of
+      // equal strength must not fill the queue on a densely linked graph.
+      if (earlier === true || (earlier === false && !definite) || ignoredStorage.has(root)) return;
+      paths.set(root, definite);
+      pending.push({ root, definite, exported, context });
+    }
+    for (const root of roots) enqueue(physical(root), definite, true);
     // Find pointees before invalidating the slots containing their addresses.
     for (let n = 0; n < pending.length; n++) {
       if (expired()) { state.incomplete = true; return; }
-      const { root, definite: pathDefinite, exported, context } = pending[n], identity = root + ':' + exported;
-      const earlier = expanded.get(identity);
-      if (ignoredStorage.has(root) || earlier === true || (earlier === false && !pathDefinite)) continue;
+      const { root, definite: pathDefinite, exported, context } = pending[n];
       let visited = seen.get(context);
       if (!visited) {
         if (seen.size >= 65) { state.incomplete = true; notice('Callback caller-context limit: 64 supplies; targets may be incomplete'); break; }
         visited = new Set(); seen.set(context, visited);
       }
-      visited.add(identity); expanded.set(identity, pathDefinite);
+      visited.add(root);
       if (visited.size > storageLimit) { state.incomplete = true; notice(`Callback region limit: ${storageLimit} reachable objects; targets may be incomplete`, undefined, false,
         () => storageDetail('reachable-regions', affected.filter(item => item.context === context).map(item => item.root), root, visited!.size - 1)); break; }
       affected.push(pending[n]);
@@ -428,11 +536,15 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (aliases?.aliasLimited) notice(aliasWorkLimit);
       if (!shallow) {
         heapShape(root);
-        for (const key of new Set([...descendants(state.memory, root), ...descendants(heap, root)])) {
+        const local = descendants(state.memory, root), shared = heapPointerFields(root);
+        chargeGraph(1 + local.length + shared.length);
+        for (const key of local.length ? new Set([...local, ...shared]) : shared) {
           if (expired()) { state.incomplete = true; return; }
-          for (const reference of read(key, state).objects) {
+          const links = pointees(key, state);
+          chargeGraph(links.size);
+          for (const reference of links) {
             const object = physical(reference);
-            if (object !== key && !containsRegion(root, object)) pending.push({ root: object, definite: pathDefinite, exported, context });
+            if (object !== key && !containsRegion(root, object)) enqueue(object, pathDefinite, exported, context);
           }
         }
       }
@@ -441,7 +553,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         const actualDefinite = pathDefinite && !aliases.aliasLimited && actuals.size === 1;
         // Actual supplies help analyze this function without exporting changes to other callers' objects.
         for (const path of actuals) if (path !== root)
-          pending.push({ root: path, definite: actualDefinite, exported: false, context: context ?? storageRoot(path) });
+          enqueue(path, actualDefinite, false, context ?? storageRoot(path));
       }
     }
     for (const { root, definite: pathDefinite, exported, context } of affected) {
@@ -451,7 +563,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       }
     }
   }
-  for (const [id, list] of byFunction) {
+  if (!sparse) for (const [id, list] of byFunction) {
     summaries.set(id, { params: [], returns: blank(), effects: new Map(), regions: new Map(), version: 0 });
     list[0].params.forEach((_, n) => parameterInfo.set(id + ':param:' + n, { fn: id, index: n }));
   }
@@ -466,12 +578,17 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const old = target.get(key); if (old && covers(old, value)) return;
     const next = old ? union(old, value) : value;
     if (!old || signature(old) !== signature(next)) changed = true;
-    if (!old && target === heap) {
-      // Adding a slot changes only its object/array ancestors' shape. Reads of
-      // other objects must not be invalidated by total heap growth.
+    if (target === heap && heapShapes.size && (!old || (!old.objects.size && next.objects.size))) {
+      // A scalar slot acquiring its first address also changes the traversal
+      // shape, including for functions memoized before the first supply.
       let root = '';
       for (const part of regionPath(key)) {
-        root += part; heapShapes.set(root, (heapShapes.get(root) ?? 0) + 1);
+        root += part;
+        const version = heapShapes.get(root);
+        if (version !== undefined) {
+          heapShapes.set(root, version + 1);
+          pointerFields.delete(root);
+        }
       }
     }
     memorySet(target, key, next);
@@ -500,11 +617,13 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     materialized.set(value, { revision: parameterRevision, value: result, functions }); return result;
   }
   function formal(object: string) {
+    if (!object.startsWith('$arg:')) return;
     const match = /^\$arg:(.*:param:\d+)(.*)$/.exec(object);
     const info = match && parameterInfo.get(match[1]);
     return match && info ? { ...info, token: match[1], suffix: match[2] } : undefined;
   }
   function instantiate(value: Value, fn: string, args: Value[]): Value {
+    if (!value.params.size && !value.objects.size) return union(value);
     let result: Value = { ...union(value), params: new Set([...value.params].filter(token => parameterInfo.get(token)?.fn !== fn)) };
     for (const token of value.params) { const info = parameterInfo.get(token); if (info?.fn === fn) result = union(result, args[info.index] ?? unknown('Missing call argument')); }
     const objects = new Set<string>();
@@ -539,6 +658,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const output = new Set<string>();
       const material = materialize(input);
       aliasLimited ||= material.aliasLimited === true;
+      chargeGraph(material.objects.size);
       for (const object of material.objects) {
         const part = formal(object), arg = part && summaries.get(part.fn)?.params[part.index];
         if (part) depend(part.fn);
@@ -600,6 +720,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const written = state.writes?.get(slot);
     // Missing wildcard slots are dependencies too: a later function may add
     // one after this function's observations have been memoized.
+    chargeGraph(patterns.length);
     const broad = patterns.filter(key => (state.memory.has(key) || heapValue(key) !== undefined) &&
       !(written?.definite && written.stamp > (state.writes?.get(key)?.stamp ?? 0)))
       .map(key => rawRead(key, state)).filter((value): value is Value => !!value);
@@ -679,7 +800,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if(!result){result={roots:new Set(),calls:new Set(),opaque:false};writeFootprints.set(ctx.program.id,result);}
     return result;
   }
-  const storageRecords = new Map<string, SymbolRecord>();
+  const trackedSupplies = new Set<string>();
   function scalarKey(record: SymbolRecord) {
     const owner = record.memberOf && index.symbol(record.memberOf);
     if (!owner) return record.id;
@@ -807,6 +928,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       }
     }
   }
+  let globalStorage: string[] | undefined;
   function omittedWrites(id: string, opaque: boolean): Set<string> {
     const roots=new Set<string>(),pending=[id],seen=new Set<string>();
     while(pending.length&&!expired()) {
@@ -817,8 +939,18 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       for(const callee of writes?.calls??[])pending.push(callee);
     }
     if(opaque) {
-      for(const symbol of index.symbolRecords())if(symbol.kind==='variable'&&symbol.storage!=='local'&&!symbol.memberOf) {
-        if(!roots.has(symbol.id)&&roots.size>=storageLimit){projectIncomplete=true;return new Set();}roots.add(symbol.id);
+      if (!globalStorage) {
+        globalStorage = [];
+        for (const symbol of index.symbolRecords()) {
+          if (symbol.kind !== 'variable' || symbol.storage === 'local' || symbol.memberOf) continue;
+          globalStorage.push(symbol.id);
+          if (globalStorage.length > storageLimit) break;
+        }
+      }
+      if (globalStorage.length > storageLimit) { projectIncomplete = true; return new Set(); }
+      for (const key of globalStorage) {
+        roots.add(key);
+        if (roots.size > storageLimit) { projectIncomplete = true; return new Set(); }
       }
       for(const [n,layouts] of (parameterLayouts.get(id)??[]).entries())
         if(layouts.some(layout=>layout.layers.length||layout.fields.length))roots.add(paramRoot(id,n));
@@ -838,8 +970,14 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       : !layout.fields.length || layout.fields.some(field => trackedStorage(field, new Set(seen).add(record.id)))));
   }
   function rememberStorage(slot: string, record: SymbolRecord | undefined) {
-    if (record) storageRecords.set(slot, record);
-    if (trackedStorage(record)) ignoredStorage.delete(slot);
+    // The type and scalar dependency graph are fixed before initialization.
+    // Retain the answer needed by byte writes, not a symbol copy per element.
+    const tracked = trackedStorage(record);
+    if (record) {
+      if (tracked) trackedSupplies.add(slot);
+      else trackedSupplies.delete(slot);
+    }
+    if (tracked) ignoredStorage.delete(slot);
     else ignoredStorage.add(slot);
   }
   function storedValue(expr: Expr, value: Value, state: State, ctx: Context): Value {
@@ -1007,10 +1145,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const roots = [...args[0].objects].map(byteDestination);
     const aliases = objects(args[0]);
     if (aliases.aliasLimited) notice(aliasWorkLimit);
-    const suppliedCallbackStorage = [...aliases.objects].map(byteDestination).some(root => {
-      const supplied = storageRecords.get(root);
-      return !!supplied && trackedStorage(supplied);
-    });
+    const suppliedCallbackStorage = [...aliases.objects].some(root => trackedSupplies.has(byteDestination(root)));
     for (const root of roots) {
       if (suppliedCallbackStorage || aliases.aliasLimited) ignoredStorage.delete(root);
       else rememberStorage(root, destination);
@@ -1029,6 +1164,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if (expr.kind === 'initializer') return expr.entries.every(entry => effectFree(entry.value));
     return expr.kind !== 'unknown' || (expr.children ?? []).every(effectFree);
   }
+  const numericValues = new Map<number, Value>();
   function evaluate(expr: Expr, state: State, ctx: Context, discarded = false): Value {
     currentLocation = expr.location; evaluations++;
     const work = options.workBudget?.consume(activeSymbol?.id ?? 'callback-setup');
@@ -1039,10 +1175,22 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       return unknown(reason);
     }
     if (expired()) return unknown(notices.has(callbackMemoryLimit) ? callbackMemoryLimit : 'Callback analysis cancelled');
-    if (++steps > 2_000_000) { notice('Callback analysis work limit reached'); return unknown('Callback analysis work limit'); }
+    if (++steps > 2_000_000) {
+      if (!options.workBudget?.progressive) { notice('Callback analysis work limit reached'); return unknown('Callback analysis work limit'); }
+      // A progressive project can span many batches. Never memoize the
+      // remaining functions as empty when only the batch has ended.
+      steps = 1;
+      if (expired(true)) return unknown('Callback analysis stopped');
+      progress(true);
+    }
     if (expr.kind === 'number') {
       const text = expr.value.replace(/[uUlL]+$/, ''), n = /^0[0-7]+$/.test(text) ? parseInt(text, 8) : Number(text);
-      return Number.isFinite(n) ? { ...blank(), numbers: new Set([n]), nil: n === 0 } : unknown('Nonconstant numeric address');
+      if (!Number.isFinite(n)) return unknown('Nonconstant numeric address');
+      const cached = numericValues.get(n);
+      if (cached) return cached;
+      const value = { ...blank(), numbers: new Set([n]), nil: n === 0 };
+      if (numericValues.size < 4096) numericValues.set(n, value);
+      return value;
     }
     if (expr.kind === 'name') {
       const values: Value[] = expr.localId ? [expr.localId, ...(expr.alternatives ?? [])].map(id => read(id, state)) : [];
@@ -1176,6 +1324,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           if (!old || signature(old) !== signature(target.params[n])) { changed = true; parameterRevision++; target.version++; }
         });
         returns.push(instantiate(target.returns, fn, args));
+        chargeGraph(target.effects.size + target.regions.size + (target.omittedRegions?.size ?? 0));
         const targetRegions = new Map<string, RegionEffect>();
         for (const root of target.omittedRegions ?? [])
           for (const key of mutationRoots(root, fn, args).keys) invalidate([key], state, ctx, false);
@@ -1255,6 +1404,22 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     return state;
   }
+  let converged = false;
+  if (sparse) {
+    stage = 'propagation'; roundNumber = 1; progress(true);
+    const done = new Set<string>();
+    converged = callbackGraph(files, index, functionArguments, options, expired, (id, total) => {
+      activeSymbol = index.symbol(id); evaluations = total; done.add(id); functionsDone = done.size;
+      functionStart = now(); functionStartEvaluations = total;
+    }, (call, candidates) => {
+      const reason = callbackCandidate;
+      const targets = new Map<string, Evidence[]>();
+      for (const [id, location] of candidates) targets.set(id, [{location, reason}]);
+      observations.set(call.key, { expression: expressionText(call.callee), kind: 'variable', value: {...unknown(reason), targets} });
+    });
+    releaseFlowPages(files[0]);
+  } else propagateOrdered();
+  function propagateOrdered() {
   const globalProgram: FlowProgram = { id: 'global', locals: [], params: [], body: [] };
   const persistent = new Map(programs.flatMap(program => program.locals.filter(local => local.persistent).map(local => [local.id, local] as const)));
   const globalContext: Context = { program: globalProgram, locals: persistent, exits: [], returned: blank() };
@@ -1286,7 +1451,6 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   }
   activeSymbol = undefined; currentLocation = undefined;
   stage = 'propagation';
-  let converged = false;
   let lastObservations = new Map<string, Observation>(), lastArguments = new Map<string, ArgumentObservation>();
   for (let round = 0; round < 12; round++) {
     activeSymbol = undefined; currentLocation = undefined;
@@ -1308,10 +1472,10 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         functionsDone++; continue;
       }
       const invalidation = !previous ? 'first-run' : previous.params.length !== target.params.length || previous.params.some((value, n) => value !== target.params[n]) ? 'parameters'
-        : [...previous.dependencies.heap].some(([key, value]) => heap.get(key) !== value) ? 'heap'
-        : [...previous.dependencies.functions].some(([fn, version]) => summaries.get(fn)?.version !== version) ? 'callees'
-        : [...previous.dependencies.regions].some(([slot, count]) => [...matchingRegions(heapRegions, slot)].length !== count) ? 'regions'
-        : [...previous.dependencies.shapes].some(([root, version]) => (heapShapes.get(root) ?? 0) !== version) ? 'shapes' : undefined;
+        : previous.dependencies.heap.some(([key, value]) => heap.get(key) !== value) ? 'heap'
+        : previous.dependencies.functions.some(([fn, version]) => summaries.get(fn)?.version !== version) ? 'callees'
+        : previous.dependencies.regions.some(([slot, count]) => [...matchingRegions(heapRegions, slot)].length !== count) ? 'regions'
+        : previous.dependencies.shapes.some(([root, version]) => (heapShapes.get(root) ?? 0) !== version) ? 'shapes' : undefined;
       if (previous && !invalidation) {
         cost.cacheHits++;
         previous.observations.forEach((value, key) => observations.set(key, value));
@@ -1341,7 +1505,17 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           });
           if (variants.length > 1) Object.assign(state, variants.slice(1).reduce(joinStates, variants[0]));
         });
-        const end = execute(program.body, state, ctx); if (end.alive) ctx.exits.push(end);
+        graphScope = id;
+        try {
+          const end = execute(program.body, state, ctx);
+          if (end.alive) ctx.exits.push(end);
+        } catch (error) {
+          if (error !== graphLimit) throw error;
+          // Do not publish definite effects from a half-evaluated path.
+          // The existing omitted-write pass marks the affected storage.
+          exits.length = 0;
+          break;
+        } finally { graphScope = undefined; }
         exits.push(...ctx.exits); returned = union(returned, ctx.returned, ...(program.incomplete??[]).map(unknown));
       }
       const exhausted = options.workBudget?.exhausted(id);
@@ -1395,7 +1569,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         if (!old || signature(old.value) !== signature(value) || old.definite !== effect.definite) { changed = true; target.version++; }
         target.effects.set(key, { value, definite: effect.definite });
       }
-      completed.set(id, { dependencies, params: beforeParams, observations: new Map([...dependencies.observations].map(key => [key, observations.get(key)!])),
+      completed.set(id, { dependencies: snapshot(dependencies, exhausted), params: beforeParams, observations: new Map([...dependencies.observations].map(key => [key, observations.get(key)!])),
         arguments: new Map([...dependencies.arguments].map(key => [key, argumentObservations.get(key)!])) });
       cost.evaluations += evaluations - functionStartEvaluations;
       cost.elapsedMs += Math.max(0, now() - functionStart);
@@ -1418,6 +1592,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
   }
   if (!converged && !timedOut) notice('Callback propagation limit: 12 project passes; targets may be incomplete');
+  }
   // Attach once, after all measured runs (including a stopped run) have finished.
   // These are cumulative propagation costs, not the location of the first limit.
   const firstDetail = details.values().next().value;
@@ -1466,8 +1641,9 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     fileCache!.set(file, { fingerprint, result }); return result;
   });
   const kinds = new Set([...details.values()].map(detail => detail.kind));
-  const outcome: CallbackProgress['outcome'] = kinds.has('cancelled') ? 'cancelled' : kinds.has('time') ? 'time'
-    : kinds.has('memory') ? 'memory' : kinds.has('work') ? 'work' : notices.size ? 'limited' : 'completed';
+  // Diagnostic samples are capped, but the terminal reason must not be lost.
+  const outcome: CallbackProgress['outcome'] = notices.has(callbackCancelled) ? 'cancelled' : kinds.has('time') ? 'time'
+    : notices.has(callbackMemoryLimit) ? 'memory' : kinds.has('work') || [...notices].some(message => message.includes('work limit')) ? 'work' : notices.size ? 'limited' : 'completed';
   const finalProgress = progress(true, outcome);
   if (timedOut || [...notices].some(message => message.includes('work limit'))) projectCache.delete(owner);
   else projectCache.set(owner, { inputs: files, results, analyzeCallbacks, storageLimit, progress: finalProgress });

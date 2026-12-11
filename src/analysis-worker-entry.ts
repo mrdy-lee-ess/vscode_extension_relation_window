@@ -1,18 +1,21 @@
 import { isMainThread, Worker, workerData } from 'node:worker_threads';
 import path from 'node:path';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { heartbeatTimeoutMs, startWatchdogTimer, WorkWatchdog, type EngineError } from './engine-watchdog';
 import type { NavigationRequest } from './navigation-query';
 
-type WorkerReply = { id?: number; bytes: Uint8Array };
+type WorkerReply = { diagnostics?: boolean; id?: number; bytes: Uint8Array; resume?: Uint8Array };
 
 if (isMainThread) {
   // Keep IPC responsive during synchronous analysis and foreground waits.
   const foreground = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   Atomics.store(foreground, 0, 1);
   const searchPath = process.argv[3], navigationEnabled = process.argv[4] === '--navigation';
-  const worker = new Worker(__filename, { workerData: { assets: path.dirname(__filename), referenceDirectory: process.argv[2], searchPath,
-    navigationEnabled, isolated: true, foreground: foreground.buffer } });
+  let worker: Worker | undefined, lastRequest: number | undefined, resume: Uint8Array | undefined;
+  let lastDiagnostics: WorkerReply | undefined;
+  const retired = new WeakSet<Worker>();
   const analysisWork = new WorkWatchdog(), navigationWork = new WorkWatchdog();
   let failed = false;
   let lastPing = Date.now(), received = 0;
@@ -74,17 +77,40 @@ if (isMainThread) {
     };
     thread.once('error', threadFailed);
     thread.once('exit', code => {
-      if (failed) return;
+      if (failed || retired.has(thread)) return;
       if (thread !== reader || !activeNavigation) process.exit(code || 1);
       threadFailed(new Error(`Dynsight navigation worker exited unexpectedly (${code}). Run Rebuild Index to retry.`));
     });
   };
-  monitor(worker, (message: WorkerReply | { workProgress: true }) => {
-    if ('workProgress' in message) { analysisWork.progress(); return; }
-    if (message.id === undefined) analysisWork.progress();
-    else analysisWork.complete(message.id);
-    relay(message);
-  });
+  function analysisWorker() {
+    if (worker) return worker;
+    const scratch = process.argv[2];
+    const pages = scratch && mkdtempSync(path.join(scratch, 'pages-'));
+    const current = worker = new Worker(__filename, { workerData: {
+      assets: path.dirname(__filename), referenceDirectory: pages, scratch, searchPath,
+      navigationEnabled, isolated: true, foreground: foreground.buffer, resume
+    }, transferList: resume ? [resume.buffer as ArrayBuffer] : [] });
+    resume = undefined;
+    monitor(current, (message: WorkerReply | { workProgress: true }) => {
+      if ('workProgress' in message) { analysisWork.progress(); return; }
+      if (message.diagnostics) lastDiagnostics = message;
+      if (message.id === undefined) analysisWork.progress();
+      else analysisWork.complete(message.id);
+      // The checkpoint and its reply travel together. Never retire a thread
+      // with a later edit, removal or reset already in its message queue.
+      if (message.resume && message.id === lastRequest && current === worker) {
+        resume = message.resume;
+        worker = undefined;
+        retired.add(current);
+        void current.terminate().then(async () => {
+          if (!worker) global.gc?.();
+          if (pages) await rm(pages, { recursive: true, force: true });
+        }).catch(() => {});
+      }
+      relay(message);
+    });
+    return current;
+  }
   commands.on('line', line => {
     const request = JSON.parse(line) as { type?: string; id: number; active?: boolean; sequence?: number };
     if (failed) return;
@@ -128,13 +154,20 @@ if (isMainThread) {
       sendNavigation();
       return;
     }
+    if (request.type === 'diagnostics') {
+      if (!worker && lastDiagnostics) relay(lastDiagnostics);
+      else analysisWorker().postMessage(request);
+      return;
+    }
+    lastRequest = request.id;
+    const target = analysisWorker();
     if (request.type === 'derive' || request.type === 'cache-save') {
       const cancellation = new Int32Array(new SharedArrayBuffer(4));
       analysisWork.start(request.id, cancellation);
-      worker.postMessage({ ...request, cancellation: cancellation.buffer });
+      target.postMessage({ ...request, cancellation: cancellation.buffer });
     } else {
       if (Number.isSafeInteger(request.id) && request.type !== 'transfer-ack') analysisWork.start(request.id);
-      worker.postMessage(request);
+      target.postMessage(request);
     }
   });
 } else if (workerData.navigationReader) {

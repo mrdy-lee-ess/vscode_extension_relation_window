@@ -2,16 +2,49 @@ import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deserialize, getHeapStatistics, serialize } from 'node:v8';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
-import { FileAnalysis, ReferenceRecord, fileKey } from './model';
+import { FileAnalysis, FlowProgram, ReferenceRecord, fileKey } from './model';
 
+const flowPageBudget = 16 * 1024 ** 2;
+const flowIndex = new WeakMap<FlowProgram, { names: string[]; persistent: FlowProgram['locals'] }>();
+export function localNames(program: FlowProgram) { return flowIndex.get(program)?.names ?? program.locals.map(local => local.name); }
+export function persistentLocals(program: FlowProgram) { return flowIndex.get(program)?.persistent ?? program.locals.filter(local => local.persistent); }
+type FlowRow = Pick<FlowProgram, 'body' | 'locals'>;
 interface Table { filename: string; uri: string; key: string }
+// Worker-only pages have one source key. Store local ID suffixes and
+// reference repeated owners by number instead of decoding the path per row.
+const ownerFields = ['ownerId', 'functionId', 'targetId'] as const;
+function packRows(references: ReferenceRecord[], table: Table) {
+  const ids = new Map<string, number>();
+  function local(id: string) {
+    return id.startsWith(table.key) ? '\0' + id.slice(table.key.length) : '\x01' + id;
+  }
+  const rows = references.map(ref => {
+    const row = { ...ref, location: { ...ref.location }, id: local(ref.id) };
+    row.location.uri = row.location.uri === table.uri ? '' : '\x01' + row.location.uri;
+    if (row.location.context) row.location.context = local(row.location.context);
+    if (row.flowKey) row.flowKey = local(row.flowKey);
+    for (const field of ownerFields) {
+      const id = ref[field];
+      if (!id) continue;
+      let pos = ids.get(id);
+      if (pos === undefined) { pos = ids.size; ids.set(id, pos); }
+      (row as Record<string, unknown>)[field] = pos;
+    }
+    return row;
+  });
+  return serialize({ rows, ids: [...ids.keys()] });
+}
+
 const backing = new WeakMap<FileAnalysis, { store: WorkerReferences; table?: Table }>();
 
 // Analysis snapshots share immutable reference tables. Keep only the most
-// recently scanned file decoded between passes over the project.
+// recently scanned file's raw and derived rows decoded during comparisons.
 export class WorkerReferences {
   private sequence = 0;
   private cached?: { table: Table; rows: ReferenceRecord[] };
+  private paired?: { table: Table; rows: ReferenceRecord[] };
+  private flowPages = new Map<string, { bytes: number; value: unknown; programFile?: string }>();
+  private flowBytes = 0;
   private nextCheck = 0;
   private heapGrowth = 192 * 1024 ** 2;
   private externalGrowth = 64 * 1024 ** 2;
@@ -21,6 +54,7 @@ export class WorkerReferences {
   constructor(private directory: string) {}
 
   retain(file: FileAnalysis) {
+    this.retainFlows(file);
     const packed = file.packedRegistrations;
     if (packed) for (const field of ['registrationPrograms', 'registrationInitializers', 'statementConditions'] as const) {
       const bytes = Object.getOwnPropertyDescriptor(packed, field)?.value as Uint8Array | undefined;
@@ -34,7 +68,7 @@ export class WorkerReferences {
     if (file.references.length < 128) { backing.set(file, { store: this }); return file; }
     this.trimMemory();
     const table = { filename: path.join(this.directory, String(this.sequence++)), uri: file.uri, key: fileKey(file) };
-    writeFileSync(table.filename, deflateRawSync(serialize(file.references), { level: 1 }), { flag: 'wx', mode: 0o600 });
+    writeFileSync(table.filename, deflateRawSync(packRows(file.references, table), { level: 1 }), { flag: 'wx', mode: 0o600 });
     this.retired.register(table, table.filename);
     this.install(file, table);
     return file;
@@ -44,9 +78,64 @@ export class WorkerReferences {
     const descriptors = { ...Object.getOwnPropertyDescriptors(file), ...Object.getOwnPropertyDescriptors(patch) };
     const next = Object.defineProperties({}, descriptors) as FileAnalysis;
     if (patch.references && !(this.cached && this.cached.table === table && this.cached.rows === patch.references)) return this.retain(next);
+    if (patch.programs || patch.initializers) this.retainFlows(next);
     if (table) this.install(next, table);
     else backing.set(next, { store: this });
     return next;
+  }
+
+  // Program identity lets explicit registrations distinguish source bodies from
+  // macro-generated ones. Keep the shells and page only their expensive fields.
+  private retainFlows(file: FileAnalysis) {
+    const programs = file.programs?.filter(p => Object.getOwnPropertyDescriptor(p, 'body')?.value);
+    if (programs?.length) {
+      const read = this.flowPage(programs.map(({ body, locals }) => ({ body, locals })), fileKey(file));
+      if (read) programs.forEach((program, i) => this.installBody(program, i, read));
+    }
+    const initializers = Object.getOwnPropertyDescriptor(file, 'initializers')?.value;
+    if (initializers?.length) {
+      const read = this.flowPage(initializers);
+      if (read) Object.defineProperty(file, 'initializers', { enumerable: true, configurable: true, get: read });
+    }
+  }
+
+  private installBody(program: FlowProgram, i: number, read: () => FlowRow[]) {
+    flowIndex.set(program, { names: program.locals.map(local => local.name), persistent: program.locals.filter(local => local.persistent) });
+    Object.defineProperties(program, {
+      body: { enumerable: true, configurable: true, get: () => read()[i].body },
+      locals: { enumerable: true, configurable: true, get: () => read()[i].locals },
+    });
+  }
+
+  private flowPage<T>(data: T, programFile?: string) {
+    const bytes = serialize(data);
+    if (bytes.length < 32 * 1024) return;
+    this.trimMemory();
+    const filename = path.join(this.directory, 'flow-' + this.sequence++);
+    writeFileSync(filename, deflateRawSync(bytes, { level: 1 }), { flag: 'wx', mode: 0o600 });
+    const read = () => this.readFlow<T>(filename, programFile);
+    this.retired.register(read, filename);
+    return read;
+  }
+
+  private readFlow<T>(filename: string, programFile?: string): T {
+    const hit = this.flowPages.get(filename);
+    if (hit) return hit.value as T;
+    this.trimMemory();
+    const bytes = inflateRawSync(readFileSync(filename));
+    // A scan can alternate source and expanded functions hundreds of times.
+    // Allow one companion program page for this file, even above the budget.
+    let companion = false;
+    for (const [key, page] of this.flowPages) {
+      if (this.flowBytes + bytes.length <= flowPageBudget) break;
+      if (programFile && page.programFile === programFile && !companion) { companion = true; continue; }
+      this.flowBytes -= page.bytes;
+      this.flowPages.delete(key);
+    }
+    const value = deserialize(bytes) as T;
+    this.flowPages.set(filename, { bytes: bytes.length, value, programFile });
+    this.flowBytes += bytes.length;
+    return value;
   }
 
   private install(file: FileAnalysis, table: Table) {
@@ -55,7 +144,7 @@ export class WorkerReferences {
   }
 
   private bufferReader(name: string) { return () => readFileSync(name); }
-  clear() { this.cached = undefined; }
+  clear() { this.cached = this.paired = undefined; this.flowPages.clear(); this.flowBytes = 0; }
   trimMemory(idle = false) {
     if (idle) this.clear();
     if (!this.sequence || !global.gc) return;
@@ -75,24 +164,33 @@ export class WorkerReferences {
 
   private read(table: Table) {
     if (this.cached?.table === table) return this.cached.rows;
+    if (this.paired?.table === table) {
+      [this.cached, this.paired] = [this.paired, this.cached];
+      return this.cached.rows;
+    }
+    this.paired = this.cached?.table.key === table.key ? this.cached : undefined;
+    this.cached = undefined;
     this.trimMemory();
-    const rows: ReferenceRecord[] = deserialize(inflateRawSync(readFileSync(table.filename)));
-    const owners = new Map<string, string>(), prefix = table.key + '@';
+    const { rows, ids }: { rows: ReferenceRecord[]; ids: string[] } = deserialize(inflateRawSync(readFileSync(table.filename)));
+    const full = (id: string) => id.charCodeAt(0) === 0 ? table.key + id.slice(1) : id.slice(1);
     for (const ref of rows) {
-      if (ref.location.uri === table.uri) ref.location.uri = table.uri;
-      if (ref.location.context === table.key) ref.location.context = table.key;
-      if (ref.id.startsWith(prefix)) ref.id = prefix + ref.id.slice(prefix.length);
-      for (const field of ['ownerId', 'functionId', 'targetId'] as const) {
-        const id = ref[field];
-        if (!id) continue;
-        const shared = owners.get(id);
-        if (shared) ref[field] = shared;
-        else owners.set(id, id);
+      ref.location.uri = ref.location.uri ? ref.location.uri.slice(1) : table.uri;
+      if (ref.location.context) ref.location.context = full(ref.location.context);
+      ref.id = full(ref.id);
+      if (ref.flowKey) ref.flowKey = full(ref.flowKey);
+      for (const field of ownerFields) {
+        const pos: unknown = ref[field];
+        if (typeof pos === 'number') ref[field] = ids[pos];
       }
     }
     this.cached = { table, rows };
     return rows;
   }
+}
+
+// Drop graph storage before materializing the final reference tables.
+export function releaseFlowPages(file: FileAnalysis) {
+  backing.get(file)?.store.trimMemory(true);
 }
 
 export function reviseAnalysis(file: FileAnalysis, patch: Partial<FileAnalysis>): FileAnalysis {

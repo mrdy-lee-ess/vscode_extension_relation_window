@@ -428,3 +428,128 @@ test('independent processes publish into one cache without losing the previous g
   const restored = await AnalysisCache.open(directory, key);
   assert.equal((await restored.restore(file, updated, true, false))?.raw.text, updated);
 }));
+
+test('complete saved and restored snapshots release resident IR and reload just the changed component', async () => temporary(async (directory, spawn) => {
+  const first = spawn(await mkdtemp(path.join(directory, 'writer-')));
+  await first.request({type:'cache-init', directory, key:'release'}).promise;
+  const versions = await build(first);
+  assert.equal((await first.request({type:'cache-save', versions}).promise).saved, true);
+  assert.equal(first.diagnostics.residentFiles, 0);
+  assert.equal(first.diagnostics.counts.files, 3);
+  const second = spawn(await mkdtemp(path.join(directory, 'reader-')));
+  await second.request({type:'cache-init', directory, key:'release'}).promise;
+  const resumed = [];
+  for(const [uri,text] of sources) {
+    const job=second.request({type:'cache-restore', uri,text,skip:true,expandMacros:false});
+    const result=await job.promise; assert.equal(result.hit,true);
+    resumed.push([uri,job.id,result.stamp]);
+    assert.equal(second.diagnostics.residentFiles,0);
+  }
+  assert.equal((await second.request({type:'cache-validate', versions:resumed}).promise).valid,true);
+  for(const [worker,ids] of [[first,versions],[second,resumed]]) {
+    const edit=worker.request({uri:sources[1][0],text:sources[1][1].replace('slot=one','slot=two'),skip:true,expandMacros:false});
+    await edit.promise; ids[1]=[sources[1][0],edit.id,-edit.id];
+    const changed=await worker.request({type:'derive', versions:ids}).promise;
+    assert.deepEqual(changed.files.map(f=>f.uri).sort(),[sources[0][0],sources[1][0]]);
+    assert.ok(changed.files[0].references.some(r=>r.name==='two' && r.callKind==='inferred'));
+    assert.equal(worker.diagnostics.residentFiles,2);
+    for(const [uri,stamp] of changed.versions)ids.find(row=>row[0]===uri)[2]=stamp;
+    assert.equal((await worker.request({type:'cache-save',versions:ids}).promise).saved,true);
+    assert.equal(worker.diagnostics.residentFiles,0);
+  }
+}));
+
+test('deleting the last large input re-evaluates survivors when propagation changes mode', async () => temporary(async (directory, spawn) => {
+  const { AnalysisCache } = requireTs('../src/analysis-cache.ts', import.meta.url);
+  const cache = await AnalysisCache.open(directory, 'mode');
+  const small = { ...record(updated), flowWeight: 0 };
+  const large = { ...record(uninterrupted), flowWeight: 100001 };
+  large.raw.uri = 'file:///large.c';
+  assert.equal((await cache.save([small, large])).saved, true);
+  const client = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await client.request({ type: 'cache-init', directory, key: 'mode' }).promise;
+  const versions = [];
+  for (const entry of [small, large]) {
+    const { uri, text } = entry.raw;
+    const job = client.request({ type: 'cache-restore', uri, text, skip: true, expandMacros: false });
+    versions.push([uri, job.id, (await job.promise).stamp]);
+  }
+  assert.equal((await client.request({ type: 'cache-validate', versions }).promise).valid, true);
+  const changed = await client.request({ type: 'derive', versions: versions.slice(0, 1) }).promise;
+  assert.deepEqual(changed.files.map(file => file.uri), [small.raw.uri]);
+}));
+
+test('changing cache settings invalidates archived relations even without source edits', async () => temporary(async (directory, spawn) => {
+  const worker = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await worker.request({ type: 'cache-init', directory, key: 'old' }).promise;
+  const versions = await build(worker);
+  assert.equal((await worker.request({ type: 'cache-save', versions }).promise).saved, true);
+  assert.equal(worker.diagnostics.residentFiles, 0);
+  await worker.request({ type: 'cache-init', directory, key: 'new' }).promise;
+  await worker.request({ type: 'derive', versions }).promise;
+  assert.equal(worker.diagnostics.residentFiles, versions.length);
+}));
+
+test('deleting and recreating a pinned provider matches a fresh callback analysis', async () => temporary(async (directory, spawn) => {
+  const worker = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await worker.request({ type: 'cache-init', directory, key: 'delete' }).promise;
+  const versions = await build(worker);
+  assert.equal((await worker.request({ type: 'cache-save', versions }).promise).saved, true);
+  const expected = async inputs => {
+    const other = spawn(), all = [];
+    for (const [uri, text] of inputs) {
+      const job = other.request({ uri, text, skip: true, expandMacros: false });
+      await job.promise;
+      all.push([uri, job.id, -job.id]);
+    }
+    const full = await other.request({ type: 'derive', versions: all }).promise;
+    return full.files.find(file => file.uri === sources[0][0]).references;
+  };
+  const compare = async inputs => {
+    const result = await worker.request({ type: 'derive', versions }).promise;
+    const caller = result.files.find(file => file.uri === sources[0][0]);
+    assert.deepEqual(caller?.references, await expected(inputs));
+    for (const [uri, stamp] of result.versions) versions.find(row => row[0] === uri)[2] = stamp;
+    assert.equal((await worker.request({ type: 'cache-save', versions }).promise).saved, true);
+  };
+  versions.splice(1, 1);
+  await compare([sources[0], sources[2]]);
+  const [uri, input] = sources[1], text = input.replace('slot=one', 'slot=two');
+  const job = worker.request({ uri, text, skip: true, expandMacros: false });
+  await job.promise;
+  versions.push([uri, job.id, -job.id]);
+  await compare([sources[0], sources[2], [uri, text]]);
+}));
+
+test('corrupt private pages cannot publish a mixed snapshot over a valid cache', async () => temporary(async (directory, spawn) => {
+  const pages = await mkdtemp(path.join(directory, 'pages-')), worker = spawn(pages);
+  await worker.request({ type: 'cache-init', directory, key: 'damaged' }).promise;
+  const versions = await build(worker);
+  assert.equal((await worker.request({ type: 'cache-save', versions }).promise).saved, true);
+  const manifest = path.join(directory, 'manifest.json'), before = await readFile(manifest, 'utf8');
+  const snapshot = (await readdir(pages)).find(name => name.startsWith('snapshot-'));
+  await writeFile(path.join(pages, snapshot, JSON.parse(before).entries[0].name), 'damaged');
+  const [uri, text] = sources[1];
+  const edit = worker.request({ uri, text: text.replace('slot=one', 'slot=two'), skip: true, expandMacros: false });
+  await edit.promise;
+  versions[1] = [uri, edit.id, -edit.id];
+  await assert.rejects(worker.request({ type: 'derive', versions }).promise);
+  assert.equal((await worker.request({ type: 'cache-save', versions }).promise).saved, false);
+  assert.equal(await readFile(manifest, 'utf8'), before);
+  const next = spawn();
+  await next.request({ type: 'cache-init', directory, key: 'damaged' }).promise;
+  const restored = await next.request({ type: 'cache-restore', uri: sources[0][0], text: sources[0][1], skip: true, expandMacros: false }).promise;
+  assert.ok(restored.file.references.some(r => r.name === 'one' && r.callKind === 'inferred'));
+}));
+
+test('saving an empty index releases the last private snapshot and its dependencies', async () => temporary(async (directory, spawn) => {
+  const pages = await mkdtemp(path.join(directory, 'pages-')), worker = spawn(pages);
+  await worker.request({ type: 'cache-init', directory, key: 'empty' }).promise;
+  const versions = await build(worker);
+  assert.equal((await worker.request({ type: 'cache-save', versions }).promise).saved, true);
+  assert.ok((await readdir(pages)).some(name => name.startsWith('snapshot-')));
+  await worker.request({ type: 'derive', versions: [] }).promise;
+  assert.equal((await worker.request({ type: 'cache-save', versions: [] }).promise).saved, true);
+  assert.deepEqual((await readdir(pages)).filter(name => name.startsWith('snapshot-')), []);
+  assert.equal(worker.diagnostics.counts.files, 0);
+}));

@@ -45,6 +45,8 @@ export class AnalysisProcess extends EventEmitter {
       delete env.ELECTRON_RUN_AS_NODE;
       delete env.NODE_OPTIONS;
       delete env.NODE_PATH;
+      // Let macOS return large, temporary analysis buffers between passes.
+      if (process.platform === 'darwin') env.MallocSpaceEfficient ??= '1';
       const args = searchPath ? [directory, searchPath] : [directory];
       if (searchPath && navigation) args.push('--navigation');
       this.child = fork(path.join(assets, 'analysis-worker.cjs'), args, {
