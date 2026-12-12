@@ -5,6 +5,7 @@ import { declaredType, declarator } from './type-info';
 import { genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
 
 type Locate = (node: Node) => Location;
+const builtinTypeKeyword = /^(?:void|char|short|int|long|float|double|signed|unsigned|_Bool|_Complex|_Imaginary)$/;
 function ancestor(node: Node, type: string): Node | undefined {
   for (let parent = node.parent; parent; parent = parent.parent) if (parent.type === type) return parent;
 }
@@ -43,6 +44,8 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     }
     if (nodeType === 'identifier') {
       const name = node.text, offset = node.startIndex;
+      // Opaque macros can take a type where the C grammar expects an expression.
+      if (builtinTypeKeyword.test(name)) return unknown();
       const candidates = (locals.get(name) ?? []).filter(local => {
         const range = ranges.get(local.id)!;
         return range.start <= offset && offset < range.end && (local.parameter !== undefined || range.declaration <= offset);

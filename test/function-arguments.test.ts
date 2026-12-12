@@ -88,6 +88,20 @@ test('literal callback arguments read each file before opening the next call tab
   }
 });
 
+test('type tokens in variadic or opaque macro arguments do not carry function addresses', () => {
+  const traits = analyzer.analyze('file:///vendor/types.h',
+    'template<> struct add_unsigned<int> { typedef unsigned int type; };' +
+    'template<> struct remove_unsigned<unsigned char> { typedef signed char type; };');
+  const source = analyzer.analyze(uri, 'typedef void (*Handler)(void); void size_t(void){} void sink(Handler cb){cb();}' +
+    'void entry(int ap){va_arg(ap, unsigned long long); va_arg(ap, int); CHECK_LENGTH(ap, int); sink((Handler)size_t);}');
+  for (const detailed of [false, true]) {
+    const [result] = analyzer.derive([source, traits], undefined, undefined, detailed);
+    assert.deepEqual(result.functionArguments?.map(site => [site.name, site.argument!.callee, site.argument!.position]),
+      [['size_t', 'sink', 1]]);
+    if (detailed) assert.ok(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'size_t'));
+  }
+});
+
 test('direct/address arguments retain exact locations and opaque receiver metadata', () => {
   const text = prefix + 'void origin(void){svc(target);svc(&target);}';
   const { files, index } = project(text), sites = args(files);
