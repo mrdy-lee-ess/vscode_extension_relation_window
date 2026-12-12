@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { callbackGraph, callbackCandidate } from './callback-graph';
 import { localNames, mayHaveCalls, reviseAnalysis, releaseFlowPages } from './worker-references';
 import { CallbackAnalysisOptions, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
@@ -41,6 +42,7 @@ const projectCache = new WeakMap<object, { inputs: FileAnalysis[]; results: File
 const callbackCancelled = 'Callback analysis cancelled; targets may be incomplete. Resume local analysis to retry.';
 const callbackMemoryLimit = 'Callback analysis memory budget reached; targets may be incomplete. Narrow Include/Exclude scope.';
 const fileCaches = new WeakMap<object, WeakMap<FileAnalysis, { fingerprint: string; result: FileAnalysis }>>();
+const fingerprintOf = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export function clearPointerCache(owner: object) { projectCache.delete(owner); fileCaches.delete(owner); }
 const arrayIndices = new WeakMap<Map<string, Value>, Map<string, Set<string>>>();
 const objectSlots = new WeakMap<Map<string, Value>, Map<string, Set<string>>>();
@@ -203,7 +205,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const references = uniqueCalls(file.references), argumentsFound = functionArguments.forFile(fileKey(file));
       const warnings = memoryLimited && file === files[0] ? [callbackMemoryLimit] : [];
       if (references === file.references && !argumentsFound.length && !warnings.length) return file;
-      const fingerprint = JSON.stringify(['direct-sites', argumentsFound, warnings]);
+      const fingerprint = fingerprintOf(['direct-sites', argumentsFound, warnings]);
       const previous = fileCache!.get(file); if (previous?.fingerprint === fingerprint) return previous.result;
       const result = reviseAnalysis(file, { references, issues: warnings.length ? [...file.issues, ...warnings] : file.issues,
         callbackDiagnostics: warnings.length ? [{ kind: 'memory' as const, stage: 'setup' as const, message: callbackMemoryLimit,
@@ -1634,7 +1636,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     modified ||= unique.length !== refs.length;
     const argumentsFound = functionArguments.forFile(fileKey(file));
     if (!modified && !warnings.length && !argumentsFound.length) return file;
-    const fingerprint = JSON.stringify([unique.filter(ref => ref.inference).map(ref => [ref.id, ref.name, ref.targetId, ref.callKind, ref.inference]), warnings, argumentsFound, diagnostics]);
+    const fingerprint = fingerprintOf([unique.filter(ref => ref.inference).map(ref => [ref.id, ref.name, ref.targetId, ref.callKind, ref.inference]), warnings, argumentsFound, diagnostics]);
     const previous = fileCache!.get(file);
     if (previous?.fingerprint === fingerprint) return previous.result;
     const result = reviseAnalysis(file, { ...(modified ? {references: unique} : {}), issues: [...file.issues, ...warnings], callbackDiagnostics: diagnostics.length ? diagnostics : undefined, functionArguments: argumentsFound.length ? argumentsFound : undefined });
