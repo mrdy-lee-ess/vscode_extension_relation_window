@@ -1,4 +1,4 @@
-import { persistentLocals, reviseAnalysis } from './worker-references';
+import { mayHaveCalls, persistentLocals, reviseAnalysis } from './worker-references';
 import { registrationField } from './registration-storage';
 import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowStatement, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
@@ -45,11 +45,15 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
   }
   const existing = new Set<string>(), complete = new Set<string>();
   const siteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
-  for (const file of derived) for (const ref of file.references) { check(); if (ref.kind === 'call' && ref.access) {
-    const key = siteKey(ref);
-    if (ref.targetId) existing.add(`${key}:${ref.targetId}`);
-    if (ref.callKind === 'inferred' && !ref.inference?.incomplete) complete.add(key);
-  } }
+  for (const file of derived) {
+    if (!mayHaveCalls(file, 'boundCalls')) continue;
+    for (const ref of file.references) {
+      check();
+      if (ref.kind !== 'call' || !ref.access) continue;
+      if (ref.targetId) existing.add(`${siteKey(ref)}:${ref.targetId}`);
+      if (ref.callKind === 'inferred' && !ref.inference?.incomplete) complete.add(siteKey(ref));
+    }
+  }
   const resolve = (value: Extract<Expr, { kind: 'name' }>) => index.resolveReference({
     id: '', kind: 'reference', name: value.name, location: value.location, conditions: []
   });
@@ -63,8 +67,22 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     return symbols.map(symbol => ({ targetId: symbol.id,
       evidence: [{ location: value.location, reason: `Explicit function registration: ${value.name}` }] }));
   }
-  const sourceConditions = new Map(raw.flatMap(file => file.references.filter(ref => { check(); return ref.kind === 'reference' && functionNames.has(ref.name); })
-    .map(ref => [`${fileKey(file)}:${ref.location.start}`, ref.conditions] as const)));
+  const sourceFiles = new Map(raw.map(file => [fileKey(file), file]));
+  const sourceConditions = new Map<string, Map<number, string[]>>();
+  function conditionsAt(key: string, start: number) {
+    let conditions = sourceConditions.get(key);
+    if (!conditions) {
+      conditions = new Map();
+      for (const ref of sourceFiles.get(key)?.references ?? []) {
+        // Loading file context precedes recording the first candidate. Check
+        // cancellation here without counting each row as a function evaluation.
+        if (options.shouldCancel?.()) throw cancelled;
+        if (ref.kind === 'reference' && functionNames.has(ref.name)) conditions.set(ref.location.start, ref.conditions);
+      }
+      sourceConditions.set(key, conditions);
+    }
+    return conditions.get(start) ?? [];
+  }
   function register(value: Expr, ownerId: string, functionId: string | undefined, expression: string) {
     check();
     if (value.kind === 'choice') {
@@ -80,7 +98,7 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     for (const registration of direct(value)) {
       const target = index.symbol(registration.targetId)!;
       const file = index.files.get(locationKey(value.location))!;
-      const conditions = sourceConditions.get(`${fileKey(file)}:${registration.evidence[0].location.start}`) ?? [];
+      const conditions = conditionsAt(fileKey(file), registration.evidence[0].location.start);
       const refs = registrations.get(fileKey(file)) ?? new Map<string, ReferenceRecord>();
       const id = `${fileKey(file)}@${value.location.start}:registration:${target.id}`;
       refs.set(id, { id, name: target.name, kind: 'reference', callKind: 'registered', targetId: target.id,
@@ -165,15 +183,21 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       check();
       const programs = registrationField(file, 'registrationPrograms') ?? file.programs;
       if (!programs?.length) continue;
-      const callsites = new Map<string, ReferenceRecord>();
-      for (const ref of file.references) {
-        check();
-        if (ref.kind === 'call' && ref.access && ref.flowKey) callsites.set(ref.flowKey, ref);
+      let sites: Map<string, ReferenceRecord> | undefined;
+      function callsite(key: string) {
+        if (!sites) {
+          sites = new Map();
+          for (const ref of file.references) {
+            check();
+            if (ref.kind === 'call' && ref.access && ref.flowKey) sites.set(ref.flowKey, ref);
+          }
+        }
+        return sites.get(key);
       }
-      for (const program of programs) yield { file, program, callsites };
+      for (const program of programs) yield { file, program, callsite };
     }
   }
-  for (const { file, program, callsites } of programsWithCallsites()) {
+  for (const { file, program, callsite } of programsWithCallsites()) {
     check(); symbol = index.symbol(program.id); scopeStarted = now(); scopeOperations = operations;
     // Keep small passes descriptive without queuing one IPC message per
     // function during whole-project registration scans.
@@ -238,9 +262,10 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       }
       if (value.kind === 'call') {
         visit(value.callee);
-        const source = callsites.get(value.key), object = storage(value.callee);
+        const object = storage(value.callee);
         const key = object && storageKey(object);
         const registrations = key ? bindings.get(key) ?? (useInitial ? initial.get(key) : undefined) ?? [] : [];
+        const source = registrations.length ? callsite(value.key) : undefined;
         if (source && object && !object.address && !complete.has(siteKey(source))) for (const registration of registrations) {
           const target = index.symbol(registration.targetId), key = `${siteKey(source)}:${registration.targetId}`;
           if (!target || existing.has(key)) continue;
@@ -298,14 +323,14 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       if (!refs?.length && !written.length) return file;
       const retained = new Map((file.callbackRegistrations ?? []).map(ref => [ref.id, ref]));
       for (const ref of written) retained.set(ref.id, ref);
-      return reviseAnalysis(file, { references: refs?.length ? [...file.references, ...refs] : file.references,
+      return reviseAnalysis(file, { ...(refs?.length ? { references: [...file.references, ...refs] } : {}),
         callbackRegistrations: retained.size ? [...retained.values()] : undefined });
     }
     const same = JSON.stringify(written) === JSON.stringify(file.callbackRegistrations ?? []);
     if (!refs?.length && same) return file;
     const signature = JSON.stringify([refs, written]), previous = projectionCache.get(file);
     if (!stopped && previous?.signature === signature) return previous.result;
-    const result = reviseAnalysis(file, { references: refs?.length ? [...file.references, ...refs] : file.references,
+    const result = reviseAnalysis(file, { ...(refs?.length ? { references: [...file.references, ...refs] } : {}),
       callbackRegistrations: same ? file.callbackRegistrations : written.length ? written : undefined });
     if (!stopped) projectionCache.set(file, { signature, result });
     return result;

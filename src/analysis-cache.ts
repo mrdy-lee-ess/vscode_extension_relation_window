@@ -1,26 +1,27 @@
-import { FileAnalysis, MacroBranch, SymbolRecord, fileKey } from './model';
+import { FileAnalysis, Location, MacroBranch, SymbolRecord, fileKey } from './model';
 import { unpackRegistrations } from './registration-storage';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, openSync, readSync, copyFileSync, mkdtempSync, constants, createReadStream, createWriteStream, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readSync, copyFileSync, mkdtempSync, constants, createReadStream, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { createGunzip, createGzip, gunzipSync } from 'node:zlib';
+import { createGunzip, gzip, gunzipSync } from 'node:zlib';
 import { processHasExited } from './scratch-directory';
 
 export interface CachedAnalysis { flowWeight?: number; raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
 export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true; skipped?: number }
-interface Entry { uri: string; name: string; digest: string; source: string; skip: boolean; expandMacros: boolean }
-export interface PinnedRecord { filename: string; entry: Entry }
+interface Entry { uri: string; name: string; digest: string; compressedDigest?: string; source: string; skip: boolean; expandMacros: boolean }
+export interface PinnedRecord { filename: string; entry: Entry; bytes: number }
 type StoredRecord = CachedAnalysis & { localIds?: true; removed?: (keyof FileAnalysis)[] };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
 export const ANALYSIS_CACHE_VERSION = 25;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
-const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
-const maxFiles = 10_000, maxRecordBytes = 64 * 1024 * 1024, maxGenerationBytes = 1024 * 1024 * 1024;
+export const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
+const maxFiles = 10_000, maxRecordBytes = 64 * 1024 * 1024;
+export const maxGenerationBytes = 1024 * 1024 * 1024;
 const maxManifestBytes = 4 * 1024 * 1024;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -203,8 +204,21 @@ function* cacheJson(section: object, uri?: string, checkpoint?: () => void): Ite
   while (true) {
     if (value && typeof value === 'object') {
       const keys = Array.isArray(value) ? undefined : Object.keys(value);
-      stack.push({ fields: value as Record<string, unknown>, keys, index: 0, comma: false });
-      append(keys ? '{' : '[');
+      const location = value as Location;
+      // Source spans dominate the stored rows. Their local URI is represented by
+      // the same marker as other local strings, and all offsets are integers.
+      if (keys?.length === 7 && keys[0] === 'uri' && keys[1] === 'start' && keys[2] === 'end' &&
+          keys[3] === 'line' && keys[4] === 'column' && keys[5] === 'endLine' && keys[6] === 'endColumn' &&
+          uri && location.uri === uri && Number.isSafeInteger(location.start) && Number.isSafeInteger(location.end) &&
+          Number.isSafeInteger(location.line) && Number.isSafeInteger(location.column) &&
+          Number.isSafeInteger(location.endLine) && Number.isSafeInteger(location.endColumn)) {
+        append('{"uri":"\\u0000u","start":' + location.start + ',"end":' + location.end +
+          ',"line":' + location.line + ',"column":' + location.column + ',"endLine":' + location.endLine +
+          ',"endColumn":' + location.endColumn + '}');
+      } else {
+        stack.push({ fields: value as Record<string, unknown>, keys, index: 0, comma: false });
+        append(keys ? '{' : '[');
+      }
     } else {
       if (typeof value === 'number' && Number.isFinite(value)) append(String(value));
       else if (typeof value === 'string' && value === uri) append('"\\u0000u"');
@@ -298,37 +312,97 @@ function shareMacroContext(file: FileAnalysis) {
 async function writeCacheRecord(filename: string, record: Omit<CachedAnalysis, 'raw' | 'derived'> & {
   raw: FileAnalysis | Omit<FileAnalysis, 'text' | 'context'>; derived: Partial<FileAnalysis>; removed: (keyof FileAnalysis)[]; localIds?: true;
 }, limit: number, checkpoint?: () => void) {
-  const digest = createHash('sha256');
+  const digest = createHash('sha256'), compressed = createHash('sha256');
   const { raw, ...derived } = record;
   let storedSize = 0;
   function* chunks() {
     for (const section of [raw, derived]) {
       for (const chunk of cacheJson(section, record.localIds ? raw.uri : undefined, checkpoint)) {
-        digest.update(chunk);
-        yield chunk;
+        const bytes = Buffer.from(chunk);
+        digest.update(bytes);
+        yield bytes;
       }
     }
   }
-  async function* boundedOutput(output: AsyncIterable<Buffer>) {
-    for await (const bytes of output) {
-      storedSize += bytes.length;
-      if (storedSize > limit) throw new CacheSaveLimitError('Analysis cache size limit');
-      yield bytes;
-    }
+  // Gzip supports concatenated members. Limit outstanding compression jobs to
+  // overlap serialization and deflate while keeping the memory cost bounded.
+  const fd = openSync(filename, 'w');
+  const pending: Promise<Buffer>[] = [];
+  async function flush() {
+    const bytes = await pending.shift()!;
+    storedSize += bytes.length;
+    if (storedSize > limit) throw new CacheSaveLimitError('Analysis cache size limit');
+    compressed.update(bytes);
+    writeFileSync(fd, bytes);
   }
-  await pipeline(chunks(), createGzip({ level: 1 }), boundedOutput, createWriteStream(filename));
-  return { size: storedSize, digest: digest.digest('hex') };
+  function schedule(parts: Buffer[], length: number) {
+    const bytes = parts.length === 1 ? parts[0] : Buffer.concat(parts, length);
+    const job = new Promise<Buffer>((resolve, reject) => {
+      gzip(bytes, { level: 1 }, (error, output) => error ? reject(error) : resolve(output));
+    });
+    job.catch(() => {});
+    pending.push(job);
+  }
+  try {
+    let parts: Buffer[] = [], length = 0;
+    for (const bytes of chunks()) {
+      parts.push(bytes); length += bytes.length;
+      if (length >= 256 * 1024) {
+        if (length > 1024 * 1024) while (pending.length) await flush();
+        schedule(parts, length);
+        if (length > 1024 * 1024) await flush();
+        parts = []; length = 0;
+        if (pending.length === 3) await flush();
+      }
+    }
+    if (length) schedule(parts, length);
+    while (pending.length) await flush();
+  } finally {
+    await Promise.allSettled(pending);
+    closeSync(fd);
+  }
+  const logical = digest.digest('hex');
+  return { size: storedSize, digest: logical, compressedDigest: compressed.update(logical).digest('hex') };
 }
 
-async function copyVerified(source: string, destination: string, expected: string, checkpoint?: () => void) {
+// Bind the exact compressed bytes to the logical digest checked by legacy readers.
+const verificationChunk = Buffer.allocUnsafe(64 * 1024);
+function verifyCompressed(filename: string, entry: Entry, checkpoint?: () => void) {
+  const hash = createHash('sha256');
+  const fd = openSync(filename, 'r');
+  let size = 0;
+  try {
+    for (;;) {
+      const n = readSync(fd, verificationChunk);
+      if (!n) break;
+      size += n;
+      if (size > maxRecordBytes) return;
+      hash.update(verificationChunk.subarray(0, n));
+      checkpoint?.();
+    }
+  } finally { closeSync(fd); }
+  if (hash.update(entry.digest).digest('hex') === entry.compressedDigest) return size;
+}
+
+async function copyVerified(source: string, destination: string, entry: Entry, checkpoint?: () => void) {
   try {
     if ((await stat(source)).size > maxRecordBytes) return;
     // A clone can share disk blocks while isolating future writes to either generation.
     await copyFile(source, destination, constants.COPYFILE_FICLONE);
+    if (entry.compressedDigest) {
+      const verifiedSize = verifyCompressed(destination, entry, checkpoint);
+      if (verifiedSize !== undefined) return { size: verifiedSize, compressedDigest: entry.compressedDigest };
+    }
     const size = (await stat(destination)).size;
-    const digest = createHash('sha256');
+    const digest = createHash('sha256'), compressed = createHash('sha256');
     let decoded = 0;
-    await pipeline(createReadStream(destination, { end: maxRecordBytes - 1 }), createGunzip(), async input => {
+    async function* compressedInput() {
+      for await (const bytes of createReadStream(destination, { end: maxRecordBytes - 1 })) {
+        compressed.update(bytes);
+        yield bytes;
+      }
+    }
+    await pipeline(compressedInput(), createGunzip(), async input => {
       for await (const chunk of input) {
         checkpoint?.();
         decoded += chunk.length;
@@ -336,7 +410,8 @@ async function copyVerified(source: string, destination: string, expected: strin
         digest.update(chunk);
       }
     });
-    if (size <= maxRecordBytes && digest.digest('hex') === expected) return size;
+    if (size <= maxRecordBytes && digest.digest('hex') === entry.digest)
+      return { size, compressedDigest: compressed.update(entry.digest).digest('hex') };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (!(error instanceof CacheSaveLimitError) && code !== 'ENOENT' && code !== 'Z_DATA_ERROR' && code !== 'Z_BUF_ERROR') throw error;
@@ -393,7 +468,7 @@ export class AnalysisCache {
         copyFileSync(source, filename, constants.COPYFILE_FICLONE);
         if (statSync(filename).size !== size) throw new Error('Analysis snapshot changed');
         remaining -= size;
-        pages.set(entry.uri, { filename, entry });
+        pages.set(entry.uri, { filename, entry, bytes: size });
       }
       return pages;
     } catch {
@@ -402,7 +477,17 @@ export class AnalysisCache {
       return;
     }
   }
-  private static async readPage({ filename, entry }: PinnedRecord) {
+  verifyPinned(page: PinnedRecord, text: string, skip: boolean, expandMacros: boolean) {
+    const { entry } = page, current = this.entries.get(entry.uri);
+    if (!this.canValidateRelations || !entry.compressedDigest || !current ||
+        entry.digest !== current.digest || entry.compressedDigest !== current.compressedDigest ||
+        entry.source !== current.source || entry.source !== hash(text) ||
+        entry.skip !== current.skip || entry.expandMacros !== current.expandMacros ||
+        current.skip !== skip || current.expandMacros !== expandMacros) return false;
+    try { return verifyCompressed(page.filename, current) !== undefined; }
+    catch { return false; }
+  }
+  private static async readPage({ filename, entry }: Pick<PinnedRecord, 'filename' | 'entry'>) {
     const { record, digest } = await readRecord(filename);
     if (digest !== entry.digest) throw new Error('Analysis cache checksum mismatch');
     if (record.localIds) {
@@ -410,6 +495,19 @@ export class AnalysisCache {
       delete record.localIds;
     }
     return record;
+  }
+  // A private edit can shift unrelated symbol IDs in the same file. Search the
+  // canonical bytes for foreign IDs and evidence locations before reusing them.
+  static pinnedMentions({ filename, entry }: PinnedRecord, needles: readonly Buffer[]) {
+    const size = statSync(filename).size;
+    if (size > maxRecordBytes || size < 18) throw new Error('Invalid pinned record size');
+    const data = Buffer.allocUnsafe(size + 1), fd = openSync(filename, 'r');
+    let n: number;
+    try { n = readSync(fd, data); } finally { closeSync(fd); }
+    if (n !== size) throw new Error('Analysis snapshot changed');
+    const bytes = gunzipSync(data.subarray(0, size), { maxOutputLength: 2 * (maxRecordBytes + 1) });
+    if (createHash('sha256').update(bytes).digest('hex') !== entry.digest) throw new Error('Analysis cache checksum mismatch');
+    return needles.some(needle => bytes.includes(needle));
   }
   static async loadPinned(page: PinnedRecord) {
     const record = await AnalysisCache.readPage(page);
@@ -452,6 +550,12 @@ export class AnalysisCache {
     shareMacroContext(record.raw);
     return record;
   }
+  get publishedOrder() {
+    return this.canValidateRelations ? [...this.entries.keys()] : undefined;
+  }
+  get publishedDirectory() {
+    return this.canValidateRelations ? path.join(this.directory, this.manifest!.generation) : undefined;
+  }
   get canValidateRelations() {
     // Recompute relationships from partial and old fixed-deadline caches while retaining IR.
     return !this.needsRepair && this.state === 'ready' && this.manifest?.callbackPolicy === 'manual-stop' && !this.manifest.retryable;
@@ -471,7 +575,7 @@ export class AnalysisCache {
       await mkdir(this.directory, { recursive: true });
       await writeFile(marker, '', { flag: 'wx', mode: 0o600 });
       await mkdir(directory);
-      const entries: Entry[] = [], seen = new Set<string>();
+      const entries: Entry[] = [], seen = new Set<string>(), compressedDigests = new Map<Entry, string>();
       const base = { legacyRoots: this.legacyRoots, schema: 2, analysisVersion: this.analysisVersion,
         key: this.key, generation, entries, callbackPolicy: 'manual-stop' };
       // Reserve space for a previous generation ID and the longer boolean spelling.
@@ -484,16 +588,20 @@ export class AnalysisCache {
           if (seen.has(entry.uri) || seen.size >= maxFiles || !validEntry(entry) || !entry.name.endsWith('.gz'))
             throw new Error('Invalid pinned analysis entry');
           seen.add(entry.uri);
-          const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + (entries.length ? 1 : 0);
+          const saved = { ...entry };
+          delete saved.compressedDigest;
+          const entryBytes = Buffer.byteLength(JSON.stringify(saved)) + (entries.length ? 1 : 0);
           if (manifestBytes + entryBytes > maxManifestBytes) { skipped++; continue; }
-          const size = await copyVerified(filename, path.join(directory, entry.name), entry.digest, checkpoint);
-          if (size === undefined) throw new Error('Cannot verify pinned analysis entry');
+          const copied = await copyVerified(filename, path.join(directory, entry.name), entry, checkpoint);
+          if (!copied) throw new Error('Cannot verify pinned analysis entry');
+          const { size, compressedDigest } = copied;
           if (size > maxGenerationBytes - bytes) {
             await rm(path.join(directory, entry.name), { force: true }); skipped++; continue;
           }
           bytes += size;
           manifestBytes += entryBytes;
-          entries.push(entry);
+          compressedDigests.set(saved, compressedDigest);
+          entries.push(saved);
           continue;
         }
         if (seen.has(fileKey(record.raw)) || seen.size >= maxFiles || fileKey(record.derived) !== fileKey(record.raw) || record.derived.text !== record.raw.text)
@@ -512,8 +620,12 @@ export class AnalysisCache {
           // The Worker proves that the compressed record's input and derived snapshot are unchanged.
           if (reuseUris.has(uri) && previous && cached?.name.endsWith('.gz') && cached.source === source &&
               cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
-            size = await copyVerified(path.join(this.directory, previous, cached.name), filename, cached.digest, checkpoint);
-            if (size !== undefined) entry.digest = cached.digest;
+            const copied = await copyVerified(path.join(this.directory, previous, cached.name), filename, cached, checkpoint);
+            if (copied) {
+              size = copied.size;
+              entry.digest = cached.digest;
+              compressedDigests.set(entry, copied.compressedDigest);
+            }
           }
           if (size === undefined) {
             // Preserve shared arrays between raw and derived data when hydrating.
@@ -532,6 +644,7 @@ export class AnalysisCache {
               Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
             size = written.size;
             entry.digest = written.digest;
+            compressedDigests.set(entry, written.compressedDigest);
           }
           if (size > maxGenerationBytes - bytes) throw new CacheSaveLimitError('Analysis cache size limit');
           bytes += size;
@@ -544,6 +657,13 @@ export class AnalysisCache {
         }
       }
       if (skipped && !entries.length) throw new CacheSaveLimitError('Analysis cache size limit');
+      // Optional acceleration data must never displace a usable record.
+      const digestBytes = Buffer.byteLength(',"compressedDigest":""') + 64;
+      for (const [entry, digest] of compressedDigests) {
+        if (manifestBytes + digestBytes > maxManifestBytes) break;
+        entry.compressedDigest = digest;
+        manifestBytes += digestBytes;
+      }
       checkpoint?.();
       withPublicationLock(this.directory, () => {
         let prior: Manifest | undefined;

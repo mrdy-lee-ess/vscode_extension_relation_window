@@ -1,5 +1,5 @@
 import { callbackGraph, callbackCandidate } from './callback-graph';
-import { localNames, reviseAnalysis, releaseFlowPages } from './worker-references';
+import { localNames, mayHaveCalls, reviseAnalysis, releaseFlowPages } from './worker-references';
 import { CallbackAnalysisOptions, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 import { FunctionArguments } from './function-arguments';
@@ -191,7 +191,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   ids.clear();
   function hasIndirectSite() {
     // Reference pages are decoded on demand. Never pin every page for an existence check.
-    return files.some(file => file.references.some(ref => ref.kind === 'call' && ref.flowKey &&
+    return files.some(file => mayHaveCalls(file) && file.references.some(ref => ref.kind === 'call' && ref.flowKey &&
       (ref.indirect || localIdentifiers.has(ref.name) || index.resolveReference(ref).some(s => s.kind === 'variable'))));
   }
   const memoryLimited = analyzeCallbacks && memoryPressure?.() === true;
@@ -1603,11 +1603,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     functionArguments.add(observation.call, n, new Map([...value.targets].map(([id, chain]) => [id, frames([...chain, ...value.evidence])])),
       true, value.unknown || value.nil || !converged || projectIncomplete, [...new Set([...value.reasons, ...projectNotices])]);
   }
-  const warningSource = files.find(file => file.references.some(ref => ref.kind === 'call')) ?? files[0];
+  const warningSource = files.find(file => mayHaveCalls(file) && file.references.some(ref => ref.kind === 'call')) ?? files[0];
   const warningFile = warningSource && fileKey(warningSource);
   const results = files.map(file => {
     let modified = false; const refs: ReferenceRecord[] = [];
-    for (const ref of file.references) {
+    for (const ref of mayHaveCalls(file) ? file.references : []) {
       const observation = ref.kind === 'call' && ref.flowKey ? observations.get(ref.flowKey) : undefined;
       if (!observation) {
         if (!converged && (timedOut || projectIncomplete) && ref.kind === 'call' && ref.flowKey &&
@@ -1637,7 +1637,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const fingerprint = JSON.stringify([unique.filter(ref => ref.inference).map(ref => [ref.id, ref.name, ref.targetId, ref.callKind, ref.inference]), warnings, argumentsFound, diagnostics]);
     const previous = fileCache!.get(file);
     if (previous?.fingerprint === fingerprint) return previous.result;
-    const result = reviseAnalysis(file, { references: unique, issues: [...file.issues, ...warnings], callbackDiagnostics: diagnostics.length ? diagnostics : undefined, functionArguments: argumentsFound.length ? argumentsFound : undefined });
+    const result = reviseAnalysis(file, { ...(modified ? {references: unique} : {}), issues: [...file.issues, ...warnings], callbackDiagnostics: diagnostics.length ? diagnostics : undefined, functionArguments: argumentsFound.length ? argumentsFound : undefined });
     fileCache!.set(file, { fingerprint, result }); return result;
   });
   const kinds = new Set([...details.values()].map(detail => detail.kind));

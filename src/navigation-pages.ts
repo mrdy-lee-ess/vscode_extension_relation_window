@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { closeSync, constants, copyFileSync, existsSync, linkSync, openSync, readSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deserialize, serialize } from 'node:v8';
@@ -29,11 +30,11 @@ export function removalKeys(file: NavigationKeys) {
 }
 
 type EncodedPage = SourceRange & { decodedBytes: number } & ({ data: Uint8Array } | { offset: number; bytes: number });
-interface Packet extends FileAnalysis {
+export interface NavigationPacket extends FileAnalysis {
   navigation: { keys?: Uint8Array; search?: SearchRevision; source?: Pick<Block, 'offset' | 'bytes' | 'portable'> & { snapshotPath?: string };
     pages: Partial<Record<Field, EncodedPage[]>>; portable?: boolean };
 }
-export function isNavigationPacket(file: { uri: string }): file is Packet { return 'navigation' in file; }
+export function isNavigationPacket(file: { uri: string }): file is NavigationPacket { return 'navigation' in file; }
 
 export function shouldPage(file: FileAnalysis) { return file.symbols.length + file.references.length >= pageSize; }
 
@@ -51,13 +52,13 @@ function readBlock(block: Block) {
   return block.portable ? JSON.parse(decoded.toString('utf8')) : deserialize(decoded);
 }
 
-export function recordsFromPacket<K extends Field>(packet: Packet, field: K, store?: SearchStore): FileAnalysis[K] {
+export function recordsFromPacket<K extends Field>(packet: NavigationPacket, field: K, store?: SearchStore): FileAnalysis[K] {
   const blocks = packet.navigation.pages[field];
   return blocks ? blocks.flatMap(block => 'data' in block ? deserialize(inflateRawSync(block.data))
     : readBlock({ ...block, file: { filename: store!.pageFile(packet.navigation.search!.paged!) }, portable: packet.navigation.portable })) : packet[field];
 }
 
-function queryPacket(packet: Packet, source?: Block) {
+function queryPacket(packet: NavigationPacket, source?: Block) {
   const { uri, context, projectScoped, includes, systemIncludes, includeSites, guard } = packet;
   // The host view keeps this snapshot file alive while the revision is active.
   const navigation = !source ? packet.navigation : { ...packet.navigation, source: {
@@ -67,10 +68,47 @@ function queryPacket(packet: Packet, source?: Block) {
     text: navigation.source ? '' : packet.text, symbols: packet.symbols, references: packet.references,
     functionArguments: packet.functionArguments, callbackRegistrations: packet.callbackRegistrations,
     context: context && { ...context, prepared: { key: context.key, uri, text: '', maskedText: '',
-      entryEnvironmentFingerprint: '', inactive: [], timeline: [], resolvedIncludes: context.prepared.resolvedIncludes } } } satisfies Packet);
+      entryEnvironmentFingerprint: '', inactive: [], timeline: [], resolvedIncludes: context.prepared.resolvedIncludes } } } satisfies NavigationPacket);
 }
 
-export function encodeNavigation(file: FileAnalysis, store?: SearchStore): FileAnalysis {
+export function navigationKeys({ symbols, references, functionArguments, callbackRegistrations }: NavigationKeys): NavigationKeys {
+  const keysFor = ({ name, kind, access, callKind, functionId }: RefKey): RefKey => ({ name, kind, access, callKind, functionId });
+  return {
+    symbols: symbols.map(({ id, name, kind, definition, memberOf, anonymousMemberOf }) =>
+      ({ id, name, kind, definition, memberOf, anonymousMemberOf })),
+    references: references.map(keysFor), functionArguments: functionArguments?.map(keysFor),
+    callbackRegistrations: callbackRegistrations?.map(keysFor)
+  };
+}
+
+type DiskPage = Extract<EncodedPage, { offset: number }>;
+interface PublishedSymbols {
+  filename: string; pages: DiskPage[]; digest: Buffer; portable: boolean;
+}
+export type PublishedSymbolPages = WeakMap<SymbolRecord[], PublishedSymbols>;
+
+// A complete revision owns its bytes. Copy only a validated, contiguous range
+// from the preceding immutable revision, which the host may already have retired.
+function readSymbolPages(entry: PublishedSymbols) {
+  const first = entry.pages[0], last = entry.pages.at(-1)!;
+  const size = last.offset + last.bytes - first.offset;
+  if (size > cacheBytes) return;
+  let fd: number | undefined;
+  try {
+    fd = openSync(entry.filename, 'r');
+    const bytes = Buffer.allocUnsafe(size);
+    let offset = 0;
+    while (offset < size) {
+      const read = readSync(fd, bytes, offset, size - offset, first.offset + offset);
+      if (!read) return;
+      offset += read;
+    }
+    if (createHash('sha256').update(bytes).digest().equals(entry.digest)) return bytes;
+  } catch { /* Re-encode the definitions from the live snapshot. */ }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+export function encodeNavigation(file: FileAnalysis, store?: SearchStore, symbolCache?: PublishedSymbolPages): FileAnalysis {
   const { text, symbols, references, functionArguments, callbackRegistrations, ...metadata } = file;
   const records = { symbols, references, functionArguments, callbackRegistrations };
   const shared = !!store?.navigationFormat && store.filename !== ':memory:';
@@ -81,19 +119,14 @@ export function encodeNavigation(file: FileAnalysis, store?: SearchStore): FileA
   const pageSource = store && store.filename !== ':memory:' && (shared || !file.context) && text.length >= sourceThreshold;
   if (!largeTable && !pageSource) {
     if (!store) return file;
-    const packet: Packet = { ...metadata, text, ...records, navigation: { search: store.write(records), pages: {} } };
+    const packet: NavigationPacket = { ...metadata, text, ...records, navigation: { search: store.write(records), pages: {} } };
     return packet;
   }
-  const keysFor = ({ name, kind, access, callKind, functionId }: ReferenceRecord): RefKey =>
-    ({ name, kind, access, callKind, functionId });
-  const keys: NavigationKeys | undefined = store ? undefined : {
-    symbols: symbols.map(({ id, name, kind, definition, memberOf, anonymousMemberOf }) =>
-      ({ id, name, kind, definition, memberOf, anonymousMemberOf })),
-    references: references.map(keysFor), functionArguments: functionArguments?.map(keysFor),
-    callbackRegistrations: callbackRegistrations?.map(keysFor)
-  };
-  let source: Packet['navigation']['source'];
-  const pages: Packet['navigation']['pages'] = {};
+  const keys = store ? undefined : navigationKeys(records);
+  let source: NavigationPacket['navigation']['source'];
+  const pages: NavigationPacket['navigation']['pages'] = {};
+  const checksum = shared && symbolCache && symbols.length ? createHash('sha256') : undefined;
+  let copiedDigest: Buffer | undefined;
   const encodePages = (stage?: (data: Uint8Array) => number) => {
     if (pageSource && stage) {
       const data = deflateRawSync(encode(text), { level: 1 });
@@ -103,6 +136,16 @@ export function encodeNavigation(file: FileAnalysis, store?: SearchStore): FileA
     for (const field of navigationFields) {
       const rows = records[field];
       if (!rows?.length) continue;
+      if (field === 'symbols' && stage && checksum) {
+        const previous = symbolCache!.get(symbols);
+        const bytes = previous?.portable === portable && readSymbolPages(previous);
+        if (previous && bytes) {
+          const shift = stage(bytes) - previous.pages[0].offset;
+          pages.symbols = previous.pages.map(page => ({ ...page, offset: page.offset + shift }));
+          copiedDigest = previous.digest;
+          continue;
+        }
+      }
       const blocks = pages[field] = [] as EncodedPage[];
       for (let i = 0; i < rows.length; i += pageSize) {
         const chunk = rows.slice(i, i + pageSize), bytes = encode(chunk);
@@ -111,18 +154,24 @@ export function encodeNavigation(file: FileAnalysis, store?: SearchStore): FileA
           start = Math.min(start, location.start); end = Math.max(end, location.end);
         }
         const data = deflateRawSync(bytes, { level: 1 });
+        if (field === 'symbols') checksum?.update(data);
         blocks.push({ ...(stage ? { offset: stage(data), bytes: data.length } : { data: Buffer.from(data) }), decodedBytes: bytes.length, start, end });
       }
     }
   };
   const search = store?.write(records, encodePages);
   if (!store) encodePages();
+  const symbolBlocks = pages.symbols;
+  if (search?.paged && checksum && symbolBlocks?.length && symbolBlocks.every((page): page is DiskPage => 'offset' in page)) {
+    symbolCache!.set(symbols, { filename: store!.pageFile(search.paged), pages: symbolBlocks,
+      digest: copiedDigest ?? checksum.digest(), portable });
+  }
   const navigation = keys ? { keys: Buffer.from(deflateRawSync(serialize(keys), { level: 1 })), pages } : { search, pages, source, portable: portable || undefined };
   if (!largeTable) {
-    const packet: Packet = { ...metadata, text: source ? '' : text, ...records, navigation };
+    const packet: NavigationPacket = { ...metadata, text: source ? '' : text, ...records, navigation };
     return packet;
   }
-  const packet: Packet = { ...metadata, text: source ? '' : text, symbols: [], references: [], navigation };
+  const packet: NavigationPacket = { ...metadata, text: source ? '' : text, symbols: [], references: [], navigation };
   if (functionArguments) packet.functionArguments = [];
   if (callbackRegistrations) packet.callbackRegistrations = [];
   return packet;

@@ -570,3 +570,64 @@ test('a conditional private include keeps both possible targets and a definite i
     for (const helper of helpers) assert.deepEqual(index.relations(helper.id, 'callers').map(g => g.name), ['use']);
   }
 });
+
+test('two revisions share lookup rows while retaining their own function locations', options, async t => {
+  const store = SearchStore.temporary();
+  t.after(() => store.cleanup());
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const uri = 'file:///shared.c', file = parser.analyze(uri, 'void run(void){}');
+  const symbol = file.symbols.find(s => s.name === 'run')!;
+  const revised = { ...file, symbols: file.symbols.map(s => ({ ...s, location: { ...s.location, line: s.location.line + 2 } })) };
+  const first = store.write(file), next = store.write(revised);
+  assert.notEqual(first.id, next.id);
+  const source = store.newView(() => { throw new Error('unexpected page'); });
+  const build = store.newView(() => { throw new Error('unexpected page'); });
+  source.attach(uri, first.id, file, {}, 1);
+  build.attach(uri, next.id, revised, {}, 1);
+  assert.equal(source.symbol(symbol.id)?.location.line, symbol.location.line);
+  assert.equal(build.symbol(symbol.id)?.location.line, symbol.location.line + 2);
+  const count = () => store.statement('SELECT count(*) AS n FROM group_rows WHERE field=0').get()!.n;
+  assert.equal(count(), file.symbols.length);
+  source.clear(true);
+  assert.equal(count(), file.symbols.length);
+  assert.equal(build.symbol(symbol.id)?.location.line, symbol.location.line + 2);
+  build.clear(true);
+  assert.equal(count(), 0);
+});
+
+test('detail revisions copy immutable symbol pages and recover when the old file has retired', options, async t => {
+  const store = SearchStore.temporary('portable');
+  t.after(() => store.cleanup());
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const file = parser.analyze('file:///shared-symbols.c', 'int x; void run(void){' + 'x++;'.repeat(300) + '}');
+  const original = file.symbols[0].extent;
+  let reads = 0;
+  Object.defineProperty(file.symbols[0], 'extent', { enumerable: true, get: () => { reads++; return original; } });
+  const cache = new WeakMap();
+  const encode = () => {
+    const packet = encodeNavigation(file, store, cache);
+    assert.ok(isNavigationPacket(packet) && packet.navigation.search?.paged);
+    return packet;
+  };
+  const first = encode();
+  assert.ok(reads > 0);
+  reads = 0;
+  const second = encode();
+  assert.equal(reads, 0, 'serialized unchanged definitions again');
+  assert.deepEqual(recordsFromPacket(second, 'symbols', store), recordsFromPacket(first, 'symbols', store));
+  const filename = store.pageFile(second.navigation.search!.paged!);
+  const block = second.navigation.pages.symbols![0];
+  assert.ok('offset' in block);
+  const damaged = fs.readFileSync(filename);
+  damaged[block.offset] ^= 1;
+  fs.writeFileSync(filename, damaged);
+  reads = 0;
+  const repaired = encode();
+  assert.ok(reads > 0);
+  assert.deepEqual(recordsFromPacket(repaired, 'symbols', store), recordsFromPacket(first, 'symbols', store));
+  store.unlinkPages(repaired.navigation.search!.paged!);
+  reads = 0;
+  const third = encode();
+  assert.ok(reads > 0);
+  assert.deepEqual(recordsFromPacket(third, 'symbols', store), recordsFromPacket(first, 'symbols', store));
+});

@@ -18,6 +18,7 @@ export class MemberResolver {
   private namedTypes(type: CType, declaration: TypeContext, unitUri: string): SymbolRecord[] {
     const at = declaration.location;
     const all = this.lookup.symbols(type.name).filter(s => s.kind === 'type' && s.aggregate === type.tag && !s.memberOf);
+    if (!all.length) return all;
     const scoped = all.filter(s => locationKey(s.location) === locationKey(at) && s.scope && s.scope.start <= at.start && s.scope.end > at.start);
     const locals = scoped.filter(s => s.location.start <= at.start);
     const selected: SymbolRecord[] = [];

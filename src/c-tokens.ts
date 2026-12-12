@@ -22,10 +22,18 @@ export function cIdentifierNames(source: string): Set<string> {
 
 // Translation-phase line splicing occurs before comments and tokenization.
 export function tokenizeC(source: string, location: (start: number, end: number) => Location, preserveDirectives = false): CToken[] {
-  let text = ''; const positions: number[] = [];
-  for (let i = 0; i < source.length; i++) {
-    if (source[i] === '\\' && (source[i + 1] === '\n' || source.slice(i + 1, i + 3) === '\r\n')) { i += source[i + 1] === '\r' ? 2 : 1; continue; }
-    positions.push(i); text += source[i];
+  const splices: { at: number; skipped: number }[] = [];
+  let skipped = 0;
+  const text = source.replace(/\\\r?\n/g, (match, offset: number) => {
+    const at = offset - skipped;
+    skipped += match.length;
+    splices.push({ at, skipped });
+    return '';
+  });
+  let next = 0, physicalOffset = 0;
+  function original(index: number) {
+    while (next < splices.length && splices[next].at <= index) physicalOffset = splices[next++].skipped;
+    return index + physicalOffset;
   }
   const tokens: CToken[] = []; let space = false, firstOnLine = true, directive = false;
   for (const match of text.matchAll(cTokenPattern)) {
@@ -34,7 +42,7 @@ export function tokenizeC(source: string, location: (start: number, end: number)
       space = true; continue;
     }
     if (firstOnLine && match[0] === '#') directive = true;
-    tokens.push({ text: match[0], location: location(positions[match.index], positions[match.index + match[0].length - 1] + 1), space, ...(preserveDirectives && directive ? {directive:true} : {}) });
+    tokens.push({ text: match[0], location: location(original(match.index), original(match.index + match[0].length - 1) + 1), space, ...(preserveDirectives && directive ? {directive:true} : {}) });
     firstOnLine = false;
     space = false;
   }

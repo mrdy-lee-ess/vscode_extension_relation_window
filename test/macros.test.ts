@@ -723,3 +723,25 @@ test('independent calls in a compressed header keep all callees past the variant
       ['a0','a1','a2','a3','a4','a5','b0','b1','b2','b3','b4','b5']);
   }
 });
+
+test('line splicing preserves the physical start and last character of every token', () => {
+  for (const newline of ['\n', '\r\n']) {
+    const splice = '\\' + newline;
+    const source = splice + '#define A' + splice + splice + 'B "한글"' + splice + newline + 'tail';
+    const locate = locationIn(source, 'file:///splices.c');
+    const tokens = tokenizeC(source, locate, true);
+    const start = source.indexOf('A'), last = source.indexOf('B'), quote = source.indexOf('"');
+    assert.deepEqual(tokens.map(token => token.text), ['#', 'define', 'AB', '"한글"', 'tail']);
+    assert.deepEqual(tokens[2].location, locate(start, last + 1));
+    assert.deepEqual(tokens[3].location, locate(quote, quote + 4));
+    assert.deepEqual(tokens[4].location, locate(source.indexOf('tail'), source.length));
+    assert.deepEqual(tokens.map(token => !!token.directive), [true, true, true, true, false]);
+  }
+});
+
+test('initializer recovery skips the syntax tree when there is no closing directive', async () => {
+  const { initializerPreprocessor } = await import('../src/initializer-preprocessor');
+  const root = { get type(): string { throw new Error('unexpected AST traversal'); } } as import('web-tree-sitter').Node;
+  const result = initializerPreprocessor(root, '#include "a.h"\nint a[]={1,};\n', true, () => true);
+  assert.deepEqual(result, { directives: [], inactive: [], contexts: [], separators: [] });
+});

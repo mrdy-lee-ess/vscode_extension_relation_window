@@ -1,6 +1,7 @@
 import { isMainThread, Worker, workerData } from 'node:worker_threads';
 import path from 'node:path';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { deserialize, serialize } from 'node:v8';
 import { rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { heartbeatTimeoutMs, startWatchdogTimer, WorkWatchdog, type EngineError } from './engine-watchdog';
@@ -15,6 +16,16 @@ if (isMainThread) {
   const searchPath = process.argv[3], navigationEnabled = process.argv[4] === '--navigation';
   let worker: Worker | undefined, lastRequest: number | undefined, resume: Uint8Array | undefined;
   let lastDiagnostics: WorkerReply | undefined;
+  let sequence = 0;
+  const checkpoint = process.argv.find(arg => /^--resume-engine=checkpoint-\d+$/.test(arg));
+  if (checkpoint) {
+    const filename = path.join(process.argv[2], checkpoint.slice('--resume-engine='.length));
+    const state = deserialize(readFileSync(filename));
+    resume = Uint8Array.from(state.resume);
+    lastDiagnostics = state.diagnostics;
+    unlinkSync(filename);
+    process.send!({type: 'checkpoint-ready'});
+  }
   const retired = new WeakSet<Worker>();
   const analysisWork = new WorkWatchdog(), navigationWork = new WorkWatchdog();
   let failed = false;
@@ -102,9 +113,17 @@ if (isMainThread) {
         resume = message.resume;
         worker = undefined;
         retired.add(current);
+        const savedSequence = sequence;
         void current.terminate().then(async () => {
           if (!worker) global.gc?.();
           if (pages) await rm(pages, { recursive: true, force: true });
+          if (process.argv.includes('--compact-idle') && !worker && !activeNavigation && resume &&
+              savedSequence === sequence && process.memoryUsage.rss() > 256 * 1024 ** 2 && process.connected) {
+            // Private pins remain under the host-owned scratch directory. A
+            // later command invalidates this offer in both processes.
+            writeFileSync(path.join(scratch, 'checkpoint-' + process.pid), serialize({ resume, diagnostics: lastDiagnostics }), {mode: 0o600});
+            process.send!({type: 'engine-idle-checkpoint', sequence});
+          }
         }).catch(() => {});
       }
       relay(message);
@@ -114,6 +133,7 @@ if (isMainThread) {
   commands.on('line', line => {
     const request = JSON.parse(line) as { type?: string; id: number; active?: boolean; sequence?: number };
     if (failed) return;
+    if (request.type !== 'watchdog-ping' && request.type !== 'foreground' && request.type !== 'diagnostics') sequence++;
     if (request.type === 'watchdog-ping') {
       const { sequence } = request;
       if (sequence !== undefined && Number.isSafeInteger(sequence) && sequence > received) {

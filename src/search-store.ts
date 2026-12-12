@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
@@ -74,15 +74,25 @@ export class SearchStore {
       PRAGMA cache_size=-4096; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS paths(id INTEGER PRIMARY KEY, uri TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY AUTOINCREMENT, paged TEXT);
-      CREATE TABLE IF NOT EXISTS rows(rev INTEGER REFERENCES revisions ON DELETE CASCADE,
+      CREATE TABLE IF NOT EXISTS field_groups(id INTEGER PRIMARY KEY, field INTEGER NOT NULL, digest BLOB NOT NULL, UNIQUE(field,digest));
+      CREATE TABLE IF NOT EXISTS revision_fields(rev INTEGER REFERENCES revisions ON DELETE CASCADE, field INTEGER NOT NULL,
+        gid INTEGER NOT NULL REFERENCES field_groups, PRIMARY KEY(rev,field)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS revisions_per_group ON revision_fields(gid,field,rev);
+      CREATE TABLE IF NOT EXISTS group_rows(gid INTEGER REFERENCES field_groups ON DELETE CASCADE,
         field INTEGER, pos INTEGER, name TEXT, sid INTEGER, owner INTEGER, member INTEGER, anon INTEGER, folded TEXT,
-        PRIMARY KEY(rev,field,pos)) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS names ON rows(name,field);
-      CREATE INDEX IF NOT EXISTS ids ON rows(sid) WHERE sid IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS owners ON rows(owner,field) WHERE owner IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS members ON rows(member,name) WHERE member IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS anonymous ON rows(anon) WHERE anon IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS functions ON rows(folded) WHERE folded IS NOT NULL;
+        PRIMARY KEY(gid,field,pos)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS names ON group_rows(name,field);
+      CREATE INDEX IF NOT EXISTS ids ON group_rows(sid) WHERE sid IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS owners ON group_rows(owner,field) WHERE owner IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS members ON group_rows(member,name) WHERE member IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS anonymous ON group_rows(anon) WHERE anon IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS functions ON group_rows(folded) WHERE folded IS NOT NULL;
+      CREATE VIEW IF NOT EXISTS rows AS
+        SELECT rf.rev,r.field,r.pos,r.name,r.sid,r.owner,r.member,r.anon,r.folded
+        FROM group_rows r JOIN revision_fields rf ON rf.gid=r.gid AND rf.field=r.field;
+      CREATE TRIGGER IF NOT EXISTS unused_search_group AFTER DELETE ON revision_fields BEGIN
+        DELETE FROM field_groups WHERE id=OLD.gid AND NOT EXISTS(SELECT 1 FROM revision_fields WHERE gid=OLD.gid);
+      END;
       CREATE TABLE IF NOT EXISTS active(view TEXT, rev INTEGER, position INTEGER, arrival INTEGER,
         file_key TEXT, packet TEXT, PRIMARY KEY(view,rev)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS active_revision ON active(rev);
@@ -112,20 +122,46 @@ export class SearchStore {
     return Number.isSafeInteger(key) ? key : '@' + id;
   }
   write(file: NavigationKeys, encodePages?: (stage?: (data: Uint8Array) => number) => void): SearchRevision {
-    const add = this.statement('INSERT INTO rows VALUES(?,?,?,?,?,?,?,?,?)');
+    const add = this.statement('INSERT INTO group_rows VALUES(?,?,?,?,?,?,?,?,?)');
     let paged: string | undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const rev = Number(this.statement('INSERT INTO revisions DEFAULT VALUES').run().lastInsertRowid);
       let hints = false;
-      for (const [i, s] of file.symbols.entries()) add.run(rev, 0, i, s.name, this.key(s.id, true), null, s.memberOf ? this.key(s.memberOf, true) : null,
-        s.anonymousMemberOf ? this.key(s.anonymousMemberOf, true) : null, s.kind === 'function' && s.definition ? s.name.toLowerCase() : null);
       for (const [field, key] of navigationFields.entries()) {
-        if (key === 'symbols') continue;
-        for (const [i, ref] of (file[key] ?? []).entries()) {
-          const outgoing = key === 'functionArguments' || ref.callKind === 'registered' || (ref.kind === 'call' && ref.access);
-          add.run(rev, field, i, ref.name, null, outgoing && ref.functionId ? this.key(ref.functionId, true) : null, null, null, null);
-          if (key === 'references' && (ref.callKind === 'ai-candidate' || ref.callKind === 'user-confirmed')) hints = true;
+        const records = file[key];
+        if (!records?.length) continue;
+        // SQL search keys are independent of text offsets, evidence, and other
+        // navigation fields. Materialize only a bounded chunk while hashing.
+        const digest = createHash('sha256');
+        let chunk = '';
+        for (const row of records) {
+          let tuple;
+          if (key === 'symbols') {
+            const s = row as NavigationKeys['symbols'][number];
+            tuple = [s.name, s.id, s.memberOf ?? null, s.anonymousMemberOf ?? null, s.kind === 'function' && s.definition ? s.name.toLowerCase() : null];
+          } else {
+            const r = row as NavigationKeys['references'][number];
+            const outgoing = key === 'functionArguments' || r.callKind === 'registered' || (r.kind === 'call' && r.access);
+            tuple = [r.name, outgoing && r.functionId ? r.functionId : null];
+            if (key === 'references' && (r.callKind === 'ai-candidate' || r.callKind === 'user-confirmed')) hints = true;
+          }
+          chunk += JSON.stringify(tuple);
+          if (chunk.length >= 16384) { digest.update(chunk); chunk = ''; }
+        }
+        const hash = digest.update(chunk).digest();
+        const created = this.statement('INSERT OR IGNORE INTO field_groups(field,digest) VALUES(?,?)').run(field,hash);
+        const gid = Number(created.changes ? created.lastInsertRowid : this.statement('SELECT id FROM field_groups WHERE field=? AND digest=?').get(field,hash)!.id);
+        this.statement('INSERT INTO revision_fields VALUES(?,?,?)').run(rev,field,gid);
+        if (!created.changes) continue;
+        if (key === 'symbols') {
+          for (const [i, s] of file.symbols.entries()) add.run(gid, 0, i, s.name, this.key(s.id, true), null, s.memberOf ? this.key(s.memberOf, true) : null,
+            s.anonymousMemberOf ? this.key(s.anonymousMemberOf, true) : null, s.kind === 'function' && s.definition ? s.name.toLowerCase() : null);
+        } else {
+          for (const [i, ref] of file[key]!.entries()) {
+            const outgoing = key === 'functionArguments' || ref.callKind === 'registered' || (ref.kind === 'call' && ref.access);
+            add.run(gid, field, i, ref.name, null, outgoing && ref.functionId ? this.key(ref.functionId, true) : null, null, null, null);
+          }
         }
       }
       if (encodePages && this.filename !== ':memory:') {

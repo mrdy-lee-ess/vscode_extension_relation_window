@@ -14,7 +14,7 @@ const callbackTargetKey = (ref: ReferenceRecord) => `${callsiteKey(ref)}:${ref.t
 class FileBuckets<T extends SymbolRecord | ReferenceRecord> {
   private paged = false;
   constructor(private load: (row: Stored<T>) => T) {}
-  private names = new Map<string, { uri: string; row: Stored<T> } | Map<string, Stored<T>[]>>();
+  private names = new Map<string, { uri: string; row: Stored<T> } | Map<string, Stored<T> | Stored<T>[]>>();
   private cache = new Map<string, Stored<T>[]>();
   clear() { this.names.clear(); this.cache.clear(); this.paged = false; }
   add(uri: string, keys: { name: string }[], records: T[], first?: number) {
@@ -23,11 +23,11 @@ class FileBuckets<T extends SymbolRecord | ReferenceRecord> {
       const row = first === undefined ? records[i] : first + i;
       const existing = this.names.get(record.name);
       if (!existing) { this.names.set(record.name, { uri, row }); continue; }
-      const files = existing instanceof Map ? existing : new Map([[existing.uri, [existing.row]]]);
+      const files = existing instanceof Map ? existing : new Map<string, Stored<T> | Stored<T>[]>([[existing.uri, existing.row]]);
       if (files !== existing) this.names.set(record.name, files);
-      let bucket = files.get(uri);
-      if (!bucket) files.set(uri, bucket = []);
-      bucket.push(row);
+      const bucket = files.get(uri);
+      if (Array.isArray(bucket)) bucket.push(row);
+      else files.set(uri, bucket === undefined ? row : [bucket, row]);
       this.cache.delete(record.name);
     }
   }
@@ -56,7 +56,9 @@ class FileBuckets<T extends SymbolRecord | ReferenceRecord> {
   inFile(name: string, uri: string): T[] {
     const files = this.names.get(name);
     if (!(files instanceof Map)) return files?.uri === uri ? [this.load(files.row)] : [];
-    const rows = files.get(uri) ?? [];
+    const rows = files.get(uri);
+    if (rows === undefined) return [];
+    if (!Array.isArray(rows)) return [this.load(rows)];
     return this.paged ? rows.map(this.load) : rows as T[];
   }
 }
@@ -111,10 +113,22 @@ export class RelationIndex {
   }
   // A flow page's temporary locals must not outlive the decoded program.
   private layouts = new WeakMap<SymbolRecord, { type: SymbolRecord['type']; value: ReturnType<MemberResolver['layout']> }>();
+  private layoutFields = new Map<string, SymbolRecord[]>();
+  private fieldsFor(id: string, name?: string) {
+    if (this.search) return this.search.members(id, name);
+    const fields = this.members.get(id);
+    if (!fields) return [];
+    if (name !== undefined) return (fields.get(name) ?? []).map(this.load);
+    const previous = this.layoutFields.get(id);
+    if (previous) return previous;
+    const rows = [...fields.values()].flat().map(this.load);
+    if (this.mode === 'bindings') this.layoutFields.set(id, rows);
+    return rows;
+  }
   private memberResolver = new MemberResolver({
     symbols: name => this.symbolsNamed(name),
     symbol: id => this.symbol(id),
-    fields: (id, name) => this.search ? this.search.members(id, name) : (name === undefined ? [...(this.members.get(id)?.values() ?? [])].flat() : this.members.get(id)?.get(name) ?? []).map(this.load),
+    fields: (id, name) => this.fieldsFor(id, name),
     anonymous: id => this.search ? this.search.anonymous(id) : (this.anonymousMembers.get(id) ?? []).map(this.load),
     visibleFiles: uri => this.visibleFiles(uri),
     identifier: (name, location) => this.resolve({ id: '', name, location, kind: 'reference', conditions: [] })
@@ -133,6 +147,7 @@ export class RelationIndex {
     this.callbackRegistrations.clear();
     this.members.clear(); this.anonymousMembers.clear(); this.filesByName.clear(); this.visibility.clear();
     this.clearIncludes();
+    this.layoutFields.clear();
     this.layouts = new WeakMap();
   }
   updateRelations(current: FileAnalysis, patch: Partial<Omit<FileAnalysis, 'text'>>) {
@@ -221,6 +236,7 @@ export class RelationIndex {
     this.targets.clear();
     const previous = this.files.get(key);
     if (previous) this.unindex(previous);
+    this.layoutFields.clear();
     this.layouts = new WeakMap(); this.visibility.clear();
     this.files.set(key, current);
     const basename = current.uri.split('/').pop()!;
@@ -249,6 +265,7 @@ export class RelationIndex {
   private unindex(file: FileAnalysis) {
     this.clearIncludes();
     this.targets.clear();
+    this.layoutFields.clear();
     this.layouts = new WeakMap();
     this.visibility.clear();
     const basename = file.uri.split('/').pop()!;

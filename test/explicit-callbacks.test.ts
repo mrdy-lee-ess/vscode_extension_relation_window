@@ -48,7 +48,7 @@ test('registration scans do not retain the next file’s call table while proces
   const derived = suggestExplicitCallbacks(files, files, { onProgress: progress => {
     if (progress.symbol === 'run_one') readsAtFirstBody ??= reads;
   } });
-  assert.equal(readsAtFirstBody, 2, 'only the existing-candidate and condition scans should read the next file');
+  assert.equal(readsAtFirstBody, 1, 'only the existing-candidate scan should read the next file');
   for (const file of derived) {
     const call = file.references.find(ref => ref.callKind === 'registered');
     assert.ok(call?.targetId?.startsWith(file.uri + '#'));

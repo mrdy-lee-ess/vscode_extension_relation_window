@@ -1,7 +1,9 @@
+import { literalArguments, pagedFlow, readFormal, visitArguments } from './flow-program-index';
 import { registrationField } from './registration-storage';
 import { FileAnalysis, FlowExpression, FlowProgram, Location, ReferenceRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 
+type Name = Extract<FlowExpression, { kind: 'name' }>;
 type Call = Extract<FlowExpression, { kind: 'call' }>;
 type Evidence = { location: Location; reason: string };
 function expression(expr: FlowExpression): string {
@@ -26,44 +28,30 @@ export class FunctionArguments {
     if (trackFormals) this.formals = new WeakMap();
     for (const file of files) this.files.set(fileKey(file), file);
     const names = index.functionIdentifiers();
-    const direct = (source: ReferenceRecord, value: FlowExpression, call: Call, n: number, conditional = false) => {
-      if (value.kind === 'address' || value.kind === 'cast') { direct(source, value.object, call, n, conditional); return; }
-      if (value.kind === 'choice') { value.values.forEach(part => direct(source, part, call, n, true)); return; }
-      if (value.kind === 'sequence') { if (value.values.length) direct(source, value.values[value.values.length - 1], call, n, conditional); return; }
-      if (value.kind !== 'name' || (value.localId && !value.globalFallback) || !names.has(value.name)) return;
+    const direct = (key: string, value: Name, call: Call, n: number, conditional: boolean) => {
+      if (!names.has(value.name)) return;
+      const source = this.callsIn(key).get(call.key);
+      if (!source) return;
       const candidates = index.resolveReference({ id: '', name: value.name, location: value.location, kind: 'reference', conditions: [], macroIds: [] });
       const targets = candidates.filter(s => s.kind === 'function');
       const reasons = [...(conditional ? ['Conditional argument expression'] : []), ...(value.globalFallback ? ['Conditional symbol binding'] : [])];
       this.record(source, call, n, new Map(targets.map(s => [s.id, []])), false, conditional || !!value.globalFallback || candidates.length > 1, reasons);
     };
-    const visit = (value: unknown, key: string, program?: FlowProgram) => {
-      if (!value || typeof value !== 'object') return;
-      if (Array.isArray(value)) { for (const part of value) visit(part, key, program); return; }
-      const node = value as Record<string, unknown>;
-      // The sparse graph needs parameter use before wiring calls. Record it
-      // during this scan so a spilled program need not be decoded again.
-      if (program && node.kind === 'name') {
-        for (const id of [node.localId, ...(node.alternatives as string[] ?? [])]) {
-          const n = program.params.indexOf(id as string);
-          if (n < 0) continue;
-          let used = this.formals!.get(program);
-          if (!used) this.formals!.set(program, used = []);
-          if (!used.includes(n)) used.push(n);
-        }
-        return;
-      }
-      if (node.kind === 'call') {
-        const call = value as Call, source = this.callsIn(key).get(call.key);
-        if (source) call.args.forEach((arg, n) => direct(source, arg, call, n));
-      }
-      for (const field of Object.keys(node)) if (field !== 'location' && field !== 'type' && field !== 'path') visit(node[field], key, program);
-    };
     for (const file of files) {
       const key = fileKey(file);
       const track = trackFormals && file.programs && file.analysisPolicy?.propagateCallbacks !== false;
-      for (const program of file.programs ?? registrationField(file, 'registrationPrograms') ?? [])
-        visit(program.body, key, track && program.params.length ? program : undefined);
-      for (const program of file.argumentPrograms ?? []) visit(program.body, key);
+      const scan = (program: FlowProgram, trackParameters: boolean) => {
+        const page = pagedFlow.get(program);
+        if (trackParameters && page?.read.length) this.formals!.set(program, page.read);
+        if (page?.arguments && !page.arguments.some(name => names.has(name))) return;
+        const read = !page && trackParameters && program.params.length ? [] as number[] : undefined;
+        visitArguments(program.body, call => {
+          call.args.forEach((arg, n) => literalArguments(arg, (value, conditional) => direct(key, value, call, n, conditional)));
+        }, read ? value => readFormal(program, value, read) : undefined);
+        if (read?.length) this.formals!.set(program, read);
+      };
+      for (const program of file.programs ?? registrationField(file, 'registrationPrograms') ?? []) scan(program, !!track);
+      for (const program of file.argumentPrograms ?? []) scan(program, false);
     }
   }
   parametersRead(program: FlowProgram) { return this.formals?.get(program) ?? []; }

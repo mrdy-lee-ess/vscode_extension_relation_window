@@ -724,6 +724,29 @@ test('disk cache restores unchanged startup without parses or relationship passe
   assert.ok(workspace.index.relations(task.id, 'callees').some(group => group.name === 'next_target'));
 });
 
+test('cache restoration preserves published source order when discovery reverses and one source changes', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-restore-order-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = ['z.c', 'a.c', 'm.c'].map(uri);
+  const order = files.map(file => file.toString());
+  const sources = new Map(order.map((key, i) => [key, `void f${i}(void){}`]));
+  const first = fixture(t, files, { storage, sources }).workspace;
+  await first.ready;
+  await first.dispose();
+
+  sources.set(order[1], 'void replacement(void){}');
+  const reversed = files.slice().reverse();
+  const next = fixture(t, reversed, { storage, sources }).workspace;
+  await next.ready;
+  assert.equal(next.diagnostics.index.cache.restored, 2);
+  assert.equal(next.diagnostics.index.sourceParses, 1);
+  assert.deepEqual([...next.sourceFiles.keys()], order);
+  const manifest = JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.entries.map(entry => entry.uri), order);
+  await next.reindex();
+  assert.deepEqual([...next.sourceFiles.keys()], reversed.map(file => file.toString()));
+});
+
 for (const hadCache of [false, true]) test(`an unchanged project does not retry a cache write rejected for size (existing cache: ${hadCache})`, async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-workspace-cache-limit-'));
   t.after(() => rm(storage, { recursive: true, force: true }));
@@ -765,10 +788,11 @@ test('cache startup validates content, additions and removals made while the edi
   await first.ready; await bounded(first.whenIdle()); first.dispose();
   sources.set(files[0].toString(), latest.replaceAll('new_target', 'old_target'));
   const added = uri('added.c'); sources.set(added.toString(), 'void added(void){}');
-  const { workspace } = fixture(t, [files[0], added], { storage, sources });
+  const { workspace } = fixture(t, [added, files[0]], { storage, sources });
   await workspace.ready; await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.sourceParses, 2);
   assert.equal(workspace.index.files.has(files[1].toString()), false);
+  assert.deepEqual([...workspace.sourceFiles.keys()], [added.toString(), files[0].toString()]);
   const task = workspace.index.symbols().find(symbol => symbol.name === 'task');
   assert.ok(workspace.index.relations(task.id, 'callees').some(group => group.name === 'old_target'));
 });
@@ -2365,4 +2389,16 @@ test('header signature changes reach basic navigation, detailed navigation and r
     await bounded(next.resumeAnalysis());
     assert.equal(links(next), expected, 'header-only edit after restore');
   }
+});
+
+test('editing a source keeps the published file order for incremental analysis and cache saves', async t => {
+  const files = [uri('first.c'), uri('edited.c'), uri('last.c')];
+  const sources = new Map(files.map((file, i) => [file.toString(), 'void original' + i + '(void){}']));
+  const { workspace } = fixture(t, files, { sources });
+  await bounded(workspace.ready);
+  const order = () => Array.from(workspace.workerVersions(), ([key]) => key);
+  assert.deepEqual(order(), files.map(String));
+  sources.set(files[1].toString(), 'void edited(void){}');
+  await bounded(workspace.enqueue(files[1]));
+  assert.deepEqual(order(), files.map(String));
 });

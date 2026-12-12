@@ -13,6 +13,7 @@ export interface InitializerRecovery {
 // Recover only balanced conditional groups fully contained in an initializer.
 export function initializerPreprocessor(root: Node, text: string, skipInactive: boolean, validCondition: (condition: string) => boolean): InitializerRecovery {
   const result: InitializerRecovery = { directives: [], inactive: [], contexts: [], separators: [] };
+  if (!/#[\t ]*endif\b/.test(text)) return result;
   const lists: Range[] = [], protectedRanges: Range[] = [], pending = [root];
   while (pending.length) {
     const node = pending.pop()!;
@@ -20,7 +21,6 @@ export function initializerPreprocessor(root: Node, text: string, skipInactive: 
     else if (['preproc_def', 'preproc_function_def', 'preproc_include', 'preproc_call'].includes(node.type)) protectedRanges.push({ start: node.startIndex, end: node.endIndex });
     else pending.push(...node.namedChildren);
   }
-  if (!text.includes('#')) return result;
   const tokens = tokenizeC(text, locationIn(text, ''));
   const hashes = new Set(tokens.filter(token => token.text === '#').map(token => token.location.start));
   // Positional initializers can be damaged so badly that the grammar loses

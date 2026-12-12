@@ -1,3 +1,5 @@
+import { derivePrivateEdit } from './private-function-edit';
+import { capturePublishedNavigation, restorePublishedNavigation, readNavigationSnapshot, writeNavigationSnapshot, copyNavigationSnapshot } from './navigation-restart-cache';
 import { ResidentAnalysis, fileCounts, FileCounts, flowWeight } from './resident-analysis';
 import { snapshotDependencies } from './snapshot-dependencies';
 import { reviseAnalysis, WorkerReferences } from './worker-references';
@@ -10,9 +12,9 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { createAnalyzer } from './analyzer';
 import { FileAnalysis, ReferenceRecord, fileKey } from './model';
 import { AnalysisPhase, WorkerDiagnostics } from './diagnostics';
-import { AnalysisCache, CachedAnalysis, CacheSaveResult, PinnedRecord } from './analysis-cache';
+import { AnalysisCache, CachedAnalysis, CacheSaveResult, maxGenerationBytes, PinnedRecord } from './analysis-cache';
 import { SearchStore } from './search-store';
-import { encodeNavigation, shouldPage } from './navigation-pages';
+import { encodeNavigation, shouldPage, isNavigationPacket, type NavigationPacket, type PublishedSymbolPages } from './navigation-pages';
 import { packRegistrations } from './registration-storage';
 import { IncrementalAnalysis } from './incremental-analysis';
 import { BuildAnalysis } from './build-analysis';
@@ -87,7 +89,7 @@ async function readDiskSource(uri: string, encoding?: string) {
 type Request = { id: number; uri: string; text: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean; type?: 'analyze'; reuseSourceText?: boolean }
   | { type: 'analyze-disk'; id: number; uri: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][] }
-  | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[] }
+  | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[]; includeOrder?: boolean }
   | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean }
   | { type: 'cache-save'; id: number; cancellation?: SharedArrayBuffer; versions: [string, number, number][] }
@@ -110,12 +112,20 @@ function sourceStamp(file: FileAnalysis, original: FileAnalysis, version: number
   if (stamp === undefined) { stamp = ++serial; stamps.set(file, stamp); }
   return stamp;
 }
-function forIndex(file: FileAnalysis): FileAnalysis {
+function navigationFacts(file: FileAnalysis): FileAnalysis {
   const descriptors = Object.getOwnPropertyDescriptors(file);
   for (const key of ['programs', 'initializers', 'argumentPrograms', 'packedRegistrations', 'registrationPrograms', 'registrationInitializers',
     'statementConditions', 'preprocessor', 'functions', 'directives', 'splitStatements'] as const) delete descriptors[key];
-  const navigation = Object.defineProperties({}, descriptors) as FileAnalysis;
-  return workerData.isolated ? encodeNavigation(navigation, searchStore) : navigation;
+  return Object.defineProperties({}, descriptors) as FileAnalysis;
+}
+const publishedSymbolPages: PublishedSymbolPages = new WeakMap();
+const publishedLayouts = new WeakMap<FileAnalysis, NavigationPacket['navigation']>();
+function forIndex(file: FileAnalysis): FileAnalysis {
+  const navigation = navigationFacts(file);
+  if (!workerData.isolated) return navigation;
+  const packet = encodeNavigation(navigation, searchStore, publishedSymbolPages);
+  if (isNavigationPacket(packet) && packet.navigation.search?.paged) publishedLayouts.set(file, packet.navigation);
+  return packet;
 }
 function retainFacts(current: ReferenceRecord[]|undefined, basic: ReferenceRecord[]|undefined) {
   const ids=new Set(current?.map(ref=>ref.id));const extra=basic?.filter(ref=>!ids.has(ref.id));
@@ -271,17 +281,38 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
       if (request.type === 'cache-init') {
         if (cacheConfig?.directory !== request.directory || cacheConfig.key !== request.key) archive.validated = false;
         cache = await openCache(request); restored.clear(); savedVersions.clear(); derivedSnapshot = undefined;
-        send({ id: request.id, result: { state: cache.state,
+        send({ id: request.id, result: { state: cache.state, ...(request.includeOrder && { order: cache.publishedOrder }),
           ...(cache.reason ? { reason: cache.reason } : {}), ...(cache.savedVersion === undefined ? {} : { savedVersion: cache.savedVersion }) } }); return;
       }
       if (request.type === 'cache-restore') {
-        const record = !memoryPressure() ? await cache?.restore(request.uri, request.text ?? await readDiskSource(request.uri, request.encoding), request.skip, request.expandMacros !== false, request.propagateCallbacks !== false) : undefined;
+        if (memoryPressure()) { send({ id: request.id, result: { hit: false } }); return; }
+        const text = request.text ?? await readDiskSource(request.uri, request.encoding);
+        const expand = request.expandMacros !== false, propagate = request.propagateCallbacks !== false;
+        const directory = cache?.publishedDirectory;
+        const pinned = referenceStore && directory && archive.pin(cache!, scratch!, storageCheckpoint)?.get(request.uri);
+        const verified = !!pinned && cache!.verifyPinned(pinned, text, request.skip, expand);
+        if (pinned && verified) {
+          const snapshot = readNavigationSnapshot(directory!, pinned.entry.digest, request.uri, propagate);
+          const packet = snapshot?.pages && restorePublishedNavigation(snapshot, text, searchStore);
+          if (snapshot && (!snapshot.pages || packet)) {
+            remove(request.uri);
+            const stamp = ++serial;
+            count(snapshot.counts, 1);
+            archive.files.set(request.uri, { id: request.id, stamp, page: pinned, counts: snapshot.counts, weight: snapshot.weight });
+            archive.dependencies.set(request.uri, snapshot.dependencies);
+            snapshot.file.text = text;
+            const file = packet || (workerData.isolated ? encodeNavigation(snapshot.file, searchStore) : snapshot.file);
+            report(true);
+            send({ id: request.id, result: { hit: true, file, stamp } });
+            return;
+          }
+        }
+        const record = await cache?.restore(request.uri, text, request.skip, expand, propagate);
         if (!record) { send({ id: request.id, result: { hit: false, ...(cache?.state === 'invalid' ? { invalid: true } : {}) } }); return; }
         remove(request.uri);
         const counts = fileCounts(record.raw);
         count(counts, 1);
-        const page = referenceStore && cache?.canValidateRelations && !record.raw.context &&
-          archive.pin(cache, scratch!, storageCheckpoint)?.get(request.uri);
+        const page = pinned && cache?.canValidateRelations && !record.raw.context && (!pinned.entry.compressedDigest || verified) ? pinned : undefined;
         if (page) {
           const stamp = ++serial;
           archive.files.set(request.uri, { id: request.id, stamp, page, counts, weight: record.flowWeight });
@@ -348,6 +379,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           const checkCancellation = () => {
             if (cancellation && Atomics.load(cancellation, 0)) throw new Error('Cache save cancelled');
           };
+          const previousDirectory = cache.publishedDirectory;
           result = await cache.save(records(), reusable, () => {
             storageCheckpoint();
             checkCancellation();
@@ -357,9 +389,31 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             if (canRelease && !result.skipped && cache.canValidateRelations) {
               const pins = next.pin(cache, scratch!, storageCheckpoint);
               if (pins) {
+                const directory = cache.publishedDirectory!;
+                let remaining = maxGenerationBytes;
+                for (const page of pins.values()) remaining -= page.bytes;
                 for (const [uri, id, stamp] of versions) {
+                  storageCheckpoint();
                   const held = archive.files.get(uri);
-                  next.files.set(uri, { id, stamp, page: pins.get(uri)!,
+                  const page = pins.get(uri)!;
+                  if (page.entry.compressedDigest && remaining > 32) {
+                    if (held && previousDirectory) {
+                      remaining -= copyNavigationSnapshot(previousDirectory, directory, uri, remaining);
+                    } else if (!held) {
+                      const input = raw.get(uri)!;
+                      if (!input.file.context) {
+                        const derived = derivedSnapshot!.get(uri)!.file;
+                        const file = navigationFacts(derived);
+                        file.text = '';
+                        const facts = { file, counts: input.counts, dependencies: next.dependencies.get(uri)!,
+                          weight: weights.get(uri)!, callbacks: input.file.analysisPolicy?.propagateCallbacks ?? true };
+                        const layout = publishedLayouts.get(derived);
+                        const snapshot = layout && searchStore && capturePublishedNavigation(facts, layout, searchStore);
+                        remaining -= writeNavigationSnapshot(directory, page.entry.digest, snapshot || facts, remaining);
+                      }
+                    }
+                  }
+                  next.files.set(uri, { id, stamp, page,
                     counts: held?.counts ?? raw.get(uri)!.counts,
                     weight: held ? held.weight : weights.get(uri) });
                 }
@@ -410,7 +464,27 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           send({ id: request.id, result: { stale: false, cancelled: true, files: [] } });
           phase('idle');
         };
-        if (archive.files.size) {
+        const [single] = raw.values();
+        let privateResult: FileAnalysis | undefined;
+        if (!buildActive && callbacks && raw.size === 1 && archive.files.size) {
+          try {
+            const previous = archive.validated || !!cache?.matches(request.versions.map(([uri]) => uri)) &&
+              request.versions.every(([uri, id, stamp]) => {
+                if (uri === single.file.uri) return id === single.id;
+                const held = archive.files.get(uri);
+                return held?.id === id && held.stamp === stamp;
+              });
+            privateResult = await derivePrivateEdit(parser, archive, single.file, request.versions, single.skip, previous, control, memoryPressure, storageCheckpoint);
+          } catch {
+            // The older private snapshot is optional when the edited source
+            // can be recomputed from its new bytes and the other inputs.
+          } finally {
+            // Scoped macro and pointer caches retain the decoded include set.
+            parser.reset();
+          }
+          if (control.shouldCancel()) { cancelRestore(); return; }
+        }
+        if (archive.files.size && !privateResult) {
           const selected = !buildActive ? archive.select(raw, callbacks) : undefined;
           if (!await activate(selected, control.shouldCancel)) { cancelRestore(); return; }
         }
@@ -418,7 +492,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         let versionsInUse = residentVersions();
         let files = versionsInUse.map(([uri]) => raw.get(uri)!.file);
         let archivedFlowWeight = 0;
-        if (archive.files.size && callbacks) {
+        if (archive.files.size && callbacks && !privateResult) {
           // A slice must use the same propagation method as a full analysis.
           for (const held of archive.files.values()) archivedFlowWeight += held.weight ?? 0;
           const expanded = !files.length ? [] : parser.expand(files, memoryPressure, true, { ...control, workBudget: new AnalysisWorkBudget(undefined, true) });
@@ -433,7 +507,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         // With no detailed work configured, the final pass already computes the basic facts.
         const basicOnly = files.length > 0 && request.analyzeCallbacks === false && !request.buildProfile && !request.buildPending &&
           files.every(file => file.expandMacros === false);
-        const basic = basicOnly ? undefined : basicIncremental.derive(files, dirty => parser.basic(dirty, control, memoryPressure), false);
+        const basic = basicOnly || privateResult ? undefined : basicIncremental.derive(files, dirty => parser.basic(dirty, control, memoryPressure), false);
         const derive = (inputs: FileAnalysis[], cache: IncrementalAnalysis, budget = new AnalysisWorkBudget(undefined, true)) => {
           phase('macros');
           const expanded = parser.expand(inputs, memoryPressure, request.analyzeCallbacks, { ...control, workBudget: budget });
@@ -489,7 +563,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             buildCacheFailed = saved?.saved === false && !isCancelled();
           }
         }
-        let derived = basic && (buildFiles?.length || request.buildPending) ? basic : derive(files, incremental);
+        let derived = privateResult ? [privateResult] : basic && (buildFiles?.length || request.buildPending) ? basic : derive(files, incremental);
         const cancelled = control.shouldCancel();
         if(basic && (cancelled||derived.some(file=>file.issues.some(issue=>/memory budget/i.test(issue))))){
           let remaining=64-basic.reduce((total,file)=>total+(file.callbackDiagnostics?.filter(detail=>detail.kind==='cancelled').length??0),0);

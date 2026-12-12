@@ -1,4 +1,4 @@
-import { inflateRawSync } from 'node:zlib';
+import { inflateRawSync, zstdDecompressSync } from 'node:zlib';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
 import { inferPointerCalls } from '../src/pointer-targets';
 import { test } from 'node:test';
@@ -694,7 +694,7 @@ test('sparse callback setup reuses parameter reads from argument extraction for 
   const [result] = inferPointerCalls([file], undefined, {}, true, { workBudget: new AnalysisWorkBudget({ functionWork: 100000, projectWork: 1 }, true) });
   const inferred = result.references.filter(r => r.callKind === 'inferred').map(r => r.name).sort();
   assert.deepEqual(inferred, ['first', 'second']);
-  assert.equal(reads, 2 * variants.length, 'one argument scan and one propagation scan per body');
+  assert.equal(reads, variants.length, 'only propagation decodes bodies that pass no function literals');
 });
 
 test('sparse setup uses paged local names and keeps static registrations without scanning all local records', async t => {
@@ -789,7 +789,8 @@ test('worker reference pages share repeated source prefixes without changing ext
   store.clear();
   assert.deepEqual(retained.references, rows);
   const stored = fs.readFileSync(path.join(folder, fs.readdirSync(folder).find(name => /^\d+$/.test(name))!));
-  assert.ok(inflateRawSync(stored).length < initial / 2, 'each row repeated the source path');
+  const unpack = zstdDecompressSync ?? inflateRawSync;
+  assert.ok(unpack(stored).length < initial / 2, 'each row repeated the source path');
 });
 
 test('a raw and derived reference comparison decodes each table only once per file', async t => {
@@ -802,6 +803,9 @@ test('a raw and derived reference comparison decodes each table only once per fi
   const edited = derived.references;
   assert.ok(file.references === rows);
   assert.ok(derived.references === edited);
+  const retained = fs.readdirSync(folder).length;
+  assert.equal(reviseAnalysis(file, {references: rows, issues: ['one warning']}).references, rows);
+  assert.equal(fs.readdirSync(folder).length, retained, 'rewrote the paired source page for a metadata change');
   void input('file:///b.c').references;
   assert.ok(file.references !== rows);
 });
@@ -824,4 +828,34 @@ test('a binding index releases layouts of discarded flow locals and still caches
   assert.equal(index.layout(symbol), live);
   index.update(file);
   assert.notEqual(index.layout(symbol), live);
+});
+
+test('a large translation unit can decode one group of programs independently', async t => {
+  const parser = await create(), dir = mkdtempSync(path.join(tmpdir(), 'dynsight-flow-groups-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = parser.analyze('file:///large.c', Array.from({ length: 20 }, (_, n) => 'int f'+n+'(void){return '+n+';}').join(''));
+  for (const [i, program] of file.programs!.entries()) program.body = [{ kind: 'return',
+    value: { kind: 'unknown', reason: 'x'.repeat(64 * 1024) + i, location: file.symbols[i].location } }];
+  new WorkerReferences(dir).retain(file);
+  const pages = fs.readdirSync(dir).filter(name => name.startsWith('flow-'));
+  assert.ok(pages.length >= 2);
+  const first = file.programs![0].body[0], last = file.programs!.at(-1)!.body[0];
+  assert.equal(first.kind === 'return' && first.value.kind === 'unknown' && first.value.reason?.slice(-1), '0');
+  assert.equal(last.kind === 'return' && last.value.kind === 'unknown' && last.value.reason?.slice(-2), '19');
+});
+
+test('binding layouts share the ordered fields of one aggregate and refresh after an edit', async () => {
+  const parser = await create(), index = new RelationIndex('bindings');
+  const analyze = (members: string) => {
+    const file = parser.analyze('file:///fields.c', 'struct S {' + members + '}; struct S a, b;');
+    index.update(file);
+    return ['a', 'b'].map(name => index.layout(file.symbols.find(symbol => symbol.name === name)!)![0].fields);
+  };
+  const [first, same] = analyze('int one, two;');
+  assert.deepEqual(first.map(field => field.name), ['one', 'two']);
+  assert.equal(first, same);
+  const [updated, again] = analyze('int two, three;');
+  assert.deepEqual(updated.map(field => field.name), ['two', 'three']);
+  assert.equal(updated, again);
+  assert.notEqual(first, updated);
 });

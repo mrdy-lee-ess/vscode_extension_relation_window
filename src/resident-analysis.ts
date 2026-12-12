@@ -44,6 +44,13 @@ export class ResidentAnalysis {
     }
     return this.pins;
   }
+  hasPublishedOrder(versions: readonly [string, number, number][]) {
+    if (this.pins?.size !== versions.length) return false;
+    let i = 0;
+    for (const key of this.pins.keys()) if (versions[i++][0] !== key) return false;
+    return true;
+  }
+  previousPage(uri: string) { return this.pins?.get(uri); }
   async clear() {
     const first = this.pins?.values().next().value;
     if (first) await rm(path.dirname(first.filename), { recursive: true, force: true }).catch(() => {});

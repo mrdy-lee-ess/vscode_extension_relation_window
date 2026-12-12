@@ -21,27 +21,32 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     }
     return ['call_expression','assignment_expression','update_expression'].includes(node.type) || node.namedChildren.some(hasSideEffects);
   }
-  function expression(node: Node | null | undefined, locals: FlowLocal[], ranges: Map<string, {start:number;end:number; declaration:number}>, fn: string, depth = 0): Expr {
+  function expression(node: Node | null | undefined, locals: ReadonlyMap<string, FlowLocal[]>, ranges: Map<string, {start:number;end:number; declaration:number}>, fn: string, depth = 0): Expr {
     const location = node ? locate(node) : locate(root);
     const unknown = (): Expr => ({ kind: 'unknown', location });
     if (!node || !present(node) || depth >= 48) return unknown();
+    const nodeType = node.type;
     const expr = (value: Node | null | undefined) => expression(value, locals, ranges, fn, depth + 1);
     const field = (name: string) => expr(node.childForFieldName(name));
     // A VLA bound can have side effects even though the byte count is unknown.
-    if (node.type === 'sizeof_expression') {
+    if (nodeType === 'sizeof_expression') {
       const sizes = sizeofBounds(node).filter(hasSideEffects);
       return sizes.length ? {kind:'unknown',children:sizes.map(expr),location} : unknown();
     }
-    if (['alignof_expression','attribute_specifier','attribute_declaration'].includes(node.type)) return unknown();
-    if (node.type === 'generic_expression') {
+    if (['alignof_expression','attribute_specifier','attribute_declaration'].includes(nodeType)) return unknown();
+    if (nodeType === 'generic_expression') {
       const selected = genericSelection(node);
       if (selected) return expr(selected);
       // Preserve possible writes without guessing a callable result.
       const choices = associations(node);
       return choices.some(hasSideEffects) ? {kind:'unknown',children:[{kind:'choice',values:choices.map(expr),location}],location} : unknown();
     }
-    if (node.type === 'identifier') {
-      const candidates = locals.filter(local => { const range = ranges.get(local.id)!; return local.name === node.text && range.start <= node.startIndex && range.end > node.startIndex && (local.parameter !== undefined || range.declaration <= node.startIndex); });
+    if (nodeType === 'identifier') {
+      const name = node.text, offset = node.startIndex;
+      const candidates = (locals.get(name) ?? []).filter(local => {
+        const range = ranges.get(local.id)!;
+        return range.start <= offset && offset < range.end && (local.parameter !== undefined || range.declaration <= offset);
+      });
       candidates.sort((a,b) => { const x=ranges.get(a.id)!,y=ranges.get(b.id)!; return (x.end-x.start)-(y.end-y.start) || y.declaration-x.declaration; });
       const selected:FlowLocal[]=[]; let hidden=false;
       for(const width of [...new Set(candidates.map(local=>{const range=ranges.get(local.id)!;return range.end-range.start;}))]){
@@ -50,18 +55,18 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         selected.push(...level.filter(local=>local.conditions?.length),...(unconditional?[unconditional]:[]));
         if(unconditional){hidden=true;break;}
       }
-      return {kind:'name',name:node.text,localId:selected[0]?.id,alternatives:selected.length>1?selected.slice(1).map(local=>local.id):undefined,globalFallback:selected.length>0&&!hidden,location};
+      return {kind:'name',name,localId:selected[0]?.id,alternatives:selected.length>1?selected.slice(1).map(local=>local.id):undefined,globalFallback:selected.length>0&&!hidden,location};
     }
-    if (node.type === 'number_literal' || node.type === 'null') return {kind:'number',value:node.text,location};
-    if (node.type === 'parenthesized_expression') return expr(node.namedChildren[0]);
-    if (node.type === 'cast_expression') return {kind:'cast',object:field('value'),location};
-    if (node.type === 'pointer_expression') return {kind:node.childForFieldName('operator')?.text === '&'?'address':'dereference',object:field('argument'),location};
-    if (node.type === 'field_expression') return {kind:'member',object:field('argument'),field:node.childForFieldName('field')!.text,arrow:node.childForFieldName('operator')?.text === '->',location};
-    if (node.type === 'subscript_expression') return {kind:'index',object:field('argument'),index:field('index'),location};
-    if (node.type === 'assignment_expression') return {kind:'assign',left:field('left'),right:field('right'),operator:node.childForFieldName('operator')?.text ?? '=',location};
-    if (node.type === 'update_expression') return {kind:'assign',left:field('argument'),right:unknown(),operator:'update',location};
-    if (node.type === 'conditional_expression') return {kind:'sequence',values:[field('condition'),{kind:'choice',values:[field('consequence'),field('alternative')],location}],location};
-    if (node.type === 'binary_expression' && ['&&','||'].includes(node.childForFieldName('operator')?.text ?? '')) {
+    if (nodeType === 'number_literal' || nodeType === 'null') return {kind:'number',value:node.text,location};
+    if (nodeType === 'parenthesized_expression') return expr(node.namedChildren[0]);
+    if (nodeType === 'cast_expression') return {kind:'cast',object:field('value'),location};
+    if (nodeType === 'pointer_expression') return {kind:node.childForFieldName('operator')?.text === '&'?'address':'dereference',object:field('argument'),location};
+    if (nodeType === 'field_expression') return {kind:'member',object:field('argument'),field:node.childForFieldName('field')!.text,arrow:node.childForFieldName('operator')?.text === '->',location};
+    if (nodeType === 'subscript_expression') return {kind:'index',object:field('argument'),index:field('index'),location};
+    if (nodeType === 'assignment_expression') return {kind:'assign',left:field('left'),right:field('right'),operator:node.childForFieldName('operator')?.text ?? '=',location};
+    if (nodeType === 'update_expression') return {kind:'assign',left:field('argument'),right:unknown(),operator:'update',location};
+    if (nodeType === 'conditional_expression') return {kind:'sequence',values:[field('condition'),{kind:'choice',values:[field('consequence'),field('alternative')],location}],location};
+    if (nodeType === 'binary_expression' && ['&&','||'].includes(node.childForFieldName('operator')?.text ?? '')) {
       if (!hasSideEffects(node.childForFieldName('right'))) return {
         kind:'unknown',children:hasSideEffects(node.childForFieldName('left'))?[field('left')]:undefined,location
       };
@@ -70,9 +75,9 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
       return {kind:'sequence',values:[field('left'),{kind:'choice',values:[unknown(),
         {kind:'sequence',values:[field('right'),unknown()],location}],location}],location};
     }
-    if (node.type === 'comma_expression') return {kind:'sequence',values:node.namedChildren.map(expr),location};
-    if (node.type === 'call_expression') return {kind:'call',callee:field('function'),args:node.childForFieldName('arguments')!.namedChildren.filter(n=>n.type!=='comment').map(expr),key:`${fn}${namespace}:call:${node.startIndex}:${node.endIndex}`,location};
-    if (node.type === 'initializer_list') {
+    if (nodeType === 'comma_expression') return {kind:'sequence',values:node.namedChildren.map(expr),location};
+    if (nodeType === 'call_expression') return {kind:'call',callee:field('function'),args:node.childForFieldName('arguments')!.namedChildren.filter(n=>n.type!=='comment').map(expr),key:`${fn}${namespace}:call:${node.startIndex}:${node.endIndex}`,location};
+    if (nodeType === 'initializer_list') {
       const hasName = (n: Node): boolean => n.type === 'identifier' || n.namedChildren.some(hasName);
       const children=node.namedChildren.filter(n=>n.type!=='comment'&&present(n) && (!basic || hasName(n.childForFieldName('value') ?? n)));
       const enclosing=context?.(node)??[];
@@ -106,6 +111,10 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     for(const child of node.namedChildren)sideEffects(child);
     return {kind:'unknown',children:effects.length?effects.map(expr):undefined,location};
   }
+  // collect handles a whole function and returns at its definition. All other
+  // declarations in this walk share the root's enclosing-function status.
+  const withinFunction = root.type !== 'translation_unit' && !!ancestor(root, 'function_definition');
+  const unmaskedUnit = !active && root.type === 'translation_unit';
   function collect(node: Node) {
     if (!present(node)) return;
     if (node.type === 'function_definition') {
@@ -114,17 +123,12 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
       const outerParams=ancestor(name,'function_declarator')?.childForFieldName('parameters');
       const functionConditions=context?.(name)??[];
       const persistentNames=new Map<string,number>();
-      function declarations(current:Node) {
-        if(!present(current))return;
-        if(current.type==='function_definition' && current.id!==node.id)return;
-        if(['declaration','parameter_declaration'].includes(current.type)) for(const child of current.childrenForFieldName('declarator')) {
+      function record(current: Node, nodeType: string, enclosing: Node, parameters?: Node) {
+        for(const child of current.childrenForFieldName('declarator')) {
           const target=child.type==='init_declarator'?child.childForFieldName('declarator')!:child, info=declarator(target); if(!info.name||(info.functionLike&&current.type!=='parameter_declaration'))continue;
-          const parameters=ancestor(current,'parameter_list');
           if(parameters && parameters.id!==outerParams?.id)continue;
-          let scope=ancestor(current,'compound_statement')??node;
-          const loop=ancestor(current,'for_statement');if(loop&&loop.startIndex>scope.startIndex)scope=loop;
-          const parameter=current.type==='parameter_declaration'?params.length:undefined;
-          if(parameter!==undefined)scope=node;
+          const parameter=nodeType==='parameter_declaration'?params.length:undefined;
+          const scope=parameter===undefined?enclosing:node;
           const persistent=current.namedChildren.some(child=>child.type==='storage_class_specifier'&&child.text==='static');
           const location=locate(info.name),key=location.start+':'+info.name.text,ordinal=persistentNames.get(key)??0;
           if(persistent)persistentNames.set(key,ordinal+1);
@@ -135,10 +139,49 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
             conditions:parameter!==undefined?[]:(context?.(info.name)??[]).filter(condition=>!functionConditions.includes(condition))});
           ranges.set(localId,{start:scope.startIndex,end:scope.endIndex,declaration:info.name.startIndex});if(parameter!==undefined)params.push(localId);
         }
-        for(const child of current.namedChildren)declarations(child);
       }
-      declarations(node);
-      const expr=(value:Node|null|undefined)=>expression(value,locals,ranges,id);
+      function declarations(current: Node, enclosing: Node, parameters?: Node) {
+        if(!present(current))return;
+        const nodeType = current.type;
+        if(nodeType==='function_definition' && current.id!==node.id)return;
+        if(nodeType === 'compound_statement' || nodeType === 'for_statement') enclosing = current;
+        if(nodeType === 'parameter_list') parameters = current;
+        if (nodeType === 'declaration' || nodeType === 'parameter_declaration') record(current, nodeType, enclosing, parameters);
+        for(const child of current.namedChildren)declarations(child, enclosing, parameters);
+      }
+      // Old-style declarations precede the body. A definition in a statement
+      // expression can inherit a compound or loop scope outside the function.
+      let enclosing = node, inheritedParameters: Node | undefined;
+      for (let parent = node.parent; parent && parent.type !== 'translation_unit'; parent = parent.parent) {
+        if (enclosing === node && (parent.type === 'compound_statement' || parent.type === 'for_statement')) enclosing = parent;
+        if (!inheritedParameters && parent.type === 'parameter_list') inheritedParameters = parent;
+      }
+      if (active) declarations(node, enclosing, inheritedParameters);
+      else {
+        // Native preorder filters out expression nodes. Track lexical ranges
+        // for declarations inside loops, parameters and statement expressions.
+        const scopes = [{ end: Infinity, enclosing, parameters: inheritedParameters }];
+        let nestedEnd = -1;
+        for (const current of node.descendantsOfType(['function_definition', 'compound_statement', 'for_statement',
+          'parameter_list', 'declaration', 'parameter_declaration'])) {
+          if (current.id === node.id || current.startIndex < nestedEnd) continue;
+          const type = current.type;
+          if (type === 'function_definition') { nestedEnd = current.endIndex; continue; }
+          while (current.startIndex >= scopes[scopes.length - 1].end) scopes.pop();
+          const scope = scopes[scopes.length - 1];
+          if (type === 'declaration' || type === 'parameter_declaration') record(current, type, scope.enclosing, scope.parameters);
+          else scopes.push({ end: current.endIndex,
+            enclosing: type === 'parameter_list' ? scope.enclosing : current,
+            parameters: type === 'parameter_list' ? current : scope.parameters });
+        }
+      }
+      const localsByName = new Map<string, FlowLocal[]>();
+      for (const local of locals) {
+        const matching = localsByName.get(local.name);
+        if (matching) matching.push(local);
+        else localsByName.set(local.name, [local]);
+      }
+      const expr=(value:Node|null|undefined)=>expression(value,localsByName,ranges,id);
       const hasRegistrationEffect=(value:Node):boolean=>['call_expression','assignment_expression'].includes(value.type)||value.namedChildren.some(hasRegistrationEffect);
       let structuralConditions=new Set<string>();
       const guarded=(anchor:Node|undefined,result:Statement[]):Statement[]=>{
@@ -146,10 +189,12 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         return[{kind:'branch',condition:{kind:'unknown',location:locate(anchor)},then:result,otherwise:[]}];
       };
       function statements(current:Node|null|undefined):Statement[] {
-        if(!current||!present(current)||current.type==='function_definition')return[];
-        if(['alignof_expression','type_definition','preproc_def','preproc_function_def','preproc_include','preproc_call'].includes(current.type))return[];
-        if(current.type==='return_statement')return guarded(current,[{kind:'return',value:expr(current.namedChildren[0])}]);
-        if(current.type==='declaration')return current.childrenForFieldName('declarator').flatMap(child=>{
+        if(!current||!present(current))return[];
+        const statementType = current.type;
+        if(statementType==='function_definition')return[];
+        if(['alignof_expression','type_definition','preproc_def','preproc_function_def','preproc_include','preproc_call'].includes(statementType))return[];
+        if(statementType==='return_statement')return guarded(current,[{kind:'return',value:expr(current.namedChildren[0])}]);
+        if(statementType==='declaration')return current.childrenForFieldName('declarator').flatMap(child=>{
           const value=child.childForFieldName('value'), target=child.childForFieldName('declarator'),name=target&&declarator(target).name;
           if(!name)return[];
           const own=locals.find(local=>ranges.get(local.id)?.declaration===name.startIndex);
@@ -158,9 +203,9 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
           const left:Expr={kind:'name',name:name.text,localId:own?.id,location:locate(name)};
           return guarded(name,[{kind:'expression' as const,value:{kind:'assign' as const,left,right:expr(value),operator:'=',location:locate(child)}}]);
         });
-        if(current.type==='expression_statement')return current.namedChildren.filter(n=>n.type!=='comment'&&(!basic||hasRegistrationEffect(n))).flatMap(n=>guarded(n,[{kind:'expression',value:expr(n)}]));
-        if(current.type==='if_statement')return[{kind:'branch',condition:expr(current.childForFieldName('condition')),then:statements(current.childForFieldName('consequence')),otherwise:statements(current.childForFieldName('alternative'))}];
-        if(current.type==='switch_statement'){
+        if(statementType==='expression_statement')return current.namedChildren.filter(n=>n.type!=='comment'&&(!basic||hasRegistrationEffect(n))).flatMap(n=>guarded(n,[{kind:'expression',value:expr(n)}]));
+        if(statementType==='if_statement')return[{kind:'branch',condition:expr(current.childForFieldName('condition')),then:statements(current.childForFieldName('consequence')),otherwise:statements(current.childForFieldName('alternative'))}];
+        if(statementType==='switch_statement'){
           const cases=current.childForFieldName('body')?.namedChildren.filter(child=>child.type==='case_statement')??[];
           if(basic)return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:cases.flatMap(branch=>branch.namedChildren.filter(child=>child.id!==branch.childForFieldName('value')?.id).flatMap(statements)),otherwise:[]}];
           const alternatives=cases.map((_,start)=>{const path:Statement[]=[];let stopped=false;
@@ -172,19 +217,19 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
           for(const path of alternatives.reverse())otherwise=[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:path,otherwise}];
           return[{kind:'expression',value:expr(current.childForFieldName('condition'))},...otherwise];
         }
-        if(['while_statement','do_statement','for_statement'].includes(current.type)){
+        if(['while_statement','do_statement','for_statement'].includes(statementType)){
           const init=current.childForFieldName('initializer'),update=current.childForFieldName('update');
           const before=init?(init.type==='declaration'?statements(init):[{kind:'expression' as const,value:expr(init)}]):[];
           return[...before,{kind:'loop',condition:expr(current.childForFieldName('condition')),body:[...statements(current.childForFieldName('body')),...(update?[{kind:'expression' as const,value:expr(update)}]:[])]}];
         }
-        if(['preproc_if','preproc_elif','preproc_ifdef','preproc_elifdef'].includes(current.type)){
+        if(['preproc_if','preproc_elif','preproc_ifdef','preproc_elifdef'].includes(statementType)){
           const alternative=current.childForFieldName('alternative'),condition=current.childForFieldName('condition')??current.childForFieldName('name');
           const yes=current.namedChildren.filter(c=>c.id!==alternative?.id&&c.id!==condition?.id).flatMap(statements),no=statements(alternative);
           const literal=condition?.text.replace(/[()\s]/g,'');
           if(skipInactive && (literal==='0'||literal==='1'))return literal==='0'?no:yes;
           return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:yes,otherwise:no}];
         }
-        if(current.type.endsWith('_expression'))return basic&&!hasRegistrationEffect(current)?[]:[{kind:'expression',value:expr(current)}];
+        if(statementType.endsWith('_expression'))return basic&&!hasRegistrationEffect(current)?[]:[{kind:'expression',value:expr(current)}];
         const children=current.namedChildren.filter(child=>child.type!=='comment'),result:Statement[]=[];
         for(let n=0;n<children.length;n++){
           const split=splitStatement(children[n],children[n+1]);
@@ -210,11 +255,21 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
       const entry: Statement[] = parameterBounds(outerParams).filter(hasSideEffects).map(size => ({kind:'expression',value:expr(size)}));
       programs.push({id,locals,params,body:entry.concat(statements(body))});return;
     }
-    if(node.type==='declaration' && !ancestor(node,'function_definition'))for(const child of node.childrenForFieldName('declarator')){
+    if(node.type==='declaration' && !withinFunction)for(const child of node.childrenForFieldName('declarator')){
       const value=child.childForFieldName('value'),target=child.childForFieldName('declarator'),name=target&&declarator(target).name;
-      if(value&&name)initializers.push({id:`${locationKey(locate(name))}#${locate(name).start}`,value:expression(value,[],new Map(),'global'),location:locate(value)});
+      if(value&&name)initializers.push({id:`${locationKey(locate(name))}#${locate(name).start}`,value:expression(value,new Map(),new Map(),'global'),location:locate(value)});
     }
-    for(const child of node.namedChildren)collect(child);
+    if (!unmaskedUnit) for(const child of node.namedChildren)collect(child);
   }
-  collect(root);return {programs,initializers};
+  if (unmaskedUnit) {
+    // Tree-sitter enumerates matching declarations in source order. Functions
+    // collect their own locals, including declarations inside compound bodies.
+    let functionEnd = -1;
+    for (const node of root.descendantsOfType(['function_definition', 'declaration'])) {
+      if (node.startIndex < functionEnd) continue;
+      if (node.type === 'function_definition') functionEnd = node.endIndex;
+      collect(node);
+    }
+  } else collect(root);
+  return {programs,initializers};
 }

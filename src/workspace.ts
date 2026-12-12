@@ -479,7 +479,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const decoder = sourceDecoder(bytes, encoding);
     return decoder.write(bytes) + (decoder.end() ?? '');
   }
-  private async discover(epoch = this.epoch) {
+  private async discover(epoch = this.epoch, publishedOrder?: readonly string[]) {
     const seen = new Map<string, vscode.Uri>(); let searchResults = 0;
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       const scope = this.scope(folder), exclude = `{${scope.exclude.join(',')}}`;
@@ -494,10 +494,14 @@ export class WorkspaceIndex implements vscode.Disposable {
       if (seen.size > maxFiles) break;
     }
     this.fileLimitReached = seen.size > maxFiles;
-    return { uris: [...seen.values()].slice(0, maxFiles), searchResults };
+    // Discovery order can change between VS Code sessions. An identical inventory
+    // must keep its published traversal order, including files that need reparsing.
+    const uris = !this.fileLimitReached && publishedOrder?.length === seen.size && publishedOrder.every(key => seen.has(key))
+      ? publishedOrder.map(key => seen.get(key)!) : [...seen.values()].slice(0, maxFiles);
+    return { uris, searchResults };
   }
-  private initCache() {
-    return this.request<{ state: 'missing' | 'ready' | 'incompatible' | 'invalid'; reason?: CacheIncompatibility; savedVersion?: number }>({ type: 'cache-init', directory: this.selectedBuild ? path.join(this.storagePath!, 'analysis-cache', 'profiles', this.selectedBuild.id) : path.join(this.storagePath!, 'analysis-cache'), key: this.analysisKey, legacyRoots: [...this.legacyRoots] }).promise;
+  private initCache(includeOrder = false) {
+    return this.request<{ state: 'missing' | 'ready' | 'incompatible' | 'invalid'; reason?: CacheIncompatibility; savedVersion?: number; order?: string[] }>({ type: 'cache-init', ...(includeOrder && { includeOrder }), directory: this.selectedBuild ? path.join(this.storagePath!, 'analysis-cache', 'profiles', this.selectedBuild.id) : path.join(this.storagePath!, 'analysis-cache'), key: this.analysisKey, legacyRoots: [...this.legacyRoots] }).promise;
   }
   private async restoreCache() {
     this.indexing = true;
@@ -505,7 +509,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.status = 'Checking saved index…';
     const epoch = this.epoch;
     try {
-      const initialized = await this.initCache();
+      const initialized = await this.initCache(true);
       if (this.disposed || epoch !== this.epoch) return;
       this.indexDiagnostics.cache.state = initialized.state === 'ready' ? 'checking' : initialized.state;
       this.indexDiagnostics.cache.reason = initialized.reason;
@@ -520,7 +524,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         return;
       }
       if (initialized.state === 'invalid') { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = 'Saved index is damaged. Run Rebuild Index.'; return; }
-      const { uris } = await this.discover();
+      const { uris } = await this.discover(epoch, initialized.order);
       for (const uri of uris) {
         if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         if (this.disposed || epoch !== this.epoch) return;
@@ -568,7 +572,16 @@ export class WorkspaceIndex implements vscode.Disposable {
     }
     finally { if (epoch === this.epoch) this.indexing = false; this.changed.fire(); this.settled.fire(); }
   }
-  private workerVersions() { return [...this.rawVersions].map(([uri, id]) => [uri, id, this.appliedDerived.get(uri) ?? -id]); }
+  private workerVersions() {
+    const versions: [string, number, number][] = [];
+    // Editing a file invalidates its version during parsing. Its place in the
+    // project stays fixed so a resumed pass observes the published traversal order.
+    for (const uri of this.reservedFiles) {
+      const id = this.rawVersions.get(uri);
+      if (id !== undefined) versions.push([uri, id, this.appliedDerived.get(uri) ?? -id]);
+    }
+    return versions;
+  }
   private async saveCache() {
     // A newer revision may have finished analysis while the previous save was in flight.
     while (this.saving) await this.saving;

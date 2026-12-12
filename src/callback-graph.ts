@@ -7,7 +7,7 @@ type Call = Extract<Expr, {kind:'call'}>;
 interface Site { carriers?: number[]; call: Call; args: Slot[]; result: Slot }
 interface Slot {
   used?: boolean; data?: boolean; parent?: Slot; fields?: Map<string, Slot>;
-  use?: Slot; uses?: Set<Slot>; targets?: Set<string>; calls?: Site[];
+  use?: Slot; uses?: Set<Slot>; targets?: string | Set<string>; calls?: Site[];
 }
 type Layout = ReturnType<RelationIndex['layout']>[number];
 
@@ -23,14 +23,26 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
   const slot = (id: string) => { let s = storage.get(id); if (!s) storage.set(id, s = {}); return s; };
   let factsAdded = 0;
   function seed(s: Slot, id: string) {
-    if (s.data || s.targets?.has(id)) return;
-    (s.targets ??= new Set()).add(id); queue.push(s); facts.push(id); factsAdded++;
+    const targets = s.targets;
+    if (s.data || targets === id) return;
+    if (targets === undefined) s.targets = id;
+    else if (typeof targets === 'string') s.targets = new Set([targets, id]);
+    else {
+      if (targets.has(id)) return;
+      targets.add(id);
+    }
+    queue.push(s); facts.push(id); factsAdded++;
+  }
+  function eachTarget(s: Slot, visit: (id: string) => void) {
+    const targets = s.targets;
+    if (typeof targets === 'string') visit(targets);
+    else targets?.forEach(visit);
   }
   function edge(a: Slot, b: Slot) {
     if (a === b || b.data || a.data || a.use === b || a.uses?.has(b)) return;
     if (!a.use) a.use = b;
     else (a.uses ??= new Set()).add(b);
-    a.targets?.forEach(id => seed(b, id));
+    eachTarget(a, id => seed(b, id));
   }
   function root(s: Slot) {
     while (s.parent) { if (s.parent.parent) s.parent = s.parent.parent; s = s.parent; }
@@ -233,7 +245,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       visit(p.id, evaluations);
     }
   }
-  for (const [site, callee] of indirect) callee.targets?.forEach(id => connect(site, id));
+  for (const [site, callee] of indirect) eachTarget(callee, id => connect(site, id));
   storage.clear(); locals.clear();
   let checked = 0;
   while (queue.length) {
@@ -250,13 +262,15 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     const callee = indirect.get(site);
     if (callee) {
       const targets = new Map<string, Location>();
-      callee.targets?.forEach(id => targets.set(id, index.symbol(id)!.location));
+      eachTarget(callee, id => targets.set(id, index.symbol(id)!.location));
       observe(site.call, targets);
     }
     site.carriers?.forEach(n => {
       const arg = site.args[n];
-      if (!arg.targets?.size) return;
-      args.add(site.call,n,new Map([...arg.targets].map(id => [id,[{location:index.symbol(id)!.location,reason}]])),true,true,[reason]);
+      if (!arg.targets) return;
+      const evidence = new Map<string, { location: Location; reason: string }[]>();
+      eachTarget(arg, id => evidence.set(id, [{ location: index.symbol(id)!.location, reason }]));
+      args.add(site.call,n,evidence,true,true,[reason]);
     });
   }
   options.workBudget?.consumeProject(evaluations + factsAdded, 'callbacks');

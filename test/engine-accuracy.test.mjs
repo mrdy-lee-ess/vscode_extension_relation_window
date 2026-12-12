@@ -560,3 +560,72 @@ test('macOS analysis children use space-efficient allocation unless explicitly c
     } finally { await engine.terminate(); }
   }
 });
+
+test('an idle engine hands verified state to a fresh process while its public connection remains usable', { timeout: 7000 }, async t => {
+  const assets = await mkdtemp(path.join(tmpdir(), 'dynsight-engine-retire-'));
+  t.after(() => rm(assets, { recursive: true, force: true }));
+  await writeFile(path.join(assets, 'analysis-worker.cjs'), `
+    const { createInterface } = require('node:readline');
+    const { serialize, deserialize } = require('node:v8');
+    const fs = require('node:fs'), path = require('node:path');
+    const saved = process.argv.find(v => v.startsWith('--resume-engine='));
+    const mark = saved ? deserialize(fs.readFileSync(path.join(process.argv[2], saved.slice('--resume-engine='.length)))) : 'initial';
+    if (saved) process.send({type:'checkpoint-ready'});
+    createInterface({input:process.stdin}).on('line', line => {
+      const m=JSON.parse(line);
+      if (m.type==='watchdog-ping') return process.send({type:'watchdog-pong',sequence:m.sequence});
+      if (m.type==='foreground') return;
+      process.send(serialize({id:m.id,result:{pid:process.pid,mark}}));
+      if (m.type==='cache-save') {
+        fs.writeFileSync(path.join(process.argv[2], 'checkpoint-'+process.pid),serialize('restored'));
+        process.send({type:'engine-idle-checkpoint',sequence:1});
+      }
+    }).on('close',()=>process.exit());
+    process.on('disconnect',()=>process.exit());
+  `);
+  const engine = new AnalysisProcess(assets, path.join(assets, 'db'), process.execPath, true);
+  t.after(() => engine.terminate());
+  const response = once(engine, 'message');
+  engine.postMessage({ type: 'cache-save', id: 1 });
+  const [{ result: first }] = await response;
+  const deadline = Date.now() + 1800;
+  while (engine.pid === first.pid && Date.now() < deadline) await new Promise(done => setTimeout(done, 15));
+  const next = once(engine,'message');
+  engine.postMessage({type:'derive',id:2});
+  const [{ result: second }] = await next;
+  assert.notEqual(second.pid, first.pid);
+  assert.equal(second.mark, 'restored');
+});
+
+test('an edit arriving during idle handoff keeps the engine that accepted the edit', {timeout:7000}, async t => {
+  const assets=await mkdtemp(path.join(tmpdir(), 'dynsight-engine-handoff-edit-'));
+  t.after(()=>rm(assets,{recursive:true,force:true}));
+  await writeFile(path.join(assets,'analysis-worker.cjs'),`
+    const {serialize}=require('node:v8'), fs=require('node:fs'), path=require('node:path');
+    if(process.argv.some(a=>a.startsWith('--resume-engine='))) {
+      fs.writeFileSync(path.join(__dirname,'loading'),'');
+      const timer=setInterval(()=>{if(fs.existsSync(path.join(__dirname,'continue'))){clearInterval(timer);process.send({type:'checkpoint-ready'});}},10);
+    }
+    let edits=0;
+    require('node:readline').createInterface({input:process.stdin}).on('line',s=>{
+      const m=JSON.parse(s);
+      if(m.type==='watchdog-ping')return process.send({type:'watchdog-pong',sequence:m.sequence});
+      if(m.type==='foreground')return;
+      if(m.type==='edit')edits++;
+      process.send(serialize({id:m.id,result:{pid:process.pid,edits}}));
+      if(m.type==='cache-save')process.send({type:'engine-idle-checkpoint',sequence:1});
+    }).on('close',()=>process.exit());
+    process.on('disconnect',()=>process.exit());
+  `);
+  const engine=new AnalysisProcess(assets,path.join(assets,'db'),process.execPath,true);
+  t.after(()=>engine.terminate());
+  async function req(type,id){const answer=once(engine,'message');engine.postMessage({type,id});return (await answer)[0].result;}
+  const first=await req('cache-save',1);
+  const until=Date.now()+1500;
+  while(Date.now()<until && !await readFile(path.join(assets,'loading')).then(()=>true,()=>false)) await new Promise(done=>setTimeout(done,10));
+  await readFile(path.join(assets,'loading'));
+  assert.equal((await req('edit',2)).edits,1);
+  await writeFile(path.join(assets,'continue'),'');
+  await new Promise(done=>setTimeout(done,100));
+  assert.deepEqual(await req('derive',3),{pid:first.pid,edits:1});
+});
