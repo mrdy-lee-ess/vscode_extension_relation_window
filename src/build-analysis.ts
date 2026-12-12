@@ -1,23 +1,41 @@
 import type { createAnalyzer } from './analyzer';
 import { AnalysisWorkBudget } from './analysis-budget';
-import { BuildProfile, BuildFileSystem, fingerprintBuildInput, canonicalBuildUri } from './build-context';
+import { BuildProfile, BuildFileSystem, fingerprintBuildInput, canonicalBuildUri, canUseCompileOptions } from './build-context';
 import { FileAnalysis, fileKey } from './model';
 import { preparePreprocessorContext } from './preprocessor-context';
 import { AnalysisCache } from './analysis-cache';
+import { largeSourceReservation } from './source-encoding';
 
 interface PreparedUnit { unit: string; source: FileAnalysis; dependencies: Map<string, FileAnalysis | undefined>; files: FileAnalysis[] }
 
 // Only identifiers are namespaced. Source URIs and source offsets stay navigable.
 export function contextualizeFacts(file: FileAnalysis, context: NonNullable<FileAnalysis['context']>): FileAnalysis {
   const prefix = file.uri;
+  const mapped = new Map<object, object>();
   function visit(value: unknown, field = ''): unknown {
     if (typeof value === 'string') return !['text', 'uri', 'body', 'name'].includes(field) && (value.startsWith(prefix + '#') || value.startsWith(prefix + '@')) ? context.key + value.slice(prefix.length) : value;
-    if (Array.isArray(value)) return value.map(item => visit(item, field));
     if (!value || typeof value !== 'object') return value;
+    const known = mapped.get(value);
+    if (known) return known;
+    if (Array.isArray(value)) {
+      const items = value.map(item => visit(item, field));
+      const output = items.every((item, i) => item === value[i]) ? value : items;
+      mapped.set(value, output);
+      return output;
+    }
     const object = value as Record<string, unknown>, result: Record<string, unknown> = {};
-    for (const [key, part] of Object.entries(object)) result[key] = visit(part, key);
-    if (object.uri === file.uri && typeof object.start === 'number' && typeof object.end === 'number') result.context = context.key;
-    return result;
+    let changed = false;
+    for (const [key, part] of Object.entries(object)) {
+      result[key] = visit(part, key);
+      changed ||= result[key] !== part;
+    }
+    if (object.uri === file.uri && typeof object.start === 'number' && typeof object.end === 'number') {
+      result.context = context.key;
+      changed = true;
+    }
+    const output = changed ? result : object;
+    mapped.set(object, output);
+    return output;
   }
   return { ...visit(file) as FileAnalysis, context };
 }
@@ -49,38 +67,59 @@ export class BuildAnalysis {
     return result;
   }
   async prepare(parser: Awaited<ReturnType<typeof createAnalyzer>>, files: FileAnalysis[], profile: BuildProfile, budget: AnalysisWorkBudget,
-    shouldCancel?: () => boolean, eligibleHeader: (uri: string) => boolean = () => true, scopeKey = '', memoryPressure?: () => boolean): Promise<FileAnalysis[]> {
+    shouldCancel?: () => boolean, eligibleHeader: (uri: string) => boolean = () => true, scopeKey = '', memoryPressure?: (reserve?: number) => boolean): Promise<FileAnalysis[]> {
+    const checkMemory = (chars = 0) => {
+      if (memoryPressure?.(largeSourceReservation(chars)))
+        throw new Error('Build preprocessing memory budget reached; relationships are unavailable.');
+    };
     const sources = new Map(files.map(file => [canonicalBuildUri(file.uri), file])), result: FileAnalysis[] = [], next = new Map<string, PreparedUnit>();
+    // A single preparation has exactly one source text and policy per URI.
+    // Only unmasked headers without macro-dependent signatures can share syntax.
+    const headers = new Map<string, FileAnalysis>();
+    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey]);
     const getSource=(uri:string)=>sources.get(canonicalBuildUri(uri));
     const unavailable=new Set(profile.unresolvedArtifacts?.map(uri=>canonicalBuildUri(uri)));
     const fs: BuildFileSystem = { readText: async uri => unavailable.has(canonicalBuildUri(uri))?undefined:getSource(uri)?.text, list: async () => [] };
     for (const unit of profile.units) {
       if(unit.membership!=='included')continue;
       if (shouldCancel?.()) break;
-      if(memoryPressure?.())throw new Error('Build preprocessing memory budget reached; relationships are unavailable.');
+      checkMemory();
       const source = getSource(unit.sourceUri); if (!source) continue;
       const signature = fingerprintBuildInput([unit.fingerprint, profile.fingerprint, scopeKey]);
       const previous = this.cache.get(unit.id);
       if (previous?.unit === signature && previous.source === source && [...previous.dependencies].every(([uri, file]) => getSource(uri) === file)) {
         result.push(...previous.files); next.set(unit.id, previous); continue;
       }
-      const effective = unit.status === 'resolved' ? unit : { ...unit, macroActions: [], includeSearch: [], forcedInputs: [] };
-      const prepared = await preparePreprocessorContext(effective, fs, source.text, { workBudget: budget, shouldCancel, eligibleHeader });
+      const useOptions = canUseCompileOptions(unit);
+      const effective = useOptions ? unit : { ...unit, macroActions: [], includeSearch: [], forcedInputs: [] };
+      const prepared = await preparePreprocessorContext(effective, fs, source.text, { workBudget: budget, shouldCancel, eligibleHeader, checkMemory });
       if(!prepared.occurrences.length && !shouldCancel?.())throw new Error(prepared.issues.map(issue=>issue.message).join('; ') || 'No build preprocessing facts available');
       const output: FileAnalysis[] = [];
+      const notices = prepared.issues.map(issue => `Build preprocessing: ${issue.message}`);
+      if (unit.status !== 'resolved') notices.push(useOptions
+        ? 'Build options are incomplete. Using explicit options with unverified GCC driver specs and system headers.'
+        : 'Build options are incomplete; relationships may be incomplete.');
       for (const occurrence of prepared.occurrences) {
         if(occurrence.macrosOnly)continue;
-        if(memoryPressure?.())throw new Error('Build preprocessing memory budget reached; relationships are unavailable.');
         const original = getSource(occurrence.uri); if (!original) continue;
-        const context = { profileId: profile.id, unitId: unit.id, key: occurrence.key, configurationFingerprint: fingerprintBuildInput([profile.fingerprint, scopeKey]), prepared: occurrence };
+        checkMemory(original.text.length);
+        const context = { profileId: profile.id, unitId: unit.id, key: occurrence.key, configurationFingerprint, prepared: occurrence };
         const restored = await this.disk?.restore(context.key, original.text, true, original.expandMacros !== false, original.analysisPolicy?.propagateCallbacks !== false);
-        const compatible = restored && fingerprintBuildInput(restored.raw.context) === fingerprintBuildInput(context) &&
-          fingerprintBuildInput(restored.raw.analysisPolicy) === fingerprintBuildInput(original.analysisPolicy);
-        const file = compatible ? restored.raw : parser.analyze(original.uri, original.text, true, original.analysisPolicy, context);
-        if (compatible) this.restored.set(context.key, restored);
-        else this.restored.delete(context.key);
-        file.issues = [...new Set([...file.issues, ...prepared.issues.map(issue => `Build preprocessing: ${issue.message}`)])];
-        if (unit.status !== 'resolved') file.issues.push('Build options are incomplete; relationships may be incomplete.');
+        const compatible = restored?.raw.context && fingerprintBuildInput(restored.raw.context) === fingerprintBuildInput(context) &&
+          fingerprintBuildInput(restored.raw.analysisPolicy ?? null) === fingerprintBuildInput(original.analysisPolicy ?? null);
+        const reusable = /\.h$/i.test(original.uri) && !occurrence.inactive.length && occurrence.maskedText === original.text;
+        const header = reusable && headers.get(original.uri);
+        const file = compatible ? restored.raw : header ? contextualizeFacts(header, context)
+          : parser.analyze(original.uri, original.text, true, original.analysisPolicy, context, undefined,
+            reusable ? syntax => headers.set(original.uri, syntax) : undefined);
+        if (compatible) {
+          // JSON duplicates include timelines. Reuse the equivalent in-memory
+          // context after validation so headers keep their shared macro events.
+          if (restored.derived.context === restored.raw.context) restored.derived.context = context;
+          restored.raw.context = context;
+          this.restored.set(context.key, restored);
+        } else this.restored.delete(context.key);
+        file.issues = [...new Set([...file.issues, ...notices])];
         if(occurrence.uri!==unit.sourceUri&&!file.symbols.length&&!file.references.length&&!file.includes.length)continue;
         output.push(file);
       }

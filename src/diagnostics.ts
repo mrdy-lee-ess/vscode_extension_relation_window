@@ -35,11 +35,11 @@ export interface IndexDiagnostics {
   basicReady?: boolean; detailedCurrent?: boolean;
   deferredUpdate?: { at: number; files: number; persistenceError?: boolean };
   failedSources?: number; basicWaitReason?: CopilotWaitReason; fileLimitReached?: boolean;
-  callbackAnalysis?: { paused: boolean; running: boolean; limited?: boolean; progress?: CallbackProgress };
+  callbackAnalysis?: { paused: boolean; running: boolean; limited?: boolean; macroFiles?: number; callbackFiles?: number; progress?: CallbackProgress };
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
   cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'partial' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
-    reason?: CacheIncompatibility | 'size-limit' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
+    reason?: CacheIncompatibility | 'size-limit' | 'source-failed' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {
   residentFiles?: number; analysisThread?: number;

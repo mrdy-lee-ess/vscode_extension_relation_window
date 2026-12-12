@@ -16,6 +16,86 @@ import { extractStaticBuildOptions } from '../src/build-options';
 
 let parser: Awaited<ReturnType<typeof createAnalyzer>>;
 before(async () => { parser = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm')); });
+test('repeated headers reuse syntax only, keeping macro-dependent signatures and occurrence IDs distinct', async () => {
+  const source = '#include "shared.h"\n#include "signature.h"';
+  const f = buildFixture({ 'a.c': source, 'b.c': source,
+    'shared.h': '#define OFFSET 12\nstatic int helper(void) {return OFFSET;}',
+    'signature.h': 'FN(int, target) {return helper();}' });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const units = await Promise.all(['a.c', 'b.c'].map((name, i) => normalizeCompileContext({
+    profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p', dialect: 'posix', evidence: [],
+    argv: ['gcc', i ? '-DFN(r,n)=r n(void)' : '-DFN(r,n)=static r n(void)', '-c', name]
+  }, f.fs)));
+  const profile = { ...(await fixture()).profile, units };
+  let parses = 0;
+  const observed: typeof parser = { ...parser, analyze(...args) {
+    if (args[0].endsWith('/shared.h')) parses++;
+    return parser.analyze(...args);
+  } };
+  const prepared = await new BuildAnalysis().prepare(observed, raw, profile, new AnalysisWorkBudget());
+  const shared = prepared.filter(file => file.uri.endsWith('/shared.h'));
+  assert.equal(shared.length, 2);
+  assert.notEqual(shared[0].context!.key, shared[1].context!.key);
+  assert.notEqual(shared[0].symbols[0].id, shared[1].symbols[0].id);
+  assert.deepEqual(prepared.flatMap(file => file.symbols.filter(s => s.name === 'target').map(s => s.storage)), ['static', 'global']);
+  for (const file of shared) {
+    const definition = file.preprocessor!.find(event => event.kind === 'define')!;
+    assert.equal(definition.macro.location.context, file.context!.key);
+    assert.equal(definition.macro.location, file.symbols[0].location, 'retain the declaration location shared by parser facts');
+  }
+  assert.equal(parses, 1);
+  assert.equal(shared[0].directives, shared[1].directives, 'share context-independent offsets only');
+});
+
+test('embedded GCC database options select a header and callback without assuming driver defaults', async () => {
+  const f = buildFixture({
+    'app.c': '#include <ops.h>\nvoid first(void){} void second(void){}\nvoid run(void){CB cb=TARGET; cb();}',
+    'inc/ops.h': 'typedef void (*CB)(void);\n#if MODE == 1\n#define TARGET first\n#else\n#define TARGET second\n#endif\n' +
+      '#ifdef __CHAR_UNSIGNED__\nint unsigned_char;\n#else\nint other_char;\n#endif'
+  });
+  const files = [...f.texts].map(([uri, text]) => parser.analyze(uri, text, true, { expandMacros: true, propagateCallbacks: true }));
+  const entry = { id: 'gcc', rootUri: 'file:///p', entryUri: 'file:///p/compile_commands.json', cwdUri: 'file:///p', dialect: 'compilation-database' as const, args: [], evidence: [] };
+  const build = new BuildAnalysis();
+  for (const mode of [1, 2]) {
+    const args = ['arm-none-eabi-gcc', '-mcpu=cortex-m7', '-funsigned-char', '-pedantic', '-funsigned-bitfields',
+      '-specs=nano.specs', '-specs=nosys.specs', '-Iinc', '-DMODE=0', '-UMODE', '-D', 'MODE=' + mode, '-c', 'app.c'];
+    f.texts.set(entry.entryUri, JSON.stringify([{ directory: '/p', file: 'app.c', arguments: args }]));
+    const profile = await extractStaticBuildOptions(f.fs, entry, files.map(file => file.uri), {});
+    const input = await build.prepare(parser, files, profile, new AnalysisWorkBudget());
+    assert.ok(input.some(file => file.uri.endsWith('/inc/ops.h')), 'the explicit include path is usable');
+    assert.equal(profile.coverage, 'partial');
+    assert.equal(profile.units[0].status, 'partial');
+    assert.equal(profile.units[0].builtins, 'unknown');
+    assert.ok(input.every(file => file.issues.some(issue => /GCC .*specs/.test(issue))));
+    const index = new RelationIndex();
+    parser.derive(input).forEach(file => index.update(file));
+    assert.ok(index.symbolsNamed('unsigned_char').length && index.symbolsNamed('other_char').length);
+    const run = index.symbolsNamed('run').find(s => s.definition)!;
+    const calls = index.relations(run.id, 'callees').filter(r => r.callKind === 'inferred');
+    assert.deepEqual(calls.map(r => r.name), [mode === 1 ? 'first' : 'second']);
+    const call = calls[0].sites.find(site => site.callKind === 'inferred');
+    assert.ok(call?.inference?.incomplete && call.inference.reasons.some(reason => /GCC .*specs/.test(reason)));
+  }
+});
+
+test('unresolved preprocessing keeps both branches, including alongside standard GCC specs', async () => {
+  const text = '#if MODE == 1\nvoid first(void){}\n#else\nvoid second(void){}\n#endif';
+  const f = buildFixture({ 'app.c': text, 'inc/forced.h': '#define MODE 1' });
+  const files = [...f.texts].map(([uri, source]) => parser.analyze(uri, source));
+  const entry = { id: 'gcc', rootUri: 'file:///p', entryUri: 'file:///p/compile_commands.json', cwdUri: 'file:///p', dialect: 'compilation-database' as const, args: [], evidence: [] };
+  for (const flags of [['-Wp,-UMODE'], ['-specs=nano.specs', '-funknown'], ['-specs=./nano.specs'], ['--specs=custom.specs'],
+    ['-specs=nosys.specs', '@missing.rsp'], ['-specs=nano.specs', '-Xpreprocessor', '-UMODE'], ['-specs=nano.specs', '-isystem', 'inc'],
+    ['-specs=nano.specs', '-x', 'c++']]) {
+    const args = ['arm-none-eabi-gcc', '-DMODE=1', '-include', 'inc/forced.h', ...flags, '-c', 'app.c'];
+    f.texts.set(entry.entryUri, JSON.stringify([{ directory: '/p', file: 'app.c', arguments: args }]));
+    const profile = await extractStaticBuildOptions(f.fs, entry, files.map(file => file.uri), {});
+    assert.equal(profile.units[0].status, 'partial', flags.join(' '));
+    const input = await new BuildAnalysis().prepare(parser, files, profile, new AnalysisWorkBudget());
+    assert.deepEqual(input.map(file => file.uri), ['file:///p/app.c'], flags.join(' '));
+    assert.deepEqual(input[0].symbols.map(s => s.name), ['first', 'second'], flags.join(' '));
+  }
+});
+
 test('RBMS Diab options and shared-prefix rules preserve callbacks through cold, warm and debug refreshes',async()=>{
   const make=(debug:boolean)=>'OBJS=out/\nSHARED=out/share/\nall: out/share/app/a.o\nout/share/app/a.o: CFLAGS := -tPPCE200Z4251N3VES:simple -g3 -Xsmall-data=0 -Xmake-dependency=4 -Xstop-on-warning -Iinc -DMODE='+(debug?'2 -DDEBUG_TEST':'1')+'\n$(OBJS)%.o $(SHARED)%.o: %.c\n\tdcc $(CFLAGS) -c $< -o $@\n';
   const source='#include <ops.h>\nvoid first(void){}void second(void){}\nvoid run(void){CB cb=TARGET;cb();}';
@@ -70,6 +150,39 @@ async function fixture() {
   const profile: BuildProfile = { id: 'A', entry, fingerprint: 'A-config', units, coverage: 'partial', dependencies: [], relevantEnvironment: [], issues: [] };
   return { raw, profile };
 }
+test('build analysis checks large header headroom before preprocessing and again before parse or disk restore', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-large-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const { raw, profile } = await fixture();
+  profile.units = profile.units.slice(0, 1);
+  const header = raw.find(file => file.uri.endsWith('/ops.h'))!;
+  header.text = '/*' + ' '.repeat(2_000_000) + '*/\n' + header.text;
+  const observed: typeof parser = { ...parser, analyze(...args) {
+    if (args[0] === header.uri) assert.fail('loaded large header without room');
+    return parser.analyze(...args);
+  } };
+  for (const stopAt of [1, 2]) {
+    let reservations = 0;
+    await assert.rejects(new BuildAnalysis().prepare(observed, raw, profile, new AnalysisWorkBudget(),
+      undefined, undefined, '', (bytes = 0) => {
+        if (!bytes) return false;
+        assert.equal(bytes, header.text.length * 128);
+        return ++reservations === stopAt;
+      }), /Build preprocessing memory budget/);
+    assert.equal(reservations, stopAt);
+  }
+  const cold = new BuildAnalysis();
+  await cold.setCache(directory, 'large');
+  const prepared = await cold.prepare(parser, raw, profile, new AnalysisWorkBudget());
+  assert.ok((await cold.save(prepared, parser.derive(prepared)))?.saved);
+  const warm = new BuildAnalysis();
+  await warm.setCache(directory, 'large');
+  let reservations = 0;
+  await assert.rejects(warm.prepare(observed, raw, profile, new AnalysisWorkBudget(), undefined, undefined, '',
+    (bytes = 0) => bytes > 0 && ++reservations === 2), /Build preprocessing memory budget/);
+  assert.equal(reservations, 2);
+});
+
 test('cancelling a build cache publication preserves the previous build facts', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-cache-cancel-'));
   try {
@@ -82,6 +195,30 @@ test('cancelling a build cache publication preserves the previous build facts', 
     const cancelled = () => readdirSync(directory).some(name => name.endsWith('.tmp.backup'));
     assert.equal((await build.save(prepared, derived, undefined, cancelled))?.saved, false);
     assert.deepEqual(await readFile(manifest), previous);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('restored source and header retain shared macro events after validating their contexts', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-events-'));
+  try {
+    const f = buildFixture({ 'a.c': '#include "config.h"\nint enabled;', 'config.h': '#define ENABLED 1' });
+    const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+    const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p',
+      argv: ['gcc', '-c', 'a.c'], dialect: 'posix', evidence: [] }, f.fs);
+    const profile = { ...(await fixture()).profile, units: [unit] };
+    const cold = new BuildAnalysis();
+    await cold.setCache(directory, profile.fingerprint);
+    const input = await cold.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    assert.equal((await cold.save(input, parser.derive(input)))?.saved, true);
+    const warm = new BuildAnalysis();
+    await warm.setCache(directory, profile.fingerprint);
+    const restored = await warm.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    const derived = warm.cachedDerived(restored);
+    assert.ok(derived);
+    const event = restored[0].context!.prepared.timeline[0].value;
+    assert.equal(event.kind, 'define');
+    assert.equal(restored[1].context!.prepared.timeline[0].value, event);
+    assert.equal(derived[1].context, restored[1].context);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 

@@ -98,7 +98,8 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const expanded = expandSignatures(parser, file.text, lookup);
     return expanded.length ? analyzer.analyze(file.uri, file.text, file.pendingSignatures!.skipInactive, file.analysisPolicy, undefined, expanded) : file;
   });
-  const analyzer = { analyze(uri: string, text: string, skipInactive = true, policy?: import('./model').FileAnalysisPolicy, context?: FileAnalysis['context'], signatures?: Signature[]): FileAnalysis {
+  const analyzer = { analyze(uri: string, text: string, skipInactive = true, policy?: import('./model').FileAnalysisPolicy, context?: FileAnalysis['context'], signatures?: Signature[],
+    rememberHeader?: (syntax: FileAnalysis) => void): FileAnalysis {
     const recovery: InitializerRecovery = { directives: [], inactive: [], contexts: [], separators: [] };
     const source = skipInactive && context ? context.prepared.maskedText : text;
     const mapped = signatures && signatureSource(source, signatures);
@@ -495,6 +496,9 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     if(policy?.propagateCallbacks === false) { file.registrationPrograms = facts.programs; file.registrationInitializers = facts.initializers; }
     else Object.assign(file, facts);
     tree.delete();
+    // Signature recovery consults the occurrence's macro timeline even when
+    // the masked header text is identical across translation units.
+    if (!checkSignatures && !signatures) rememberHeader?.(file);
     return context ? contextualizeFacts(file, context) : file;
   }, calls(uri: string, text: string, original?: (start: number, end: number) => Location, namespace = '', context?: (location: Location) => string[]) {
     const tree = parseSource(text);

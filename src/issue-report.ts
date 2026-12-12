@@ -27,7 +27,7 @@ function noticeKind(text: string) {
   if (/incomplete or unsupported C syntax/i.test(text)) return 'syntax';
   if (/Macro .*limit/i.test(text)) return 'macro-limit';
   if (/Callback .*(limit|budget)/i.test(text)) return 'callback-limit';
-  if (/2,000,000 character/i.test(text)) return 'file-size-limit';
+  if (/character analysis limit/i.test(text)) return 'file-size-limit';
   return 'other';
 }
 export function statusKind(status: string) {
@@ -81,6 +81,7 @@ export function createIssueReport(input: IssueReportInput): string {
     })),
     localAnalysis: index?.callbackAnalysis ? {
       paused: index.callbackAnalysis.paused, running: index.callbackAnalysis.running,
+      macroFiles: number(index.callbackAnalysis.macroFiles), callbackFiles: number(index.callbackAnalysis.callbackFiles),
       stage: choice(index.callbackAnalysis.progress?.stage ?? '', ['setup', 'initializers', 'propagation', 'registrations']),
       outcome: choice(index.callbackAnalysis.progress?.outcome ?? '', ['completed', 'memory', 'work', 'cancelled', 'limited']),
       elapsedMs: number(index.callbackAnalysis.progress?.elapsedMs),
@@ -91,7 +92,7 @@ export function createIssueReport(input: IssueReportInput): string {
     } : null,
     workerError: diagnostics.workerError ? noticeKind(diagnostics.workerError) : 'none',
     diskCache: index?.cache ? { state: choice(index.cache.state, ['disabled', 'checking', 'restored', 'updated', 'partial', 'missing', 'incompatible', 'invalid', 'deferred', 'error']),
-      reason: choice(index.cache.reason ?? '', ['analysis-version', 'workspace-settings', 'legacy-format', 'size-limit', 'write-failed']),
+      reason: choice(index.cache.reason ?? '', ['analysis-version', 'workspace-settings', 'legacy-format', 'size-limit', 'source-failed', 'write-failed']),
       version: number(index.cache.version), savedVersion: number(index.cache.savedVersion),
       restored: number(index.cache.restored), saved: number(index.cache.saved) } : null,
     copilot: diagnostics.copilot ? { state: choice(diagnostics.copilot.state, ['off', 'model-unavailable', 'model-selection-required', 'permission-required', 'ready', 'more-callbacks-available', 'request-failed', 'waiting-for-saved-index', 'analyzing', 'restoring-cache', 'stopped']),

@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { createGzip } from 'node:zlib';
+import { createGzip, gunzipSync, gzipSync } from 'node:zlib';
 import { AnalysisCache, ANALYSIS_CACHE_VERSION } from '../src/analysis-cache';
 import { FileAnalysis, FlowStatement, ReferenceRecord } from '../src/model';
 
@@ -62,6 +62,84 @@ test('raw facts and related results can together exceed one decoded section limi
   const restored = await reopened.restore(record.raw.uri, record.raw.text, true, false);
   assert.deepEqual(restored?.raw.includes, record.raw.includes);
   assert.deepEqual(restored?.derived.issues, record.derived.issues);
+}));
+
+function tableRecord(conditions: string[]) {
+  const record = entry('file:///generated/communication/registers.c'), uri = record.raw.uri;
+  record.raw.references = Array.from({ length: 2049 }, (_, i) => ({
+    id: uri + '@' + i, name: 'REG_' + i, kind: 'reference', conditions,
+    location: { uri, start: i, end: i + 1, line: i, column: 0, endLine: i, endColumn: 1 }
+  }));
+  record.derived.references = record.raw.references;
+  return record;
+}
+
+test('one large table spans bounded pages and survives a pinned save with its derived rows in order', async () => temporary(async directory => {
+  const record = tableRecord(['x'.repeat(32 * 1024)]), uri = record.raw.uri;
+  record.derived.references = record.raw.references.map(ref => ({ ...ref, conditions: ['한글🙂'], access: 'read' }));
+  const cache = await AnalysisCache.open(directory, 'large');
+  assert.deepEqual(await cache.save([record]), { saved: true });
+  const page = cache.pin(directory)!.get(uri)!;
+  assert.deepEqual(await cache.save([{ reuse: page }]), { saved: true });
+  const reopened = await AnalysisCache.open(directory, 'large');
+  assert.ok(reopened.matches([uri]));
+  const restored = await reopened.restore(uri, record.raw.text, true, false);
+  assert.deepEqual(restored?.raw.references, record.raw.references);
+  assert.deepEqual(restored?.derived.references, record.derived.references);
+  assert.equal(record.raw.references.length, 2049, 'saving must leave the live analysis intact');
+}));
+
+test('a paged table rejects missing, extra or malformed rows even with a recomputed digest', async () => temporary(async directory => {
+  const record = tableRecord([]), uri = record.raw.uri;
+  const cache = await AnalysisCache.open(directory, 'pages');
+  assert.deepEqual(await cache.save([record]), { saved: true });
+  const page = cache.pin(directory)!.get(uri)!;
+  const lines = gunzipSync(await readFile(page.filename)).toString().trimEnd().split('\n');
+  const rows = JSON.parse(lines.at(-1)!);
+  const malformed = [null, {}, { id: 'x', name: 'missing location', kind: 'reference' }].map(value => {
+    rows[1] = value;
+    return [...lines.slice(0, -1), JSON.stringify(rows)];
+  });
+  for (const altered of [lines.slice(0, -1), [...lines, lines.at(-1)!], ...malformed]) {
+    const data = altered.join('\n') + '\n';
+    await writeFile(page.filename, gzipSync(data));
+    await assert.rejects(AnalysisCache.loadPinned({ ...page,
+      entry: { ...page.entry, digest: createHash('sha256').update(data).digest('hex') } }), /Invalid analysis cache record/);
+  }
+}));
+
+test('paged analysis tables reject incomplete symbol, directive, function and flow records', async () => temporary(async directory => {
+  const record = entry(), { raw } = record, uri = raw.uri;
+  const location = { uri, start: 0, end: 1, line: 0, column: 0, endLine: 0, endColumn: 1 };
+  raw.symbols = Array(1024).fill({ id: 'x', name: 'A', kind: 'macro', location, extent: location,
+    definition: true, storage: 'global', pointer: false, conditions: [] });
+  raw.preprocessor = Array(1024).fill({ kind: 'undef', location, name: 'A', conditions: [] });
+  raw.functions = Array(1024).fill({ id: 'main', location, body: location });
+  raw.programs = Array(1024).fill(raw.programs![0]);
+  raw.initializers = Array(1024).fill({ id: 'x', location, value: { kind: 'unknown', location } });
+  raw.statementConditions = Array(1024).fill({ start: 0, conditions: [] });
+  const cache = await AnalysisCache.open(directory, 'flow-pages');
+  assert.ok((await cache.save([record])).saved);
+  const page = cache.pin(directory)!.get(uri)!;
+  assert.deepEqual((await AnalysisCache.loadPinned(page)).raw, raw);
+  const lines = gunzipSync(await readFile(page.filename)).toString().trimEnd().split('\n');
+  assert.equal(lines.length, 8);
+  for (let i = 2; i < lines.length; ++i) {
+    const rows = JSON.parse(lines[i]);
+    if (i === 2) delete rows[0].extent;
+    else rows[0] = {};
+    const data = lines.map((line, n) => n === i ? JSON.stringify(rows) : line).join('\n') + '\n';
+    await writeFile(page.filename, gzipSync(data));
+    await assert.rejects(AnalysisCache.loadPinned({ ...page,
+      entry: { ...page.entry, digest: createHash('sha256').update(data).digest('hex') } }), /Invalid analysis cache record/);
+  }
+}));
+
+test('the cumulative decoded limit still applies across all pages and before the next row', async () => temporary(async directory => {
+  const record = tableRecord(['x'.repeat(64 * 1024)]);
+  Object.defineProperty(record.raw.references, 2048, { get: () => { throw new Error('read past the decoded limit'); } });
+  const cache = await AnalysisCache.open(directory, 'aggregate');
+  assert.deepEqual(await cache.save([record]), { saved: false, reason: 'Error: Analysis cache size limit', limitReached: true });
 }));
 
 test('an existing versioned JSON cache remains readable and is compressed when saved again', async () => temporary(async directory => {
@@ -478,6 +556,27 @@ test('file-local URIs share storage on disk and restore identifiers without chan
   assert.deepEqual(restored?.derived.issues, record.derived.issues);
 }));
 
+test('a header with only macro symbols fits after sharing the local URI across declarations', async () => temporary(async directory => {
+  const uri = 'file:///' + 'vendor/'.repeat(320) + 'registers.h';
+  const record = entry(uri, '#define FLAG 1\n');
+  const location = { uri, start: 8, end: 12, line: 0, column: 8, endLine: 0, endColumn: 12 };
+  // Three copies of the path per declaration alone exceed a 64 MiB section.
+  record.raw.symbols = Array.from({ length: 10_000 }, (_, i) => ({
+    id: uri + '#' + i, name: 'FLAG_' + i, kind: 'macro', location, extent: location, definition: true,
+    storage: 'global', conditions: ['\0u', 'BOARD'], pointer: false
+  }));
+  record.derived.symbols = record.raw.symbols;
+  const cache = await AnalysisCache.open(directory, 'headers');
+  assert.deepEqual(await cache.save([record]), { saved: true });
+  const reopened = await AnalysisCache.open(directory, 'headers');
+  assert.ok(reopened.matches([uri]));
+  const page = reopened.pin(directory)!.get(uri)!;
+  assert.ok(!gunzipSync(await readFile(page.filename), { maxOutputLength: 8 * 1024 * 1024 }).includes(uri));
+  const restored = await reopened.restore(uri, record.raw.text, true, false);
+  assert.deepEqual(restored?.raw.symbols, record.raw.symbols);
+  assert.equal(restored?.derived.symbols, restored?.raw.symbols);
+}));
+
 test('a pinned snapshot outlives competing publications and reuses only verified bytes', async () => temporary(async directory => {
   const uri = 'file:///held.c', first = await AnalysisCache.open(directory, 'pin');
   const scratch = await mkdtemp(path.join(directory, 'worker-'));
@@ -573,7 +672,6 @@ test('a damaged UTF-8 sequence cannot silently change a cached identifier', asyn
 }));
 
 test('a small final gzip member does not truncate a large cache record', async () => temporary(async directory => {
-  const { gzipSync } = await import('node:zlib');
   const cache = await AnalysisCache.open(directory, 'multi-member'), record = entry();
   assert.equal((await cache.save([record])).saved, true);
   const manifestPath = path.join(directory, 'manifest.json');

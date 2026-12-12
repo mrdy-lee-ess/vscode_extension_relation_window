@@ -186,5 +186,5 @@ test('root Include selection keeps actual discovery C/H-only and bounded', async
   const workspaceCode = buildSync({ entryPoints: ['src/workspace.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode'] }).outputFiles[0].text;
   runInNewContext(workspaceCode, { module, exports: module.exports, process, Buffer, URL, AbortController, setTimeout, clearTimeout, require: name => name === 'vscode' ? vscode : require(name) });
   await module.exports.WorkspaceIndex.prototype.discover.call({ analysisRunnable: true, scope: () => ({ include: f.writes[0].value, exclude: [] }), eligible: () => true });
-  assert.deepEqual(queries, [{ pattern: '**/*.{c,h}', limit: 10001 }]);
+  assert.deepEqual(queries, [{ pattern: '**/*.{c,h,C,H}', limit: 10001 }]);
 });

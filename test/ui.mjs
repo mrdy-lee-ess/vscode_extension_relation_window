@@ -1257,6 +1257,10 @@ try {
     await configure({diagnostics:{...diagnostics,index:{deferredUpdate:{at:at+3_600_000,files:3},basicWaitReason,callbackAnalysis:{paused:false,running:false}}}});
     assert.ok(await updateNow.isDisabled(), 'Update now respects '+basicWaitReason);
   }
+  await configure({diagnostics:{...diagnostics,index:{callbackAnalysis:{
+    paused:false,running:false,limited:true,macroFiles:3,callbackFiles:1
+  }}}});
+  assert.ok(await page.getByText('Macros limited in 3 files · Callbacks limited in 1 file',{exact:true}).isVisible());
   for(const [paused,limited,outcome,label,action] of [
     [false,true,'work','Local analysis limited','Re-run local'],
     [false,true,'completed','Local analysis limited','Re-run local'],

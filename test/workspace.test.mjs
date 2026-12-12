@@ -61,12 +61,15 @@ function fixture(t, files = [], options = {}) {
       inspect: key => options.newWorkspace ? undefined : options.detailedFolders !== undefined ? { workspaceValue: key === 'detailedAnalysisFolders' ? options.detailedFolders : undefined } : { workspaceValue: key === 'analyzeCallbacks' ? true : undefined } }),
     getWorkspaceFolder: () => folder, asRelativePath: value => value.path.slice('/review/'.length),
     findFiles: async () => files,
-    createFileSystemWatcher: () => ({ dispose() {}, onDidCreate: created.event, onDidChange: changed.event, onDidDelete: deleted.event }),
+    createFileSystemWatcher: pattern => {
+      adapter.watchPattern = pattern;
+      return { dispose() {}, onDidCreate: created.event, onDidChange: changed.event, onDidDelete: deleted.event };
+    },
     onDidChangeTextDocument: edited.event, onDidCloseTextDocument: closed.event, onDidSaveTextDocument: saved.event,
     onDidChangeConfiguration: configuration.event, onDidChangeWorkspaceFolders: folders.event,
     fs: { readFile: async file => Buffer.from(options.sources?.get(file.toString()) ?? '') }
   };
-  const vscode = { EventEmitter: Emitter, Uri, RelativePattern: class {}, env: {}, version: 'test', workspace: adapter };
+  const vscode = { EventEmitter: Emitter, Uri, RelativePattern: class { constructor(base, pattern) { this.pattern = pattern; } }, env: {}, version: 'test', workspace: adapter };
   const module = { exports: {} };
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     ...(options.clock && { Date: options.clock.Date, setTimeout: options.clock.setTimeout, clearTimeout: options.clock.clearTimeout }),
@@ -721,6 +724,54 @@ test('Smart Analysis scope and Macro switch refresh local stages without droppin
   assert.equal(workspace.index.files.size,2);
 });
 
+test('whole-tree search asks only for C and H paths and keeps mixed case editor definitions', async t => {
+  const files = ['device.H', 'start.C', 'ignore.json'].map(uri);
+  const { workspace, adapter } = fixture(t);
+  await workspace.ready;
+  const text = '/*' + 'x'.repeat(2_200_000) + '*/\n#define LAST_DEVICE 1\n';
+  adapter.textDocuments.push({ uri: files[0], getText: () => text });
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'include' ? ['**'] : fallback });
+  let pattern;
+  adapter.findFiles = async p => { pattern = p.pattern; return files; };
+  await workspace.reindex();
+  assert.equal(pattern, '**/*.{c,h,C,H}');
+  assert.equal(adapter.watchPattern, pattern);
+  assert.equal(workspace.index.files.size, 2);
+  assert.equal(workspace.index.symbols().find(s => s.name === 'LAST_DEVICE').location.start, text.indexOf('LAST_DEVICE'));
+});
+
+test('partial sources save successful inputs and retry a missing header before trusting the graph', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-partial-source-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = ['app.c', 'device.h'].map(uri);
+  const sources = new Map([[files[0].toString(), '#include "device.h"\nvoid target(void){} void run(void){DEVICE();}']]);
+  const partial = fixture(t, files, { storage, sources });
+  const read = partial.adapter.fs.readFile;
+  partial.adapter.fs.readFile = file => {
+    if (file.toString() === files[1].toString()) throw new Error('read failed');
+    return read(file);
+  };
+  await partial.workspace.ready;
+  await bounded(partial.workspace.whenIdle());
+  assert.equal(partial.workspace.copilotWaitReason, 'source-failed');
+  assert.match(partial.workspace.status, /1 file.*failed/);
+  assert.equal(partial.workspace.diagnostics.index.cache.saved, 1);
+  assert.equal(partial.workspace.diagnostics.index.cache.state, 'partial');
+  partial.configuration.fire({ affectsConfiguration: key => key === 'files.encoding' });
+  await bounded(partial.workspace.whenIdle());
+  assert.equal(partial.workspace.diagnostics.index.failedSources, 1, 'an encoding change must retry the missing header');
+  partial.workspace.dispose();
+  sources.set(files[1].toString(), '#define DEVICE() target()');
+  const next = fixture(t, files, { storage, sources }).workspace;
+  await next.ready;
+  await bounded(next.whenIdle());
+  assert.equal(next.diagnostics.index.cache.restored, 1);
+  assert.equal(next.diagnostics.index.sourceParses, 1);
+  assert.equal(next.diagnostics.index.cache.saved, 2);
+  assert.equal(next.status, 'Index ready');
+  assert.ok(next.index.files.get(files[0].toString()).references.some(r => r.name === 'target' && r.callKind === 'expanded'));
+});
+
 test('disk cache restores unchanged startup without parses or relationship passes; one edit reparses one file', async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-workspace-cache-'));
   t.after(() => rm(storage, { recursive: true, force: true }));
@@ -957,12 +1008,15 @@ test('one-hour idle update cannot report detail current while the changed raw pa
     assert.equal(workspace.stable, false);
   } finally { release.resolve(); await bounded(workspace.whenIdle()); }
 });
-test('one-hour idle update cannot hide a failed changed source behind the pending status', async t => {
-  const clock = idleClock(), file = uri('idle-unreadable.c'), sources = new Map([[file.toString(), latest]]);
+for (const failure of ['unreadable', 'oversized']) test('one-hour idle update cannot hide a failed changed source behind the pending status: ' + failure, async t => {
+  const clock = idleClock(), file = uri('idle-' + failure + '.c'), sources = new Map([[file.toString(), latest]]);
   const { workspace, adapter, changed } = fixture(t, [file], { sources, clock });
   await workspace.ready; await bounded(workspace.whenIdle());
-  sources.set(file.toString(), latest + '\n'); changed.fire(file); await bounded(workspace.whenIdle());
-  adapter.fs.readFile = async () => { throw new Error('EACCES: read denied'); };
+  if (failure === 'oversized') sources.set(file.toString(), ' '.repeat(8_000_001));
+  else {
+    sources.set(file.toString(), latest + '\n'); changed.fire(file); await bounded(workspace.whenIdle());
+    adapter.fs.readFile = async () => { throw new Error('EACCES: read denied'); };
+  }
   changed.fire(file); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.deferredUpdate.files, 1);
   assert.equal(workspace.diagnostics.index.failedSources, 1);
@@ -1034,7 +1088,7 @@ test('selected unresolved Build exposes the same basic callback index used by na
 });
 test('a recorded compile command confirms membership while an unrecorded source stays unknown',async t=>{
   const recorded=uri('recorded.c'),unrecorded=uri('unrecorded.c');
-  const {workspace}=fixture(t,[recorded,unrecorded],{sources:new Map([[recorded.toString(),'void recorded(void){}'],[unrecorded.toString(),'void unrecorded(void){}']])});
+  const {workspace,adapter,changed}=fixture(t,[recorded,unrecorded],{sources:new Map([[recorded.toString(),'void recorded(void){}'],[unrecorded.toString(),'void unrecorded(void){}']])});
   await workspace.ready;await bounded(workspace.whenIdle());
   await workspace.setBuildProfile({id:'database',fingerprint:'recorded-command',entry:{id:'database',rootUri:'file:///review',entryUri:'file:///review/compile_commands.json',cwdUri:'file:///review',dialect:'compilation-database',args:[],evidence:[]},
     units:[{id:'recorded',fingerprint:'recorded',profileId:'database',sourceUri:recorded.toString(),cwdUri:'file:///review',argv:['gcc','-funknown-option','-c','recorded.c'],dialect:'posix',compiler:'gcc',status:'partial',membership:'included',builtins:'unknown',macroActions:[],includeSearch:[],forcedInputs:[],dependencies:[],evidence:[],issues:[{code:'unsupported-option',message:'Unverified option'}]}],
@@ -1043,6 +1097,11 @@ test('a recorded compile command confirms membership while an unrecorded source 
   assert.equal(workspace.buildMembership(recorded.toString()),'included');
   assert.equal(workspace.buildMembership(unrecorded.toString()),'unknown');
   assert.ok(workspace.indexFor(unrecorded.toString()).files.has(unrecorded.toString()),'unrecorded source navigation remains available');
+  adapter.fs.readFile = async () => Buffer.alloc(8_000_001, 32);
+  changed.fire(recorded);
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.failedSources, 1);
+  assert.equal(workspace.index.contextsAt(recorded.toString()).length, 0, 'failed reads invalidate old build relationships');
 });
 test('build profile changes discard a delayed previous result and preserve basic source navigation', async t => {
   const file = uri('build-main.c'), source = 'typedef void(*CB)(void);void first(void){}void second(void){}\n#if MODE==1\nCB saved=first;\n#else\nCB saved=second;\n#endif\nvoid run(void){saved();}';
@@ -1461,6 +1520,9 @@ test('analysis limits report a partial index while ordinary syntax notices retai
     'Callback analysis budget: 10 seconds; targets may be incomplete. Narrow Include/Exclude scope.']) {
     workspace.index.update({ ...analysis, issues: [issue] });
     assert.match(workspace.completedStatus(), /Partial index: analysis limits reached/);
+    const limits = workspace.diagnostics.index.callbackAnalysis;
+    assert.equal(limits.macroFiles, +issue.startsWith('Macro'));
+    assert.equal(limits.callbackFiles, +issue.startsWith('Callback'));
   }
   workspace.index.update({ ...analysis, issues: ['Line 1: incomplete or unsupported C syntax'] });
   assert.equal(workspace.completedStatus(), 'Index ready');
@@ -1840,14 +1902,17 @@ test('unexpected rebuild setup errors are recorded as failures', async t => {
   assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'failed');
 });
 
-test('failed source reads cannot report a complete index', async t => {
+for (const failure of ['missing', 'oversized']) test('failed source reads cannot report a complete index: ' + failure, async t => {
   const { workspace, adapter, changed } = fixture(t);
   await workspace.ready;
-  const files = ['good.c', 'unreadable.h', 'missing.h'].map(uri);
+  const files = ['good.c', 'unreadable.h', failure + '.h'].map(uri);
   adapter.findFiles = async () => files;
   adapter.fs.readFile = async file => {
     if (file.toString() === files[1].toString()) throw new Error('EACCES: read denied');
-    if (file.toString() === files[2].toString()) throw new Error('ENOENT: file missing');
+    if (file.toString() === files[2].toString()) {
+      if (failure === 'oversized') return Buffer.alloc(8_000_001, 32);
+      throw new Error('ENOENT: file missing');
+    }
     return Buffer.from('void target(void){}');
   };
   await workspace.reindex();
@@ -2025,11 +2090,14 @@ test('a superseded rebuild waiting on save cannot erase a newer reconciliation',
   assert.equal(workspace.index.files.has(nextFile.toString()),true,'superseded rebuild must not clear newer source');
 });
 
-test('scope reconciliation removes failures belonging to newly excluded files',async t=>{
+for (const failure of ['unreadable', 'oversized']) test('scope reconciliation removes failures belonging to newly excluded files: ' + failure,async t=>{
  const bad=uri('bad.c'),good=uri('good.c');
  const {workspace,adapter,configuration}=fixture(t,[bad,good]);
  adapter.fs.readFile=async file=>{
-  if(file.toString()===bad.toString()) throw new Error('EACCES: read denied');
+  if(file.toString()===bad.toString()) {
+    if (failure === 'oversized') return Buffer.alloc(8_000_001, 32);
+    throw new Error('EACCES: read denied');
+  }
   return Buffer.from('void good(void){}');
  };
  await workspace.ready;

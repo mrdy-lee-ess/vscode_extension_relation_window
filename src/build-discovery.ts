@@ -4,6 +4,7 @@ import { extractStaticBuildOptions } from './build-options';
 
 export class BuildMetadataCache implements BuildFileSystem {
   private texts = new Map<string, Promise<string | undefined>>();
+  private existence = new Map<string, Promise<boolean>>();
   private sizes = new Map<string, number>();
   private dependencies = new Set<string>();
   private retainedBytes = 0;
@@ -11,6 +12,18 @@ export class BuildMetadataCache implements BuildFileSystem {
   private discoveries = new Map<string, Promise<BuildDiscovery>>();
   private profiles = new Map<string, Promise<BuildProfile>>();
   constructor(private fs: BuildFileSystem) {}
+  exists(uri: string) {
+    if (!this.fs.exists) return this.readText(uri).then(text => text !== undefined);
+    const key = canonicalBuildUri(uri);
+    this.dependencies.add(key);
+    let result = this.existence.get(key);
+    if (!result) {
+      result = this.fs.exists(uri);
+      this.existence.set(key, result);
+      if (this.existence.size > 128) this.existence.delete(this.existence.keys().next().value!);
+    }
+    return result;
+  }
   readText(uri: string) {
     const key=canonicalBuildUri(uri);
     this.dependencies.add(key);
@@ -54,12 +67,13 @@ export class BuildMetadataCache implements BuildFileSystem {
     if (!this.dependencies.has(uri) && !((metadata || structure) && this.directories.has(parent)) && !descendants) return false;
     if(structure){
       for(const path of this.texts.keys())if(within(path))this.removeText(path);
+      for(const path of this.existence.keys())if(within(path))this.existence.delete(path);
       for(const directory of this.directories.keys())if(within(directory))this.directories.delete(directory);
     }
-    this.removeText(uri); this.directories.delete(parent); this.discoveries.clear(); this.profiles.clear();
+    this.removeText(uri); this.existence.delete(uri); this.directories.delete(parent); this.discoveries.clear(); this.profiles.clear();
     return true;
   }
-  clear() { this.texts.clear(); this.sizes.clear(); this.dependencies.clear(); this.retainedBytes=0; this.directories.clear(); this.discoveries.clear(); this.profiles.clear(); }
+  clear() { this.texts.clear(); this.existence.clear(); this.sizes.clear(); this.dependencies.clear(); this.retainedBytes=0; this.directories.clear(); this.discoveries.clear(); this.profiles.clear(); }
 }
 export async function discoverBuildEntries(fs: BuildFileSystem, request: { rootUri: string; sourceUris: readonly string[]; explicitEntryUri?: string }, shouldCancel?: () => boolean): Promise<BuildDiscovery> {
   const result: BuildDiscovery = { entries: [], candidates: [], dependencies: [], missingCandidates: [], issues: [], counts: { directories: 0, filesRead: 0, bytesRead: 0 } };

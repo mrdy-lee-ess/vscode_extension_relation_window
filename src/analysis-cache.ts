@@ -8,20 +8,29 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, gzip, gunzipSync } from 'node:zlib';
 import { processHasExited } from './scratch-directory';
+import { largeSourceReservation, maxSourceChars } from './source-encoding';
 
 export interface CachedAnalysis { flowWeight?: number; raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
 export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true; skipped?: number }
-interface Entry { uri: string; name: string; digest: string; compressedDigest?: string; source: string; skip: boolean; expandMacros: boolean }
+interface Entry { uri: string; name: string; digest: string; compressedDigest?: string; source: string; largeSourceChars?: number; skip: boolean; expandMacros: boolean }
 export interface PinnedRecord { filename: string; entry: Entry; bytes: number }
 type StoredRecord = CachedAnalysis & { localIds?: true; sharedExpansions?: true; removed?: (keyof FileAnalysis)[] };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
-export const ANALYSIS_CACHE_VERSION = 27;
+export const ANALYSIS_CACHE_VERSION = 29;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
 export const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
 const maxFiles = 10_000, maxRecordBytes = 64 * 1024 * 1024;
 export const maxGenerationBytes = 1024 * 1024 * 1024;
+// Keep the original two-line record budget, including the newlines. Only
+// structured tables may span lines. A single nested value must still fit.
+const maxDecodedBytes = 2 * (maxRecordBytes + 1), pageBytes = 8 * 1024 * 1024;
+const minPagedRows = 1024;
+const tableFields = ['symbols', 'references', 'preprocessor', 'functions', 'programs', 'initializers', 'argumentPrograms',
+  'registrationPrograms', 'registrationInitializers', 'statementConditions', 'functionArguments', 'callbackRegistrations'] as const;
+// One final (possibly short) page per table, plus pages of at least pageBytes.
+const maxSections = 2 + 2 * tableFields.length + Math.floor(maxDecodedBytes / pageBytes);
 const maxManifestBytes = 4 * 1024 * 1024;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const digestPattern = /^[a-f0-9]{64}$/;
@@ -64,6 +73,71 @@ async function boundedRead(filename: string, limit: number) {
   if (Buffer.byteLength(data) > limit) throw new Error('Analysis cache size limit');
   return data;
 }
+// Large arrays are represented by their row count. Pages follow the two
+// ordinary JSON lines in tableFields order, raw tables before derived tables.
+function separateTables(file: Partial<FileAnalysis>, tables: object[][]) {
+  let core: Record<string, unknown> | undefined;
+  for (const field of tableFields) {
+    const rows = file[field];
+    if (!rows || rows.length < minPagedRows) continue;
+    core ??= { ...file };
+    core[field] = rows.length;
+    tables.push(rows);
+  }
+  return core ?? file;
+}
+function validLocation(value: unknown) {
+  const loc = value as Partial<Location> | undefined;
+  return typeof loc?.uri === 'string' && Number.isSafeInteger(loc.start) && Number.isSafeInteger(loc.end);
+}
+function validTableRow(field: typeof tableFields[number], row: unknown) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+  const value = row as Record<string, unknown>;
+  switch (field) {
+    case 'preprocessor': {
+      if (!validLocation(value.location) || !Array.isArray(value.conditions)) return false;
+      if (value.kind === 'include') return typeof value.path === 'string' && typeof value.system === 'boolean';
+      if (value.kind === 'undef') return typeof value.name === 'string';
+      const macro = value.macro as Record<string, unknown> | undefined;
+      return value.kind === 'define' && typeof macro?.name === 'string' && typeof macro.body === 'string' &&
+        validLocation(macro.location) && Array.isArray(macro.conditions);
+    }
+    case 'functions':
+      return typeof value.id === 'string' && validLocation(value.location) && validLocation(value.body);
+    case 'programs': case 'argumentPrograms': case 'registrationPrograms':
+      return typeof value.id === 'string' && Array.isArray(value.locals) && Array.isArray(value.params) && Array.isArray(value.body);
+    case 'initializers': case 'registrationInitializers':
+      return typeof value.id === 'string' && validLocation(value.location) && typeof (value.value as {kind?: unknown})?.kind === 'string';
+    case 'statementConditions':
+      return Number.isSafeInteger(value.start) && Array.isArray(value.conditions);
+    case 'symbols': case 'references': case 'functionArguments': case 'callbackRegistrations':
+      return typeof value.id === 'string' && typeof value.name === 'string' && typeof value.kind === 'string' &&
+        validLocation(value.location) && (field !== 'symbols' || validLocation(value.extent)) && Array.isArray(value.conditions);
+  }
+}
+function restoreTables(raw: FileAnalysis, derived: Partial<FileAnalysis>, sections: unknown[]) {
+  let next = 2;
+  for (const file of [raw, derived]) {
+    for (const field of tableFields) {
+      const count: unknown = file[field];
+      if (typeof count !== 'number') continue;
+      if (!Number.isSafeInteger(count) || count < minPagedRows) throw new Error('Invalid analysis cache record');
+      // Never preallocate from an unverified count or spread a whole page
+      // onto the call stack. Reuse the first page for the hydrated table.
+      let rows: unknown[] | undefined;
+      while (!rows || rows.length < count) {
+        const page = sections[next++];
+        if (!Array.isArray(page) || !page.length || page.length > count - (rows?.length ?? 0) ||
+            page.some(row => !validTableRow(field, row)))
+          throw new Error('Invalid analysis cache record');
+        if (!rows) rows = page;
+        else for (const row of page) rows.push(row);
+      }
+      (file as Record<string, unknown>)[field] = rows;
+    }
+  }
+  if (next !== sections.length) throw new Error('Invalid analysis cache record');
+}
 async function readRecord(filename: string): Promise<{ record: StoredRecord; digest: string }> {
   if (filename.endsWith('.json')) {
     const data = await boundedRead(filename, maxRecordBytes);
@@ -73,16 +147,17 @@ async function readRecord(filename: string): Promise<{ record: StoredRecord; dig
   if (compressedSize > maxRecordBytes) throw new Error('Analysis cache size limit');
   const digest = createHash('sha256');
   let decoder: TextDecoder | undefined;
-  let parts: string[] = [], size = 0;
+  let parts: string[] = [], size = 0, inflated = 0;
   const sections: unknown[] = [];
-  // Each gzip record contains one JSON line for raw facts and one for derived facts and options.
   function consume(bytes: Buffer) {
+    inflated += bytes.length;
+    if (inflated > maxDecodedBytes) throw new Error('Analysis cache size limit');
     digest.update(bytes);
     for (let start = 0; start < bytes.length;) {
       const newline = bytes.indexOf(0x0a, start);
       const end = newline === -1 ? bytes.length : newline;
       size += end - start;
-      if (size > maxRecordBytes || sections.length === 2) throw new Error('Analysis cache size limit');
+      if (size > maxRecordBytes || sections.length >= maxSections) throw new Error('Analysis cache size limit');
       const part = bytes.subarray(start, end);
       // A multibyte sequence may span consecutive gzip output buffers.
       if (!decoder && !isUtf8(part)) decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -117,13 +192,16 @@ async function readRecord(filename: string): Promise<{ record: StoredRecord; dig
     createGunzip({ chunkSize: 32 * 1024 }), async (input: AsyncIterable<Buffer>) => {
       for await (const bytes of input) consume(bytes);
     });
-  if (sections.length !== 2 || size) throw new Error('Invalid analysis cache record');
+  if (sections.length < 2 || size) throw new Error('Invalid analysis cache record');
   const [raw, derived] = sections as [FileAnalysis, Omit<StoredRecord, 'raw'>];
+  restoreTables(raw, derived.derived, sections);
   return { record: { ...derived, raw }, digest: digest.digest('hex') };
 }
 function validEntry(entry: Entry) {
   if (!entry || typeof entry.uri !== 'string' || !digestPattern.test(entry.digest) || !digestPattern.test(entry.source) ||
       typeof entry.skip !== 'boolean' || typeof entry.expandMacros !== 'boolean') return false;
+  const chars = entry.largeSourceChars;
+  if (chars !== undefined && (!Number.isSafeInteger(chars) || !largeSourceReservation(chars) || chars > maxSourceChars)) return false;
   const prefix = hash(entry.uri);
   return entry.name === prefix + '.json' || entry.name === prefix + '.jsonl.gz';
 }
@@ -186,7 +264,7 @@ function validFile(value: FileAnalysis, uri: string) {
     Array.isArray(value.references) && Array.isArray(value.includes) && Array.isArray(value.issues);
 }
 // Analysis records contain plain JSON data, including nested function bodies.
-function* cacheJson(section: object, uri?: string, checkpoint?: () => void,
+function* cacheJson(section: object, budget: { remaining: number }, uri?: string, checkpoint?: () => void,
   references?: FileAnalysis['references'], shareExpansions = false): Iterable<string> {
   // Walk one field at a time, yielding whole chunks instead of passing each
   // punctuation mark through a stack of recursive generators.
@@ -196,13 +274,19 @@ function* cacheJson(section: object, uri?: string, checkpoint?: () => void,
   // provenance on disk, then refer back to that row by object identity.
   const expansions = shareExpansions && references ? new Map<object, number>() : undefined;
   let chunk = '', pending = 0, total = 0, value: unknown = section;
+  let limit = Math.min(maxRecordBytes, budget.remaining - 1);
   function append(token: string, bytes = token.length) {
-    chunk += token;
     pending += bytes;
-    if (pending + total > maxRecordBytes) {
+    if (pending + total > limit) {
       if (!expansions && names.expansion && references?.some(row => row.expansion)) throw new ExpansionSectionLimitError('Analysis cache size limit');
       throw new CacheSaveLimitError('Analysis cache size limit');
     }
+    chunk += token;
+  }
+  function finishLine() {
+    budget.remaining -= total + pending + 1;
+    limit = Math.min(maxRecordBytes, budget.remaining - 1);
+    return chunk + '\n';
   }
   function* flush() {
     yield chunk;
@@ -245,11 +329,19 @@ function* cacheJson(section: object, uri?: string, checkpoint?: () => void,
     }
     for (;;) {
       if (pending >= 64 * 1024) yield* flush();
-      if (!stack.length) { yield chunk + '\n'; return; }
+      if (!stack.length) { yield finishLine(); return; }
       const frame = stack[stack.length - 1];
       const { keys, fields, index } = frame;
       if (index === (keys ? keys.length : fields.length)) {
         stack.pop(); append(keys ? '}' : ']'); continue;
+      }
+      // Only a top-level table has row boundaries suitable for paging.
+      if (!keys && stack.length === 1 && total + pending >= pageBytes) {
+        append(']');
+        yield finishLine();
+        checkpoint?.();
+        chunk = ''; total = 0; pending = 0; frame.comma = false;
+        append('[');
       }
       frame.index++;
       if (keys) {
@@ -332,9 +424,19 @@ async function writeCacheRecord(filename: string, record: Omit<CachedAnalysis, '
   const { raw, ...derived } = record;
   let storedSize = 0;
   function* chunks() {
-    for (const section of [raw, derived]) {
-      for (const chunk of cacheJson(section, record.localIds ? raw.uri : undefined, checkpoint,
-        section === derived ? derived.derived.references : undefined, record.sharedExpansions)) {
+    const budget = { remaining: maxDecodedBytes };
+    const tables: object[][] = [];
+    const facts = separateTables(raw, tables);
+    const options = { ...derived, derived: separateTables(derived.derived, tables) };
+    const references = derived.derived.references;
+    // A paged reference table may span more than one section limit. Share
+    // expansion previews across all its pages on the first pass.
+    const paged = typeof options.derived.references === 'number';
+    if (paged) options.sharedExpansions = true;
+    for (const section of [facts, options, ...tables]) {
+      const referenceSection = paged ? section === references : section === options;
+      for (const chunk of cacheJson(section, budget, record.localIds ? raw.uri : undefined, checkpoint,
+        referenceSection ? references : undefined, options.sharedExpansions)) {
         const bytes = Buffer.from(chunk);
         digest.update(bytes);
         yield bytes;
@@ -428,7 +530,7 @@ async function copyVerified(source: string, destination: string, entry: Entry, c
       for await (const chunk of input) {
         checkpoint?.();
         decoded += chunk.length;
-        if (decoded > 2 * (maxRecordBytes + 1)) throw new CacheSaveLimitError('Invalid cached record size');
+        if (decoded > maxDecodedBytes) throw new CacheSaveLimitError('Invalid cached record size');
         digest.update(chunk);
       }
     });
@@ -539,7 +641,7 @@ export class AnalysisCache {
     let n: number;
     try { n = readSync(fd, data); } finally { closeSync(fd); }
     if (n !== size) throw new Error('Analysis snapshot changed');
-    const bytes = gunzipSync(data.subarray(0, size), { maxOutputLength: 2 * (maxRecordBytes + 1) });
+    const bytes = gunzipSync(data.subarray(0, size), { maxOutputLength: maxDecodedBytes });
     if (createHash('sha256').update(bytes).digest('hex') !== entry.digest) throw new Error('Analysis cache checksum mismatch');
     return needles.some(needle => bytes.includes(needle));
   }
@@ -645,6 +747,8 @@ export class AnalysisCache {
         retryable ||= record.derived.issues.some(issue => /analysis cancelled|memory budget|analysis (?:time )?budget|work limit/i.test(issue));
         const uri = fileKey(record.raw), name = hash(uri) + '.jsonl.gz', source = hash(record.raw.text);
         const entry: Entry = { uri, name, digest: '', source, skip: record.skip, expandMacros: record.expandMacros };
+        // A private edit can reopen the old source even when its replacement is small.
+        if (largeSourceReservation(record.raw.text.length)) entry.largeSourceChars = record.raw.text.length;
         const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + 64 + (entries.length ? 1 : 0);
         if (manifestBytes + entryBytes > maxManifestBytes || bytes === maxGenerationBytes) { skipped++; continue; }
         const filename = path.join(directory, name);
@@ -673,7 +777,8 @@ export class AnalysisCache {
             }
             const unpacked = unpackRegistrations(record.raw);
             const raw = unpacked.context ? {...unpacked, text:undefined, context:{...unpacked.context, prepared:{...unpacked.context.prepared, text:undefined}}} : unpacked;
-            const localIds = !unpacked.context && uri.length >= 32 && unpacked.references.length >= 128 ? true : undefined;
+            // Generated headers repeat their URI in symbol IDs and spans even without any references.
+            const localIds = !unpacked.context && uri.length >= 32 && unpacked.symbols.length + unpacked.references.length >= 128 ? true : undefined;
             const written = await writeCacheRecord(filename, { ...record, raw, derived, removed, localIds },
               Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
             size = written.size;

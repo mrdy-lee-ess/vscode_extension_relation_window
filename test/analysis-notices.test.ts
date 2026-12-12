@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import { analysisNotices } from '../src/analysis-notices';
 import type { CallbackDiagnostic, FileAnalysis } from '../src/model';
 
+test('a build with no compile commands explains the source view and the explicit choice', () => {
+  const hint = 'build.sh · No usable C commands · Try compile_commands.json';
+  const notices = analysisNotices([], uri => uri, hint);
+  assert.match(notices[0], /build.sh.*compile_commands.json.*Select Build Configuration/);
+});
+
 test('located limits precede syntax notices and project limits have no arbitrary filename', () => {
   const mutation = 'Callback mutation limit: 256 slots per function; targets may be incomplete';
   const timeout = 'Callback analysis budget: 10 seconds; targets may be incomplete';
@@ -39,5 +45,6 @@ test('work-limit notices identify both phases, thresholds and an action before r
   assert.match(text,/macro=99\/300.*propagation=2\/40.*total=101\/340/);
   assert.match(text,/function limit=100.*project limit=1000/);
   assert.match(text,/cache misses: first-run=1, callees=1/);
-  assert.match(text,/Narrow Smart Analysis Include\/Exclude.*Retry local/);
+  assert.match(text,/compile_commands.json.*same work limits/);
+  assert.doesNotMatch(text, /Narrow Smart Analysis/);
 });

@@ -24,6 +24,24 @@ function snapshot(worker, accept = () => true) {
   });
 }
 
+test('large inputs use the current heap allowance and leave the worker usable after refusal', async t => {
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') },
+    resourceLimits: { maxOldGenerationSizeMb: 128 } });
+  t.after(() => worker.terminate());
+  function parse(id, text) {
+    return new Promise(resolve => {
+      function onMessage(msg) {
+        if (msg.id === id) { worker.off('message', onMessage); resolve(msg); }
+      }
+      worker.on('message', onMessage);
+      worker.postMessage({ id, uri: 'file:///device.h', text, skip: true });
+    });
+  }
+  assert.match((await parse(1, ' '.repeat(2_100_000))).error ?? '', /memory budget/);
+  assert.match((await parse(2, ' '.repeat(8_000_001))).error ?? '', /8,000,000 character/);
+  assert.equal((await parse(3, '#define SMALL 1')).result.symbols[0].name, 'SMALL');
+});
+
 test('disk analysis decodes the Korean Windows code page and indexes BOM files at editor offsets', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'dynsight-encoding-'));
   const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });

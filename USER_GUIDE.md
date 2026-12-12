@@ -688,7 +688,8 @@ count is not an overall completion percentage.
 
 **Stop local** interrupts the busy Worker and retains discovered targets as
 incomplete. **Resume local** resumes a paused analysis. Interrupted analysis offers
-**Retry local**; fixed bounds show **Local analysis limited** and **Re-run local**.
+**Retry local**. Fixed limits show **Macros limited in N files** or
+**Callbacks limited in N files** with **Re-run local**.
 Re-running uses the same limits. It recomputes relationships using parsed sources; it does
 not continue from the exact interrupted instruction. Both actions are also in the
 command palette as **Dynsight: Stop Local Analysis / Resume Local Analysis**.
@@ -841,7 +842,7 @@ the entire source file from ordinary symbol navigation.
 1. Check **Following selection** versus **Pinned · Follow paused**.
 2. Check the status and file count. If **Index ready** shows zero files, use **Settings** to check Include paths, casing and Exclude matches. An empty folder or a folder without C/H files also produces zero files.
 3. **Partial index: 10,000 file limit reached** means the initial scan or later file changes exceeded the cap, including pending reads. Existing files still update; deletion or a failed read frees a slot for later events. Narrow Include or add Exclude patterns, then rebuild to select the intended files. Scope filtering happens before this limit.
-4. Expand **Analysis notices**. Large C/H files in the selected scope are analyzed under the engine memory budget. Unsupported C syntax can also produce notices. **Index ready** means indexing finished, not that every file was analyzed without errors.
+4. Expand **Analysis notices**. For files over 2,000,000 UTF-16 code units the worker checks available heap before analysis. The upper bound is 8,000,000 units. The worker never indexes a truncated prefix. If a file fails, Dynsight can cache the successful files and retry missing files at startup. Unsupported C syntax can also produce notices. **Index ready** means indexing finished, not that every file was analyzed without errors.
 5. **Rebuild index** repeats analysis with the current settings. It does not change the scope or limits.
 
 **Partial index: call analysis failed** means follow-up call analysis did not finish.
@@ -867,7 +868,11 @@ The selected configuration is remembered for this workspace. A read-only preview
 
 **No compiler settings selected · N entries found** means compiler settings are available to select. The MAP selection is independent. Nested Makefiles use their own directory. Bounded computed variable names, outer `eval(call …)` module includes, `MAKEFILE_LIST` and simple final-component wildcard source lists are read statically. Nested eval inside call/foreach scopes and unsupported wildcard forms remain unresolved. Creating/removing a wildcard source invalidates cached build metadata.
 
-Analysis cache compatibility17 requires **Rebuild index** after upgrading from compatibility16. Truncated macro alternatives and work-limited helper writes retain explicit uncertainty in dependent callback results; known candidates remain available.
+If the saved analysis cache predates version 29, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
+
+**No usable C commands** means the chosen build provides no usable C command in the current scope. Dynsight suggests a compilation database discovered in the same workspace folder and waits for you to select it. Other JSON files do not enter the C/H index. When the only unknown options are GCC `nano.specs` or `nosys.specs`, Dynsight uses the explicit defines and include paths and marks the command as partial because driver defaults are unknown.
+
+Local specs files can override explicit options. Dynsight skips a command if a matching specs file exists in the command's working directory or if it cannot check for one. It also skips commands that combine `nano.specs` with `-isystem` because the header search order is uncertain.
 
 Supported static GCC Define/Include options affect preprocessing, macro expansion and callback candidates. Settings changes do not widen general or Smart Analysis scope. A required header outside the general scope is reported rather than indexed silently. Files whose build membership is unknown remain available through basic navigation. Header functions and static storage are distinguished by the source file that includes them; select that source context when prompted. Opening a contextual definition from Relation preserves its context.
 

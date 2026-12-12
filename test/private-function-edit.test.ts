@@ -53,7 +53,8 @@ test('recognizes callback-equivalent arithmetic inside a public function with ca
 });
 
 const facts = (f: FileAnalysis) => JSON.parse(JSON.stringify([f.symbols, f.references, f.functionArguments, f.callbackRegistrations, f.issues, f.callbackDiagnostics, f.projectScoped]));
-async function compareEdit(oldText: string, newText: string, others: Record<string, string>, shouldReuse: boolean) {
+async function compareEdit(oldText: string, newText: string, others: Record<string, string>, shouldReuse: boolean,
+  memoryPressure: (reserve?: number) => boolean = () => false) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'dynsight-edit-'));
   const archive = new ResidentAnalysis();
   const parse = (name: string, text: string) => Object.assign(parser.analyze('file:///project/' + name, text, true), { expandMacros: true });
@@ -73,7 +74,7 @@ async function compareEdit(oldText: string, newText: string, others: Record<stri
       archive.dependencies.set(f.uri, snapshotDependencies(f, first[i]));
     }
     parser.reset();
-    const result = await derivePrivateEdit(parser, archive, after, versions, true, true, {}, () => false, () => {});
+    const result = await derivePrivateEdit(parser, archive, after, versions, true, true, {}, memoryPressure, () => {});
     if (!shouldReuse) { assert.equal(result, undefined); return; }
     assert.ok(result, 'can reuse cached relations when one source differs after restart');
     parser.reset();
@@ -88,6 +89,21 @@ async function compareEdit(oldText: string, newText: string, others: Record<stri
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+test('private edits respect large-source reservations for the previous C file and included headers', async () => {
+  const padding = '/*' + 'x'.repeat(2_000_000) + '*/\n';
+  const edited = base.replace('* 3', '+ 4');
+  for (const isHeader of [true, false]) {
+    const prefix = isHeader ? '' : padding;
+    const header = (isHeader ? padding : '') + '#define READY 1\n';
+    const requested: number[] = [];
+    await compareEdit(prefix + base, prefix + edited, { 'api.h': header }, false, (reserve = 0) => {
+      if (reserve) requested.push(reserve);
+      return reserve > 0;
+    });
+    assert.deepEqual(requested, [(isHeader ? header : prefix + base).length * 128]);
+  }
+});
 
 test('reuses an ordinary arithmetic edit in a called function while retaining cross-file callback results', async () => {
   const source = 'int calculate(int a){return a + 8;}\nextern void (*slot)(void); void dispatch(void){slot();}';

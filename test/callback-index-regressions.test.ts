@@ -2,6 +2,7 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
+import { AnalysisWorkBudget } from '../src/analysis-budget';
 import { RelationIndex } from '../src/relations';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
@@ -18,6 +19,142 @@ function calls(index: RelationIndex) {
   return index.relations(run.id, 'callees');
 }
 const prelude = 'typedef void(*CB)(void);void foo(void){}void bar(void){}';
+
+function ordered(source: string, functionWork: number, storageLimit?: number) {
+  const raw = analyzer.analyze('file:///callback-index/work.c', prelude + source, true, {expandMacros: false, propagateCallbacks: true});
+  const workBudget = new AnalysisWorkBudget({functionWork, projectWork: 1_000_000}, true);
+  const [result] = analyzer.derive([raw], undefined, undefined, true, {workBudget, storageLimit});
+  const run = raw.symbols.find(symbol => symbol.name === 'run')!;
+  return {result, work: workBudget.usage(run.id).callbacks};
+}
+
+test('a declaration without a body stays stable when an unrelated callback changes', () => {
+  const {result} = ordered('void external(void);static CB other;void seed(void){other=bar;}' +
+    'void run(void){external();' + '1;'.repeat(40) + 'CB local=foo;local();}', 60);
+  assert.deepEqual(result.issues, []);
+  assert.ok(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'foo' && !ref.inference?.incomplete));
+});
+
+test('new arguments refresh callback consumers without replaying unaffected callers', () => {
+  const {result} = ordered('static void accept(CB cb){cb();}' +
+    'void run(void){accept(foo);' + '1;'.repeat(40) + 'CB local=foo;local();}void later(void){accept(bar);}', 60);
+  assert.deepEqual(result.issues, []);
+  const targets = result.references.filter(ref => ref.callKind === 'inferred');
+  assert.deepEqual(targets.filter(ref => ref.inference?.expression === 'cb').map(ref => ref.name).sort(), ['bar', 'foo']);
+  assert.ok(targets.some(ref => ref.inference?.expression === 'local' && !ref.inference.incomplete));
+});
+
+test('opaque calls follow external pointers without rereading every numeric array element', () => {
+  const {result, work} = ordered('void opaque(void*);static CB selected=foo;' +
+    'struct Data{unsigned values[128];CB *next;};static struct Data data={{' + '1,'.repeat(128) + '},&selected};' +
+    'void run(void){opaque(&data);selected();CB local=bar;local();}', 160);
+  assert.deepEqual(result.issues, []);
+  assert.ok(work < 100, 'only pointer-bearing fields can reach other storage');
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['bar']);
+  assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.inference?.expression === 'selected'));
+});
+
+test('one incomplete call traverses shared storage once while preserving its uncertainty', () => {
+  const globals = Array.from({length: 30}, (_, n) => `static struct Links *p${n}=&links;`).join('');
+  const {result, work} = ordered('static CB selected=foo;struct Links{CB *items[20];};static struct Links links={{' +
+    '&selected,'.repeat(20) + '}};' + globals + 'void opaque(void);void busy(void){opaque();' +
+    '1;'.repeat(800) + '}void run(void){busy();selected();CB local=bar;local();}', 450);
+  assert.deepEqual(result.callbackDiagnostics?.map(d => d.symbol), ['busy']);
+  assert.ok(work < 450);
+  assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.inference?.expression === 'selected'));
+  assert.ok(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'bar' && !ref.inference?.incomplete));
+});
+
+test('possible writes to separate arguments keep independent callbacks precise', () => {
+  const {result} = ordered('void opaque(void*);void busy(CB *x,CB *y){' + '1;'.repeat(800) +
+    'opaque(x);opaque(y);}void run(int i){CB a=foo,b=bar,c=foo,d=bar;busy(i?&a:&b,i?&c:&d);' +
+    'a();b();c();d();CB solo=foo;solo();}', 400, 2);
+  const solo = result.references.filter(ref => ref.kind === 'call' && ref.inference?.expression === 'solo');
+  assert.deepEqual(solo.map(ref => [ref.name, ref.inference?.incomplete]), [['foo', false]]);
+  assert.equal(result.references.filter(ref => ref.callKind === 'indirect').length, 4);
+});
+
+for (const init of ['={{0},{0}}', '']) test(`a late wildcard pointer invalidates concrete traversal (initializers=${!!init})`, () => {
+  const {result} = ordered('void opaque(void*);static CB selected=foo;' +
+    `struct Box{CB *link;};static struct Box boxes[2]${init};` +
+    'void run(void){opaque(&boxes[0]);selected();}void setup(int i){boxes[i].link=&selected;}', 500);
+  assert.deepEqual(result.issues, []);
+  assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.inference?.expression === 'selected'));
+  assert.equal(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'foo'), false);
+});
+
+test('a local wildcard pointer also reaches an uninitialized concrete array element', () => {
+  const {result} = ordered('void opaque(void*);struct Box{CB *link;};' +
+    'void run(int i){CB selected=foo;struct Box boxes[2];boxes[i].link=&selected;opaque(&boxes[0]);selected();}', 500);
+  assert.deepEqual(result.issues, []);
+  assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.inference?.expression === 'selected'));
+  assert.equal(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'foo'), false);
+});
+
+for (const storage of ['local', 'static', 'late']) test(`a wildcard argument follows concrete pointer fields (${storage})`, () => {
+  const prefix = storage === 'local' ? '' : 'static ';
+  const declarations = prefix + 'CB a=foo,b=bar;' + prefix + 'struct Box boxes[2]' + (storage === 'late' ? ';' : '={{&a},{&b}};');
+  const {result} = ordered('void opaque(void*);struct Box{CB *link;};' +
+    (storage === 'local' ? 'void run(int i){' + declarations : declarations + 'void run(int i){') +
+    'CB independent=foo;opaque(&boxes[i]);a();b();independent();}' +
+    (storage === 'late' ? 'void setup(void){boxes[0].link=&a;boxes[1].link=&b;}' : ''), 500);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'indirect').map(ref => ref.inference?.expression), ['a', 'b']);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref =>
+    [ref.inference?.expression, ref.name, ref.inference?.incomplete]), [['independent', 'foo', false]]);
+});
+
+test('wildcard traversal respects fixed dimensions and sibling fields', () => {
+  const {result} = ordered('void opaque(void*);struct Box{CB *link;};struct Row{struct Box cells[2];CB *other;};' +
+    'static CB a=foo,b=bar,c=foo;static struct Row rows[2]={{{{&a},{&a}},&c},{{{&b},{&b}},&c}};' +
+    'void run(int i){opaque(&rows[0].cells[i]);a();b();c();}', 500);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'indirect').map(ref => ref.inference?.expression), ['a']);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.inference?.expression), ['b', 'c']);
+});
+
+test('repeated callback reads reuse region matches until a new overlapping write', () => {
+  const {result} = ordered('struct Leaf{CB cb,other;};struct Branch{struct Leaf leaf;};struct Node{struct Branch branch;};' +
+    'void opaque(void*);void run(void){struct Node box;opaque(&box.branch.leaf.other);box.branch.leaf.cb=foo;' +
+    'box.branch.leaf.cb();'.repeat(64) + 'opaque(&box.branch.leaf);box.branch.leaf.cb();}', 2400);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.references.filter(ref => ref.callKind === 'inferred' && ref.name === 'foo' && !ref.inference?.incomplete).length, 64);
+  assert.equal(result.references.filter(ref => ref.callKind === 'indirect').length, 1);
+});
+
+test('branches preserve untouched callback fields without re-evaluating their effects', () => {
+  const fields = Array.from({length: 64}, (_, n) => `CB field${n};`).join('');
+  const writes = Array.from({length: 64}, (_, n) => `box.field${n}=foo;`).join('');
+  const {result} = ordered(`struct Box{${fields}};static struct Box box;void run(int c){${writes}` +
+    'if(c){box.field0=bar;}'.repeat(20) + 'box.field0();box.field63();}', 1000);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => [ref.inference?.expression, ref.name]).sort(),
+    [['box.field0', 'bar'], ['box.field0', 'foo'], ['box.field63', 'foo']]);
+});
+
+test('wide branch merges still consume the enclosing function budget even when fields are shared', () => {
+  const fields = Array.from({length: 128}, (_, n) => `CB field${n};`).join('');
+  const writes = Array.from({length: 128}, (_, n) => `box.field${n}=foo;`).join('');
+  const {result} = ordered(`struct Box{${fields}};static struct Box box;void run(int c){${writes}` +
+    'if(c){box.field0=foo;}'.repeat(160) + '}void good(void){CB cb=bar;cb();}', 3000);
+  assert.ok(result.callbackDiagnostics?.some(d => d.kind === 'work' && d.symbol === 'run'));
+  assert.ok(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'bar' && !ref.inference?.incomplete));
+});
+
+test('strong array writes remain current across branches until a later wildcard assignment', () => {
+  const writes = Array.from({length: 32}, (_, n) => `box[${n}]=foo;`).join('');
+  const {result} = ordered('void opaque(void*);static CB box[32];void run(int i){opaque(box);' +
+    writes + 'if(i){box[0]=foo;}'.repeat(20) + 'box[31]();box[i]=bar;box[31]();}', 1100);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name).sort(), ['bar', 'foo', 'foo']);
+});
+
+test('a wildcard array read uses its own broad value once across all concrete elements', () => {
+  const {result} = ordered('static CB table[24]={' + 'foo,'.repeat(24) + '};void run(int i){' +
+    'table[i]=bar;'.repeat(12) + 'table[3]();}', 1300);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name).sort(), ['bar', 'foo']);
+});
 
 for (const variant of ['callee effect', 'returned address', 'wrapper forwarding', 'local alias']) test(`element addresses compose offsets through ${variant}`, () => {
   const helper = variant === 'returned address' ? 'static CB*next(CB*p){return &p[1];}' :

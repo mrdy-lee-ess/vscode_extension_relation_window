@@ -73,3 +73,10 @@ test('ordinary GCC dependency outputs and section flags preserve a resolved comp
   const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',argv:['arm-none-eabi-gcc','-mcpu=cortex-m4','-mthumb','-O2','-g3','-ffunction-sections','-fdata-sections','-MMD','-MP','-MF','a.d','-MT','a.o','-DMODE=1','-c','a.c','-o','a.o'],dialect:'posix',evidence:[]},fs);
   assert.equal(unit.status,'resolved');assert.equal(unit.outputUri,'file:///p/a.o');
 });
+test('GCC signedness and warnings keep explicit options resolved and builtins unknown', async () => {
+  const { fs } = buildFixture({});
+  const argv = ['arm-none-eabi-gcc', '-funsigned-char', '-pedantic', '-funsigned-bitfields', '-Iinc', '-DMODE=1', '-c', 'a.c'];
+  const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p', argv, dialect: 'posix', evidence: [] }, fs);
+  assert.equal(unit.status, 'resolved', JSON.stringify(unit.issues));
+  assert.equal(unit.builtins, 'unknown');
+});

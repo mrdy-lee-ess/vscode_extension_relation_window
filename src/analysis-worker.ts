@@ -20,7 +20,7 @@ import { IncrementalAnalysis } from './incremental-analysis';
 import { BuildAnalysis } from './build-analysis';
 import { BuildEpoch, BuildProfile, BuildSourceScope, fingerprintBuildInput, canonicalBuildUri } from './build-context';
 import { AnalysisWorkBudget, defaultWorkLimits } from './analysis-budget';
-import { sourceDecoder } from './source-encoding';
+import { checkSourceSize, largeSourceReservation, sourceDecoder } from './source-encoding';
 import { Minimatch } from 'minimatch';
 const analyzer = createAnalyzer(path.join(workerData.assets, 'web-tree-sitter.wasm'), path.join(workerData.assets, 'tree-sitter-c.wasm'));
 const foreground = workerData.foreground ? new Int32Array(workerData.foreground) : undefined;
@@ -68,6 +68,7 @@ async function readDiskSource(uri: string, encoding?: string) {
   try {
     const stat = await file.stat();
     if (!stat.isFile()) throw new Error('Source is not a regular file');
+    checkSourceSize(0, stat.size);
     let decoder: ReturnType<typeof sourceDecoder> | undefined;
     let text = '', bytes = 0;
     // Stop at the opened file's extent even if a writer keeps appending.
@@ -76,11 +77,14 @@ async function readDiskSource(uri: string, encoding?: string) {
       bytes += chunk.length;
       decoder ??= sourceDecoder(chunk, encoding);
       text += decoder.write(chunk);
+      checkSourceSize(text.length, bytes);
       checkSourceMemory();
     }
     const current = await file.stat();
     if (bytes !== stat.size || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) throw new Error('Source changed while reading');
-    return text + (decoder?.end() ?? '');
+    text += decoder?.end() ?? '';
+    checkSourceSize(text.length);
+    return text;
   } finally { await file.close(); }
 }
 
@@ -89,7 +93,7 @@ type Request = { id: number; uri: string; text: string; skip: boolean; expandMac
   | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][] }
   | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[]; includeOrder?: boolean }
   | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
-  | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean }
+  | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean; buildEpoch?: BuildEpoch }
   | { type: 'cache-save'; id: number; cancellation?: SharedArrayBuffer; versions: [string, number, number][] }
   | { type: 'remove'; uri: string } | { type: 'reset' } | { type: 'diagnostics' };
 let archive = new ResidentAnalysis();
@@ -235,6 +239,7 @@ async function activate(affected?: ReadonlySet<string>, cancelled?: () => boolea
     storageCheckpoint();
     if (cancelled?.()) return false;
     checkSourceMemory();
+    checkLargeSource(file.counts.sourceChars);
     const record = await AnalysisCache.loadPinned(file.page);
     const original = storeRaw(record.raw);
     raw.set(uri, { id: file.id, file: original, counts: file.counts, skip: record.skip, expandMacros: record.expandMacros });
@@ -243,20 +248,20 @@ async function activate(affected?: ReadonlySet<string>, cancelled?: () => boolea
   }
   return true;
 }
-const memoryPressure = () => {
+const memoryPressure = (reserve = 0) => {
   waitForForeground();
   report();
   // Reserve room for graph indexes, literal arguments and the next source edit.
   const budget = diagnostics.sample.heapLimit * heapBudgetFraction;
   // Macro expansion can allocate heavily without touching a reference page.
   if (diagnostics.sample.heapUsed > 1024 ** 3) referenceStore?.trimMemory();
-  let limited = diagnostics.sample.heapUsed > budget;
-  if (limited && !diagnostics.firstLimit && referenceStore) {
+  let limited = diagnostics.sample.heapUsed + reserve > budget;
+  if (limited && (!diagnostics.firstLimit || reserve) && referenceStore) {
     // Restoring and decoding pages can leave garbage above the budget even
     // when the live index fits. Measure again before truncating analysis.
     referenceStore.trimMemory(true);
     report();
-    limited = diagnostics.sample.heapUsed > budget;
+    limited = diagnostics.sample.heapUsed + reserve > budget;
   }
   if (limited && !diagnostics.firstLimit) {
     diagnostics.firstLimit = { phase: diagnostics.phase, sample: diagnostics.sample }; report(true);
@@ -266,11 +271,17 @@ const memoryPressure = () => {
 function checkSourceMemory() {
   if (memoryPressure()) throw new Error('Source analysis memory budget reached. Narrow Include/Exclude, then Rebuild index.');
 }
+function checkLargeSource(chars: number) {
+  checkSourceSize(chars);
+  const reserve = largeSourceReservation(chars);
+  if (reserve && memoryPressure(reserve))
+    throw new Error('Source analysis memory budget reached while preparing a large file');
+}
 // The controller keeps navigation live while the analysis isolate is idle.
 // Transfer only version metadata and the dependency index, never analysis IR.
 function checkpoint() {
   if (!workerData.scratch || !archive.validated || raw.size || !archive.files.size || !cacheConfig || buildActive) return;
-  const snapshot = serialize({ archive, cacheConfig, serial, diagnostics });
+  const snapshot = serialize({ archive, cacheConfig, serial, diagnostics, activeBuildEpoch });
   return Uint8Array.from(deflateRawSync(snapshot, { level: 1 }));
 }
 
@@ -281,6 +292,7 @@ async function resume() {
   callbacks = archive.callbacks;
   serial = state.serial;
   diagnostics = state.diagnostics;
+  activeBuildEpoch = state.activeBuildEpoch;
   derivedSnapshot = new Map();
   await openCache(state.cacheConfig);
   report(true);
@@ -308,14 +320,18 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
       if (request.type === 'cache-restore') {
         if (memoryPressure()) { send({ id: request.id, result: { hit: false } }); return; }
         const text = request.text ?? await readDiskSource(request.uri, request.encoding);
+        // A later cache miss can force every pinned file to be hydrated.
+        // Reject a source we cannot reopen before publishing its old relations.
+        checkLargeSource(text.length);
         const expand = request.expandMacros !== false, propagate = request.propagateCallbacks !== false;
         const directory = cache?.publishedDirectory;
         const pinned = referenceStore && directory && archive.pin(cache!, scratch!, storageCheckpoint)?.get(request.uri);
         const verified = !!pinned && cache!.verifyPinned(pinned, text, request.skip, expand);
         if (pinned && verified) {
           const snapshot = readNavigationSnapshot(directory!, pinned.entry.digest, request.uri, propagate);
-          const packet = snapshot?.pages && restorePublishedNavigation(snapshot, text, searchStore);
-          if (snapshot && (!snapshot.pages || packet)) {
+          const matches = snapshot?.counts.sourceChars === text.length;
+          const packet = matches && snapshot?.pages && restorePublishedNavigation(snapshot, text, searchStore);
+          if (matches && snapshot && (!snapshot.pages || packet)) {
             remove(request.uri);
             const stamp = ++serial;
             count(snapshot.counts, 1);
@@ -353,6 +369,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         send({ id: request.id, result: { hit: true, file: forIndex(record.derived), stamp } }); report(true); return;
       }
       if (request.type === 'cache-validate') {
+        // Source-only builds can finish here without a subsequent derive.
+        activeBuildEpoch = request.buildEpoch;
         const valid = !!cache?.matches(request.versions.map(([uri]) => uri)) && matches(request.versions, restored);
         archive.validated = valid && !raw.size;
         archive.callbacks = callbacks = request.analyzeCallbacks !== false;
@@ -364,6 +382,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           savedVersions = new Map(request.versions.map(([uri, id, stamp]) => [uri, { id, stamp }]));
           incremental.seed(request.versions.map(([uri]) => raw.get(uri)!.file), request.versions.map(([uri]) => restored.get(uri)!.file), request.analyzeCallbacks);
           basicIncremental.seed(request.versions.map(([uri]) => raw.get(uri)!.file), request.versions.map(([uri]) => restored.get(uri)!.file), false);
+          report(true);
         } else {
           restored.clear();
           referenceStore?.trimMemory(true);
@@ -656,6 +675,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         phase('sources');
         checkSourceMemory();
         const text = request.type === 'analyze-disk' ? await readDiskSource(request.uri, request.encoding) : request.text;
+        checkLargeSource(text.length);
         waitForForeground();
         const result = { ...parser.analyze(request.uri, text, request.skip, { expandMacros: request.expandMacros !== false, propagateCallbacks: request.propagateCallbacks !== false }), expandMacros: request.expandMacros };
         const counts = fileCounts(result);

@@ -16,6 +16,11 @@ function input(): IssueReportInput {
         phases: { callbacks: { before: sample, after: sample } }, firstLimit: { phase: 'callbacks', sample },
         counts: { files: 1820, sourceChars: 6000000, references: 82000, programs: 12000, macroFiles: 196 } } } };
 }
+test('large file rejections remain identifiable without including paths', () => {
+  const value = input();
+  value.state.issues = ['secret/device.h: File exceeds the 8,000,000 character analysis limit'];
+  assert.match(createIssueReport(value), /"file-size-limit": 1/);
+});
 test('report contains actionable version, state, counts and memory checkpoints', () => {
   const report = createIssueReport(input());
   for (const text of ['0.1.40', '1.105.0', 'wsl', '1820', '256', '1024', 'callbacks', 'memory-budget', 'syntax', 'worker-out-of-memory', 'sampleAgeSeconds', 'Reproduction steps']) assert.ok(report.includes(text), text);

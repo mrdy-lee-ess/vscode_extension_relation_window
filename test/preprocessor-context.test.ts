@@ -18,6 +18,14 @@ test('inactive masks preserve UTF-16 offsets and CRLF', () => {
   assert.equal(masked.indexOf('z'), text.indexOf('z'));
   assert.ok(!masked.includes('wrong'));
 });
+test('directive rewrites and inactive ranges share source offsets, including spliced lines', () => {
+  const text = '#if OPT \\\r\n && X\r\nvoid wrong(){}\r\n#endif\r\nint tail;';
+  const body = text.indexOf('void');
+  const masked = maskInactive(text, [{ start: body, end: text.indexOf('#endif') }], [{ start: 0, end: body, value: '#if 0' }]);
+  assert.ok(masked.startsWith('#if 0') && !masked.includes('wrong'));
+  assert.equal(masked.indexOf('tail'), text.indexOf('tail'));
+  assert.equal(masked.indexOf('\r\n'), text.indexOf('\r\n'));
+});
 test('defined zero, source redefine and undef use the environment at each position', async () => {
   const source = '#ifdef FLAG\nvoid defined_zero(){}\n#endif\n#if FLAG\nvoid wrong(){}\n#endif\n#undef FLAG\n#define FLAG 1\n#if FLAG\nvoid active(){}\n#endif';
   const { result } = await prepare(source, ['-DFLAG=0']);
@@ -30,6 +38,25 @@ test('unknown builtins and unknown conditional redefinitions remain uncertain', 
   const { result } = await prepare(text);
   const masked = result.occurrences.at(-1)!.maskedText;
   assert.ok(masked.includes('void yes')); assert.ok(masked.includes('void no'));
+});
+test('merging conditional branches does not serialize unchanged macro definitions per branch', async t => {
+  const definitions = Array.from({ length: 64 }, (_, n) => '#define STABLE_' + n + ' 1').join('\n');
+  const choices = Array.from({ length: 16 }, (_, n) => `#if UNKNOWN_${n}\n#define OPTION_${n} 0\n#else\n#undef OPTION_${n}\n#endif`).join('\n');
+  const text = definitions + '\n' + choices +
+    '\n#if STABLE_5\nvoid retained(){}\n#else\nvoid discarded(){}\n#endif' +
+    '\n#ifdef OPTION_4\nvoid yes(){}\n#else\nvoid no(){}\n#endif';
+  const stringify = JSON.stringify;
+  let serialized = 0;
+  t.mock.method(JSON, 'stringify', (...args: Parameters<typeof stringify>) => {
+    const result = stringify(...args);
+    if (result?.includes('STABLE_')) serialized++;
+    return result;
+  });
+  const { result } = await prepare(text);
+  const masked = result.occurrences[0].maskedText;
+  assert.ok(masked.includes('retained') && !masked.includes('discarded'));
+  assert.ok(masked.includes('void yes') && masked.includes('void no'));
+  assert.ok(serialized < 16, `serialized stable definitions ${serialized} times`);
 });
 test('include search order and returned header defines affect following source', async () => {
   const { result } = await prepare('#include "config.h"\n#if MODE==1\nvoid yes(){}\n#else\nvoid wrong(){}\n#endif', ['-Ione', '-Itwo'],
@@ -51,6 +78,17 @@ test('a conventional guard prevents repeated definitions even when its initial v
   const {result}=await prepare('#include "guard.h"\n#include "guard.h"',[],{'guard.h':'#ifndef GUARD_H\n#define GUARD_H\nstatic void guarded(void){}\n#endif'});
   const headers=result.occurrences.filter(file=>file.uri.endsWith('/guard.h'));
   assert.equal(headers.filter(file=>file.maskedText.includes('void guarded')).length,1);
+});
+test('included macro events reuse immutable branch paths within an arm and keep alternatives separate', async () => {
+  const { result } = await prepare('#if OUTER\n#include "config.h"\n#endif', [], {
+    'config.h': '#if INNER\n#define A 1\n#define B 2\n#else\n#define C 3\n#endif'
+  });
+  const [a, b, c] = result.occurrences.at(-1)!.timeline.map(item => item.value);
+  assert.deepEqual(a.conditions, ['#if OUTER', '#if INNER']);
+  assert.deepEqual(c.conditions, ['#if OUTER', 'else of #if INNER']);
+  assert.equal(a.conditions, b.conditions);
+  assert.equal(a.branches, b.branches);
+  assert.notEqual(a.branches, c.branches);
 });
 test('idirafter cannot bypass unknown compiler default search directories',async()=>{
   const {result,reads}=await prepare('#include <config.h>\n#if MODE\nvoid yes(){}\n#else\nvoid no(){}\n#endif',['-idirafter','after'],{'after/config.h':'#define MODE 1'});

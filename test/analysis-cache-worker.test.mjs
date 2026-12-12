@@ -10,8 +10,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-function client(referenceDirectory) {
-  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist'), referenceDirectory } });
+function client(referenceDirectory, resourceLimits) {
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist'), referenceDirectory }, resourceLimits });
   let serial = 0; const pending = new Map(); let diagnostics;
   worker.on('message', message => {
     if (message.type === 'diagnostics') { diagnostics = message.diagnostics; return; }
@@ -34,9 +34,9 @@ const sources = [
   ['file:///slot.c', 'typedef void (*CB)(void);void one(void){}void two(void){}CB slot=one;'],
   ['file:///unrelated.c', 'void unrelated(void){}']
 ];
-async function build(connection) {
+async function build(connection, inputs = sources) {
   const versions = [];
-  for (const [uri, text] of sources) {
+  for (const [uri, text] of inputs) {
     const job = connection.request({ uri, text, skip: true, expandMacros: false }); await job.promise;
     versions.push([uri, job.id, -job.id]);
   }
@@ -46,7 +46,9 @@ async function build(connection) {
 }
 async function temporary(run) {
   const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-worker-cache-'));
-  const clients = []; const spawn = referenceDirectory => { const connection = client(referenceDirectory); clients.push(connection); return connection; };
+  const clients = []; const spawn = (referenceDirectory, resourceLimits) => {
+    const connection = client(referenceDirectory, resourceLimits); clients.push(connection); return connection;
+  };
   try { await run(directory, spawn); } finally { await Promise.all(clients.map(connection => connection.worker.terminate())); await rm(directory, { recursive: true, force: true }); }
 }
 
@@ -87,6 +89,65 @@ test('large disk sources preserve declarations and an inferred callback after ca
   checkSymbols(saved.file);
   checkCallback(saved.file);
   assert.equal(saved.file.text, text);
+}));
+
+for (const paged of [false, true]) test(`large disk headers retain a late macro, its call edge and original offsets across restart (paged=${paged})`, async () => temporary(async (directory, spawn) => {
+  const header = pathToFileURL(path.join(directory, 'device.h')).href;
+  const main = pathToFileURL(path.join(directory, 'main.c')).href;
+  const padding = '/*' + '가'.repeat(2_000_010) + '*/\n';
+  const code = padding + '#define DEVICE_CALL() run_device()\n';
+  await writeFile(new URL(header), '\ufeff' + code);
+  await writeFile(new URL(main), '#include "device.h"\nvoid run_device(void){} void start(void){DEVICE_CALL();}');
+  const start = async () => spawn(paged ? await mkdtemp(path.join(directory, 'pages-')) : undefined);
+  const first = await start();
+  const init = { type: 'cache-init', directory, key: 'device' };
+  await first.request(init).promise;
+  const versions = [];
+  for (const uri of [header, main]) {
+    const request = first.request({ type: 'analyze-disk', uri, skip: true });
+    const file = await request.promise;
+    if (uri === header) assert.equal(file.symbols.find(s => s.name === 'DEVICE_CALL').location.start, code.indexOf('DEVICE_CALL'));
+    versions.push([uri, request.id, -request.id]);
+  }
+  const derived = await first.request({ type: 'derive', versions }).promise;
+  for (const [uri, stamp] of derived.versions) versions.find(row => row[0] === uri)[2] = stamp;
+  assert.equal((await first.request({ type: 'cache-save', versions }).promise).saved, true);
+  const next = await start();
+  await next.request(init).promise;
+  const restore = uri => next.request({ type: 'cache-restore', uri, skip: true }).promise;
+  const saved = await restore(header);
+  assert.equal(saved.file.text.length, code.length);
+  assert.equal(saved.file.symbols.find(s => s.name === 'DEVICE_CALL').location.start, code.indexOf('DEVICE_CALL'));
+  assert.ok((await restore(main)).file.references.some(r => r.name === 'run_device' && r.callKind === 'expanded'));
+  if (paged) assert.equal(next.diagnostics.residentFiles, 0);
+}));
+
+test('a low-heap restart rejects an oversized navigation snapshot before recomputing the remaining callers', async () => temporary(async (directory, spawn) => {
+  const init = { type: 'cache-init', directory, key: 'limited-restart' };
+  const first = spawn(await mkdtemp(path.join(directory, 'writer-')));
+  await first.request(init).promise;
+  const header = ['file:///device.h', ' '.repeat(2_100_000) + '#define DEVICE 1\n'];
+  const [main, slot] = sources;
+  const versions = await build(first, [header, main, slot]);
+  assert.equal((await first.request({ type: 'cache-save', versions }).promise).saved, true);
+  const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  assert.equal((await readdir(path.join(directory, manifest.generation))).filter(name => name.startsWith('navigation-')).length, 3);
+
+  const next = spawn(await mkdtemp(path.join(directory, 'reader-')), { maxOldGenerationSizeMb: 128 });
+  await next.request(init).promise;
+  const restore = ([uri, text]) => next.request({ type: 'cache-restore', uri, text, skip: true, expandMacros: false });
+  await assert.rejects(restore(header).promise, /memory budget/);
+  const caller = restore(main), saved = await caller.promise;
+  const inferred = file => file.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name);
+  assert.deepEqual(inferred(saved.file), ['one']);
+  const updated = slot[1].replace('slot=one', 'slot=two');
+  assert.equal((await restore([slot[0], updated]).promise).hit, false);
+  const edit = next.request({ uri: slot[0], text: updated, skip: true, expandMacros: false });
+  await edit.promise;
+  const remaining = [[main[0], caller.id, saved.stamp], [slot[0], edit.id, -edit.id]];
+  assert.equal((await next.request({ type: 'cache-validate', versions: remaining }).promise).valid, false);
+  const result = await next.request({ type: 'derive', versions: remaining }).promise;
+  assert.deepEqual(inferred(result.files.find(file => file.uri === main[0])), ['two']);
 }));
 
 test('paged worker references survive cache restart and change target after a header edit', async () => temporary(async (directory, spawn) => {
