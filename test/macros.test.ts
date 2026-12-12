@@ -872,3 +872,17 @@ test('initializer recovery skips the syntax tree when there is no closing direct
   const result = initializerPreprocessor(root, '#include "a.h"\nint a[]={1,};\n', true, () => true);
   assert.deepEqual(result, { directives: [], inactive: [], contexts: [], separators: [] });
 });
+
+test('a trailing comment on an empty macro preserves the next directive and its calls', () => {
+  for (const suffix of ['', ' \t', '  ' + '\\' + '\r\n']) {
+    const headerText = '#define const /* delete ANSI C keywords */' + suffix + '\r\n#define RUN() target()\r\n';
+    const header = analyzer.analyze('file:///demo/empty.h', headerText);
+    const macros = header.preprocessor!.flatMap(event => event.kind === 'define' ? [event.macro] : []);
+    assert.deepEqual(macros.map(macro => [macro.name, macro.body.trim()]), [['const', ''], ['RUN', 'target()']]);
+    assert.equal(macros[1].location.start, headerText.indexOf('RUN'));
+    assert.equal(macros[1].location.line, headerText.slice(0, headerText.indexOf('RUN')).split('\n').length - 1);
+    const caller = analyzer.analyze('file:///demo/use.c', '#include "empty.h"\nvoid run(void){ const int n = 0; RUN(); }');
+    const expanded = analyzer.expand([header, caller])[1];
+    assert.ok(expanded.references.some(ref => ref.kind === 'call' && ref.name === 'target'));
+  }
+});

@@ -45,13 +45,19 @@ export function maskMacroComments(source: string): string {
   if (!source.includes('#') || !source.includes('/*') && !/\/(?:\\\r?\n)+\*/.test(source)) return source;
   const { text, original } = spliceLines(source);
   let state: 'start' | 'hash' | 'define' | 'other' = 'start';
+  const lineEnd = /[ \t\f\v]*(?=\r?\n|$)/y;
   let result = '', cursor = 0;
   for (const match of text.matchAll(cTokenPattern)) {
     const value = match[0];
     if (value.startsWith('/*')) {
       if ((state === 'define' || state === 'hash') && value.indexOf('*/', 2) >= 0) {
-        const start = original(match.index), end = original(match.index + value.length - 1) + 1;
-        result += source.slice(cursor, start) + ' '.repeat(end - start);
+        // End an empty replacement with a comment, including after a spliced
+        // blank line, so the grammar does not absorb the next directive.
+        const start = original(match.index), commentEnd = original(match.index + value.length - 1) + 1;
+        lineEnd.lastIndex = match.index + value.length;
+        const trailing = lineEnd.test(text), end = trailing ? original(lineEnd.lastIndex) : commentEnd;
+        if (trailing && end === commentEnd) continue;
+        result += source.slice(cursor, start) + (trailing ? ' '.repeat(end - start - 4) + '/**/' : ' '.repeat(end - start));
         cursor = end;
       }
     } else if (/^\s/.test(value)) {

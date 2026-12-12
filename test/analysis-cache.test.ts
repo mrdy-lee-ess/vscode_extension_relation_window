@@ -258,6 +258,49 @@ test('cache enforces the record size limit inside one function body', async () =
   assert.deepEqual(await cache.save([record]), { saved: false, reason: 'Error: Analysis cache size limit', limitReached: true });
 }));
 
+test('oversized derived references preserve shared expansion previews and distinct provenance', async () => temporary(async directory => {
+  const record = entry('file:///long-project-folder/large-unity.c');
+  const location = { uri: record.raw.uri, start: 0, end: 1, line: 0, column: 0, endLine: 0, endColumn: 1 };
+  const preview = 'long expansion '.padEnd(4000, 'x');
+  const expansion = { text: preview, chain: [{name:'EXPAND',location:{...location,uri:'file:///foreign.h'}}] };
+  const other = { ...expansion, chain: [{name:'OTHER',location}] };
+  const reference: ReferenceRecord = {id:'r', name:'fn', kind:'call', location, conditions:[], expansion};
+  record.derived.references = Array<ReferenceRecord>(17000).fill(reference);
+  record.derived.references[2] = {...reference, expansion:other};
+  const unique = Array.from({length:4097},(_,n)=>({...reference,expansion:{text:String(n),chain:[]}}));
+  record.derived.references.push(...unique,unique.at(-1)!,reference);
+  const cache = await AnalysisCache.open(directory, 'workspace-v1');
+  assert.deepEqual(await cache.save([record]), {saved:true});
+  const reopened = await AnalysisCache.open(directory, 'workspace-v1');
+  const restored = await reopened.restore(record.raw.uri,record.raw.text,true,false);
+  assert.ok(restored);
+  assert.equal(restored.derived.references.length,record.derived.references.length);
+  assert.deepEqual(restored.derived.references[0].expansion,expansion);
+  assert.deepEqual(restored.derived.references[2].expansion,other);
+  assert.deepEqual(restored.derived.references.at(-2)?.expansion,unique.at(-1)!.expansion);
+  assert.equal(restored.derived.references[0].expansion,restored.derived.references.at(-1)?.expansion);
+  const pinned = reopened.pin(directory)!.get(record.raw.uri)!;
+  assert.ok(AnalysisCache.pinnedMentions(pinned,[Buffer.from('file:///foreign.h')]));
+  assert.ok(AnalysisCache.pinnedMentions(pinned,[Buffer.from('long expansion')]));
+}));
+
+test('forward, cyclic and invalid cached expansion row references are rejected', async () => temporary(async directory => {
+  const record=entry(), cache=await AnalysisCache.open(directory,'workspace-v1');
+  assert.equal((await cache.save([record])).saved,true);
+  const filename=path.join(directory,'manifest.json'), manifest=JSON.parse(await readFile(filename,'utf8'));
+  const saved=manifest.entries[0], compressed=path.join(directory,manifest.generation,saved.name);
+  for (const ids of [[0], [1,0], [9], [-1], [0.5]]) {
+    const payload=JSON.stringify(record.raw)+'\n'+JSON.stringify({derived:{references:ids.map(expansion=>({expansion}))},
+      skip:true,expandMacros:false,sharedExpansions:true})+'\n';
+    await pipeline([payload],createGzip(),createWriteStream(compressed));
+    saved.digest=createHash('sha256').update(payload).digest('hex');
+    await writeFile(filename,JSON.stringify(manifest));
+    const reopened=await AnalysisCache.open(directory,'workspace-v1');
+    assert.equal(await reopened.restore(record.raw.uri,record.raw.text,true,false),undefined);
+    assert.equal(reopened.state,'invalid');
+  }
+}));
+
 test('chunked records preserve Unicode, reference order and removed fields', async () => temporary(async directory => {
   const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry('file:///chunked.c', '/*한글🙂*/\r\n');
   record.raw.references = Array.from({ length: 640 }, (_, n): ReferenceRecord => ({
