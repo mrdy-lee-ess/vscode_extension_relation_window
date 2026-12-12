@@ -318,6 +318,93 @@ test('pointer and status passes skip spilled declaration-only pages', async t =>
   assert.equal(reads, 0);
 });
 
+test('an unrelated translation unit cannot change the expansion origin of a joined header lookup', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const definition = '#define WRAP() target()\n';
+  const padding = Array.from({ length: 1024 }, (_, i) => '#define PAD' + i + ' ' + i).join('\n');
+  const a = parser.analyze('file:///a/defs.h', definition);
+  const b = parser.analyze('file:///b/defs.h', definition + padding);
+  const primer = parser.analyze('file:///b/primer.c', '#include "defs.h"\nvoid prime(void){WRAP();}');
+  const caller = parser.analyze('file:///caller.c', '#include <defs.h>\nvoid target(void){} void run(void){WRAP();}');
+  const origin = (files: typeof caller[]) => parser.expand(files).find(file => file.uri === caller.uri)!
+    .references.find(ref => ref.name === 'target' && ref.expansion)?.expansion?.chain[0].location.uri;
+
+  const expected = origin([a, b, caller, primer]);
+  assert.ok(expected === a.uri || expected === b.uri);
+  assert.equal(origin([a, b, primer, caller]), expected);
+});
+
+test('factored macro alternatives preserve calls in braced values and statements', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const padding = Array.from({ length: 33 }, (_, i) => '#define PAD' + i + ' ' + i).join('\n');
+  for (const [replacement, use] of [
+    ['{ next(), 2 }', 'int a[2] = VALUE();'],
+    ['{ next(), 2 };', 'int a[2] = VALUE();'],
+    ['{ .x = next() }', 'struct S a[] = { VALUE(), VALUE() };'],
+    ['(struct S){ .x = next() }', 'struct S a = VALUE();'],
+    ['&(struct S){ .x = next() }', 'struct S *p = VALUE();'],
+    ['next(&(struct S){ .x = 1 })', 'int n = VALUE();'],
+    ['flag ? (struct S){ .x = next() }.x : 0', 'int n = VALUE();'],
+    ['({ int n = next(); n; })', 'int a = VALUE();'],
+    ['do { next(); } while (0)', 'VALUE();'],
+  ]) {
+    const headers = ['a', 'b'].map(name => parser.analyze('file:///' + name + '/choice.h',
+      '#define VALUE() ' + replacement.replace('next', 'next_' + name)));
+    const caller = parser.analyze('file:///use.c', '#include <choice.h>\n' + padding +
+      '\nstruct S { int x; }; void run(void){' + use + '}');
+    const [file] = parser.expand([caller, ...headers]);
+    const calls = file.references.filter(ref => ref.kind === 'call' && ref.name !== 'VALUE');
+    assert.deepEqual([...new Set(calls.map(ref => ref.name))].sort(), ['next_a', 'next_b'], use);
+  }
+});
+
+test('repeated statement and value macros keep the number of complete function variants bounded', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const padding = Array.from({ length: 33 }, (_, i) => '#define PAD' + i + ' ' + i).join('\n');
+  const parse = parser.calls;
+  let variants = 0;
+  parser.calls = (...args) => { variants++; return parse(...args); };
+  for (const [a, b, statement, expected] of [
+    ['do {} while (0)', 'do { next(); } while (0)', 'VALUE();', 1],
+    ['do {} while (0)', 'next()', 'VALUE();', 1],
+    ['({ next(); 1; })', '({ next(); 2; })', 'int aI = VALUE();', 1],
+    ['{ next(), 1 }', '{ next(), 2 }', 'int aI[2] = VALUE();', 2],
+  ] as const) {
+    const headers = [a, b].map((body, i) => parser.analyze('file:///' + i + '/choice.h', '#define VALUE() ' + body));
+    const statements = Array.from({ length: 6 }, (_, i) => statement.replace('I', String(i))).join('\n');
+    const caller = parser.analyze('file:///use.c', '#include <choice.h>\n' + padding + '\nvoid run(void){' + statements + '}');
+    variants = 0;
+    const [file] = parser.expand([caller, ...headers]);
+    assert.equal(variants, expected, a + ' / ' + b);
+    assert.ok(file.references.some(ref => ref.kind === 'call' && ref.name === 'next'));
+    assert.ok(!file.issues.some(issue => issue.includes('alternative limit')));
+  }
+});
+
+test('braced macro choices retain independent definitions and all equivalent header witnesses', async () => {
+  const { MacroExpander } = await import('../src/macro-expansion');
+  const { tokenizeC, locationIn } = await import('../src/c-tokens');
+  const text = 'int a[] = VALUE(); int b[] = VALUE();';
+  const location = locationIn(text, 'file:///choices.c');
+  const second = text.lastIndexOf('VALUE');
+  const branch = (key: string, value: boolean) => ({ key, value, condition: key });
+  const choice = (name: string, branches: ReturnType<typeof branch>[]) => ({
+    macro: { name: 'VALUE', parameters: [], body: '{ ' + name + '() }', conditions: [], location: location(0, 1) }, branches
+  });
+  const first = [choice('one', [branch('old', true)]), choice('two', [branch('old', false)])];
+  const revised = [choice('one', [branch('new', true)]), choice('two', [branch('new', false)])];
+  const expand = (before: typeof first, after: typeof first) => {
+    const expander = new MacroExpander((name, at) => name === 'VALUE' ? at < second ? before : after : [],
+      undefined, undefined, undefined, 'macros', 32, true);
+    return expander.expand(tokenizeC(text, location)).map(v => v.tokens.map(t => t.text).filter(s => ['one', 'two', 'other'].includes(s)).join('/'));
+  };
+  assert.deepEqual(expand(first, revised).sort(), ['one/one', 'one/two', 'two/one', 'two/two']);
+  const equivalent = [choice('one', [branch('x', true)]), choice('one', [branch('x', false), branch('y', true)]),
+    choice('two', [branch('x', false), branch('y', false)])];
+  const later = [choice('other', [branch('x', false), branch('y', true)]), choice('two', [branch('x', true)])];
+  assert.ok(expand(equivalent, later).includes('one/other'), 'either header defining the same body can reach its subsequent branch');
+});
+
 test('a joined header range keeps ordered witnesses while processing each definition once', async () => {
   const { environment } = await import('../src/project-analysis');
   const { locationIn } = await import('../src/c-tokens');
@@ -353,4 +440,26 @@ test('expanded function local discovery skips expression leaves and keeps declar
   assert.deepEqual(program.locals.map(l => l.name),['x','y','z']);
   assert.deepEqual(program.locals[2].scope, {start:source.indexOf('{int z'),end:source.indexOf('})')+1});
   assert.equal(visits,0);
+});
+
+test('a statement macro forwarded through another choice retains calls in both nested branches', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const a = parser.analyze('file:///a/defs.h', '#define OUTER() INNER()\n#define INNER() do { left(); } while (0)');
+  const b = parser.analyze('file:///b/defs.h', '#define OUTER() 0\n#define INNER() do { right(); } while (0)');
+  const padding = Array.from({length:33}, (_, i) => '#define P' + i + ' 0').join('\n');
+  const caller = parser.analyze('file:///caller.c', '#include <defs.h>\n' + padding + '\nvoid run(int flag){ if (flag) OUTER(); else after(); }');
+  const [file] = parser.expand([caller, a, b]);
+  const calls = file.references.filter(ref => ref.kind === 'call');
+  assert.deepEqual(calls.map(ref => ref.name).sort(), ['after', 'left', 'right']);
+  assert.ok(calls.every(ref => !ref.expansion?.text.includes('? ( if')));
+});
+
+test('a macro between for-loop semicolons stays a value expression', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const headers = ['left', 'right'].map(name => parser.analyze('file:///' + name + '/choice.h', '#define CHECK() ' + name + '()'));
+  const padding = Array.from({length:33}, (_, i) => '#define P' + i + ' 0').join('\n');
+  const caller = parser.analyze('file:///caller.c', '#include <choice.h>\n' + padding + '\nvoid run(void){ for (setup(); CHECK(); advance()) {} }');
+  const [file] = parser.expand([caller, ...headers]);
+  const names = file.references.filter(ref => ref.kind === 'call').map(ref => ref.name).sort();
+  assert.deepEqual(names, ['advance', 'left', 'right', 'setup']);
 });

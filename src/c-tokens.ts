@@ -7,6 +7,7 @@ export interface CToken {
   hidden?: string[];
   unexpanded?: boolean;
   directive?: boolean;
+  choiceOperand?: boolean;
 }
 export const identifier = /^[A-Za-z_][A-Za-z_0-9]*$/;
 const cTokenPattern = /\s+|\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*"|(?:u|U|L)?'(?:\\[\s\S]|[^'\\])*'|[A-Za-z_][A-Za-z_0-9]*|(?:\d|\.\d)(?:[eEpP][+-]|[A-Za-z_0-9.])*|##|\.\.\.|<<=|>>=|->|\+\+|--|&&|\|\||==|!=|<=|>=|<<|>>|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|[^\s]/gy;
@@ -21,7 +22,7 @@ export function cIdentifierNames(source: string): Set<string> {
 }
 
 // Translation-phase line splicing occurs before comments and tokenization.
-export function tokenizeC(source: string, location: (start: number, end: number) => Location, preserveDirectives = false): CToken[] {
+function spliceLines(source: string) {
   const splices: { at: number; skipped: number }[] = [];
   let skipped = 0;
   const text = source.replace(/\\\r?\n/g, (match, offset: number) => {
@@ -35,6 +36,35 @@ export function tokenizeC(source: string, location: (start: number, end: number)
     while (next < splices.length && splices[next].at <= index) physicalOffset = splices[next++].skipped;
     return index + physicalOffset;
   }
+  return { text, original };
+}
+
+// The grammar can end a replacement list at a block comment, then parse
+// continued lines as declarations. Give it the preprocessing whitespace.
+export function maskMacroComments(source: string): string {
+  if (!source.includes('#') || !source.includes('/*') && !/\/(?:\\\r?\n)+\*/.test(source)) return source;
+  const { text, original } = spliceLines(source);
+  let state: 'start' | 'hash' | 'define' | 'other' = 'start';
+  let result = '', cursor = 0;
+  for (const match of text.matchAll(cTokenPattern)) {
+    const value = match[0];
+    if (value.startsWith('/*')) {
+      if ((state === 'define' || state === 'hash') && value.indexOf('*/', 2) >= 0) {
+        const start = original(match.index), end = original(match.index + value.length - 1) + 1;
+        result += source.slice(cursor, start) + ' '.repeat(end - start);
+        cursor = end;
+      }
+    } else if (/^\s/.test(value)) {
+      if (value.includes('\n')) state = 'start';
+    } else if (!value.startsWith('//') && state !== 'define') {
+      state = state === 'start' && value === '#' ? 'hash' : state === 'hash' && value === 'define' ? 'define' : 'other';
+    }
+  }
+  return cursor ? result + source.slice(cursor) : source;
+}
+
+export function tokenizeC(source: string, location: (start: number, end: number) => Location, preserveDirectives = false): CToken[] {
+  const { text, original } = spliceLines(source);
   const tokens: CToken[] = []; let space = false, firstOnLine = true, directive = false;
   for (const match of text.matchAll(cTokenPattern)) {
     if (/^\s|^\/[/\*]/.test(match[0])) {

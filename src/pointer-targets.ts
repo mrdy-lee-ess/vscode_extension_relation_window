@@ -1389,9 +1389,17 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         const value = returnStorage.get(ctx.program.id) ? evaluated : unknown('Scalar return is not a tracked callback/storage value'); publish(value, state);
         ctx.returned = union(ctx.returned, value); ctx.exits.push(clone(state)); state.alive = false;
       } else if (statement.kind === 'branch') {
+        // The disabled preprocessor guard enters the shared body without
+        // evaluating the prefix/condition. Pure conditions leave that state
+        // identical to the enabled branch that also enters the body.
+        const disabled = statement.optionalGuard && !effectFree(statement.condition) ? clone(state) : undefined;
         evaluate(statement.condition, state, ctx);
         const a = execute(statement.then, clone(state), ctx), b = execute(statement.otherwise, clone(state), ctx);
         state = a.alive && b.alive ? joinStates(a, b) : a.alive ? a : b;
+        if (disabled) {
+          const through = execute(statement.then, disabled, ctx);
+          state = state.alive && through.alive ? joinStates(state, through) : state.alive ? state : through;
+        }
       } else if (statement.kind === 'loop') {
         let combined = clone(state), stable = false;
         for (let n = 0; n < 4; n++) {

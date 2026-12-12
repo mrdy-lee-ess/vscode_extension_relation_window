@@ -159,7 +159,7 @@ for (const state of ['version', 'settings', 'manifest', 'record']) test('selecte
     await writeFile(path.join(path.dirname(manifest), data.generation, data.entries[0].name), 'damaged');
   }
   const before = await readFile(manifest, 'utf8'), next = s.open(); await next.settle();
-  assert.match(next.workspace.status, state === 'version' ? /14.*25/ : state === 'settings' ? /settings changed/ : /damaged/);
+  assert.match(next.workspace.status, state === 'version' ? /14.*26/ : state === 'settings' ? /settings changed/ : /damaged/);
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   assert.equal(await readFile(manifest, 'utf8'), before, 'restoration must not replace rejected cache data');
@@ -308,17 +308,19 @@ test('partial selected metadata retains warnings and source navigation after res
   assert.deepEqual(targetNames(next.workspace), ['first', 'second']);
 });
 
-for (const version of [21, 23]) test(`unselected startup rejects v${version} analysis without an extra source discovery`, async t => {
+for (const version of [21, 23, 25]) test(`unselected startup rejects v${version} analysis without an extra source discovery`, async t => {
   const s = await scenario(t), first = s.open(); await first.settle(); await first.close();
   await updateManifest(s.base, data => { data.analysisVersion = version; });
   const next = s.open(); await next.settle();
-  assert.match(next.workspace.status, new RegExp(`${version} → 25`));
+  assert.match(next.workspace.status, new RegExp(`${version} → 26`));
   assert.equal(next.discoveries, 0);
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   await next.workspace.reindex(); await next.workspace.whenIdle(); await next.close();
   const reopened = s.open(); await reopened.settle();
-  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 25);
+  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 26);
   assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
+  assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
+  assert.equal(reopened.workspace.diagnostics.index.relationPasses, 0);
 });
 
 test('selected build preserves the one-hour wait across save and restart before manual update', async t => {
@@ -358,7 +360,7 @@ test('typing cannot replace a rejected selected cache or clear its rebuild requi
   const document = { uri: Uri.parse(root + '/main.c'), isClosed: false, isDirty: true, getText: () => source + '\n' };
   next.adapter.textDocuments = [document]; next.edited.fire({ document, contentChanges: [{}] }); await next.settle();
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
-  assert.match(next.workspace.status, /14.*25/);
+  assert.match(next.workspace.status, /14.*26/);
   assert.equal(await readFile(filename, 'utf8'), before);
 });
 test('discarded unsaved edits do not defer an unchanged selected-build cache after restart', async t => {

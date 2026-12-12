@@ -1,5 +1,6 @@
 import { reviseAnalysis } from './worker-references';
 import { registrationField } from './registration-storage';
+import { normalizeGuardedBraces } from './split-statements';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { FileAnalysis, FlowExpression, FlowProgram, GlobalInitializer, Location, MacroBranch, PreprocessorEvent, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { identifier, joinTokens, locationIn, tokenizeC } from './c-tokens';
@@ -19,7 +20,7 @@ interface IncludeSummary {
 }
 interface Cached { raw: FileAnalysis; paths: string; dependencies: Set<FileAnalysis>; result: FileAnalysis; analyzeCallbacks: boolean }
 const caches = new WeakMap<Analyze, Map<string, Cached>>();
-const bindingCaches = new WeakMap<Analyze, Map<string, { raw: FileAnalysis; names: string; paths: string; dependencies: Set<FileAnalysis>; result: FileAnalysis }>>();
+const bindingCaches = new WeakMap<Analyze, Map<string, { raw: FileAnalysis; names: string; paths: string; dependencies: Set<FileAnalysis>; fallbacks?: Map<string, string[]>; result: FileAnalysis }>>();
 export function clearMacroCache(analyze: Analyze) { caches.delete(analyze); bindingCaches.delete(analyze); }
 const includeLimit = 'Macro include traversal limit reached; call relationships may be incomplete';
 const macroCancelled = 'Macro analysis cancelled; call relationships may be incomplete.';
@@ -39,6 +40,8 @@ function includeLookup(files: Map<string, FileAnalysis>) {
       if (/^#[ \t]*pragma[ \t]+once\b/.test(file.text.slice(start))) once.add(file);
     }
   }
+  // Stable candidate order keeps branch labels and macro origins reproducible.
+  for (const paths of byName.values()) if (paths.length > 1) paths.sort();
   // This lookup belongs to one file set. Consumers of a shared header
   // resolve the same directive against the same source URI.
   const resolved = new Map<PreprocessorEvent, { uri: string; paths: string[] }>();
@@ -265,19 +268,20 @@ function timeline(file: FileAnalysis, { files, includeMatches, guards, indexHead
           return false;
         });
         if (!summary) break;
+        const order = summary.files;
+        const byTraversal = (a: IndexedDirective, b: IndexedDirective) => order.get(a.file)! - order.get(b.file)! || a.position - b.position;
         if (!referenceNames && (summary.files.size > 32 || [...summary.files.keys()].some(header => (header.preprocessor?.length ?? 0) > 1024))) {
           // Without a selected build, nested candidate headers may form an
           // exponential number of paths. Join possible writes by name. Keep
           // local updates ordered, including undef after the include.
-          for (const header of summary.files.keys()) dependencies.add(header);
+          for (const header of order.keys()) dependencies.add(header);
           for (const guard of summary.guards) { defined.delete(guard); uncertainGuards.add(guard); }
           opaqueEnvironment = true;
           result.push({ offset: offset ?? event.location.start, value: event, lookup: name =>
-            (directives.get(name) ?? []).filter(item => summary.files.has(item.file)).map(item => item.directive) });
+            (directives.get(name) ?? []).filter(item => order.has(item.file)).sort(byTraversal).map(item => item.directive) });
           continue;
         }
         if (referenceNames) {
-          const order = summary.files;
           for (const header of order.keys()) dependencies.add(header);
           if (summary.opaque) issues.add(unknownInclude);
           for (const name of summary.guards) { defined.delete(name); uncertainGuards.add(name); }
@@ -289,7 +293,7 @@ function timeline(file: FileAnalysis, { files, includeMatches, guards, indexHead
           for (const name of referenceNames) for (const item of directives.get(name) ?? []) {
             if (order.has(item.file)) relevant.push(item);
           }
-          relevant.sort((a, b) => order.get(a.file)! - order.get(b.file)! || a.position - b.position);
+          relevant.sort(byTraversal);
           for (const { directive } of relevant) {
             const condition=`Header candidates for ${event.path}`;
             const selected=[...branches,{key:`${visitId}:candidates:${event.location.start}`,value:true,condition}];
@@ -579,6 +583,7 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
   for (const file of raw) for (const symbol of file.symbols) if (symbol.kind === 'macro') {
     const ids=definitions.get(symbol.name)??[];ids.push(symbol.id);definitions.set(symbol.name,ids);
   }
+  for (const ids of definitions.values()) if (ids.length > 1) ids.sort();
   const names = new Set(definitions.keys());
   const nameKey = [...names].sort().join('\n'), paths = raw.map(file => fileKey(file)).join('\n');
   let includes: ReturnType<typeof includeLookup> | undefined;
@@ -589,7 +594,14 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
     if (previous && previous.raw.symbols !== file.symbols) cache!.delete(fileKey(file));
     if (file.projectScoped || shouldCancel?.() || memoryPressure?.()) return file;
     if (!file.references.some(ref => ref.kind !== 'declaration' && !ref.indirect && !ref.member && !ref.targetId)) { cache!.delete(fileKey(file)); return file; }
-    if (previous?.raw === file && previous.names === nameKey && previous.paths === paths && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) return previous.result;
+    if (previous?.raw === file && previous.names === nameKey && previous.paths === paths && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) {
+      // An unavailable header can bind to definitions outside the include graph.
+      const valid = !previous.fallbacks || [...previous.fallbacks].every(([name, ids]) => {
+        const current = definitions.get(name)!;
+        return current.length === ids.length && current.every((id, i) => id === ids[i]);
+      });
+      if (valid) return previous.result;
+    }
     const wanted = new Set(file.references.filter(ref => ref.kind !== 'declaration' && !ref.indirect && !ref.member && !ref.targetId && names.has(ref.name)).map(ref => ref.name));
     const issues = new Set<string>(), dependencies = new Set<FileAnalysis>([file]);
     const events = wanted.size ? timeline(file, includes ??= includeLookup(files), issues, dependencies, memoryPressure, shouldCancel, wanted) : [];
@@ -597,6 +609,7 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
     const lookup = environment(events, issues, true);
     const emptyBinding = { ids: [] as string[], incomplete: false, uncertain: false };
     const bindings = new WeakMap<MacroChoice[], typeof emptyBinding>();
+    let fallbacks: Map<string, string[]> | undefined;
     const references = !wanted.size ? file.references : file.references.map(ref => {
       if (!wanted.has(ref.name) || ref.kind === 'declaration' || ref.indirect || ref.member || ref.targetId) return ref;
       const choices = lookup(ref.name, ref.location.start);
@@ -608,15 +621,22 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
         bindings.set(choices, binding);
       }
       const incomplete = issues.size > 0 || binding.incomplete;
-      return { ...ref, macroIds: incomplete && !file.context ? definitions.get(ref.name)! : binding.ids, macroUncertain: incomplete || binding.uncertain };
+      if (incomplete && !file.context) {
+        const ids = definitions.get(ref.name)!;
+        (fallbacks ??= new Map()).set(ref.name, ids);
+        return { ...ref, macroIds: ids, macroUncertain: true };
+      }
+      return { ...ref, macroIds: binding.ids, macroUncertain: incomplete || binding.uncertain };
     });
     const result = reviseAnalysis(file, { references, projectScoped: true, issues: [...file.issues, ...[...issues].filter(issue => issue !== unknownInclude)
       .map(issue => issue.replace(/^Macro include/, 'Macro definition lookup'))] });
-    cache!.set(fileKey(file), { raw: file, names: nameKey, paths, dependencies, result }); return result;
+    cache!.set(fileKey(file), { raw: file, names: nameKey, paths, dependencies, fallbacks, result });
+    return result;
   });
 }
 function activeText(file: FileAnalysis, start: number, end: number) {
   let text = (file.context?.prepared.maskedText ?? file.text).slice(start, end);
+  if (text.includes('#')) text = normalizeGuardedBraces(text);
   const directives = file.splitStatements?.length ? file.directives?.filter(range => !file.splitStatements!.some(group => range.start >= group.start && range.start < group.end)) : file.directives;
   for (const range of [...(file.inactive ?? []), ...(directives ?? [])]) {
     const a = Math.max(0, range.start - start), b = Math.min(text.length, range.end - start);

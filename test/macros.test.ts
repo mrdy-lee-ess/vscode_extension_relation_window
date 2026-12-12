@@ -4,8 +4,9 @@ import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
 import { MacroExpander } from '../src/macro-expansion';
-import { tokenizeC, locationIn } from '../src/c-tokens';
+import { tokenizeC, locationIn, maskMacroComments } from '../src/c-tokens';
 import { outsideBranches } from '../src/preprocessor-branches';
+import { normalizeGuardedBraces } from '../src/split-statements';
 import { normalizeCompileContext } from '../src/build-context';
 import { preparePreprocessorContext } from '../src/preprocessor-context';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
@@ -224,6 +225,132 @@ test('ambiguous include candidates preserve every header definition', () => {
   const index=project({'main.c':'#include "choice.h"\nvoid first(void){}void second(void){}void run(void){PICK();}', 'a/choice.h':'#define PICK() first()', 'b/choice.h':'#define PICK() second()'});
   assert.deepEqual(calls(index).map(group=>group.name).sort(),['first','second']);
 });
+
+test('continued macro definitions with embedded comments retain their original name, body and locations', () => {
+  const headerText = [
+    '#define FIELDS(type) ' + '\\',
+    '  type *next; /* links */ ' + '\\',
+    '  void *callback_arg; ' + '\\',
+    '  enum state value; /* state */ ' + '\\',
+    '  int last',
+    '#define WRAP(fn, /* parameter */ arg) fn( /* before',
+    '  argument */ (const void *)(arg))',
+    'void target(const void *arg);',
+  ].join('\r\n');
+  const header = analyzer.analyze('file:///demo/fields.h', headerText);
+  const definitions = header.preprocessor!.flatMap(event => event.kind === 'define' ? [event.macro] : []);
+  assert.deepEqual(definitions.map(m => m.name), ['FIELDS', 'WRAP']);
+  assert.deepEqual(definitions[0].parameters, ['type']);
+  assert.match(definitions[0].body, /int last/);
+  assert.deepEqual(definitions[1].parameters, ['fn', 'arg']);
+  assert.equal(definitions[1].location.start, headerText.indexOf('WRAP'));
+  const quoted = '#define MARKER "/* literal */"';
+  assert.equal(maskMacroComments(quoted), quoted);
+  const target = header.symbols.find(s => s.name === 'target')!.location;
+  assert.equal(target.line, 7);
+  assert.equal(target.start, headerText.indexOf('target'));
+  assert.ok(!header.symbols.some(s => s.name === 'callback_arg'));
+  const caller = analyzer.analyze('file:///demo/use.c', '#include "fields.h"\nvoid run(int *p){WRAP(target, p);}');
+  const [expanded] = analyzer.expand([caller, header]);
+  assert.ok(expanded.references.some(ref => ref.name === 'target' && ref.callKind === 'expanded'));
+});
+
+test('matching conditional braces retain the whole function and callback paths through nested optional guards', () => {
+  for (const guard of ['FEATURE', '0', '1']) {
+    const innerGuard = guard === 'FEATURE' ? 'INNER' : guard;
+    const source = [
+      'typedef void (*Fn)(void); void first(void){} void second(void){} void prefix(void){}',
+      '#define INVOKE(cb) cb()',
+      'static void run(void) {', 'Fn cb = first;',
+      '#if ' + guard, 'prefix();', 'if (0) {', '#endif',
+      '#if ' + innerGuard, 'if (1) {', '#endif',
+      'cb = second;',
+      '#if ' + innerGuard, '}', '#endif',
+      '#if ' + guard, '}', '#endif',
+      'INVOKE(cb);', '}', 'void next(void) {}',
+    ].join('\r\n');
+    const index = project({'guarded.c': source}), file = [...index.files.values()][0];
+    const fn = file.symbols.find(s => s.name === 'run' && s.kind === 'function' && s.definition);
+    assert.ok(fn);
+    assert.equal(fn.location.start, source.indexOf('run('));
+    assert.equal(fn.extent.end, source.indexOf('\r\nvoid next'));
+    const refs = calls(index), targets = refs.filter(r => r.callKind === 'inferred').map(r => r.name).sort();
+    assert.deepEqual(targets, guard === '0' ? ['second'] : ['first', 'second']);
+    assert.deepEqual(refs.filter(r => r.name === 'prefix').flatMap(r => r.sites.map(s => s.conditions)),
+      guard === 'FEATURE' ? [['#if FEATURE']] : guard === '0' ? [] : [[]]);
+  }
+});
+
+test('conditional braces require the same guard in the same branch without intervening redefinitions', () => {
+  const open = '#if FEATURE\nif (flag) {\n#endif', close = '#if FEATURE\n}\n#endif';
+  for (const middle of ['#undef FEATURE', '#define FEATURE 0', '#include "board.h"', '#else', '#elif OTHER']) {
+    const text = ['#if PLATFORM', open, middle, 'work();', close, '#endif'].join('\n');
+    assert.equal(normalizeGuardedBraces(text), text);
+  }
+  for (const text of [open + '\nwork();\n' + close.replace('FEATURE', 'OTHER'),
+    open.replace('if (flag)', 'while (flag)') + '\nwork();\n' + close]) {
+    assert.equal(normalizeGuardedBraces(text), text);
+  }
+});
+
+test('nested optional ifs retain their common call once in the serialized callback program', () => {
+  const guards = Array.from({length:7}, (_, i) => 'FEATURE_' + i);
+  for (const prefix of ['', 'changed();']) {
+    const source = ['void run(int flag) {', ...guards.flatMap(guard=>['#if ' + guard, prefix, 'if (flag) {', '#endif']),
+      'common();', ...[...guards].reverse().flatMap(guard=>['#if ' + guard,'}','#endif']), '}'].join('\n');
+    const file = analyzer.analyze('file:///depth.c',source), stored = JSON.stringify(file.programs);
+    assert.equal((stored.match(/"name":"common"/g) ?? []).length,1);
+  }
+  const source = ['typedef void (*Fn)(void); void initial(void){} void enabled(void){} void common(void){}',
+    'void run(int flag) { Fn cb = initial;', '#if FEATURE', 'cb = enabled;', 'if(flag) {', '#endif',
+    'cb = common;', '#if FEATURE', '}', '#endif', 'cb(); }'].join('\n');
+  assert.deepEqual(calls(project({'guarded.c':source})).filter(g=>g.callKind==='inferred').map(g=>g.name).sort(),['common','enabled']);
+});
+
+test('build-selected optional braces keep common calls and original source locations', async () => {
+  const uri = 'file:///p/guard.c', {fs} = buildFixture({});
+  const source = ['void run(int x) {', '#if FEATURE', 'enabled();', 'if (x) {', '#endif',
+    'common();', '#if FEATURE', '}', '#endif', 'tail();', '}'].join('\r\n');
+  for (const flag of ['0', '1']) {
+    const unit = await normalizeCompileContext({profileId:'board', sourceUri:uri, cwdUri:'file:///p',
+      argv:['gcc', '-DFEATURE=' + flag, '-c', 'guard.c'], dialect:'posix', evidence:[]}, fs);
+    const result = await preparePreprocessorContext(unit, fs, source, {workBudget:new AnalysisWorkBudget(), eligibleHeader:()=>true});
+    const prepared = result.occurrences.find(o=>o.uri===uri)!;
+    const file = analyzer.analyze(uri,source,true,undefined,{profileId:'board',unitId:unit.id,key:prepared.key,prepared});
+    const refs = file.references.filter(r=>r.kind==='call');
+    assert.deepEqual(refs.map(r=>r.name), flag==='0' ? ['common','tail'] : ['enabled','common','tail']);
+    for (const ref of refs) assert.equal(ref.location.start,source.indexOf(ref.name+'('));
+  }
+});
+test('equivalent macros in ambiguous headers keep the same call conditions and origin across discovery orders', () => {
+  const source = analyzer.analyze('file:///demo/main.c', '#include <board.h>\nvoid target(void){} void run(void){PICK();}');
+  const headers = ['a', 'b'].map(dir => analyzer.analyze(`file:///demo/${dir}/board.h`, '#define PICK() target()'));
+  const expand = (ordered: typeof headers) => {
+    const [result] = analyzer.derive([source, ...ordered]);
+    return result.references.filter(ref => ref.name === 'target' && ref.expansion);
+  };
+  const forward = expand(headers);
+  assert.ok(forward.length > 0);
+  assert.deepEqual(expand([...headers].reverse()), forward);
+});
+
+test('unavailable includes keep all same-name macro definitions current when headers change', () => {
+  const source = analyzer.analyze('file:///demo/fallback.c', '#include <unavailable.h>\nvoid run(void){PICK();}');
+  const header = (dir: string, text: string) => analyzer.analyze(`file:///demo/${dir}/board.h`, text);
+  const a = header('a', '#define PICK() one()');
+  const b = header('b', '');
+  const moved = header('a', '\n#define PICK() one()');
+  const added = header('b', '#define PICK() two()');
+  for (const headers of [[a, b], [moved, b], [moved, added], [added, moved], [b, moved]]) {
+    const [result] = analyzer.basic([source, ...headers]);
+    const call = result.references.find(ref => ref.name === 'PICK')!;
+    assert.ok(call.macroUncertain);
+    const expected = headers.flatMap(file => file.symbols.filter(symbol => symbol.name === 'PICK').map(symbol => symbol.id)).sort();
+    assert.deepEqual(call.macroIds, expected);
+    assert.equal(analyzer.basic([source, ...headers])[0], result, 'unchanged fallback bindings are reusable');
+  }
+});
+
 test('multiple macros from seven header candidates retain mutually exclusive choices',()=>{
   const targets=Array.from({length:7},(_,a)=>Array.from({length:7},(_,b)=>`void f${a}_${b}(void){}`).join('')).join('');
   const sources:Record<string,string>={'main.c':'#define JOIN_(a,b) a##b\n#define JOIN(a,b) JOIN_(a,b)\n#include "choice.h"\n'+targets+'void run(void){JOIN(A,B)();}'};

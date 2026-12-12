@@ -11,9 +11,9 @@ import { callTarget, genericSelection, parameterBounds, sizeofBounds } from './e
 import { clearPointerCache, inferPointerCalls } from './pointer-targets';
 import { suggestPartialCallbacks } from './partial-callbacks';
 import { suggestExplicitCallbacks } from './explicit-callbacks';
-import { locationIn, tokenizeC } from './c-tokens';
+import { locationIn, maskMacroComments, tokenizeC } from './c-tokens';
 import { initializerPreprocessor, InitializerRecovery } from './initializer-preprocessor';
-import { splitStatement, hasUnsupportedSyntax, literalCondition, inactiveSplitHeaders } from './split-statements';
+import { splitStatement, hasUnsupportedSyntax, literalCondition, inactiveSplitHeaders, normalizeGuardedBraces } from './split-statements';
 import { RelationIndex } from './relations';
 import { expandSignatures, Signature, signatureSource } from './signature-macros';
 import { FunctionArguments } from './function-arguments';
@@ -23,8 +23,13 @@ export async function createAnalyzer(runtime: string, grammar: string) {
   const parser = new Parser();
   parser.setLanguage(await Language.load(grammar));
   function parseSource(text: string, recovery?: InitializerRecovery, skipInactive = true) {
-    const tree = parser.parse(text);
+    let tree = parser.parse(text);
     if (!tree?.rootNode.hasError) return tree;
+    const guarded = normalizeGuardedBraces(text);
+    if (guarded !== text) {
+      const recovered = parser.parse(guarded);
+      if (recovered) { tree.delete(); tree = recovered; text = guarded; }
+    }
     const splitInactive: {start: number; end: number}[] = [];
     const attributes: { start: number; end: number }[] = [];
     // A malformed expanded expression often contains none of the spellings
@@ -98,9 +103,11 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const source = skipInactive && context ? context.prepared.maskedText : text;
     const mapped = signatures && signatureSource(source, signatures);
     const byStart = signatures && new Map(signatures.map(s => [s.start, s]));
-    const original = mapped && locationIn(text, uri);
+    const input = mapped?.code ?? source;
+    const normalized = maskMacroComments(input);
+    const original = (mapped || normalized !== input) && locationIn(text, uri);
     const range = mapped?.range ?? ((start: number, end: number) => ({ start, end }));
-    const tree = parseSource(mapped?.code ?? source, recovery, skipInactive);
+    const tree = parseSource(normalized, recovery, skipInactive);
     if (!tree) throw new Error('C parser returned no tree');
     const file: FileAnalysis = { uri, text, analysisPolicy: policy, expandMacros: policy?.expandMacros, symbols: [], references: [], includes: [], issues: [] };
     const expandMacros = policy?.expandMacros !== false;

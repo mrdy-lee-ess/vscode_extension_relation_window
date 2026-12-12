@@ -238,6 +238,7 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         return result;
       }
       function completeSplit(current:Node,split:SplitStatement):Statement[]{
+        if(split.prefix?.has(current.id))return statements(current);
         const mode=split.headers.get(current.id);
         if(mode){
           const previous=structuralConditions;structuralConditions=new Set([...previous,...(context?.(current)??[])]);
@@ -245,11 +246,21 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
           structuralConditions=previous;return result;
         }
         const condition=current.childForFieldName('condition')??current.childForFieldName('name'),alternative=current.childForFieldName('alternative');
-        const yes=current.namedChildren.filter(child=>child.id!==condition?.id&&child.id!==alternative?.id&&child.type!=='comment'&&!split.errors.has(child.id)&&!split.trailing?.some(tail=>tail.id===child.id)).flatMap(child=>completeSplit(child,split));
-        if(current.type==='preproc_else')return yes;
-        const no=alternative?completeSplit(alternative,split):statements(split.shared);
         const literal=condition && literalCondition(condition);
-        if(skipInactive && typeof literal==='boolean')return literal?yes:no;
+        if(skipInactive && literal===false)return alternative?completeSplit(alternative,split):statements(split.shared);
+        if(!alternative && !split.sharedAlternative && condition && (!skipInactive || typeof literal !== 'boolean')){
+          const header=current.namedChildren.find(child=>split.headers.get(child.id)==='body');
+          if(header){
+            const effects=current.namedChildren.filter(child=>split.prefix?.has(child.id))
+              .flatMap(child=>child.namedChildren.filter(n=>n.type!=='comment' && (!basic||hasRegistrationEffect(n))).map(expr));
+            effects.push(expr(header.childForFieldName('condition')));
+            return[{kind:'branch',optionalGuard:true,condition:effects.length===1?effects[0]:{kind:'sequence',values:effects,location:locate(current)},
+              then:statements(split.shared),otherwise:[]}];
+          }
+        }
+        const yes=current.namedChildren.filter(child=>child.id!==condition?.id&&child.id!==alternative?.id&&child.type!=='comment'&&!split.errors.has(child.id)&&!split.trailing?.some(tail=>tail.id===child.id)).flatMap(child=>completeSplit(child,split));
+        if(current.type==='preproc_else' || skipInactive && literal===true)return yes;
+        const no=alternative?completeSplit(alternative,split):statements(split.shared);
         return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:yes,otherwise:no}];
       }
       const entry: Statement[] = parameterBounds(outerParams).filter(hasSideEffects).map(size => ({kind:'expression',value:expr(size)}));

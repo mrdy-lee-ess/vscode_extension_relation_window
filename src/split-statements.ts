@@ -1,4 +1,5 @@
 import { Node } from 'web-tree-sitter';
+import { locationIn, tokenizeC } from './c-tokens';
 
 export interface SplitStatement {
   shared: Node;
@@ -7,8 +8,69 @@ export interface SplitStatement {
   trailing?: Node[];
   headers: Map<number, 'body' | 'else'>;
   errors: Set<number>;
+  prefix?: Set<number>;
 }
 const conditional = new Set(['preproc_if', 'preproc_elif', 'preproc_ifdef', 'preproc_elifdef']);
+
+// In "#if A / if (c) { / #endif ... #if A / } / #endif", the braces
+// delimit the common statement. Expose it to splitStatement, keeping every
+// identifier at its source offset. Only pair braces in the same outer branch.
+export function normalizeGuardedBraces(text: string) {
+  if (!/^[\t ]*#[\t ]*(?:if|ifdef|ifndef)[\t ]+\w+[^\n]*\n[\t ]*}/m.test(text)) return text;
+  const tokens = tokenizeC(text, locationIn(text, ''), true);
+  type Guard = { key: string; start: number; end: number; brace: number; hash: number; endif: number };
+  const guards = new Map<number, Guard>(), scopes: number[] = [], versions = new Map<string, number>();
+  let previous: { key: string; after: number; start: number; end: number } | undefined;
+  let includes = 0;
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    const hash = tokens[i], prior = tokens[i - 1];
+    if (!hash.directive || hash.text !== '#' || prior?.directive &&
+      !text.slice(prior.location.end, hash.location.start).replace(/\\\r?\n/g, '').includes('\n')) continue;
+    const directive = tokens[i + 1], kind = directive.text;
+    if (kind === 'endif' && previous) {
+      const last = i - 1, brace = tokens[last];
+      let start = last - 1, depth = 0;
+      if (brace?.text === '{' && tokens[start]?.text === ')') {
+        for (; start >= previous.after; start--) {
+          if (tokens[start].text === ')') depth++;
+          if (tokens[start].text === '(' && --depth === 0) break;
+        }
+      }
+      if ((last === previous.after && brace.text === '}') || brace.text === '{' && tokens[start]?.text === '(' && tokens[start-1]?.text === 'if') {
+        guards.set(last, {...previous, brace:brace.location.start, hash:hash.location.start, endif:directive.location.end});
+      }
+    }
+    previous = undefined;
+    if (['if', 'ifdef', 'ifndef'].includes(kind)) {
+      const name = tokens[i+2], next = tokens[i+3];
+      if (name?.directive && /^(?:[A-Za-z_]\w*|[01])$/.test(name.text) && (!next?.directive || next.text === '#')) {
+        previous = {key:[scopes.at(-1),kind,name.text,versions.get(name.text),includes].join('/'), after:i+3,
+          start:hash.location.start, end:name.location.end};
+      }
+      scopes.push(i);
+    } else if (kind === 'endif') scopes.pop();
+    else if (kind === 'else' || kind === 'elif') scopes[scopes.length - 1] = i;
+    else if (kind === 'define' || kind === 'undef') versions.set(tokens[i+2]?.text, i);
+    else if (kind === 'include') includes++;
+  }
+  if (!guards.size) return text;
+  const stack: number[] = [], edits: {start: number; end: number; value: string}[] = [];
+  for (const [i, token] of tokens.entries()) {
+    if (token.directive) continue;
+    if (token.text === '{') stack.push(i);
+    if (token.text !== '}') continue;
+    const open = guards.get(stack.pop()!), close = guards.get(i);
+    if (!open || !close || open.key !== close.key) continue;
+    edits.push({start:open.brace, end:open.endif, value:text.slice(open.hash, open.endif) + text.slice(open.brace + 1, open.hash) + '{'});
+    for (const [start,end] of [[close.start,close.end],[close.hash,close.endif]])
+      edits.push({start,end,value:text.slice(start,end).replace(/[^\r\n]/g,' ')});
+  }
+  let result = '', cursor = 0;
+  for (const edit of edits.sort((a,b)=>a.start-b.start)) {
+    result += text.slice(cursor,edit.start) + edit.value; cursor=edit.end;
+  }
+  return cursor ? result + text.slice(cursor) : text;
+}
 
 // Unknown macros are not assumed undefined: the source folder has no build configuration.
 export function literalCondition(node: Node): boolean | undefined {
@@ -54,13 +116,18 @@ export function splitStatement(group: Node, shared: Node | undefined): SplitStat
       if (prefix(group)) return result;
     }
   }
-  if (!conditional.has(group.type) || !group.children.some(child => child.type === '#endif' && !child.isMissing) || !shared || shared.hasError ||
+  if (!conditional.has(group.type) || !group.children.some(child => child.type === '#endif' && !child.isMissing) || !shared ||
     !['compound_statement', 'expression_statement', 'return_statement', 'if_statement', 'for_statement', 'while_statement', 'do_statement', 'switch_statement'].includes(shared.type)) return;
   const result: SplitStatement = {shared, headers: new Map(), errors: new Set()};
   function branch(node: Node): boolean {
     const condition = node.childForFieldName('condition') ?? node.childForFieldName('name');
     const alternative = node.childForFieldName('alternative');
     const children = node.namedChildren.filter(child => child.id !== condition?.id && child.id !== alternative?.id && child.type !== 'comment');
+    const prefix = children.slice(0, -1);
+    if (children.at(-1)?.type === 'if_statement' && prefix.length && prefix.every(item => item.type === 'expression_statement' && !item.hasError)) {
+      for (const item of prefix) (result.prefix ??= new Set()).add(item.id);
+      children.splice(0,prefix.length);
+    }
     const header = children[0], tail = children[1];
     if (header?.type === 'if_statement') {
       const test = header.childForFieldName('condition'), body = header.childForFieldName('consequence');
@@ -74,7 +141,7 @@ export function splitStatement(group: Node, shared: Node | undefined): SplitStat
     } else if (children.length !== 1 || !conditional.has(header?.type) || !branch(header)) return false;
     return !alternative || branch(alternative);
   }
-  return branch(group) ? result : undefined;
+  return branch(group) && !hasUnsupportedSyntax(shared) ? result : undefined;
 }
 
 // Prune literal branches before reparsing, while keeping the shared body and
@@ -109,8 +176,13 @@ export function inactiveSplitHeaders(group: Node) {
   return ranges;
 }
 
+const unsupportedSyntax = new WeakMap<Node['tree'], Map<number, boolean>>();
 export function hasUnsupportedSyntax(root: Node) {
   if (!root.hasError) return false;
+  let cache = unsupportedSyntax.get(root.tree);
+  if (!cache) unsupportedSyntax.set(root.tree, cache = new Map());
+  const previous = cache.get(root.id);
+  if (previous !== undefined) return previous;
   const ignored = new Set<number>(), nodes: Node[] = [], pending = [root];
   while (pending.length) {
     const node = pending.pop()!; nodes.push(node); pending.push(...node.children);
@@ -118,5 +190,7 @@ export function hasUnsupportedSyntax(root: Node) {
     const children = node.namedChildren.filter(child => child.type !== 'comment');
     for (let n = 0; n < children.length; n++) splitStatement(children[n], children[n + 1])?.errors.forEach(id => ignored.add(id));
   }
-  return nodes.some(node => (node.type === 'ERROR' || node.isMissing) && !ignored.has(node.id));
+  const unsupported = nodes.some(node => (node.type === 'ERROR' || node.isMissing) && !ignored.has(node.id));
+  cache.set(root.id, unsupported);
+  return unsupported;
 }

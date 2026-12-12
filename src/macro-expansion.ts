@@ -36,6 +36,35 @@ function sameTokenData(a: unknown, b: unknown): boolean {
   return keys.every(key => sameTokenData(left[key], right[key]));
 }
 
+function replacementForm(tokens: CToken[], valueSite = false) {
+  const first = tokens[0]?.text;
+  if (first && /^(?:do|if|for|while|switch|return|goto|break|continue)$/.test(first)) return 'statement';
+  let parentheses = 0, braces = 0, braced = false, compound = true, terminated = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const text = tokens[i].text;
+    if (text === '(') parentheses++;
+    else if (text === ')') { if (--parentheses < 0) return 'statement'; }
+    else if (parentheses) continue; // A call argument or GNU statement expression can contain a block.
+    else if (text === '{') {
+      if (!braces && tokens[i - 1]?.text !== ')') compound = false;
+      braces++; braced = true;
+    }
+    else if (text === '}') { if (--braces < 0) return 'statement'; }
+    else if (text === ';') {
+      if (braces || i + 1 < tokens.length) return 'statement';
+      terminated = true;
+    }
+  }
+  if (parentheses || braces) return 'statement';
+  if (!braced) return terminated ? 'statement' : 'expression';
+  if (first === '{') return 'initializer';
+  // In a value expression each outer braced list must follow the type of a compound literal.
+  if (compound && (first === '(' || valueSite)) {
+    return terminated ? 'initializer' : 'expression';
+  }
+  return 'statement';
+}
+
 // Tokens, not regular-expression text replacement: #/## use unexpanded arguments.
 export class MacroExpander {
   readonly issues = new Set<string>();
@@ -124,19 +153,25 @@ export class MacroExpander {
         if (choices.length > 1 && (this.factor || choices.some(c => c.branches[0]?.key.startsWith('joined:')))) {
           if (!choices.some(c => c.macro && (!c.macro.parameters || variant.tokens[variant.index + 1]?.text === '('))) { variant.index++; continue; }
           const distinct = new Map<string, MacroChoice>();
+          let hasInitializer = false;
           for (const choice of choices) {
             const m = choice.macro;
             let key = '';
             if (m && (!m.parameters || variant.tokens[variant.index + 1]?.text === '(') && m.body.trim() !== m.name) {
               const template = this.template(m);
               key = template.signature ??= JSON.stringify([template.tokens.map(t => t.text), m.parameters, m.variadic]);
+              if (!hasInitializer && template.tokens[0]?.text === '{') hasInitializer = replacementForm(template.tokens) === 'initializer';
             }
             if (!distinct.has(key)) distinct.set(key, choice);
           }
           // An absent definition keeps the original call and flow as an
           // alternative. Do not duplicate the whole body at every optional use.
+          // Exact aggregate variants can reuse the same visible definition on later
+          // uses. A representative of several equivalent choices cannot constrain them.
+          const keepBranches = hasInitializer && distinct.size === choices.length && !distinct.has('');
           if (distinct.size > 1 && distinct.has('')) { this.keepSource = true; distinct.delete(''); }
-          choices = [...distinct.values()].map(c => ({...c,branches:[]}));
+          choices = [...distinct.values()];
+          if (!keepBranches) choices = choices.map(c => ({...c,branches:[]}));
           if (choices.length === 1 && !choices[0].macro) { variant.index++; continue; }
         }
         if (!choices.length) { variant.index++; continue; }
@@ -166,6 +201,13 @@ export class MacroExpander {
           const replacements = this.substitute(macro, values, token, nesting, selected);
           for (const replacement of replacements) {
             const end = args?.end ?? variant.index + 1;
+            // A forwarded macro can turn into a statement only after the outer
+            // alternatives already became conditional-expression operands.
+            if (variant.tokens[variant.index - 1]?.choiceOperand && variant.tokens[end]?.text === ')' &&
+              replacementForm(replacement.tokens) === 'statement') {
+              replacement.tokens = [{ ...token, text: '(' }, { ...token, text: '{' }, ...replacement.tokens,
+                { ...token, text: ';' }, { ...token, text: '}' }, { ...token, text: ')' }];
+            }
             let tokens = variant.tokens;
             if (choices.length === 1 && replacements.length === 1 && replacement.tokens.length < 8192) {
               // Each pending variant owns its token array. Bound the variadic
@@ -184,22 +226,28 @@ export class MacroExpander {
           // Factor independent replacements as choices in the flow IR.
           // Preserve raw argument spellings through nested # and ##.
           const joined: CToken[] = [];
+          const before = variant.tokens[variant.index - 1]?.text;
+          const valueSite = !before ? end === variant.tokens.length : before === 'return' || before === 'case' ||
+            ['(', '[', ',', '?', ':'].includes(before) || /^[-+*/%&|^<>!=~]+$/.test(before);
+          const forms = parts.map(part => replacementForm(part, valueSite));
+          const initializer = forms.includes('initializer');
+          const statementSite = variant.tokens[end]?.text === ';' && ['{', ';', '}'].includes(before);
           if (parts.some(part => part.length && type.test(part[0].text)) &&
             parts.every(part => part.every(t => identifier.test(t.text)))) {
             // Declaration specifiers do not introduce any calls.
             joined.push(...parts.find(part => part.length && type.test(part[0].text))!);
-          } else if (parts.some(part => part.some(t => [';', '{', '}'].includes(t.text)))) {
+          } else if (initializer ? statementSite : forms.includes('statement')) {
             for (const [i, part] of parts.entries()) {
               if (i) joined.push(mark('else'));
               if (i + 1 < parts.length) joined.push(mark('if'), mark('('), mark('0'), mark(')'));
               joined.push(mark('{'), ...part, mark(';'), mark('}'));
             }
-          } else if (!['.', '->'].includes(variant.tokens[variant.index - 1]?.text)) {
+          } else if (!initializer && !['.', '->'].includes(variant.tokens[variant.index - 1]?.text)) {
             joined.push(mark('('));
             for (const [i, part] of parts.entries()) {
               if (i) joined.push(mark(':'));
               if (i + 1 < parts.length) joined.push(mark('0'), mark('?'));
-              joined.push(mark('('), ...part.length ? part : [mark('0')], mark(')'));
+              joined.push({ ...mark('('), choiceOperand: true }, ...part.length ? part : [mark('0')], mark(')'));
             }
             joined.push(mark(')'));
           }
