@@ -793,7 +793,6 @@ export class WorkspaceIndex implements vscode.Disposable {
       // preserve the existing raw input and its derived callback results.
       if (this.rawVersions.has(key) && this.sourceIndex.files.get(key)?.text === text && this.rawOptions.get(key) === JSON.stringify(options)) return;
       if (changedAt !== undefined) this.deferRelations(key, changedAt);
-      if (text !== undefined && text.length > 2_000_000) throw new Error('File exceeds the 2,000,000 character analysis limit');
       // Ignore duplicate watcher/close events before interrupting a live pass.
       this.cancelActiveAnalysis(); this.buildCurrent = false;
       // Once dispatched, the Worker may hold this input even if its response is

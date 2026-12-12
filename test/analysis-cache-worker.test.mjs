@@ -8,6 +8,7 @@ import { Worker } from 'node:worker_threads';
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 function client(referenceDirectory) {
   const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist'), referenceDirectory } });
@@ -48,6 +49,45 @@ async function temporary(run) {
   const clients = []; const spawn = referenceDirectory => { const connection = client(referenceDirectory); clients.push(connection); return connection; };
   try { await run(directory, spawn); } finally { await Promise.all(clients.map(connection => connection.worker.terminate())); await rm(directory, { recursive: true, force: true }); }
 }
+
+test('large disk sources preserve declarations and an inferred callback after cache restart', async () => temporary(async (directory, spawn) => {
+  const filename = path.join(directory, 'large.h'), uri = pathToFileURL(filename).href;
+  const text = 'int first(void) { return 1; }\n/*' + '한'.repeat(2_100_000) +
+    '*/\ntypedef int (*Callback)(void);\nstatic Callback callback = first;\nint last(void) { return first() + callback(); }\n';
+  await writeFile(filename, text);
+  const options = { uri, skip: true, expandMacros: true, propagateCallbacks: true };
+  const init = { type: 'cache-init', directory, key: 'large-header' };
+  const checkSymbols = file => {
+    assert.deepEqual(file.symbols.filter(s => s.kind === 'function' && s.definition).map(s => [s.name, s.location.start]),
+      [['first', text.indexOf('first')], ['last', text.indexOf('last')]]);
+    assert.ok(file.references.some(r => r.kind === 'call' && r.name === 'first' && r.location.start === text.lastIndexOf('first')));
+  };
+  const checkCallback = file => {
+    const target = file.symbols.find(s => s.kind === 'function' && s.name === 'first');
+    const caller = file.symbols.find(s => s.kind === 'function' && s.name === 'last');
+    const calls = file.references.filter(r => r.kind === 'call' && r.callKind === 'inferred' && r.location.start === text.lastIndexOf('callback'));
+    assert.deepEqual(calls.map(r => [r.name, r.targetId, r.functionId]), [['first', target.id, caller.id]]);
+  };
+  const first = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await first.request(init).promise;
+  const job = first.request({ ...options, type: 'analyze-disk' });
+  const file = await job.promise;
+  checkSymbols(file);
+  const versions = [[uri, job.id, -job.id]];
+  const derived = await first.request({ type: 'derive', versions, analyzeCallbacks: true }).promise;
+  checkCallback(derived.files.find(f => f.uri === uri));
+  assert.equal(first.diagnostics.callbacks.outcome, 'completed');
+  versions[0][2] = derived.versions.find(([key]) => key === uri)[1];
+  assert.equal((await first.request({ type: 'cache-save', versions }).promise).saved, true);
+  await first.worker.terminate();
+  const second = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await second.request(init).promise;
+  const saved = await second.request({ ...options, type: 'cache-restore' }).promise;
+  assert.equal(saved.hit, true);
+  checkSymbols(saved.file);
+  checkCallback(saved.file);
+  assert.equal(saved.file.text, text);
+}));
 
 test('paged worker references survive cache restart and change target after a header edit', async () => temporary(async (directory, spawn) => {
   const header = 'file:///api.h', uri = 'file:///main.c';

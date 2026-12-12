@@ -841,7 +841,7 @@ the entire source file from ordinary symbol navigation.
 1. Check **Following selection** versus **Pinned · Follow paused**.
 2. Check the status and file count. If **Index ready** shows zero files, use **Settings** to check Include paths, casing and Exclude matches. An empty folder or a folder without C/H files also produces zero files.
 3. **Partial index: 10,000 file limit reached** means the initial scan or later file changes exceeded the cap, including pending reads. Existing files still update; deletion or a failed read frees a slot for later events. Narrow Include or add Exclude patterns, then rebuild to select the intended files. Scope filtering happens before this limit.
-4. Expand **Analysis notices**. Files above 2,000,000 UTF-16 code units are skipped. Unsupported C syntax can also produce notices. **Index ready** means indexing finished, not that every file was analyzed without errors.
+4. Expand **Analysis notices**. Large C/H files in the selected scope are analyzed under the engine memory budget. Unsupported C syntax can also produce notices. **Index ready** means indexing finished, not that every file was analyzed without errors.
 5. **Rebuild index** repeats analysis with the current settings. It does not change the scope or limits.
 
 **Partial index: call analysis failed** means follow-up call analysis did not finish.

@@ -10,7 +10,7 @@ import { constants } from 'node:fs';
 import { getHeapStatistics, serialize, deserialize } from 'node:v8';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { createAnalyzer } from './analyzer';
-import { FileAnalysis, ReferenceRecord, fileKey } from './model';
+import { FileAnalysis, ReferenceRecord, SymbolRecord, fileKey } from './model';
 import { AnalysisPhase, WorkerDiagnostics } from './diagnostics';
 import { AnalysisCache, CachedAnalysis, CacheSaveResult, maxGenerationBytes, PinnedRecord } from './analysis-cache';
 import { SearchStore } from './search-store';
@@ -66,23 +66,21 @@ async function transfer(message: RelationTransfer) {
 async function readDiskSource(uri: string, encoding?: string) {
   const file = await open(new URL(uri), constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
-    const limit = 2_000_000, byteLimit = 3 * limit;
     const stat = await file.stat();
     if (!stat.isFile()) throw new Error('Source is not a regular file');
-    if (stat.size <= byteLimit) {
-      let decoder: ReturnType<typeof sourceDecoder> | undefined;
-      let text = '', bytes = 0;
-      for await (const chunk of file.createReadStream({ end: byteLimit, autoClose: false })) {
-        storageCheckpoint();
-        bytes += chunk.length;
-        decoder ??= sourceDecoder(chunk, encoding);
-        text += decoder.write(chunk);
-        if (bytes > byteLimit || text.length > limit) break;
-      }
-      text += decoder?.end() ?? '';
-      if (bytes <= byteLimit && text.length <= limit) return text;
+    let decoder: ReturnType<typeof sourceDecoder> | undefined;
+    let text = '', bytes = 0;
+    // Stop at the opened file's extent even if a writer keeps appending.
+    for await (const chunk of file.createReadStream({ end: stat.size, autoClose: false })) {
+      storageCheckpoint();
+      bytes += chunk.length;
+      decoder ??= sourceDecoder(chunk, encoding);
+      text += decoder.write(chunk);
+      checkSourceMemory();
     }
-    throw new Error('File exceeds the 2,000,000 character analysis limit');
+    const current = await file.stat();
+    if (bytes !== stat.size || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) throw new Error('Source changed while reading');
+    return text + (decoder?.end() ?? '');
   } finally { await file.close(); }
 }
 
@@ -100,6 +98,26 @@ const raw = new Map<string, { id: number; file: FileAnalysis; counts: FileCounts
 const searchStore = workerData.searchPath ? new SearchStore(workerData.searchPath, workerData.navigationEnabled ? 'native' : undefined) : undefined;
 const referenceStore = workerData.referenceDirectory ? new WorkerReferences(workerData.referenceDirectory) : undefined;
 function storeRaw(file: FileAnalysis) {
+  // Declarations in a generated header often share scopes, types and signatures.
+  // These fields are immutable after parsing and stay live during relation analysis.
+  const scopes = new Map<number, NonNullable<SymbolRecord['scope']>>();
+  const types = new Map<string, NonNullable<SymbolRecord['type']>>();
+  const signatures = new Map<string, NonNullable<SymbolRecord['signature']>>();
+  function share<T>(table: Map<string, T>, value: T) {
+    const key = JSON.stringify(value), previous = table.get(key);
+    if (previous !== undefined) return previous;
+    table.set(key, value);
+    return value;
+  }
+  for (const symbol of file.symbols) {
+    if (symbol.scope) {
+      const previous = scopes.get(symbol.scope.start);
+      if (previous?.end === symbol.scope.end) symbol.scope = previous;
+      else scopes.set(symbol.scope.start, symbol.scope);
+    }
+    if (symbol.type) symbol.type = share(types, symbol.type);
+    if (symbol.signature) symbol.signature = share(signatures, symbol.signature);
+  }
   const packed = packRegistrations(file);
   return referenceStore ? referenceStore.retain(packed) : packed;
 }
@@ -216,7 +234,7 @@ async function activate(affected?: ReadonlySet<string>, cancelled?: () => boolea
     if (affected && !affected.has(uri)) continue;
     storageCheckpoint();
     if (cancelled?.()) return false;
-    if (memoryPressure()) throw new Error('Source analysis memory budget reached. Narrow Include/Exclude, then Rebuild index.');
+    checkSourceMemory();
     const record = await AnalysisCache.loadPinned(file.page);
     const original = storeRaw(record.raw);
     raw.set(uri, { id: file.id, file: original, counts: file.counts, skip: record.skip, expandMacros: record.expandMacros });
@@ -245,6 +263,9 @@ const memoryPressure = () => {
   }
   return limited;
 };
+function checkSourceMemory() {
+  if (memoryPressure()) throw new Error('Source analysis memory budget reached. Narrow Include/Exclude, then Rebuild index.');
+}
 // The controller keeps navigation live while the analysis isolate is idle.
 // Transfer only version metadata and the dependency index, never analysis IR.
 function checkpoint() {
@@ -453,6 +474,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             return isCancelled();
           },
           onProgress: (progress: NonNullable<WorkerDiagnostics['callbacks']>) => {
+            if (referenceStore?.compactCallbackScratch && progress.stage === 'registrations' && diagnostics.callbacks?.stage !== 'registrations')
+              referenceStore.trimMemory(true);
             diagnostics.callbacks = progress;
             send({ type: 'callback-progress', requestId: request.id, progress, buildEpoch: request.buildEpoch });
             report();
@@ -512,8 +535,23 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           phase('macros');
           const expanded = parser.expand(inputs, memoryPressure, request.analyzeCallbacks, { ...control, workBudget: budget });
           const byKey = new Map(expanded.map(file => [fileKey(file), file]));
-          return cache.derive(inputs, dirty => parser.derive(dirty, memoryPressure, phase, request.analyzeCallbacks,
-            { ...control, archivedFlowWeight, workBudget: budget }, dirty.map(file => byKey.get(fileKey(file))!)), request.analyzeCallbacks, expanded);
+          return cache.derive(inputs, dirty => {
+            // Only inputs that previously failed source admission need the tighter scratch policy.
+            const compact = referenceStore && dirty.some(file => file.text.length > 2_000_000);
+            const enterPhase = (step: 'macros' | 'callbacks') => {
+              phase(step);
+              if (compact && step === 'callbacks') {
+                referenceStore.compactCallbackScratch = true;
+                referenceStore.trimMemory(true);
+              }
+            };
+            try {
+              return parser.derive(dirty, memoryPressure, enterPhase, request.analyzeCallbacks,
+                { ...control, archivedFlowWeight, workBudget: budget }, dirty.map(file => byKey.get(fileKey(file))!));
+            } finally {
+              if (compact) referenceStore.compactCallbackScratch = false;
+            }
+          }, request.analyzeCallbacks, expanded);
         };
         const basicFiles: BasicRelationFile[] = [];
         for (const [i, file] of (basic ?? []).entries()) {
@@ -616,7 +654,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
       } else {
         restored.clear(); derivedSnapshot = undefined;
         phase('sources');
-        if (memoryPressure()) throw new Error('Source analysis memory budget reached. Narrow Include/Exclude, then Rebuild index.');
+        checkSourceMemory();
         const text = request.type === 'analyze-disk' ? await readDiskSource(request.uri, request.encoding) : request.text;
         waitForForeground();
         const result = { ...parser.analyze(request.uri, text, request.skip, { expandMacros: request.expandMacros !== false, propagateCallbacks: request.propagateCallbacks !== false }), expandMacros: request.expandMacros };

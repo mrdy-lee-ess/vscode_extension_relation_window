@@ -411,6 +411,25 @@ test('local unopened files are read by the engine and an open editor supplies it
   assert.equal(workspace.index.symbolsNamed('saved').length, 0);
 });
 
+test('workspace indexes both ends of a source over two million characters and its unsaved edit', async t => {
+  const file = Uri.parse('vscode-remote://workspace/review/large.c');
+  const text = 'void first(void){}\n/*' + 'x'.repeat(2_000_000) + '*/\nvoid last(void){}';
+  const { workspace, adapter, edited } = fixture(t, [file], { sources: new Map([[file.toString(), text]]) });
+  await workspace.ready;
+  assert.equal(workspace.diagnostics.index.failedSources, 0);
+  assert.equal(workspace.index.symbolsNamed('first').length, 1);
+  assert.equal(workspace.index.symbolsNamed('last').length, 1);
+
+  const document = { uri: file, isDirty: true, isClosed: false, getText: () => text.replace('void last', 'void edited_last') };
+  adapter.textDocuments = [document];
+  edited.fire({ document, contentChanges: [{}] });
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.failedSources, 0);
+  assert.equal(workspace.index.symbolsNamed('first').length, 1);
+  assert.equal(workspace.index.symbolsNamed('last').length, 0);
+  assert.equal(workspace.index.symbolsNamed('edited_last').length, 1);
+});
+
 test('hiding Dynsight during a startup file read keeps indexing on the same worker', async t => {
   const first = uri('first.c'), second = uri('second.c');
   const { workspace, adapter } = fixture(t, [first, second]);
@@ -939,10 +958,12 @@ test('one-hour idle update cannot report detail current while the changed raw pa
   } finally { release.resolve(); await bounded(workspace.whenIdle()); }
 });
 test('one-hour idle update cannot hide a failed changed source behind the pending status', async t => {
-  const clock = idleClock(), file = uri('idle-too-large.c'), sources = new Map([[file.toString(), latest]]);
-  const { workspace, changed } = fixture(t, [file], { sources, clock });
+  const clock = idleClock(), file = uri('idle-unreadable.c'), sources = new Map([[file.toString(), latest]]);
+  const { workspace, adapter, changed } = fixture(t, [file], { sources, clock });
   await workspace.ready; await bounded(workspace.whenIdle());
-  sources.set(file.toString(), ' '.repeat(2_000_001)); changed.fire(file); await bounded(workspace.whenIdle());
+  sources.set(file.toString(), latest + '\n'); changed.fire(file); await bounded(workspace.whenIdle());
+  adapter.fs.readFile = async () => { throw new Error('EACCES: read denied'); };
+  changed.fire(file); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.deferredUpdate.files, 1);
   assert.equal(workspace.diagnostics.index.failedSources, 1);
   assert.match(workspace.status, /Partial index: 1 file.*failed/);
@@ -1819,14 +1840,15 @@ test('unexpected rebuild setup errors are recorded as failures', async t => {
   assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'failed');
 });
 
-test('failed source reads and oversized files cannot report a complete index', async t => {
+test('failed source reads cannot report a complete index', async t => {
   const { workspace, adapter, changed } = fixture(t);
   await workspace.ready;
-  const files = ['good.c', 'unreadable.h', 'oversized.h'].map(uri);
+  const files = ['good.c', 'unreadable.h', 'missing.h'].map(uri);
   adapter.findFiles = async () => files;
   adapter.fs.readFile = async file => {
     if (file.toString() === files[1].toString()) throw new Error('EACCES: read denied');
-    return Buffer.from(file.toString() === files[2].toString() ? ' '.repeat(2_000_001) : 'void target(void){}');
+    if (file.toString() === files[2].toString()) throw new Error('ENOENT: file missing');
+    return Buffer.from('void target(void){}');
   };
   await workspace.reindex();
   assert.equal(workspace.index.files.size, 1);
@@ -2005,8 +2027,11 @@ test('a superseded rebuild waiting on save cannot erase a newer reconciliation',
 
 test('scope reconciliation removes failures belonging to newly excluded files',async t=>{
  const bad=uri('bad.c'),good=uri('good.c');
- const sources=new Map([[bad.toString(),' '.repeat(2_000_001)],[good.toString(),'void good(void){}']]);
- const {workspace,adapter,configuration}=fixture(t,[bad,good],{sources});
+ const {workspace,adapter,configuration}=fixture(t,[bad,good]);
+ adapter.fs.readFile=async file=>{
+  if(file.toString()===bad.toString()) throw new Error('EACCES: read denied');
+  return Buffer.from('void good(void){}');
+ };
  await workspace.ready;
  assert.equal(workspace.failures.has(bad.toString()),true);
  adapter.getConfiguration=()=>({get:(key,fallback)=>key==='include'?['good.c']:fallback});

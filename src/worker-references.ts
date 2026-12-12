@@ -61,6 +61,7 @@ export class WorkerReferences {
   private nextCheck = 0;
   private heapGrowth = 144 * 1024 ** 2;
   private externalGrowth = 48 * 1024 ** 2;
+  compactCallbackScratch = false;
   private retired = new FinalizationRegistry<string>(filename => {
     try { unlinkSync(filename); } catch { /* The owning process may have closed. */ }
   });
@@ -185,12 +186,16 @@ export class WorkerReferences {
     if (!idle && now < this.nextCheck) return;
     this.nextCheck = now + 250;
     const heap = getHeapStatistics();
-    if (heap.used_heap_size < this.heapGrowth && heap.external_memory < this.externalGrowth &&
+    // Large translation units add callback facts alongside temporary decoded pages.
+    // Reclaim that scratch sooner, retaining the same analysis inputs and budgets.
+    const heapGrowth = this.heapGrowth - (this.compactCallbackScratch ? 80 * 1024 ** 2 : 0);
+    const externalGrowth = this.externalGrowth - (this.compactCallbackScratch ? 24 * 1024 ** 2 : 0);
+    if (heap.used_heap_size < heapGrowth && heap.external_memory < externalGrowth &&
         !(idle && heap.used_heap_size > 192 * 1024 ** 2)) return;
     if (!idle) {
       global.gc({ type: 'minor', execution: 'sync' });
       const young = getHeapStatistics();
-      if (young.used_heap_size < this.heapGrowth && young.external_memory < this.externalGrowth) return;
+      if (young.used_heap_size < heapGrowth && young.external_memory < externalGrowth) return;
     }
     // Serialization and inflation allocate native buffers faster than V8's
     // normal old-space schedule on a large scan. Charge growth above live data.
