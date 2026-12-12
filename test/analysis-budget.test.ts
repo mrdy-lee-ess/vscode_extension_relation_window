@@ -320,3 +320,21 @@ test('a callback written through a pointer to a slot can be read by its caller',
 test('aggregate field writes and returns reach a call through a pointer',async()=>{
   assert.deepEqual(await sparseRefs('struct A{CB run;}; CB get(struct A *p){return p->run;} void go(void){struct A a; a.run=first;get(&a)();}'),['first']);
 });
+
+test('sparse callback slots survive address escapes and keep same-named locals independent', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const caller = parser.analyze('file:///caller.c',
+    'typedef void(*CB)(void);void write_slot(CB*);void second(void){}\n' +
+    'void cross(void){static CB cb; write_slot(&cb); cb();}\n' +
+    'void isolated(void){CB cb=second; cb();}');
+  const callee = parser.analyze('file:///writer.c',
+    'typedef void(*CB)(void);void first(void){}\nvoid write_slot(CB *cb){*cb=first;}');
+  for (const files of [[caller, callee], [callee, caller]]) {
+    const results = inferPointerCalls(files, undefined, {}, true,
+      { workBudget: new AnalysisWorkBudget({functionWork:100000,projectWork:1},true) });
+    const result = results.find(file => file.uri === caller.uri)!;
+    const names = new Map(result.symbols.map(s => [s.id,s.name]));
+    assert.deepEqual(result.references.filter(r => r.callKind === 'inferred').map(r => [names.get(r.functionId!),r.name]),
+      [['cross','first'],['isolated','second']]);
+  }
+});

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { callbackGraph, callbackCandidate } from './callback-graph';
+import { callbackGraph, callbackCandidate, expressionText } from './callback-graph';
 import { localNames, mayHaveCalls, reviseAnalysis, releaseFlowPages } from './worker-references';
 import { CallbackAnalysisOptions, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
@@ -134,15 +134,6 @@ function covers(a: Value, b: Value) {
 const joined = (a: Value, b: Value): Value => a === b || covers(a, b) ? a : covers(b, a) ? b : union(a, b);
 const clone = (s: State): State => ({ memory: new Map(s.memory), effects: new Map(s.effects), alive: s.alive, incomplete: s.incomplete,
   regions: s.regions && new Map(s.regions), writes: s.writes && new Map(s.writes), omittedRegions: s.omittedRegions && new Map(s.omittedRegions) });
-function expressionText(expr: Expr): string {
-  if (expr.kind === 'name') return expr.name;
-  if (expr.kind === 'member') return expressionText(expr.object) + (expr.arrow ? '->' : '.') + expr.field;
-  if (expr.kind === 'index') return expressionText(expr.object) + '[' + (expr.index.kind === 'number' ? expr.index.value : '…') + ']';
-  if (expr.kind === 'dereference') return '*' + expressionText(expr.object);
-  if (expr.kind === 'cast') return expressionText(expr.object);
-  if (expr.kind === 'call') return expressionText(expr.callee) + '(…)';
-  return 'indirect expression';
-}
 // Resolve variant-specific bindings first, then merge equivalent source calls.
 function uniqueCalls(refs: ReferenceRecord[]): ReferenceRecord[] {
   const unique: ReferenceRecord[] = [], sites = new Map<string, number>();
@@ -1418,16 +1409,17 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   if (sparse) {
     stage = 'propagation'; roundNumber = 1; progress(true);
     const done = new Set<string>();
+    let pagesReleased = false;
     converged = callbackGraph(files, index, functionArguments, options, expired, (id, total) => {
       activeSymbol = index.symbol(id); evaluations = total; done.add(id); functionsDone = done.size;
       functionStart = now(); functionStartEvaluations = total;
-    }, (call, candidates) => {
+    }, (key, expression, candidates) => {
       const reason = callbackCandidate;
       const targets = new Map<string, Evidence[]>();
       for (const [id, location] of candidates) targets.set(id, [{location, reason}]);
-      observations.set(call.key, { expression: expressionText(call.callee), kind: 'variable', value: {...unknown(reason), targets} });
-    });
-    releaseFlowPages(files[0]);
+      observations.set(key, { expression, kind: 'variable', value: {...unknown(reason), targets} });
+    }, () => { releaseFlowPages(files[0]); pagesReleased = true; });
+    if (!pagesReleased) releaseFlowPages(files[0]);
   } else propagateOrdered();
   function propagateOrdered() {
   const globalProgram: FlowProgram = { id: 'global', locals: [], params: [], body: [] };

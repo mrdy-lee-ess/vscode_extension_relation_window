@@ -252,3 +252,68 @@ test('enabled bidirectional expansion obeys the shared graph budget', () => {
   assert.ok(count(graph.root) + (graph.callers ?? []).reduce((n, child) => n + count(child), 0) <= 300);
   assert.ok(graph.root.children.some(n => n.sites.some(site => site.argument)));
 });
+
+test('switch case siblings retain callback arguments after a preprocessor-split if', () => {
+  const header = '#if DEBUG_TIMERS\n#define timer(ms, handler, arg) debug_timer(ms, handler, arg, #handler)\n#endif';
+  const source = `typedef void (*Task)(void *);
+void timer(int ms, Task handler, void *arg);
+void debug_timer(int ms, Task handler, void *arg, const char *name);
+#include "timer.h"
+static void callback(void *arg) {}
+static void unused(void *arg) {}
+void run(int state, int ready, void *arg) {
+  switch (state) {
+    timer(0, unused, arg);
+    case 1:
+    case 2:
+#if GUARD
+      if (ready)
+#endif
+      { ready = 1; }
+      if (ready) timer(10, callback, arg);
+      else timer(20, callback, arg);
+      break;
+      timer(0, unused, arg);
+    default:
+      timer(30, callback, arg);
+  }
+}`;
+  const raw = analyzer.analyze(uri, source);
+  for (const [condition, callees] of [
+    ['DEBUG_TIMERS', ['debug_timer', 'timer']], ['1', ['debug_timer']], ['0', ['timer']]
+  ] as const) {
+    const files = analyzer.derive([raw, analyzer.analyze('file:///demo/timer.h', header.replace('DEBUG_TIMERS', condition))]);
+    const rows = args(files).map(ref => [ref.location.start, ref.name, ref.argument!.callee, ref.argument!.position]);
+    const expected = [10, 20, 30].flatMap(delay => {
+      const site = source.indexOf('callback, arg)', source.indexOf(`timer(${delay},`));
+      return callees.map(callee => [site, 'callback', callee, 2]);
+    });
+    assert.deepEqual(rows.sort(), expected.sort(), condition);
+    assert.deepEqual(files.flatMap(file => file.callbackRegistrations ?? []), []);
+  }
+});
+
+test('a preprocessor-split case falls through to the following dispatch until a break', () => {
+  const { index } = project(`typedef void (*Task)(void);
+void first(void) {} void second(void) {} void unreachable(void) {}
+void run(int state) {
+  Task task = first;
+  switch (state) {
+    task = unreachable;
+    case 1:
+#if GUARD
+      if (state)
+#endif
+      { task = second; }
+    case 2:
+      task();
+      break;
+      task = unreachable;
+      task();
+    default: break;
+  }
+}`);
+  const called = index.relations(symbol(index, 'run').id, 'callees')
+    .filter(group => group.callKind === 'inferred').map(group => group.name).sort();
+  assert.deepEqual(called, ['first', 'second']);
+});

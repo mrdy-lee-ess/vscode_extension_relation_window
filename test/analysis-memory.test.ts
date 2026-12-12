@@ -1,5 +1,8 @@
 import { inflateRawSync, zstdDecompressSync } from 'node:zlib';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
+import { callbackGraph } from '../src/callback-graph';
+import { FunctionArguments } from '../src/function-arguments';
+import { visitArguments } from '../src/flow-program-index';
 import { inferPointerCalls } from '../src/pointer-targets';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -674,6 +677,35 @@ test('raw and expanded flow pages release bodies, locals and large initializers 
   assert.deepEqual(actual.callbackRegistrations, baseline.callbackRegistrations);
 });
 
+test('sparse callback inference can emit saved argument evidence after releasing a decoded call', async () => {
+  const parser = await create(), uri = 'file:///saved-call.c';
+  const file = parser.analyze(uri, 'typedef void (*CB)(void); void target(void){} void install(CB fn);' +
+    'void entry(void){ CB local = target; install(local); }');
+  const index = new RelationIndex('bindings'); index.update(file);
+  const args = new FunctionArguments([file], index, true), program = file.programs!.at(-1)!;
+  let retired = false, releases = 0;
+  const add = args.addSite.bind(args);
+  args.addSite = (...values) => {
+    assert.equal(releases, 1, 'published evidence before releasing the graph and decoded flow pages');
+    return add(...values);
+  };
+  visitArguments(program.body, call => {
+    const values = call.args;
+    Object.defineProperty(call, 'args', { get() {
+      assert.equal(retired, false, 'reused the decoded call after the function was wired');
+      return values;
+    } });
+  });
+  assert.ok(callbackGraph([file], index, args, {}, () => false, id => { retired = id === program.id; }, () => {}, () => { releases++; }));
+  assert.equal(releases, 1);
+  assert.ok(retired);
+  const [row] = args.forFile(uri);
+  assert.equal(row.name, 'target');
+  assert.equal(row.argument?.callee, 'install');
+  assert.equal(row.inference?.expression, 'local');
+  assert.equal(file.text.slice(row.location.start, row.location.end), 'local');
+});
+
 test('sparse callback setup reuses parameter reads from argument extraction for each macro variant', async t => {
   const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-formals-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
@@ -717,6 +749,27 @@ test('sparse setup uses paged local names and keeps static registrations without
   assert.ok(result.references.some(r => r.callKind === 'inferred' && r.name === 'target'));
   assert.equal(reads, 1, 'one scan of locals per sparse function');
   assert.equal(trimmed, 1, 'release the graph before rebuilding reference tables');
+});
+
+test('cancelled sparse analysis releases its pages once before or after finishing the graph', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-cancel-graph-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder), trim = store.trimMemory.bind(store);
+  const source = 'typedef void (*CB)(void);void target(void){}void run(void){CB fn=target;' + 'fn();'.repeat(1100) + '}';
+  for (const beforeGraph of [true, false]) {
+    let releases = 0, cancelled = false;
+    const file = store.retain(parser.analyze('file:///cancel.c', source));
+    store.trimMemory = idle => {
+      if (idle) { releases++; if (!beforeGraph) cancelled = true; }
+      trim(idle);
+    };
+    const [result] = inferPointerCalls([file], undefined, {}, true, {
+      workBudget:new AnalysisWorkBudget({functionWork:100000,projectWork:1},true),
+      shouldCancel:() => cancelled, onProgress:p => { if (beforeGraph && p.stage === 'propagation') cancelled = true; }
+    });
+    assert.equal(releases, 1);
+    assert.ok(result.issues.some(issue => /cancel/i.test(issue)));
+  }
 });
 
 test('sharing conditional flow nodes does not repeatedly serialize source paths as JSON keys', async t => {

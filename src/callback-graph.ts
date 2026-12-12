@@ -1,10 +1,19 @@
 import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowStatement, Location, SymbolRecord } from './model';
 import type { RelationIndex } from './relations';
-import type { FunctionArguments } from './function-arguments';
+import { argumentSite, type FunctionArguments } from './function-arguments';
 
 export const callbackCandidate = 'Flow-insensitive callback candidate. Assignments and callers are joined.';
-type Call = Extract<Expr, {kind:'call'}>;
-interface Site { carriers?: number[]; call: Call; args: Slot[]; result: Slot }
+export function expressionText(expr: Expr): string {
+  if (expr.kind === 'name') return expr.name;
+  if (expr.kind === 'member') return expressionText(expr.object) + (expr.arrow ? '->' : '.') + expr.field;
+  if (expr.kind === 'index') return expressionText(expr.object) + '[' + (expr.index.kind === 'number' ? expr.index.value : '…') + ']';
+  if (expr.kind === 'dereference') return '*' + expressionText(expr.object);
+  if (expr.kind === 'cast') return expressionText(expr.object);
+  if (expr.kind === 'call') return expressionText(expr.callee) + '(…)';
+  return 'indirect expression';
+}
+// Deferred calls keep source evidence without pinning the decoded expression tree.
+interface Site { carriers?: ReturnType<typeof argumentSite>[]; key: string; expression?: string; args: Slot[]; result: Slot }
 interface Slot {
   used?: boolean; data?: boolean; parent?: Slot; fields?: Map<string, Slot>;
   use?: Slot; uses?: Set<Slot>; targets?: string | Set<string>; calls?: Site[];
@@ -16,7 +25,7 @@ type Layout = ReturnType<RelationIndex['layout']>[number];
 // call adds edges once. Each (slot, function) pair enters the worklist once.
 export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args: FunctionArguments,
   options: CallbackAnalysisOptions, check: () => boolean, visit: (id: string, evaluations: number) => void,
-  observe: (call: Call, targets: Map<string, Location>) => void) {
+  observe: (key: string, expression: string, targets: Map<string, Location>) => void, release?: () => void) {
   const storage = new Map<string, Slot>(), functions = new Map<string, {params: Slot[]; result: Slot}>();
   const sites: Site[] = [], indirect = new Map<Site, Slot>();
   const queue: Slot[] = [], facts: string[] = [];
@@ -33,8 +42,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     }
     queue.push(s); facts.push(id); factsAdded++;
   }
-  function eachTarget(s: Slot, visit: (id: string) => void) {
-    const targets = s.targets;
+  function eachTarget(targets: Slot['targets'], visit: (id: string) => void) {
     if (typeof targets === 'string') visit(targets);
     else targets?.forEach(visit);
   }
@@ -42,7 +50,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     if (a === b || b.data || a.data || a.use === b || a.uses?.has(b)) return;
     if (!a.use) a.use = b;
     else (a.uses ??= new Set()).add(b);
-    eachTarget(a, id => seed(b, id));
+    eachTarget(a.targets, id => seed(b, id));
   }
   function root(s: Slot) {
     while (s.parent) { if (s.parent.parent) s.parent = s.parent.parent; s = s.parent; }
@@ -185,8 +193,8 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
         initialize(left, e.right, rec ? index.layout(rec) : []); return left;
       }
       case 'call': {
-        const site: Site = {call:e,args:e.args.map(value),result:out};
-        e.args.forEach((arg, n) => { if (canCarry(arg)) (site.carriers ??= []).push(n); });
+        const site: Site = {key:e.key,args:e.args.map(value),result:out};
+        e.args.forEach((arg, n) => { if (canCarry(arg)) (site.carriers ??= []).push(argumentSite(e, n)); });
 
         if (e.callee.kind === 'name' && !e.callee.localId) {
           const candidates = resolve(e.callee);
@@ -200,6 +208,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
           }
         }
         const callee = value(e.callee);
+        site.expression = expressionText(e.callee);
         sites.push(site); indirect.set(site, callee); (callee.calls ??= []).push(site);
 
         return out;
@@ -229,6 +238,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
   for (const file of files) {
     if (file.analysisPolicy?.propagateCallbacks === false) continue;
     if (check()) return false;
+    const localIds: string[] = [];
     for (const init of file.initializers ?? []) {
       const symbol = index.symbol(init.id);
       initialize(slot(init.id), init.value, symbol ? index.layout(symbol) : []);
@@ -236,7 +246,10 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     for (const p of file.programs ?? []) {
       if (check()) return false;
       locals.clear();
-      for (const local of p.locals) locals.set(local.id,{...local,kind:'variable',definition:true,storage:'local',conditions:[],pointer:false,extent:local.location});
+      for (const local of p.locals) {
+        localIds.push(local.id);
+        locals.set(local.id,{...local,kind:'variable',definition:true,storage:'local',conditions:[],pointer:false,extent:local.location});
+      }
       for (const local of locals.values()) {
         const m = index.layout(local);
         if (m.length && m.every(l => !callable(l) && (l.scalar || l.fields.length || l.layers.length))) slot(local.id).data = true;
@@ -244,8 +257,11 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       statements(p.body, functions.get(p.id)!.result);
       visit(p.id, evaluations);
     }
+    // Macro variants share local storage within a file. Escaped addresses and
+    // formal parameters stay connected through Slot edges after its last body.
+    for (const id of localIds) storage.delete(id);
   }
-  for (const [site, callee] of indirect) eachTarget(callee, id => connect(site, id));
+  for (const [site, callee] of indirect) eachTarget(callee.targets, id => connect(site, id));
   storage.clear(); locals.clear();
   let checked = 0;
   while (queue.length) {
@@ -256,21 +272,27 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     s.calls?.forEach(site => connect(site, id));
   }
   functions.clear();
+  // Target sets are final. Release the slot graph and decoded pages before
+  // looking up source references and materializing argument evidence.
+  const resolved = sites.map(site => ({
+    key: site.key, expression: site.expression, targets: indirect.get(site)?.targets,
+    carriers: site.carriers?.map(carrier => ({ carrier, targets: site.args[carrier.n].targets }))
+  }));
+  sites.length = 0; indirect.clear();
+  release?.();
   const reason = callbackCandidate;
-  for (const site of sites) {
+  for (const site of resolved) {
     if ((++checked & 1023) === 0 && check()) return false;
-    const callee = indirect.get(site);
-    if (callee) {
+    if (site.expression !== undefined) {
       const targets = new Map<string, Location>();
-      eachTarget(callee, id => targets.set(id, index.symbol(id)!.location));
-      observe(site.call, targets);
+      eachTarget(site.targets, id => targets.set(id, index.symbol(id)!.location));
+      observe(site.key, site.expression, targets);
     }
-    site.carriers?.forEach(n => {
-      const arg = site.args[n];
-      if (!arg.targets) return;
+    site.carriers?.forEach(({ carrier, targets }) => {
+      if (!targets) return;
       const evidence = new Map<string, { location: Location; reason: string }[]>();
-      eachTarget(arg, id => evidence.set(id, [{ location: index.symbol(id)!.location, reason }]));
-      args.add(site.call,n,evidence,true,true,[reason]);
+      eachTarget(targets, id => evidence.set(id, [{ location: index.symbol(id)!.location, reason }]));
+      args.addSite(carrier,evidence,true,true,[reason]);
     });
   }
   options.workBudget?.consumeProject(evaluations + factsAdded, 'callbacks');

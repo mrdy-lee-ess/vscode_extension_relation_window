@@ -206,15 +206,25 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         if(statementType==='expression_statement')return current.namedChildren.filter(n=>n.type!=='comment'&&(!basic||hasRegistrationEffect(n))).flatMap(n=>guarded(n,[{kind:'expression',value:expr(n)}]));
         if(statementType==='if_statement')return[{kind:'branch',condition:expr(current.childForFieldName('condition')),then:statements(current.childForFieldName('consequence')),otherwise:statements(current.childForFieldName('alternative'))}];
         if(statementType==='switch_statement'){
-          const cases=current.childForFieldName('body')?.namedChildren.filter(child=>child.type==='case_statement')??[];
-          if(basic)return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:cases.flatMap(branch=>branch.namedChildren.filter(child=>child.id!==branch.childForFieldName('value')?.id).flatMap(statements)),otherwise:[]}];
-          const alternatives=cases.map((_,start)=>{const path:Statement[]=[];let stopped=false;
-            for(const branch of cases.slice(start))for(const child of branch.namedChildren){
-              if(stopped)break;if(child.type==='break_statement'){stopped=true;break;}
-              if(child.id!==branch.childForFieldName('value')?.id)path.push(...statements(child));
-            }return path;});
-          let otherwise:Statement[]=[];
-          for(const path of alternatives.reverse())otherwise=[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:path,otherwise}];
+          // A preprocessor directive can leave subsequent case statements as
+          // siblings of the label in Tree-sitter's switch body.
+          const cases:Node[][]=[];
+          for(const child of current.childForFieldName('body')?.namedChildren??[]){
+            if(child.type==='case_statement'){
+              const label=child.childForFieldName('value');
+              cases.push(child.namedChildren.filter(node=>node.id!==label?.id));
+            }else cases.at(-1)?.push(child);
+          }
+          const arms=cases.map(nodes=>{
+            const stop=nodes.findIndex(node=>node.type==='break_statement');
+            return {body:statementList(stop<0?nodes:nodes.slice(0,stop)),stops:stop>=0};
+          });
+          if(basic)return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:arms.flatMap(arm=>arm.body),otherwise:[]}];
+          let otherwise:Statement[]=[],path:Statement[]=[];
+          for(const arm of arms.reverse()){
+            path=arm.stops?arm.body:arm.body.concat(path);
+            otherwise=[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:path,otherwise}];
+          }
           return[{kind:'expression',value:expr(current.childForFieldName('condition'))},...otherwise];
         }
         if(['while_statement','do_statement','for_statement'].includes(statementType)){
@@ -230,7 +240,10 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
           return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:yes,otherwise:no}];
         }
         if(statementType.endsWith('_expression'))return basic&&!hasRegistrationEffect(current)?[]:[{kind:'expression',value:expr(current)}];
-        const children=current.namedChildren.filter(child=>child.type!=='comment'),result:Statement[]=[];
+        return statementList(current.namedChildren);
+      }
+      function statementList(nodes:Node[]):Statement[]{
+        const children=nodes.filter(child=>child.type!=='comment'),result:Statement[]=[];
         for(let n=0;n<children.length;n++){
           const split=splitStatement(children[n],children[n+1]);
           if(split){result.push(...completeSplit(children[n],split),...(split.trailing??[]).flatMap(statements));if(!split.embeddedEndif)n++;}else result.push(...statements(children[n]));

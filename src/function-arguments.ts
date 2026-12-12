@@ -18,6 +18,11 @@ function expression(expr: FlowExpression): string {
   return 'expression';
 }
 
+export function argumentSite(call: Call, n: number) {
+  return { key: call.key, file: locationKey(call.location), callee: expression(call.callee), n,
+    location: call.args[n].location, expression: expression(call.args[n]) };
+}
+
 // Passing a function is a separate fact from calling it. Keep ordinary refs intact.
 export class FunctionArguments {
   private files = new Map<string, FileAnalysis>();
@@ -34,8 +39,9 @@ export class FunctionArguments {
       if (!source) return;
       const candidates = index.resolveReference({ id: '', name: value.name, location: value.location, kind: 'reference', conditions: [], macroIds: [] });
       const targets = candidates.filter(s => s.kind === 'function');
+      if (!targets.length) return;
       const reasons = [...(conditional ? ['Conditional argument expression'] : []), ...(value.globalFallback ? ['Conditional symbol binding'] : [])];
-      this.record(source, call, n, new Map(targets.map(s => [s.id, []])), false, conditional || !!value.globalFallback || candidates.length > 1, reasons);
+      this.record(source, argumentSite(call, n), new Map(targets.map(s => [s.id, []])), false, conditional || !!value.globalFallback || candidates.length > 1, reasons);
     };
     for (const file of files) {
       const key = fileKey(file);
@@ -65,21 +71,23 @@ export class FunctionArguments {
     return calls;
   }
   add(call: Call, n: number, targets: Map<string, Evidence[]>, inferred: boolean, incomplete: boolean, reasons: string[] = []) {
-    if (!targets.size) return;
-    const source = this.callsIn(locationKey(call.location)).get(call.key);
-    if (source) this.record(source, call, n, targets, inferred, incomplete, reasons);
+    if (targets.size) this.addSite(argumentSite(call, n), targets, inferred, incomplete, reasons);
   }
-  private record(source: ReferenceRecord, call: Call, n: number, targets: Map<string, Evidence[]>, inferred: boolean, incomplete: boolean, reasons: string[]) {
+  addSite(site: ReturnType<typeof argumentSite>, targets: Map<string, Evidence[]>, inferred: boolean, incomplete: boolean, reasons: string[]) {
+    const source = this.callsIn(site.file).get(site.key);
+    if (source) this.record(source, site, targets, inferred, incomplete, reasons);
+  }
+  private record(source: ReferenceRecord, site: ReturnType<typeof argumentSite>, targets: Map<string, Evidence[]>, inferred: boolean, incomplete: boolean, reasons: string[]) {
     if (!targets.size) return;
     incomplete ||= !!source.inference?.incomplete;
     reasons = [...reasons, ...(source.inference?.reasons ?? [])];
-    const location = call.args[n].location, callee = expression(call.callee);
+    const { location, callee, n } = site;
     let rows = this.records.get(locationKey(source.location));
     if (!rows) this.records.set(locationKey(source.location), rows = new Map());
     for (const [targetId, chain] of targets) {
       const target = this.index.symbol(targetId);
       if (target?.kind !== 'function') continue;
-      const id = call.key.replace(/:variant:\d+:/, ':') + ':argument:' + callee + ':' + n + ':' + targetId;
+      const id = site.key.replace(/:variant:\d+:/, ':') + ':argument:' + callee + ':' + n + ':' + targetId;
       const previous = rows.get(id);
       const conditions = [...new Set([...(previous?.conditions ?? []), ...source.conditions])];
       if (previous && (!previous.argument?.inferred || inferred)) {
@@ -88,7 +96,7 @@ export class FunctionArguments {
         if (inferred && !previous.argument?.inferred) continue;
         if (previous.inference || incomplete) {
           const evidence = [...(previous.inference?.evidence ?? []), ...chain];
-          previous.inference = { expression: expression(call.args[n]), incomplete: incomplete || !!previous.inference?.incomplete,
+          previous.inference = { expression: site.expression, incomplete: incomplete || !!previous.inference?.incomplete,
             reasons: [...new Set([...(previous.inference?.reasons ?? []), ...reasons])],
             evidence: evidence.filter((frame, i) => evidence.findIndex(other => other.reason === frame.reason && other.location.uri === frame.location.uri && other.location.start === frame.location.start) === i).slice(-8) };
         }
@@ -97,7 +105,7 @@ export class FunctionArguments {
       rows.set(id, { id, name: target.name, kind: 'reference', targetId, ownerId: source.functionId, functionId: source.functionId,
         location, conditions, expansion: source.expansion,
         argument: { callee, position: n + 1, location: source.location, inferred: inferred || undefined },
-        inference: inferred || incomplete ? { expression: expression(call.args[n]), evidence: chain.slice(-8), incomplete, reasons } : undefined });
+        inference: inferred || incomplete ? { expression: site.expression, evidence: chain.slice(-8), incomplete, reasons } : undefined });
     }
   }
   forFile(uri: string): ReferenceRecord[] { return [...(this.records.get(uri)?.values() ?? [])].sort((a, b) => a.location.start - b.location.start); }
