@@ -49,11 +49,22 @@ test('macro lookup shares the stored references when no names match', async t =>
   const [updated] = bindMacroReferences([caller, changed], parser.analyze);
   assert.ok(updated.references.some(ref => ref.name === 'target' && ref.macroIds !== undefined));
 });
-async function collect() {
+async function collect(until?: () => boolean, timeoutMs = 1_000) {
   assert.ok(global.gc, 'run with node --expose-gc --import tsx');
-  // WeakRef targets stay alive until the end of the current JS job.
-  for (let n = 0; n < 3; n++) { await new Promise<void>(resolve => setImmediate(resolve)); global.gc(); }
+  const deadline = performance.now() + timeoutMs;
+  do {
+    // WeakRef targets stay alive until the end of the current JS job.
+    for (let n = 0; n < 3; n++) { await new Promise<void>(resolve => setImmediate(resolve)); global.gc(); }
+  } while (until && !until() && performance.now() < deadline);
 }
+
+async function assertCollected(refs: readonly WeakRef<object>[], message: string, timeoutMs?: number) {
+  const liveCount = () => refs.filter(ref => ref.deref() !== undefined).length;
+  await collect(() => liveCount() === 0, timeoutMs);
+  // Comparing a retained analysis object with undefined can allocate gigabytes for the assertion diff.
+  assert.equal(liveCount(), 0, message);
+}
+
 function populate(analyzer: Awaited<ReturnType<typeof create>>, name: string) {
   const raw = [analyzer.analyze(`file:///${name}.h`, '#define CALL(cb) cb()\ntypedef void (*CB)(void);'),
     analyzer.analyze(`file:///${name}.c`, `#include "${name}.h"\nvoid target(void){}void svc(CB);void run(void){CB cb=target;CALL(cb);svc(cb);}`)];
@@ -92,8 +103,7 @@ test('a relation revision keeps a shared source page after the old view is colle
     return new WeakRef(file);
   }
   const oldView = reviseRelations();
-  await collect();
-  assert.equal(oldView.deref(), undefined, 'the reused source must not retain the old navigation view');
+  await assertCollected([oldView], 'the reused source must not retain the old navigation view');
   assert.equal(index.files.get(uri)!.text, text);
 });
 
@@ -110,8 +120,7 @@ test('worker snapshots share hot include and symbol records and release cold reg
   store.retain(file);
   const revision = reviseAnalysis(file, { issues: ['edited'] });
   store.clear();
-  await collect();
-  assert.equal(!!weak.deref(), false);
+  await assertCollected([weak], 'the worker must release the cold registration buffer');
   assert.ok(revision.symbols === symbols, 'repeated binding passes must share the parsed symbol table');
   assert.ok(revision.preprocessor === directives, 'shared headers must reuse their parsed directives');
   assert.deepEqual(registration.registrationField(revision, 'registrationPrograms'), registration.registrationField(expected, 'registrationPrograms'));
@@ -135,9 +144,8 @@ test('the first incremental edit releases decoded references while the component
   const edited = [caller, target('return;')];
   incremental.derive(edited, dirty => { assert.deepEqual(dirty.map(file => file.uri), edited.map(file => file.uri)); return dirty; });
   store.clear();
-  await collect();
   assert.ok(samples.length >= 256);
-  assert.equal(samples.filter(ref => ref.deref()).length, 0, 'dependency facts pin decoded call records');
+  await assertCollected(samples, 'dependency facts pin decoded call records');
   assert.equal(incremental.derive(edited, () => assert.fail('unchanged files were analyzed again'))[0], caller);
 });
 
@@ -190,14 +198,7 @@ test('paged navigation releases input records and preserves historical file snap
     return { symbol: new WeakRef(file.symbols[0]), ref: new WeakRef(file.references[100]), id: file.symbols[0].id };
   }
   const { symbol, ref, id } = install();
-  // A collection can finish before V8 drops the last temporary handles.
-  // Each retry crosses a job boundary before checking the same two objects.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await collect();
-    if (!symbol.deref() && !ref.deref()) break;
-  }
-  assert.equal(symbol.deref(), undefined, 'lookup tables must release the original symbol');
-  assert.equal(ref.deref(), undefined, 'lookup tables must release the original reference');
+  await assertCollected([symbol, ref], 'lookup tables must release the original symbol and reference');
   ordinary.update(input('first'));
   const previous = paged.files.get(uri)!;
   assert.deepEqual(paged.graph(id, 'both', 2), ordinary.graph(id, 'both', 2));
@@ -252,8 +253,7 @@ test('cross-file lookup does not pin a decoded symbol after its page has been ev
   index.update(file);
   const loc = { ...model.location, uri: 'file:///other.c' };
   const target = new WeakRef(index.resolveReference({ id: '', name: 'target', location: loc, kind: 'reference', conditions: [] })[0]);
-  await collect();
-  assert.equal(target.deref(), undefined);
+  await assertCollected([target], 'cross-file lookup retained a decoded symbol');
   assert.equal(index.symbolsNamed('target')[0].id, model.id + '0');
 });
 
@@ -264,8 +264,7 @@ test('reset releases macro and callback caches even when old source objects rema
   const independent = populate(other, 'independent');
   first = undefined;
   analyzer.reset();
-  await collect();
-  assert.equal(weakResult.deref(), undefined, 'reset must release the cached derived result, not just raw input');
+  await assertCollected([weakResult], 'reset must release the cached derived result, not just raw input');
   assert.equal(other.derive(independent.raw)[1], independent.result[1], 'reset must not invalidate another analyzer');
   const rebuilt = analyzer.derive(raw);
   assert.ok(rebuilt[1].references.some(ref => ref.name === 'target' && ref.callKind === 'inferred'));
@@ -278,8 +277,7 @@ test('successive projects release old callback results while a caller still hold
   const raw = first.raw, weakResult = first.weakResult;
   first = undefined;
   const second = populate(analyzer, 'second');
-  await collect();
-  assert.equal(weakResult.deref(), undefined, 'the project cache must retain only the current project');
+  await assertCollected([weakResult], 'the project cache must retain only the current project');
   assert.equal(analyzer.derive(second.raw)[1], second.result[1]);
   assert.ok(raw[0].symbols.length, 'keep original source objects live through the collection check');
 });
@@ -292,8 +290,7 @@ test('removing all function bodies from a file releases its old macro input', as
   const replacement = analyzer.analyze('file:///edited.c', '#include "edited.h"\nvoid target(void);');
   const result = analyzer.derive([header, replacement]);
   assert.equal(result[1], replacement);
-  await collect();
-  assert.equal(oldSource.deref(), undefined, 'a file without bodies must not keep its previous macro cache alive');
+  await assertCollected([oldSource], 'a file without bodies must not keep its previous macro cache alive');
 });
 
 test('an empty project releases the previous callback project cache', async () => {
@@ -302,9 +299,7 @@ test('an empty project releases the previous callback project cache', async () =
   const oldSource = new WeakRef(first.raw[0]), oldResult = first.weakResult;
   first = undefined;
   assert.deepEqual(analyzer.derive([]), []);
-  await collect();
-  assert.equal(oldSource.deref(), undefined);
-  assert.equal(oldResult.deref(), undefined);
+  await assertCollected([oldSource, oldResult], 'the empty project retained the previous source or result');
 });
 test('basic macro binding releases replaced source even when the new lookup is stopped',async()=>{
   const analyzer=await create(),off={expandMacros:false,propagateCallbacks:false};
@@ -312,8 +307,8 @@ test('basic macro binding releases replaced source even when the new lookup is s
   let old:ReturnType<typeof analyzer.analyze>|undefined=analyzer.analyze('file:///binding.c','#include "binding.h"\nvoid run(void){'+'CHECK(1);'.repeat(2000)+'}',true,off);
   const weak=new WeakRef(old);analyzer.basic([header,old]);old=undefined;
   const current=analyzer.analyze('file:///binding.c','void replacement(void);',true,off);
-  analyzer.basic([header,current],{shouldCancel:()=>true});await collect();
-  assert.equal(weak.deref(),undefined,'a cancelled new lookup must not retain the previous binding input');
+  analyzer.basic([header,current],{shouldCancel:()=>true});
+  await assertCollected([weak], 'a cancelled new lookup must not retain the previous binding input');
 });
 
 test('shrinking detailed scope releases full programs and old derived results', async () => {
@@ -324,10 +319,9 @@ test('shrinking detailed scope releases full programs and old derived results', 
   let derived:ReturnType<typeof analyzer.derive>|undefined=analyzer.derive([full]);
   const oldResult=new WeakRef(derived[0]);full=undefined;derived=undefined;
   const basic=analyzer.analyze('file:///scope.c',source,true,{expandMacros:false,propagateCallbacks:false});
-  analyzer.derive([basic]);await collect();
+  analyzer.derive([basic]);
   assert.equal(basic.programs,undefined);
-  assert.equal(oldProgram.deref(),undefined);
-  assert.equal(oldResult.deref(),undefined);
+  await assertCollected([oldProgram, oldResult], 'reduced scope retained the full program or derived result');
 });
 
 test('basic macro bindings reuse candidate arrays until the definition changes', async () => {
@@ -428,8 +422,7 @@ test('packed worker registration facts release raw IR and preserve cross-file ca
   assert.ok(graph.relations(id, 'callers').some(g => g.name === 'run'));
   for (let i = 0; i < compressed.length; i++) assert.deepEqual(registration.unpackRegistrations(compressed[i]), expected[i]);
   basic.length = files.length = 0; parser.reset();
-  await collect();
-  assert.equal(raw.deref(), undefined);
+  await assertCollected([raw], 'packed registrations retained the raw program');
   assert.ok(compressed[1].uri.endsWith('register.c'));
 });
 
@@ -476,10 +469,7 @@ test('worker raw and derived snapshots release large reference rows while preser
   const last = new WeakRef(actual[1].references[50]);
   store.trimMemory(true);
   parser.reset();
-  await collect();
-  assert.equal(weak.deref(), undefined);
-  assert.equal(fromDerived.deref(), undefined, 'a derived snapshot must also release decoded rows');
-  assert.equal(last.deref(), undefined, 'idle must release the final decoded table');
+  await assertCollected([weak, fromDerived, last], 'idle must release all decoded rows from raw and derived snapshots');
   assert.deepEqual(actual.map(file => file.references), expected.map(file => file.references));
   assert.ok(actual[0].references.some(ref => ref.name === 'LIMIT' && ref.macroIds?.length));
 });
@@ -671,13 +661,14 @@ test('paged program hints and parameter IDs do not retain the source behind iden
   const before = process.memoryUsage().heapUsed;
   const program = retainProgram();
   store.clear();
-  await collect();
+  const limit = 3 * 1024 ** 2;
+  await collect(() => process.memoryUsage().heapUsed - before < limit);
   const retained = process.memoryUsage().heapUsed - before;
   assert.deepEqual(localNames(program), ['long_parameter_name', 'persistent_variable_name', 'ordinary_variable_name']);
   assert.deepEqual(pagedFlow.get(program)?.arguments, ['long_callback_name']);
   assert.equal(persistentLocals(program)[0].name, 'persistent_variable_name');
   assert.equal(program.params[0], program.locals[0].id);
-  assert.ok(retained < 3 * 1024 ** 2, 'program hints retained ' + retained + ' bytes');
+  assert.ok(retained < limit, 'program hints retained ' + retained + ' bytes');
 });
 
 test('paged programs share accessors while retaining independent bodies and locals', async t => {
@@ -710,8 +701,7 @@ test('raw and expanded flow pages release bodies, locals and large initializers 
   const body = new WeakRef(expanded.programs!.at(-1)!.body);
   const revision = reviseAnalysis(expanded, { issues:['edited'] });
   store.trimMemory(true);
-  await collect();
-  for (const ref of [rawBody, locals, initializers, body]) assert.equal(!!ref.deref(), false, 'retained a decoded flow page');
+  await assertCollected([rawBody, locals, initializers, body], 'retained a decoded flow page');
   assert.equal(revision.programs![0], file.programs![0], 'unexpanded program identity must survive a reload');
   const expected = input();
   assert.deepEqual(file.programs, expected.programs);
@@ -922,8 +912,7 @@ test('a binding index releases layouts of discarded flow locals and still caches
     return new WeakRef(layout);
   }
   const discarded = temporaryLocal();
-  await collect();
-  assert.equal(discarded.deref(), undefined);
+  await assertCollected([discarded], 'the binding index retained a discarded layout');
   assert.equal(index.layout(symbol), live);
   index.update(file);
   assert.notEqual(index.layout(symbol), live);
@@ -1021,15 +1010,13 @@ test('worker source pages release parsed tables and preserve macros, arguments a
     assert.ok(get, key + ' was not paged');
     assert.equal(Object.getOwnPropertyDescriptor(revision, key)?.get, get);
   }
-  await collect();
-  for (const ref of original) assert.equal(!!ref.deref(), false, 'kept the parsed table alive');
+  await assertCollected(original, 'kept the parsed table alive');
   const loaded = fields.map(key => new WeakRef(file[key]!));
   assert.equal(file.preprocessor![0].branches, file.preprocessor![1].branches);
   assert.equal(file.symbols, revision.symbols);
   assert.equal(file.programs![0], first);
   store.clear();
-  await collect();
-  for (const ref of loaded) assert.equal(!!ref.deref(), false, 'kept a decoded table after clear');
+  await assertCollected(loaded, 'kept a decoded table after clear');
   for (const key of fields) assert.deepEqual(revision[key], expected[key]);
   const navigation = Object.defineProperties({}, Object.getOwnPropertyDescriptors(revision)) as typeof file;
   navigation.text = '';
@@ -1077,8 +1064,7 @@ test('worker bindings read one symbol block and keep shared pages alive after re
     return { revised: reviseAnalysis(file, { issues: ['edited'] }), original: new WeakRef(file) };
   }
   const { revised, original } = revise();
-  await collect();
-  assert.equal(original.deref(), undefined);
+  await assertCollected([original], 'the revision retained the original file');
   const bindings = new RelationIndex('bindings'), decoded = revised.symbols;
   bindings.update(revised, decoded);
   store.clear();
@@ -1122,4 +1108,19 @@ test('worker source pages preserve guard conditions and quoted and system includ
   assert.deepEqual(file.guard, expected.guard);
   assert.deepEqual(file.includes, ['설정/configuration.h', 'vendor/board_specific.h']);
   assert.deepEqual(file.systemIncludes, ['vendor/board_specific.h']);
+});
+
+test('collection checks retry when a reference is released after the first GC batch', async () => {
+  const held = [{}], ref = new WeakRef(held[0]);
+  async function releaseLater() {
+    for (let turn = 0; turn < 4; turn++) await new Promise<void>(resolve => setImmediate(resolve));
+    held.pop();
+  }
+  await Promise.all([assertCollected([ref], 'the temporary reference should be released'), releaseLater()]);
+});
+
+test('collection checks report a count instead of the retained object on timeout', async () => {
+  const held = {}, ref = new WeakRef(held);
+  await assert.rejects(assertCollected([ref], 'still live', 0), { code: 'ERR_ASSERTION', actual: 1, expected: 0 });
+  assert.ok(ref.deref() === held);
 });
