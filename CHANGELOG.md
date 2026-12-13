@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.111
+
+- Reduce memory use when analyzing large workspaces and build configurations in WSL. Index large C headers and preserve partial results when analysis reaches a limit.
+- Recover callback arguments across split switch cases and exclude C type keywords from function argument targets.
+- The analysis cache version is now 31. Run **Rebuild Index** if prompted after upgrading.
+
 ## 0.1.110
 
 - Open **Build** in the Relation footer to see the active linker MAP, matching evidence and optional compiler settings. Dynsight discovers GNU ld MAP files automatically and remembers the selected target per workspace.
