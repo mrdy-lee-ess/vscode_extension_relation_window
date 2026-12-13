@@ -28,6 +28,7 @@ jobs:
       - run: npm run test:performance
       - run: npm run test:worker
       - run: npm run test:extension
+        timeout-minutes: 10
         if: runner.os != 'Linux'
       - run: xvfb-run -a npm run test:extension
         if: runner.os == 'Linux'
