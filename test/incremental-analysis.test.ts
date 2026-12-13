@@ -413,3 +413,10 @@ test('an archived paste can write a shared variable absent from every previous r
   assert.ok(archived(files, [edit]).includes(writer.uri));
   assert.deepEqual(archived(files, [source('other.c', 'int other(void){return 2;}')]), [other.uri]);
 });
+
+test('the capped worker avoids building two dependency graphs for the large edit workload', async () => {
+  const { fitsIncrementalGraphs } = await import('../src/analysis-heap');
+  const guard = 1404 * 1024 ** 2;
+  assert.equal(fitsIncrementalGraphs({ sourceChars: 229_400_398, references: 2_517_947 }, guard), false);
+  assert.equal(fitsIncrementalGraphs({ sourceChars: 4_000_000, references: 40_000 }, guard), true);
+});

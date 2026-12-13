@@ -8,22 +8,48 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, gzip, gunzipSync } from 'node:zlib';
 import { processHasExited } from './scratch-directory';
+import { largeSourceReservation, maxSourceChars } from './source-encoding';
+import { maxIndexEntries, maxIndexMetadataBytes } from './index-budget';
 
-export interface CachedAnalysis { flowWeight?: number; raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
+export interface CachedAnalysis { flowWeight?: number; raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean; rebuildContext?: boolean }
 export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true; skipped?: number }
-interface Entry { uri: string; name: string; digest: string; compressedDigest?: string; source: string; skip: boolean; expandMacros: boolean }
+interface Entry { uri: string; name: string; digest: string; compressedDigest?: string; source: string; largeSourceChars?: number; skip: boolean; expandMacros: boolean }
 export interface PinnedRecord { filename: string; entry: Entry; bytes: number }
-type StoredRecord = CachedAnalysis & { localIds?: true; sharedExpansions?: true; removed?: (keyof FileAnalysis)[] };
+type StoredRecord = CachedAnalysis & {
+  localIds?: true; removed?: (keyof FileAnalysis)[]; contextDigest?: string;
+  sharedExpansions?: true; sharedReferenceFields?: true;
+};
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
-export const ANALYSIS_CACHE_VERSION = 29;
+// Version 31 also tracks calls across split switch cases and excludes C type keywords.
+export const ANALYSIS_CACHE_VERSION = 31;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
 export const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
-const maxFiles = 10_000, maxRecordBytes = 64 * 1024 * 1024;
+const maxRecordBytes = 64 * 1024 * 1024;
 export const maxGenerationBytes = 1024 * 1024 * 1024;
-const maxManifestBytes = 4 * 1024 * 1024;
+// Keep the original two-line record budget, including the newlines. Only
+// structured tables may span lines. A single nested value must still fit.
+const maxDecodedBytes = 2 * (maxRecordBytes + 1), pageBytes = 8 * 1024 * 1024;
+const minPagedRows = 1024;
+const tableFields = ['symbols', 'references', 'preprocessor', 'functions', 'programs', 'initializers', 'argumentPrograms',
+  'registrationPrograms', 'registrationInitializers', 'statementConditions', 'functionArguments', 'callbackRegistrations'] as const;
+// One final (possibly short) page per table, plus pages of at least pageBytes.
+const maxSections = 2 + 2 * tableFields.length + Math.floor(maxDecodedBytes / pageBytes);
+// Keep the per-URI bound independent of the total workspace inventory.
+const maxEntryUriBytes = 4 * 1024 * 1024;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+// BuildAnalysis prepares each occurrence before looking up its syntax. Bind
+// the cache to that exact input without storing a second copy of the timeline.
+// Hash bounded blocks to avoid materializing a translation unit as one string.
+function contextDigest(context: NonNullable<FileAnalysis['context']>) {
+  const { prepared, ...identity } = context;
+  const { timeline, ...metadata } = prepared;
+  const digest = createHash('sha256').update(JSON.stringify([identity, metadata]));
+  for (let i = 0; i < timeline.length; i += 128)
+    digest.update(JSON.stringify(timeline.slice(i, i + 128)));
+  return digest.digest('hex');
+}
 const digestPattern = /^[a-f0-9]{64}$/;
 const generationPattern = /^generation-[a-f0-9-]{36}$/;
 const pendingPattern = /^pending-([1-9][0-9]*)-([a-f0-9-]{36})$/;
@@ -33,13 +59,13 @@ class ExpansionSectionLimitError extends CacheSaveLimitError {}
 export function readPublishedManifest(directory: string, allowLegacyPolicy = false) {
   function read(name: string): Manifest {
     const filename = path.join(directory, name);
-    if (statSync(filename).size > maxManifestBytes) throw new Error('Analysis cache size limit');
+    if (statSync(filename).size > maxIndexMetadataBytes) throw new Error('Analysis cache size limit');
     const data = JSON.parse(readFileSync(filename, 'utf8')) as Manifest;
     if (allowLegacyPolicy && (data.legacyAnalysis || data.schema === 1 || data.analysisVersion < 5)) return data;
     if (!Number.isSafeInteger(data.schema) || data.schema < 1 || typeof data.key !== 'string' ||
         typeof data.generation !== 'string' || !generationPattern.test(data.generation) ||
         (data.previous !== undefined && (typeof data.previous !== 'string' || !generationPattern.test(data.previous) || data.previous === data.generation)) ||
-        !Array.isArray(data.entries) || data.entries.length > maxFiles || data.entries.some(entry => !validEntry(entry)) ||
+        !Array.isArray(data.entries) || data.entries.length > maxIndexEntries || data.entries.some(entry => !validEntry(entry)) ||
         new Set(data.entries.map(entry => entry.uri)).size !== data.entries.length) throw new Error('Invalid analysis cache');
     if (data.schema === 2 && (!Number.isSafeInteger(data.analysisVersion) || data.analysisVersion < 1)) throw new Error('Invalid analysis cache version');
     if (data.callbackPolicy !== undefined && typeof data.callbackPolicy !== 'string') throw new Error('Invalid callback policy');
@@ -64,6 +90,112 @@ async function boundedRead(filename: string, limit: number) {
   if (Buffer.byteLength(data) > limit) throw new Error('Analysis cache size limit');
   return data;
 }
+// Large arrays are represented by their row count. Pages follow the two
+// ordinary JSON lines in tableFields order, raw tables before derived tables.
+function separateTables(file: Partial<FileAnalysis>, tables: object[][]) {
+  let core: Record<string, unknown> | undefined;
+  for (const field of tableFields) {
+    const rows = file[field];
+    if (!rows || rows.length < minPagedRows) continue;
+    core ??= { ...file };
+    core[field] = rows.length;
+    tables.push(rows);
+  }
+  return core ?? file;
+}
+function validLocation(value: unknown) {
+  const loc = value as Partial<Location> | undefined;
+  return typeof loc?.uri === 'string' && Number.isSafeInteger(loc.start) && Number.isSafeInteger(loc.end);
+}
+function validTableRow(field: typeof tableFields[number], row: unknown) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+  const value = row as Record<string, unknown>;
+  switch (field) {
+    case 'preprocessor': {
+      if (!validLocation(value.location) || !Array.isArray(value.conditions)) return false;
+      if (value.kind === 'include') return typeof value.path === 'string' && typeof value.system === 'boolean';
+      if (value.kind === 'undef') return typeof value.name === 'string';
+      const macro = value.macro as Record<string, unknown> | undefined;
+      return value.kind === 'define' && typeof macro?.name === 'string' && typeof macro.body === 'string' &&
+        validLocation(macro.location) && Array.isArray(macro.conditions);
+    }
+    case 'functions':
+      return typeof value.id === 'string' && validLocation(value.location) && validLocation(value.body);
+    case 'programs': case 'argumentPrograms': case 'registrationPrograms':
+      return typeof value.id === 'string' && Array.isArray(value.locals) && Array.isArray(value.params) && Array.isArray(value.body);
+    case 'initializers': case 'registrationInitializers':
+      return typeof value.id === 'string' && validLocation(value.location) && typeof (value.value as {kind?: unknown})?.kind === 'string';
+    case 'statementConditions':
+      return Number.isSafeInteger(value.start) && Array.isArray(value.conditions);
+    case 'symbols': case 'references': case 'functionArguments': case 'callbackRegistrations':
+      return typeof value.id === 'string' && typeof value.name === 'string' && typeof value.kind === 'string' &&
+        validLocation(value.location) && (field !== 'symbols' || validLocation(value.extent)) && Array.isArray(value.conditions);
+  }
+}
+// A generated macro can repeat the same conditions and expansion chain on
+// thousands of references. These fields are objects or arrays, never numbers.
+// In a flagged build table a number points to the first row with that field.
+const sharedFields = ['conditions', 'expansion', 'location', 'analysis', 'inference', 'macroIds'] as const;
+function shareReferenceFields() {
+  const dictionaries = sharedFields.map(() => new Map<string, number>());
+  let remaining = 16 * 1024 ** 2;
+  return (row: Record<string, unknown>, index: number) => {
+    let copy: Record<string, unknown> | undefined;
+    for (const [n, field] of sharedFields.entries()) {
+      const value = row[field];
+      if (!value || typeof value !== 'object') continue;
+      const key = JSON.stringify(value);
+      const previous = dictionaries[n].get(key);
+      if (previous !== undefined) {
+        (copy ??= { ...row })[field] = previous;
+      } else if (remaining >= 2 * key.length + 64) {
+        dictionaries[n].set(key, index);
+        remaining -= 2 * key.length + 64;
+      }
+    }
+    return copy ?? row;
+  };
+}
+function restoreReferenceFields(page: Record<string, unknown>[], previous?: unknown[]) {
+  const offset = previous?.length ?? 0;
+  for (const [i, row] of page.entries()) {
+    for (const field of sharedFields) {
+      const index = row[field];
+      if (typeof index !== 'number') continue;
+      if (!Number.isSafeInteger(index) || index < 0 || index >= offset + i)
+        throw new Error('Invalid analysis reference field index');
+      const first = index < offset ? previous![index] as Record<string, unknown> : page[index - offset];
+      const value = first[field];
+      if (!value || typeof value !== 'object') throw new Error('Invalid shared analysis reference field');
+      row[field] = value;
+    }
+  }
+}
+function restoreTables(raw: FileAnalysis, derived: Partial<FileAnalysis>, sections: unknown[], shared?: true) {
+  let next = 2;
+  for (const file of [raw, derived]) {
+    for (const field of tableFields) {
+      const count: unknown = file[field];
+      if (typeof count !== 'number') continue;
+      if (!Number.isSafeInteger(count) || count < minPagedRows) throw new Error('Invalid analysis cache record');
+      // Never preallocate from an unverified count or spread a whole page
+      // onto the call stack. Reuse the first page for the hydrated table.
+      let rows: unknown[] | undefined;
+      while (!rows || rows.length < count) {
+        const page = sections[next++];
+        if (!Array.isArray(page) || !page.length || page.length > count - (rows?.length ?? 0))
+          throw new Error('Invalid analysis cache record');
+        if (shared && file === derived && field === 'references') restoreReferenceFields(page, rows);
+        if (page.some(row => !validTableRow(field, row)))
+          throw new Error('Invalid analysis cache record');
+        if (!rows) rows = page;
+        else for (const row of page) rows.push(row);
+      }
+      (file as Record<string, unknown>)[field] = rows;
+    }
+  }
+  if (next !== sections.length) throw new Error('Invalid analysis cache record');
+}
 async function readRecord(filename: string): Promise<{ record: StoredRecord; digest: string }> {
   if (filename.endsWith('.json')) {
     const data = await boundedRead(filename, maxRecordBytes);
@@ -73,16 +205,17 @@ async function readRecord(filename: string): Promise<{ record: StoredRecord; dig
   if (compressedSize > maxRecordBytes) throw new Error('Analysis cache size limit');
   const digest = createHash('sha256');
   let decoder: TextDecoder | undefined;
-  let parts: string[] = [], size = 0;
+  let parts: string[] = [], size = 0, inflated = 0;
   const sections: unknown[] = [];
-  // Each gzip record contains one JSON line for raw facts and one for derived facts and options.
   function consume(bytes: Buffer) {
+    inflated += bytes.length;
+    if (inflated > maxDecodedBytes) throw new Error('Analysis cache size limit');
     digest.update(bytes);
     for (let start = 0; start < bytes.length;) {
       const newline = bytes.indexOf(0x0a, start);
       const end = newline === -1 ? bytes.length : newline;
       size += end - start;
-      if (size > maxRecordBytes || sections.length === 2) throw new Error('Analysis cache size limit');
+      if (size > maxRecordBytes || sections.length >= maxSections) throw new Error('Analysis cache size limit');
       const part = bytes.subarray(start, end);
       // A multibyte sequence may span consecutive gzip output buffers.
       if (!decoder && !isUtf8(part)) decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -117,13 +250,17 @@ async function readRecord(filename: string): Promise<{ record: StoredRecord; dig
     createGunzip({ chunkSize: 32 * 1024 }), async (input: AsyncIterable<Buffer>) => {
       for await (const bytes of input) consume(bytes);
     });
-  if (sections.length !== 2 || size) throw new Error('Invalid analysis cache record');
+  if (sections.length < 2 || size) throw new Error('Invalid analysis cache record');
   const [raw, derived] = sections as [FileAnalysis, Omit<StoredRecord, 'raw'>];
+  restoreTables(raw, derived.derived, sections, derived.sharedReferenceFields);
   return { record: { ...derived, raw }, digest: digest.digest('hex') };
 }
 function validEntry(entry: Entry) {
-  if (!entry || typeof entry.uri !== 'string' || !digestPattern.test(entry.digest) || !digestPattern.test(entry.source) ||
+  if (!entry || typeof entry.uri !== 'string' || Buffer.byteLength(entry.uri) > maxEntryUriBytes ||
+      !digestPattern.test(entry.digest) || !digestPattern.test(entry.source) ||
       typeof entry.skip !== 'boolean' || typeof entry.expandMacros !== 'boolean') return false;
+  const chars = entry.largeSourceChars;
+  if (chars !== undefined && (!Number.isSafeInteger(chars) || !largeSourceReservation(chars) || chars > maxSourceChars)) return false;
   const prefix = hash(entry.uri);
   return entry.name === prefix + '.json' || entry.name === prefix + '.jsonl.gz';
 }
@@ -186,8 +323,9 @@ function validFile(value: FileAnalysis, uri: string) {
     Array.isArray(value.references) && Array.isArray(value.includes) && Array.isArray(value.issues);
 }
 // Analysis records contain plain JSON data, including nested function bodies.
-function* cacheJson(section: object, uri?: string, checkpoint?: () => void,
-  references?: FileAnalysis['references'], shareExpansions = false): Iterable<string> {
+function* cacheJson(section: object, budget: { remaining: number }, uri?: string, checkpoint?: () => void,
+  references?: FileAnalysis['references'], shareExpansions = false,
+  share?: ReturnType<typeof shareReferenceFields>): Iterable<string> {
   // Walk one field at a time, yielding whole chunks instead of passing each
   // punctuation mark through a stack of recursive generators.
   type Frame = { fields: Record<string, unknown>; keys?: string[]; index: number; comma: boolean };
@@ -196,13 +334,19 @@ function* cacheJson(section: object, uri?: string, checkpoint?: () => void,
   // provenance on disk, then refer back to that row by object identity.
   const expansions = shareExpansions && references ? new Map<object, number>() : undefined;
   let chunk = '', pending = 0, total = 0, value: unknown = section;
+  let limit = Math.min(maxRecordBytes, budget.remaining - 1);
   function append(token: string, bytes = token.length) {
-    chunk += token;
     pending += bytes;
-    if (pending + total > maxRecordBytes) {
+    if (pending + total > limit) {
       if (!expansions && names.expansion && references?.some(row => row.expansion)) throw new ExpansionSectionLimitError('Analysis cache size limit');
       throw new CacheSaveLimitError('Analysis cache size limit');
     }
+    chunk += token;
+  }
+  function finishLine() {
+    budget.remaining -= total + pending + 1;
+    limit = Math.min(maxRecordBytes, budget.remaining - 1);
+    return chunk + '\n';
   }
   function* flush() {
     yield chunk;
@@ -245,11 +389,19 @@ function* cacheJson(section: object, uri?: string, checkpoint?: () => void,
     }
     for (;;) {
       if (pending >= 64 * 1024) yield* flush();
-      if (!stack.length) { yield chunk + '\n'; return; }
+      if (!stack.length) { yield finishLine(); return; }
       const frame = stack[stack.length - 1];
       const { keys, fields, index } = frame;
       if (index === (keys ? keys.length : fields.length)) {
         stack.pop(); append(keys ? '}' : ']'); continue;
+      }
+      // Only a top-level table has row boundaries suitable for paging.
+      if (!keys && stack.length === 1 && total + pending >= pageBytes) {
+        append(']');
+        yield finishLine();
+        checkpoint?.();
+        chunk = ''; total = 0; pending = 0; frame.comma = false;
+        append('[');
       }
       frame.index++;
       if (keys) {
@@ -274,7 +426,7 @@ function* cacheJson(section: object, uri?: string, checkpoint?: () => void,
       } else if (frame.comma) append(',');
       frame.comma = true;
       if (pending >= 64 * 1024) yield* flush();
-      if (!keys) value = fields[index] ?? null;
+      if (!keys) value = share && stack.length === 1 ? share(fields[index] as Record<string, unknown>, index) : fields[index] ?? null;
       break;
     }
   }
@@ -326,15 +478,29 @@ function shareMacroContext(file: FileAnalysis) {
 }
 
 async function writeCacheRecord(filename: string, record: Omit<CachedAnalysis, 'raw' | 'derived'> & {
+  contextDigest?: string;
   raw: FileAnalysis | Omit<FileAnalysis, 'text' | 'context'>; derived: Partial<FileAnalysis>; removed: (keyof FileAnalysis)[]; localIds?: true; sharedExpansions?: true;
 }, limit: number, checkpoint?: () => void): Promise<{size: number; digest: string; compressedDigest: string}> {
   const digest = createHash('sha256'), compressed = createHash('sha256');
   const { raw, ...derived } = record;
   let storedSize = 0;
   function* chunks() {
-    for (const section of [raw, derived]) {
-      for (const chunk of cacheJson(section, record.localIds ? raw.uri : undefined, checkpoint,
-        section === derived ? derived.derived.references : undefined, record.sharedExpansions)) {
+    const budget = { remaining: maxDecodedBytes };
+    const tables: object[][] = [];
+    const facts = separateTables(raw, tables);
+    const options = { ...derived, derived: separateTables(derived.derived, tables) };
+    const references = derived.derived.references;
+    // Build pages already share expansion chains along with their locations
+    // and conditions. Use one row-index encoding per table.
+    const paged = typeof options.derived.references === 'number';
+    const shared = paged && record.contextDigest ? references : undefined;
+    if (shared) Object.assign(options, { sharedReferenceFields: true });
+    else if (paged) options.sharedExpansions = true;
+    for (const section of [facts, options, ...tables]) {
+      const referenceSection = paged ? section === references : section === options;
+      const share = section === shared ? shareReferenceFields() : undefined;
+      for (const chunk of cacheJson(section, budget, record.localIds ? raw.uri : undefined, checkpoint,
+        referenceSection && !share ? references : undefined, options.sharedExpansions, share)) {
         const bytes = Buffer.from(chunk);
         digest.update(bytes);
         yield bytes;
@@ -428,7 +594,7 @@ async function copyVerified(source: string, destination: string, entry: Entry, c
       for await (const chunk of input) {
         checkpoint?.();
         decoded += chunk.length;
-        if (decoded > 2 * (maxRecordBytes + 1)) throw new CacheSaveLimitError('Invalid cached record size');
+        if (decoded > maxDecodedBytes) throw new CacheSaveLimitError('Invalid cached record size');
         digest.update(chunk);
       }
     });
@@ -464,7 +630,7 @@ export class AnalysisCache {
       // Republish only after checking the source inventory and the records.
       const backup = path.join(directory, 'manifest.backup.json');
       try {
-        cache.needsRepair = recovered || statSync(backup).size > maxManifestBytes ||
+        cache.needsRepair = recovered || statSync(backup).size > maxIndexMetadataBytes ||
           readFileSync(backup, 'utf8') !== JSON.stringify(data);
       } catch { cache.needsRepair = true; }
       cache.manifest = data; cache.entries = new Map(data.entries.map(entry => [entry.uri, entry])); cache.state = 'ready';
@@ -539,7 +705,7 @@ export class AnalysisCache {
     let n: number;
     try { n = readSync(fd, data); } finally { closeSync(fd); }
     if (n !== size) throw new Error('Analysis snapshot changed');
-    const bytes = gunzipSync(data.subarray(0, size), { maxOutputLength: 2 * (maxRecordBytes + 1) });
+    const bytes = gunzipSync(data.subarray(0, size), { maxOutputLength: maxDecodedBytes });
     if (createHash('sha256').update(bytes).digest('hex') !== entry.digest) throw new Error('Analysis cache checksum mismatch');
     return needles.some(needle => bytes.includes(needle));
   }
@@ -565,17 +731,23 @@ export class AnalysisCache {
       throw new Error('Damaged analysis cache record');
     }
   }
-  async restore(uri: string, text: string, skip: boolean, expandMacros: boolean, propagateCallbacks = true): Promise<CachedAnalysis | undefined> {
+  async restore(uri: string, text: string, skip: boolean, expandMacros: boolean, propagateCallbacks = true,
+    context?: FileAnalysis['context']): Promise<CachedAnalysis | undefined> {
     const entry = this.entries.get(uri);
     if (this.state !== 'ready' || !this.manifest || !entry || entry.source !== hash(text) || entry.skip !== skip || entry.expandMacros !== expandMacros) return;
     try {
       const record = await this.verifiedRecord(entry);
       if (!record) return;
+      if (record.contextDigest !== undefined) {
+        if (!context || context.key !== uri || context.prepared.text !== text || contextDigest(context) !== record.contextDigest) return;
+        record.raw.context = context;
+        record.raw.text = text;
+      }
       return AnalysisCache.hydrate(record, entry, text, propagateCallbacks);
     } catch { this.state = 'invalid'; return; }
   }
   private static hydrate(record: StoredRecord, { uri, skip, expandMacros }: Entry, text: string, propagateCallbacks = record.raw.analysisPolicy?.propagateCallbacks ?? true) {
-    if (record.raw?.context) { record.raw.text = text; record.raw.context.prepared.text = text; }
+    if (record.raw?.context && !record.contextDigest) { record.raw.text = text; record.raw.context.prepared.text = text; }
     record.derived = { ...record.raw, ...record.derived, text: record.raw?.text,
       programs: undefined, initializers: undefined, argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined, statementConditions: undefined };
     for (const key of record.removed ?? []) delete record.derived[key];
@@ -619,13 +791,13 @@ export class AnalysisCache {
         checkpoint?.();
         if ('reuse' in record) {
           const { entry, filename } = record.reuse;
-          if (seen.has(entry.uri) || seen.size >= maxFiles || !validEntry(entry) || !entry.name.endsWith('.gz'))
+          if (seen.has(entry.uri) || seen.size >= maxIndexEntries || !validEntry(entry) || !entry.name.endsWith('.gz'))
             throw new Error('Invalid pinned analysis entry');
           seen.add(entry.uri);
           const saved = { ...entry };
           delete saved.compressedDigest;
           const entryBytes = Buffer.byteLength(JSON.stringify(saved)) + (entries.length ? 1 : 0);
-          if (manifestBytes + entryBytes > maxManifestBytes) { skipped++; continue; }
+          if (manifestBytes + entryBytes > maxIndexMetadataBytes) { skipped++; continue; }
           const copied = await copyVerified(filename, path.join(directory, entry.name), entry, checkpoint);
           if (!copied) throw new Error('Cannot verify pinned analysis entry');
           const { size, compressedDigest } = copied;
@@ -638,15 +810,19 @@ export class AnalysisCache {
           entries.push(saved);
           continue;
         }
-        if (seen.has(fileKey(record.raw)) || seen.size >= maxFiles || fileKey(record.derived) !== fileKey(record.raw) || record.derived.text !== record.raw.text)
+        if (seen.has(fileKey(record.raw)) || seen.size >= maxIndexEntries || fileKey(record.derived) !== fileKey(record.raw) || record.derived.text !== record.raw.text)
           throw new Error('Invalid analysis cache generation');
         seen.add(fileKey(record.raw));
         retryable ||= record.derived.callbackDiagnostics?.some(detail => ['cancelled', 'time', 'memory', 'work'].includes(detail.kind)) ?? false;
         retryable ||= record.derived.issues.some(issue => /analysis cancelled|memory budget|analysis (?:time )?budget|work limit/i.test(issue));
-        const uri = fileKey(record.raw), name = hash(uri) + '.jsonl.gz', source = hash(record.raw.text);
+        const uri = fileKey(record.raw);
+        if (Buffer.byteLength(uri) > maxEntryUriBytes) { skipped++; continue; }
+        const name = hash(uri) + '.jsonl.gz', source = hash(record.raw.text);
         const entry: Entry = { uri, name, digest: '', source, skip: record.skip, expandMacros: record.expandMacros };
+        // A private edit can reopen the old source even when its replacement is small.
+        if (largeSourceReservation(record.raw.text.length)) entry.largeSourceChars = record.raw.text.length;
         const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + 64 + (entries.length ? 1 : 0);
-        if (manifestBytes + entryBytes > maxManifestBytes || bytes === maxGenerationBytes) { skipped++; continue; }
+        if (manifestBytes + entryBytes > maxIndexMetadataBytes || bytes === maxGenerationBytes) { skipped++; continue; }
         const filename = path.join(directory, name);
         try {
           const cached = this.entries.get(uri);
@@ -672,9 +848,13 @@ export class AnalysisCache {
               else (derived as Record<string, unknown>)[key] = value;
             }
             const unpacked = unpackRegistrations(record.raw);
-            const raw = unpacked.context ? {...unpacked, text:undefined, context:{...unpacked.context, prepared:{...unpacked.context.prepared, text:undefined}}} : unpacked;
-            const localIds = !unpacked.context && uri.length >= 32 && unpacked.references.length >= 128 ? true : undefined;
-            const written = await writeCacheRecord(filename, { ...record, raw, derived, removed, localIds },
+            const fingerprint = record.rebuildContext && unpacked.context && unpacked.context === record.derived.context
+              ? contextDigest(unpacked.context) : undefined;
+            const raw = !unpacked.context ? unpacked : fingerprint ? { ...unpacked, text: undefined, context: undefined }
+              : { ...unpacked, text: undefined, context: { ...unpacked.context, prepared: { ...unpacked.context.prepared, text: undefined } } };
+            // Generated headers repeat their URI in symbol IDs and spans even without any references.
+            const localIds = !unpacked.context && uri.length >= 32 && unpacked.symbols.length + unpacked.references.length >= 128 ? true : undefined;
+            const written = await writeCacheRecord(filename, { ...record, raw, derived, removed, localIds, contextDigest: fingerprint },
               Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
             size = written.size;
             entry.digest = written.digest;
@@ -694,7 +874,7 @@ export class AnalysisCache {
       // Optional acceleration data must never displace a usable record.
       const digestBytes = Buffer.byteLength(',"compressedDigest":""') + 64;
       for (const [entry, digest] of compressedDigests) {
-        if (manifestBytes + digestBytes > maxManifestBytes) break;
+        if (manifestBytes + digestBytes > maxIndexMetadataBytes) break;
         entry.compressedDigest = digest;
         manifestBytes += digestBytes;
       }
@@ -711,7 +891,7 @@ export class AnalysisCache {
         // Omitted files may affect relationships in every saved record.
         const manifest: Manifest = { ...base, previous, retryable: retryable || skipped > 0 };
         const serialized = JSON.stringify(manifest);
-        if (Buffer.byteLength(serialized) > maxManifestBytes) throw new CacheSaveLimitError('Analysis cache manifest size limit');
+        if (Buffer.byteLength(serialized) > maxIndexMetadataBytes) throw new CacheSaveLimitError('Analysis cache manifest size limit');
         writeFileSync(temporary, serialized, { flush: true });
         writeFileSync(temporary + '.backup', serialized, { flush: true });
         if (retired) writeFileSync(marker, retired);

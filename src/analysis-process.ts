@@ -1,6 +1,7 @@
 import { fork, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { existsSync, rmSync } from 'node:fs';
+import { linuxHeap } from './analysis-heap';
 import { deserialize } from 'node:v8';
 import path from 'node:path';
 import { FileAnalysis, fileKey } from './model';
@@ -80,7 +81,8 @@ export class AnalysisProcess extends EventEmitter {
       if (checkpoint) args.push('--resume-engine=' + checkpoint);
       child = fork(path.join(this.assets, 'analysis-worker.cjs'), args, {
         execPath: this.execPath, env,
-        execArgv: ['--expose-gc'],
+        execArgv: linuxHeap ? ['--expose-gc', '--max-old-space-size=' + linuxHeap.maxOldGenerationSizeMb,
+          '--max-semi-space-size=' + linuxHeap.maxYoungGenerationSizeMb / 3] : ['--expose-gc'],
         windowsHide: true,
         // Binary replies originate in the pinned engine and retain their typed arrays.
         serialization: 'advanced',

@@ -61,12 +61,15 @@ function fixture(t, files = [], options = {}) {
       inspect: key => options.newWorkspace ? undefined : options.detailedFolders !== undefined ? { workspaceValue: key === 'detailedAnalysisFolders' ? options.detailedFolders : undefined } : { workspaceValue: key === 'analyzeCallbacks' ? true : undefined } }),
     getWorkspaceFolder: () => folder, asRelativePath: value => value.path.slice('/review/'.length),
     findFiles: async () => files,
-    createFileSystemWatcher: () => ({ dispose() {}, onDidCreate: created.event, onDidChange: changed.event, onDidDelete: deleted.event }),
+    createFileSystemWatcher: pattern => {
+      adapter.watchPattern = pattern;
+      return { dispose() {}, onDidCreate: created.event, onDidChange: changed.event, onDidDelete: deleted.event };
+    },
     onDidChangeTextDocument: edited.event, onDidCloseTextDocument: closed.event, onDidSaveTextDocument: saved.event,
     onDidChangeConfiguration: configuration.event, onDidChangeWorkspaceFolders: folders.event,
     fs: { readFile: async file => Buffer.from(options.sources?.get(file.toString()) ?? '') }
   };
-  const vscode = { EventEmitter: Emitter, Uri, RelativePattern: class {}, env: {}, version: 'test', workspace: adapter };
+  const vscode = { EventEmitter: Emitter, Uri, RelativePattern: class { constructor(base, pattern) { this.pattern = pattern; } }, env: {}, version: 'test', workspace: adapter };
   const module = { exports: {} };
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     ...(options.clock && { Date: options.clock.Date, setTimeout: options.clock.setTimeout, clearTimeout: options.clock.clearTimeout }),
@@ -76,7 +79,7 @@ function fixture(t, files = [], options = {}) {
       if (name === 'node:os' && options.temporaryDirectory) return { ...os, tmpdir: () => options.temporaryDirectory };
       return require(name);
     } });
-  const workspace = new module.exports.WorkspaceIndex(options.extensionPath ?? process.cwd(), options.storage, options.foreground, options.resolveEngine);
+  const workspace = new module.exports.WorkspaceIndex(options.extensionPath ?? process.cwd(), options.storage, options.foreground, options.resolveEngine, options.metadataBytes);
   t.after(async () => { const worker = workspace.worker; workspace.dispose(); await worker?.terminate(); });
   return { workspace, adapter, created, changed, deleted, closed, edited, saved, configuration, folders };
 }
@@ -721,6 +724,54 @@ test('Smart Analysis scope and Macro switch refresh local stages without droppin
   assert.equal(workspace.index.files.size,2);
 });
 
+test('whole-tree search asks only for C and H paths and keeps mixed case editor definitions', async t => {
+  const files = ['device.H', 'start.C', 'ignore.json'].map(uri);
+  const { workspace, adapter } = fixture(t);
+  await workspace.ready;
+  const text = '/*' + 'x'.repeat(2_200_000) + '*/\n#define LAST_DEVICE 1\n';
+  adapter.textDocuments.push({ uri: files[0], getText: () => text });
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'include' ? ['**'] : fallback });
+  let pattern;
+  adapter.findFiles = async p => { pattern = p.pattern; return files; };
+  await workspace.reindex();
+  assert.equal(pattern, '**/*.{c,h,C,H}');
+  assert.equal(adapter.watchPattern, pattern);
+  assert.equal(workspace.index.files.size, 2);
+  assert.equal(workspace.index.symbols().find(s => s.name === 'LAST_DEVICE').location.start, text.indexOf('LAST_DEVICE'));
+});
+
+test('partial sources save successful inputs and retry a missing header before trusting the graph', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-partial-source-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = ['app.c', 'device.h'].map(uri);
+  const sources = new Map([[files[0].toString(), '#include "device.h"\nvoid target(void){} void run(void){DEVICE();}']]);
+  const partial = fixture(t, files, { storage, sources });
+  const read = partial.adapter.fs.readFile;
+  partial.adapter.fs.readFile = file => {
+    if (file.toString() === files[1].toString()) throw new Error('read failed');
+    return read(file);
+  };
+  await partial.workspace.ready;
+  await bounded(partial.workspace.whenIdle());
+  assert.equal(partial.workspace.copilotWaitReason, 'source-failed');
+  assert.match(partial.workspace.status, /1 file.*failed/);
+  assert.equal(partial.workspace.diagnostics.index.cache.saved, 1);
+  assert.equal(partial.workspace.diagnostics.index.cache.state, 'partial');
+  partial.configuration.fire({ affectsConfiguration: key => key === 'files.encoding' });
+  await bounded(partial.workspace.whenIdle());
+  assert.equal(partial.workspace.diagnostics.index.failedSources, 1, 'an encoding change must retry the missing header');
+  partial.workspace.dispose();
+  sources.set(files[1].toString(), '#define DEVICE() target()');
+  const next = fixture(t, files, { storage, sources }).workspace;
+  await next.ready;
+  await bounded(next.whenIdle());
+  assert.equal(next.diagnostics.index.cache.restored, 1);
+  assert.equal(next.diagnostics.index.sourceParses, 1);
+  assert.equal(next.diagnostics.index.cache.saved, 2);
+  assert.equal(next.status, 'Index ready');
+  assert.ok(next.index.files.get(files[0].toString()).references.some(r => r.name === 'target' && r.callKind === 'expanded'));
+});
+
 test('disk cache restores unchanged startup without parses or relationship passes; one edit reparses one file', async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-workspace-cache-'));
   t.after(() => rm(storage, { recursive: true, force: true }));
@@ -892,6 +943,41 @@ test('one-hour idle update manual resume skips the wait without reparsing', asyn
   clock.advance(3_600_000); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.relationPasses, before.relationPasses + 1, 'no obsolete timer after a manual update');
 });
+test('a failed relation update waits for one explicit retry or a new source revision', async t => {
+  const clock = idleClock(), file = uri('idle-failure.c'), sources = new Map([[file.toString(), latest]]);
+  const { workspace, changed } = fixture(t, [file], { sources, clock });
+  await workspace.ready;
+  const passes = workspace.diagnostics.index.relationPasses, request = workspace.request;
+  workspace.request = function(message) {
+    if (message.type === 'derive') return { id: -1, promise: Promise.reject(new Error('Source analysis memory budget reached')) };
+    return request.call(this, message);
+  };
+  sources.set(file.toString(), latest.replaceAll('new_target', 'first_target'));
+  changed.fire(file); await bounded(workspace.whenIdle());
+  clock.advance(3_600_000); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 1);
+  assert.equal(workspace.diagnostics.index.deferredUpdate.files, 1);
+  assert.equal(workspace.diagnostics.index.detailedCurrent, false);
+  assert.match(workspace.failures.get('derived'), /memory budget/);
+
+  workspace.setForeground(false); workspace.setForeground(true);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  changed.fire(file); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 1, 'focus and duplicate events cannot retry failed inputs');
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 2, 'Update now makes only one attempt');
+
+  workspace.request = request;
+  sources.set(file.toString(), latest.replaceAll('new_target', 'second_target'));
+  changed.fire(file); await bounded(workspace.whenIdle());
+  assert.equal(workspace.failures.has('derived'), false);
+  assert.equal(workspace.copilotWaitReason, 'analysis-deferred');
+  clock.advance(3_600_000); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 3);
+  assert.equal(workspace.diagnostics.index.detailedCurrent, true);
+  assert.equal(workspace.diagnostics.index.deferredUpdate, undefined);
+  assert.ok(workspace.index.files.get(file.toString()).references.some(ref => ref.callKind === 'inferred' && ref.name === 'second_target'));
+});
 test('one-hour idle update waits for saved content when the deadline expires while dirty', async t => {
   const clock = idleClock(), file = uri('idle-dirty.c'), sources = new Map([[file.toString(), latest]]);
   const { workspace, adapter, edited, saved } = fixture(t, [file], { sources, clock });
@@ -957,12 +1043,15 @@ test('one-hour idle update cannot report detail current while the changed raw pa
     assert.equal(workspace.stable, false);
   } finally { release.resolve(); await bounded(workspace.whenIdle()); }
 });
-test('one-hour idle update cannot hide a failed changed source behind the pending status', async t => {
-  const clock = idleClock(), file = uri('idle-unreadable.c'), sources = new Map([[file.toString(), latest]]);
+for (const failure of ['unreadable', 'oversized']) test('one-hour idle update cannot hide a failed changed source behind the pending status: ' + failure, async t => {
+  const clock = idleClock(), file = uri('idle-' + failure + '.c'), sources = new Map([[file.toString(), latest]]);
   const { workspace, adapter, changed } = fixture(t, [file], { sources, clock });
   await workspace.ready; await bounded(workspace.whenIdle());
-  sources.set(file.toString(), latest + '\n'); changed.fire(file); await bounded(workspace.whenIdle());
-  adapter.fs.readFile = async () => { throw new Error('EACCES: read denied'); };
+  if (failure === 'oversized') sources.set(file.toString(), ' '.repeat(8_000_001));
+  else {
+    sources.set(file.toString(), latest + '\n'); changed.fire(file); await bounded(workspace.whenIdle());
+    adapter.fs.readFile = async () => { throw new Error('EACCES: read denied'); };
+  }
   changed.fire(file); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.deferredUpdate.files, 1);
   assert.equal(workspace.diagnostics.index.failedSources, 1);
@@ -1032,9 +1121,36 @@ test('selected unresolved Build exposes the same basic callback index used by na
   assert.equal(workspace.index.files.size,0,'a verified empty build remains an empty projection');
   assert.equal(workspace.buildMembership(file.toString()),'excluded');
 });
+test('selected build accepts current source diagnostics while detailed relations wait', async t => {
+  const file = uri('profile.c'), sources = new Map([[file.toString(), 'void p(){}']]), clock = idleClock();
+  const { workspace, changed } = fixture(t, [file], { sources, clock });
+  await bounded(workspace.ready);
+  await bounded(workspace.setBuildProfile({ id: 'database', fingerprint: 'profile',
+    entry: { rootUri: 'file:///review' }, units: [], coverage: 'partial' }));
+  const before = workspace.buildEpoch, passes = workspace.diagnostics.index.relationPasses;
+  const text = 'void renamed_function(){}';
+  sources.set(file.toString(), text);
+  changed.fire(file);
+  await bounded(workspace.whenIdle());
+  const accepted = workspace.diagnostics.worker;
+  assert.equal(accepted.counts.sourceChars, text.length);
+  assert.equal(accepted.phase, 'idle', 'a deferred edit is no longer parsing');
+  assert.ok(accepted.phases.sources.after);
+  const refreshed = once(workspace.worker, 'message');
+  workspace.refreshDiagnostics();
+  const [message] = await bounded(refreshed);
+  assert.equal(message.type, 'diagnostics');
+  assert.equal(workspace.diagnostics.worker, message.diagnostics, 'refresh accepts source samples between build epochs');
+  assert.equal(message.diagnostics.run, accepted.run);
+  assert.equal(message.diagnostics.counts.sourceChars, text.length);
+  assert.equal(workspace.diagnostics.index.relationPasses, passes);
+  workspace.worker.emit('message', { type: 'diagnostics', buildEpoch: before, diagnostics: accepted });
+  workspace.worker.emit('message', { type: 'diagnostics', sourceEpoch: workspace.epoch - 1, diagnostics: accepted });
+  assert.equal(workspace.diagnostics.worker, message.diagnostics, 'stale build and previous indexing samples stay rejected');
+});
 test('a recorded compile command confirms membership while an unrecorded source stays unknown',async t=>{
   const recorded=uri('recorded.c'),unrecorded=uri('unrecorded.c');
-  const {workspace}=fixture(t,[recorded,unrecorded],{sources:new Map([[recorded.toString(),'void recorded(void){}'],[unrecorded.toString(),'void unrecorded(void){}']])});
+  const {workspace,adapter,changed}=fixture(t,[recorded,unrecorded],{sources:new Map([[recorded.toString(),'void recorded(void){}'],[unrecorded.toString(),'void unrecorded(void){}']])});
   await workspace.ready;await bounded(workspace.whenIdle());
   await workspace.setBuildProfile({id:'database',fingerprint:'recorded-command',entry:{id:'database',rootUri:'file:///review',entryUri:'file:///review/compile_commands.json',cwdUri:'file:///review',dialect:'compilation-database',args:[],evidence:[]},
     units:[{id:'recorded',fingerprint:'recorded',profileId:'database',sourceUri:recorded.toString(),cwdUri:'file:///review',argv:['gcc','-funknown-option','-c','recorded.c'],dialect:'posix',compiler:'gcc',status:'partial',membership:'included',builtins:'unknown',macroActions:[],includeSearch:[],forcedInputs:[],dependencies:[],evidence:[],issues:[{code:'unsupported-option',message:'Unverified option'}]}],
@@ -1043,6 +1159,11 @@ test('a recorded compile command confirms membership while an unrecorded source 
   assert.equal(workspace.buildMembership(recorded.toString()),'included');
   assert.equal(workspace.buildMembership(unrecorded.toString()),'unknown');
   assert.ok(workspace.indexFor(unrecorded.toString()).files.has(unrecorded.toString()),'unrecorded source navigation remains available');
+  adapter.fs.readFile = async () => Buffer.alloc(8_000_001, 32);
+  changed.fire(recorded);
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.failedSources, 1);
+  assert.equal(workspace.index.contextsAt(recorded.toString()).length, 0, 'failed reads invalidate old build relationships');
 });
 test('build profile changes discard a delayed previous result and preserve basic source navigation', async t => {
   const file = uri('build-main.c'), source = 'typedef void(*CB)(void);void first(void){}void second(void){}\n#if MODE==1\nCB saved=first;\n#else\nCB saved=second;\n#endif\nvoid run(void){saved();}';
@@ -1461,6 +1582,9 @@ test('analysis limits report a partial index while ordinary syntax notices retai
     'Callback analysis budget: 10 seconds; targets may be incomplete. Narrow Include/Exclude scope.']) {
     workspace.index.update({ ...analysis, issues: [issue] });
     assert.match(workspace.completedStatus(), /Partial index: analysis limits reached/);
+    const limits = workspace.diagnostics.index.callbackAnalysis;
+    assert.equal(limits.macroFiles, +issue.startsWith('Macro'));
+    assert.equal(limits.callbackFiles, +issue.startsWith('Callback'));
   }
   workspace.index.update({ ...analysis, issues: ['Line 1: incomplete or unsupported C syntax'] });
   assert.equal(workspace.completedStatus(), 'Index ready');
@@ -1529,21 +1653,32 @@ test('a persistent Worker version mismatch is reported instead of Index ready', 
   assert.equal(workspace.status, 'Index ready');
 });
 
-test('watcher events respect the file limit while existing files can update and deletion frees capacity', async t => {
-  const files = Array.from({ length: 10001 }, (_, n) => uri(`f${n}.h`));
-  const { workspace, adapter, created, changed, deleted } = fixture(t, files);
+test('a full C/H inventory with long paths fits beyond 10,000 entries without losing late files', async t => {
+  const files = Array.from({ length: 12144 }, (_, n) => uri('submodules/' + 'sdk/'.repeat(30) + n + '.h'));
+  const { workspace, adapter } = fixture(t);
   await workspace.ready;
-  assert.equal(workspace.index.files.size, 10000);
+  adapter.findFiles = async (_pattern, _exclude, max) => files.slice(0, max);
+  const found = await workspace.discover();
+  assert.equal(found.uris.length, files.length);
+  assert.equal(found.uris.at(-1).toString(), files.at(-1).toString());
+  assert.equal(workspace.diagnostics.index.fileLimitReached, false);
+});
+
+test('watcher events respect the file limit while existing files can update and deletion frees capacity', async t => {
+  const files = Array.from({ length: 5 }, (_, n) => uri(`f${n}.h`));
+  const { workspace, adapter, created, changed, deleted } = fixture(t, files, { metadataBytes: 4300 });
+  await workspace.ready;
+  assert.equal(workspace.index.files.size, 4);
   assert.equal(workspace.diagnostics.index.rebuilds[0].files.discoveryComplete, false,
     'a file-limit stop must not claim complete discovery');
   assert.equal(workspace.diagnostics.index.detailedCurrent, true);
   assert.equal(workspace.diagnostics.index.callbackAnalysis.limited, false);
   assert.equal(workspace.diagnostics.index.fileLimitReached, true, 'source scope limits must remain distinguishable from callback limits');
   const extra = uri('extra.h');
-  created.fire(extra); changed.fire(files[10000]); await bounded(workspace.whenIdle());
-  assert.equal(workspace.index.files.size, 10000);
+  created.fire(extra); changed.fire(files[4]); await bounded(workspace.whenIdle());
+  assert.equal(workspace.index.files.size, 4);
   assert.equal(workspace.index.files.has(extra.toString()), false);
-  assert.match(workspace.status, /10,000 file limit/);
+  assert.match(workspace.status, /metadata limit/);
   // Finish a current edit while the last watcher event is still debounced.
   const timer = setTimeout(() => {}, 10000);
   workspace.timers.set(extra.toString(), timer);
@@ -1557,7 +1692,7 @@ test('watcher events respect the file limit while existing files can update and 
   changed.fire(files[0]); await bounded(workspace.whenIdle());
   assert.ok(workspace.index.symbols().some(symbol => symbol.name === 'updated'));
   deleted.fire(files[0]); created.fire(extra); await bounded(workspace.whenIdle());
-  assert.equal(workspace.index.files.size, 10000);
+  assert.equal(workspace.index.files.size, 4);
   assert.equal(workspace.index.files.has(extra.toString()), true);
   adapter.findFiles = async () => [];
   await workspace.reindex();
@@ -1568,8 +1703,8 @@ test('watcher events respect the file limit while existing files can update and 
 });
 
 test('in-flight new files reserve capacity and a failed read frees its slot', async t => {
-  const files = Array.from({ length: 9999 }, (_, n) => uri(`f${n}.h`));
-  const { workspace, adapter } = fixture(t, files);
+  const files = Array.from({ length: 3 }, (_, n) => uri(`f${n}.h`));
+  const { workspace, adapter } = fixture(t, files, { metadataBytes: 4300 });
   await workspace.ready;
   const read = deferred(), reads = [];
   adapter.fs.readFile = file => { reads.push(file.toString()); return read.promise; };
@@ -1586,10 +1721,10 @@ test('in-flight new files reserve capacity and a failed read frees its slot', as
   workspace.remove(first);
   const failed = workspace.enqueue(second);
   await failed;
-  assert.equal(workspace.index.files.size, 9999, 'a current failed read frees its slot');
+  assert.equal(workspace.index.files.size, 3, 'a current failed read frees its slot');
   adapter.fs.readFile = async () => Buffer.from('void recovered(void){}');
   await workspace.enqueue(second); await bounded(workspace.whenIdle());
-  assert.equal(workspace.index.files.size, 10000);
+  assert.equal(workspace.index.files.size, 4);
   assert.ok(workspace.index.symbols().some(symbol => symbol.name === 'recovered'));
 });
 
@@ -1840,14 +1975,17 @@ test('unexpected rebuild setup errors are recorded as failures', async t => {
   assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'failed');
 });
 
-test('failed source reads cannot report a complete index', async t => {
+for (const failure of ['missing', 'oversized']) test('failed source reads cannot report a complete index: ' + failure, async t => {
   const { workspace, adapter, changed } = fixture(t);
   await workspace.ready;
-  const files = ['good.c', 'unreadable.h', 'missing.h'].map(uri);
+  const files = ['good.c', 'unreadable.h', failure + '.h'].map(uri);
   adapter.findFiles = async () => files;
   adapter.fs.readFile = async file => {
     if (file.toString() === files[1].toString()) throw new Error('EACCES: read denied');
-    if (file.toString() === files[2].toString()) throw new Error('ENOENT: file missing');
+    if (file.toString() === files[2].toString()) {
+      if (failure === 'oversized') return Buffer.alloc(8_000_001, 32);
+      throw new Error('ENOENT: file missing');
+    }
     return Buffer.from('void target(void){}');
   };
   await workspace.reindex();
@@ -2025,11 +2163,14 @@ test('a superseded rebuild waiting on save cannot erase a newer reconciliation',
   assert.equal(workspace.index.files.has(nextFile.toString()),true,'superseded rebuild must not clear newer source');
 });
 
-test('scope reconciliation removes failures belonging to newly excluded files',async t=>{
+for (const failure of ['unreadable', 'oversized']) test('scope reconciliation removes failures belonging to newly excluded files: ' + failure,async t=>{
  const bad=uri('bad.c'),good=uri('good.c');
  const {workspace,adapter,configuration}=fixture(t,[bad,good]);
  adapter.fs.readFile=async file=>{
-  if(file.toString()===bad.toString()) throw new Error('EACCES: read denied');
+  if(file.toString()===bad.toString()) {
+    if (failure === 'oversized') return Buffer.alloc(8_000_001, 32);
+    throw new Error('EACCES: read denied');
+  }
   return Buffer.from('void good(void){}');
  };
  await workspace.ready;
@@ -2426,4 +2567,33 @@ test('editing a source keeps the published file order for incremental analysis a
   sources.set(files[1].toString(), 'void edited(void){}');
   await bounded(workspace.enqueue(files[1]));
   assert.deepEqual(order(), files.map(String));
+});
+
+test('status bar follows the live detailed pass and does not carry a phase into the next source scan', async t => {
+  const { workspace } = fixture(t);
+  await workspace.ready;
+  workspace.indexWork = 1;
+  workspace.activeAnalysis = { id: 55 };
+  workspace.status = 'Basic navigation ready · Detailed analysis…';
+  workspace.workerDiagnostics = { phase: 'macros' };
+  assert.match(workspace.indexProgress, /Expanding macros/);
+  workspace.workerDiagnostics.phase = 'callbacks';
+  workspace.callbackProgress = { stage: 'propagation', functionsDone: 890, functionsTotal: 2100 };
+  assert.match(workspace.indexProgress, /Callbacks.*890\/2100/);
+  workspace.callbackProgress.functionsDone = 2100;
+  assert.match(workspace.indexProgress, /Resolving callback targets/);
+  workspace.callbackProgress = { stage: 'registrations', functionsDone: 12, functionsTotal: 2105 };
+  assert.match(workspace.indexProgress, /Callback registrations.*12\/2105/);
+  workspace.workerDiagnostics.phase = 'sources';
+  workspace.status = 'Preparing basic relations…';
+  assert.match(workspace.indexProgress, /Preparing basic relations.*12\/2105/);
+  workspace.status = 'Basic navigation ready · Detailed analysis…';
+  workspace.workerDiagnostics.phase = 'transfer';
+  assert.match(workspace.indexProgress, /Transferring/);
+  workspace.status = 'Preparing basic relations…';
+  assert.match(workspace.indexProgress, /Transferring/, 'basic-only passes skip the basic-ready event');
+  workspace.status = 'Indexing C sources…';
+  assert.match(workspace.indexProgress, /^Indexing C sources/);
+  workspace.activeAnalysis = undefined;
+  workspace.indexWork = 0;
 });

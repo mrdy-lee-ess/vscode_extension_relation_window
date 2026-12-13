@@ -1,22 +1,24 @@
-import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowStatement, Location, SymbolRecord } from './model';
+import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowProgram, FlowStatement, Location, SymbolRecord } from './model';
+import { CallbackFields, CallbackLinks, CallbackSlots, CallbackStack } from './callback-storage';
+import { pagedFlow, visitArguments } from './flow-program-index';
 import type { RelationIndex } from './relations';
 import { argumentSite, type FunctionArguments } from './function-arguments';
 
 export const callbackCandidate = 'Flow-insensitive callback candidate. Assignments and callers are joined.';
-export function expressionText(expr: Expr): string {
-  if (expr.kind === 'name') return expr.name;
-  if (expr.kind === 'member') return expressionText(expr.object) + (expr.arrow ? '->' : '.') + expr.field;
-  if (expr.kind === 'index') return expressionText(expr.object) + '[' + (expr.index.kind === 'number' ? expr.index.value : '…') + ']';
-  if (expr.kind === 'dereference') return '*' + expressionText(expr.object);
-  if (expr.kind === 'cast') return expressionText(expr.object);
-  if (expr.kind === 'call') return expressionText(expr.callee) + '(…)';
-  return 'indirect expression';
+// An ordinary fan-in (including cycles with hundreds of distinct callers)
+// should fit. Charge only the extra memberships when wide sets are copied.
+// Keep the candidate budget independent of the representation of each slot.
+const extraMemberships = 1024 * 1024;
+export const callbackTargetLimit = 'Callback target limit: shared storage for wide values exhausted. Some inferred targets may be missing.';
+export function hasSharedCallbackLimit(file: Pick<FileAnalysis, 'issues'>) {
+  // A full diagnostic list adds a suffix to the project warning.
+  return file.issues.some(issue => issue.startsWith(callbackTargetLimit));
 }
-// Deferred calls keep source evidence without pinning the decoded expression tree.
-interface Site { carriers?: ReturnType<typeof argumentSite>[]; key: string; expression?: string; args: Slot[]; result: Slot }
-interface Slot {
-  used?: boolean; data?: boolean; parent?: Slot; fields?: Map<string, Slot>;
-  use?: Slot; uses?: Set<Slot>; targets?: string | Set<string>; calls?: Site[];
+type Call = Extract<Expr, {kind:'call'}>;
+type Slot = number;
+interface Site {
+  carriers?: (number | ReturnType<typeof argumentSite>)[]; args: Slot[]; result: Slot; callee?: Slot;
+  call: Call | string; owner?: FlowProgram | FileAnalysis;
 }
 type Layout = ReturnType<RelationIndex['layout']>[number];
 
@@ -24,42 +26,59 @@ type Layout = ReturnType<RelationIndex['layout']>[number];
 // but assigning f to g only forwards targets from f to g. A loop or recursive
 // call adds edges once. Each (slot, function) pair enters the worklist once.
 export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args: FunctionArguments,
-  options: CallbackAnalysisOptions, check: () => boolean, visit: (id: string, evaluations: number) => void,
-  observe: (key: string, expression: string, targets: Map<string, Location>) => void, release?: () => void) {
+  options: CallbackAnalysisOptions, check: (force?: boolean, evaluations?: number, program?: string) => boolean,
+  visit: (id: string, evaluations: number) => void,
+  observe: (call: Call, targets: Map<string, Location>) => void, onLimit: () => void, release?: () => void) {
   const storage = new Map<string, Slot>(), functions = new Map<string, {params: Slot[]; result: Slot}>();
-  const sites: Site[] = [], indirect = new Map<Site, Slot>();
-  const queue: Slot[] = [], facts: string[] = [];
-  const slot = (id: string) => { let s = storage.get(id); if (!s) storage.set(id, s = {}); return s; };
-  let factsAdded = 0;
-  function seed(s: Slot, id: string) {
-    const targets = s.targets;
-    if (s.data || targets === id) return;
-    if (targets === undefined) s.targets = id;
-    else if (typeof targets === 'string') s.targets = new Set([targets, id]);
-    else {
-      if (targets.has(id)) return;
-      targets.add(id);
-    }
-    queue.push(s); facts.push(id); factsAdded++;
+  const sites: Site[] = [], calls = new Map<Slot, Site[]>();
+  const slots = new CallbackSlots(), queue = new CallbackStack();
+  const uses = new CallbackLinks(), targets = new CallbackLinks(extraMemberships);
+  const fields = new CallbackFields(slots);
+  const targetIds = new Map<string, number>(), names = [''];
+  function targetId(name: string) {
+    const current = targetIds.get(name);
+    if (current) return current;
+    const id = names.push(name) - 1;
+    targetIds.set(name, id);
+    return id;
   }
-  function eachTarget(targets: Slot['targets'], visit: (id: string) => void) {
-    if (typeof targets === 'string') visit(targets);
-    else targets?.forEach(visit);
+  const slot = (id: string) => { let s = storage.get(id); if (!s) storage.set(id, s = slots.add()); return s; };
+  let factsAdded = 0, limited = false;
+  function seed(s: Slot, id: number) {
+    if (slots.data(s)) return;
+    const head = targets.add(slots.targets(s), id);
+    if (head === undefined) {
+      if (!limited) { limited = true; onLimit(); }
+      return;
+    }
+    if (!head) return;
+    slots.setTargets(s, head);
+    factsAdded++;
+    // A later edge copies existing targets immediately. Later indirect calls
+    // are connected before propagation. Only live consumers need queue entries.
+    if (slots.edges(s) || calls.has(s)) queue.push(s, id);
+  }
+  function eachTarget(s: Slot, visit: (id: string) => void) {
+    targets.each(slots.targets(s), id => visit(names[id]));
   }
   function edge(a: Slot, b: Slot) {
-    if (a === b || b.data || a.data || a.use === b || a.uses?.has(b)) return;
-    if (!a.use) a.use = b;
-    else (a.uses ??= new Set()).add(b);
-    eachTarget(a.targets, id => seed(b, id));
+    if (a === b || slots.data(a) || slots.data(b)) return;
+    const head = uses.add(slots.edges(a), b);
+    if (!head) return;
+    slots.setEdges(a, head);
+    targets.each(slots.targets(a), id => seed(b, id));
   }
   function root(s: Slot) {
-    while (s.parent) { if (s.parent.parent) s.parent = s.parent.parent; s = s.parent; }
-    return s;
+    for (;;) {
+      const parent = slots.parent(s);
+      if (!parent) return s;
+      const grandparent = slots.parent(parent);
+      if (!grandparent) return parent;
+      slots.setParent(s, grandparent);
+      s = grandparent;
+    }
   }
-  function field(s: Slot, key: string) {
-    const fields = root(s).fields ??= new Map();
-    let f = fields.get(key); if (!f) fields.set(key, f = {}); return f;
-  }
+  function field(s: Slot, key: string) { return fields.field(root(s), key); }
   function copy(a: Slot, b: Slot) {
     edge(a, b);
     // Unify pointed-to storage and corresponding fields iteratively, including
@@ -68,24 +87,43 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     while (work.length) {
       let x = root(work.pop()!), y = root(work.pop()!);
       if (x === y) continue;
-      if ((x.fields?.size ?? 0) < (y.fields?.size ?? 0)) [x, y] = [y, x];
-      y.parent = x;
-      y.fields?.forEach((value, key) => {
-        const peer = x.fields!.get(key);
-        if (!peer) { x.fields!.set(key, value); return; }
+      if (fields.size(x) < fields.size(y)) [x, y] = [y, x];
+      slots.setParent(y, x);
+      if (!slots.fields(y)) continue;
+      fields.merge(x, y, (value, peer) => {
         edge(value, peer); edge(peer, value); work.push(value, peer);
       });
-      y.fields = undefined;
     }
   }
   function connect(site: Site, id: string) {
     const fn = functions.get(id);
     if (!fn) return;
-    fn.params.forEach((p, i) => { if (p.used && site.args[i]) copy(site.args[i], p); });
+    fn.params.forEach((p, i) => { if (slots.used(p) && site.args[i]) copy(site.args[i], p); });
     copy(fn.result, site.result);
   }
   const locals = new Map<string, SymbolRecord>();
-  const resolve = (e: Extract<Expr, {kind:'name'}>) => index.resolveReference({id:'',name:e.name,location:e.location,kind:'reference',conditions:[],macroIds:[]});
+  const now = options.now ?? (() => performance.now());
+  const interrupted = {};
+  let evaluations = 0, work = 0, nextCheck = now() + 500;
+  let currentProgram: string | undefined;
+  // A single initializer or function can spend minutes resolving names across
+  // headers. Sample after completed lookups and bound fast work by node count.
+  function checkpoint(lookup = false) {
+    if (++work < 1024 && (!lookup || now() < nextCheck)) return;
+    work = 0;
+    nextCheck = now() + 500;
+    if (check(true, evaluations, currentProgram)) throw interrupted;
+  }
+  function resolve(e: Extract<Expr, {kind:'name'}>) {
+    const matches = index.resolveReference({id:'',name:e.name,location:e.location,kind:'reference',conditions:[],macroIds:[]});
+    checkpoint(true);
+    return matches;
+  }
+  function layouts(record: SymbolRecord) {
+    const result = index.layout(record);
+    checkpoint(true);
+    return result;
+  }
   function layout(e: Expr): Layout | undefined {
     if (e.kind === 'address') {
       const base = layout(e.object);
@@ -93,11 +131,11 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     }
     if (e.kind === 'name') {
       const record = e.localId ? locals.get(e.localId) : resolve(e)[0];
-      return record && index.layout(record)[0];
+      return record && layouts(record)[0];
     }
     if (e.kind === 'member') {
       const record = layout(e.object)?.fields.find(f => f.name === e.field);
-      return record && index.layout(record)[0];
+      return record && layouts(record)[0];
     }
     if (e.kind === 'index' || e.kind === 'dereference' || e.kind === 'call') {
       const base = layout(e.kind === 'call' ? e.callee : e.object);
@@ -120,11 +158,11 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
   function fieldKey(l: Layout | undefined, member: string) {
     return (l?.fields.length ? l.name || l.id : '') + '.' + member;
   }
-  let evaluations = 0;
-  function initialize(dest: Slot, e: Expr, layouts: Layout[]) {
+  function initialize(dest: Slot, e: Expr, types: Layout[]) {
+    checkpoint();
     if (e.kind === 'number') return;
     if (e.kind !== 'initializer') { copy(value(e), dest); return; }
-    for (const layout of layouts.length ? layouts : [undefined]) {
+    for (const layout of types.length ? types : [undefined]) {
       let next = 0;
       for (const entry of e.entries) {
         let target = dest, current = layout;
@@ -139,7 +177,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
             if (member) next = current!.fields.indexOf(member);
             const key = fieldKey(current, part);
             target = field(target, key);
-            current = member && index.layout(member)[0];
+            current = member && layouts(member)[0];
           }
         }
         initialize(target, entry.value, current ? [current] : []);
@@ -147,27 +185,53 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       }
     }
   }
+  // Paged expressions can own entire subtrees. Keep the program and the
+  // stable call key, then decode at most one owner at a time for reporting.
+  let owner: FlowProgram | FileAnalysis | undefined;
+  function retain(site: Site, call: Call) {
+    if (owner && (call.args.length || call.callee.kind !== 'name')) {
+      site.owner = owner;
+      site.call = call.key;
+    }
+    sites.push(site);
+  }
+  let decoded: Site['owner'];
+  const decodedCalls = new Map<string, Call>();
+  function readSite(site: Site) {
+    if (typeof site.call !== 'string') return site.call;
+    if (decoded !== site.owner) {
+      decoded = site.owner!;
+      decodedCalls.clear();
+      visitArguments('body' in decoded ? decoded.body : decoded.initializers, call => decodedCalls.set(call.key, call));
+    }
+    const call = decodedCalls.get(site.call);
+    if (!call) throw new Error('Missing callback expression in the original flow page');
+    return call;
+  }
   function value(e: Expr): Slot {
     evaluations++;
-    const out: Slot = {};
+    checkpoint();
+    let out = 0;
     switch (e.kind) {
-      case 'number': return out;
+      case 'number': return slots.add();
       case 'name': {
         const ids = e.localId ? [e.localId, ...e.alternatives ?? []] : [];
         if (!e.localId || e.globalFallback) for (const s of resolve(e)) {
-          if (s.kind === 'function') seed(out, s.id);
+          if (s.kind === 'function') seed(out ||= slots.add(), targetId(s.id));
           if (s.kind === 'variable') {
             ids.push(s.id);
-            const types = index.layout(s);
-            if (types.length && types.every(l => !callable(l) && (l.scalar || l.fields.length || l.layers.length))) slot(s.id).data = true;
+            const types = layouts(s);
+            if (types.length && types.every(l => !callable(l) && (l.scalar || l.fields.length || l.layers.length))) slots.markData(slot(s.id));
           }
         }
-        if (ids.length === 1 && !out.targets) return slot(ids[0]);
+        if (ids.length === 1 && !out) return slot(ids[0]);
+        out ||= slots.add();
         for (const id of ids) { copy(slot(id), out); edge(out, slot(id)); }
         return out;
       }
       case 'cast': return value(e.object);
       case 'address': {
+        out = slots.add();
         const target = value(e.object), pointee = field(out, '*');
         copy(target, pointee); edge(pointee, target);
         if (e.object.kind === 'name' && !e.object.localId && resolve(e.object).some(s => s.kind === 'function')) edge(target, out);
@@ -182,25 +246,29 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
         const base = value(e.object);
         return field(e.arrow ? field(base, '*') : base, fieldKey(layout(e.object), e.field));
       }
-      case 'choice': for (const arm of e.values) copy(value(arm), out); return out;
-      case 'sequence': { let last = out; for (const part of e.values) last = value(part); return last; }
-      case 'unknown': for (const part of e.children ?? []) value(part); return out;
-      case 'initializer': initialize(out, e, []); return out;
+      case 'choice': out = slots.add(); for (const arm of e.values) copy(value(arm), out); return out;
+      case 'sequence': { for (const part of e.values) out = value(part); return out || slots.add(); }
+      case 'unknown': for (const part of e.children ?? []) value(part); return slots.add();
+      case 'initializer': out = slots.add(); initialize(out, e, []); return out;
       case 'assign': {
         const left = value(e.left);
         const rec = e.left.kind === 'name' && e.right.kind === 'initializer' ?
           e.left.localId ? locals.get(e.left.localId) : resolve(e.left)[0] : undefined;
-        initialize(left, e.right, rec ? index.layout(rec) : []); return left;
+        initialize(left, e.right, rec ? layouts(rec) : []); return left;
       }
       case 'call': {
-        const site: Site = {key:e.key,args:e.args.map(value),result:out};
-        e.args.forEach((arg, n) => { if (canCarry(arg)) (site.carriers ??= []).push(argumentSite(e, n)); });
+        out = slots.add();
+        const site: Site = {call:e,args:e.args.map(value),result:out};
+        // Paged calls reload by key. Preserve argument evidence for ordinary bodies while wiring them.
+        e.args.forEach((arg, n) => {
+          if (canCarry(arg)) (site.carriers ??= []).push(owner ? n : argumentSite(e, n));
+        });
 
         if (e.callee.kind === 'name' && !e.callee.localId) {
           const candidates = resolve(e.callee);
           if (candidates.every(s => s.kind === 'function')) {
             for (const fn of candidates) connect(site, fn.id);
-            if (site.carriers) sites.push(site);
+            if (site.carriers) retain(site, e);
             if (['memcpy','memmove'].includes(e.callee.name) && site.args.length === 3 && !candidates.some(s => functions.has(s.id))) {
               copy(field(site.args[1], '*'), field(site.args[0], '*')); copy(site.args[0], out);
             }
@@ -208,8 +276,10 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
           }
         }
         const callee = value(e.callee);
-        site.expression = expressionText(e.callee);
-        sites.push(site); indirect.set(site, callee); (callee.calls ??= []).push(site);
+        site.callee = callee;
+        retain(site, e);
+        const previous = calls.get(callee);
+        if (previous) previous.push(site); else calls.set(callee, [site]);
 
         return out;
       }
@@ -230,69 +300,84 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     for (const p of file.programs ?? []) {
       if (check()) return false;
       let fn = functions.get(p.id);
-      if (!fn) functions.set(p.id, fn = {params: p.params.map(slot), result: {}});
-      else p.params.forEach((id, i) => copy(fn!.params[i] ??= {}, slot(id)));
-      for (const n of args.parametersRead(p)) fn.params[n].used = true;
+      if (!fn) functions.set(p.id, fn = {params: p.params.map(slot), result: slots.add()});
+      else p.params.forEach((id, i) => copy(fn!.params[i] ??= slots.add(), slot(id)));
+      for (const n of args.parametersRead(p)) slots.markUsed(fn.params[n]);
     }
   }
-  for (const file of files) {
-    if (file.analysisPolicy?.propagateCallbacks === false) continue;
-    if (check()) return false;
-    const localIds: string[] = [];
+  function assemble(file: FileAnalysis) {
+    owner = file;
     for (const init of file.initializers ?? []) {
       const symbol = index.symbol(init.id);
-      initialize(slot(init.id), init.value, symbol ? index.layout(symbol) : []);
+      initialize(slot(init.id), init.value, symbol ? layouts(symbol) : []);
     }
+    const localIds: string[] = [];
     for (const p of file.programs ?? []) {
-      if (check()) return false;
-      locals.clear();
-      for (const local of p.locals) {
-        localIds.push(local.id);
-        locals.set(local.id,{...local,kind:'variable',definition:true,storage:'local',conditions:[],pointer:false,extent:local.location});
-      }
+      if (check()) throw interrupted;
+      currentProgram = p.id;
+      for (const local of p.locals) locals.set(local.id,{...local,kind:'variable',definition:true,storage:'local',conditions:[],pointer:false,extent:local.location});
       for (const local of locals.values()) {
-        const m = index.layout(local);
-        if (m.length && m.every(l => !callable(l) && (l.scalar || l.fields.length || l.layers.length))) slot(local.id).data = true;
+        localIds.push(local.id);
+        const m = layouts(local);
+        if (m.length && m.every(l => !callable(l) && (l.scalar || l.fields.length || l.layers.length))) slots.markData(slot(local.id));
       }
+      owner = pagedFlow.has(p) ? p : undefined;
       statements(p.body, functions.get(p.id)!.result);
+      locals.clear();
       visit(p.id, evaluations);
+      currentProgram = undefined;
     }
-    // Macro variants share local storage within a file. Escaped addresses and
-    // formal parameters stay connected through Slot edges after its last body.
+    // Macro variants can share a static local within this file. Later files
+    // reach its slot through graph edges and function parameters, never its ID.
     for (const id of localIds) storage.delete(id);
   }
-  for (const [site, callee] of indirect) eachTarget(callee.targets, id => connect(site, id));
-  storage.clear(); locals.clear();
-  let checked = 0;
-  while (queue.length) {
-    if ((++checked & 1023) === 0 && check()) return false;
-    const s = queue.pop()!, id = facts.pop()!;
-    if (s.use) seed(s.use, id);
-    s.uses?.forEach(use => seed(use, id));
-    s.calls?.forEach(site => connect(site, id));
+  try {
+    for (const file of files) {
+      if (file.analysisPolicy?.propagateCallbacks === false) continue;
+      if (check()) return false;
+      assemble(file);
+      options.onFileProgress?.();
+    }
+  } catch (error) {
+    if (error !== interrupted) throw error;
+    return false;
   }
-  functions.clear();
-  // Target sets are final. Release the slot graph and decoded pages before
-  // looking up source references and materializing argument evidence.
-  const resolved = sites.map(site => ({
-    key: site.key, expression: site.expression, targets: indirect.get(site)?.targets,
-    carriers: site.carriers?.map(carrier => ({ carrier, targets: site.args[carrier.n].targets }))
-  }));
-  sites.length = 0; indirect.clear();
+  storage.clear(); targetIds.clear();
+  let checked = 0;
+  // These loops already batch checks. Avoid applying a second sampling
+  // interval when forwarding them to the worker's memory guard.
+  const stopped = () => (++checked & 1023) === 0 && check(true);
+  for (const site of sites) {
+    if (!site.callee) continue;
+    if (stopped()) return false;
+    eachTarget(site.callee, id => connect(site, id));
+  }
+  function forward(s: Slot, id: number) {
+    uses.each(slots.edges(s), use => seed(use, id));
+    calls.get(s)?.forEach(site => connect(site, names[id]));
+  }
+  while (queue.pop(forward)) {
+    if (stopped()) return false;
+  }
+  functions.clear(); uses.clear(); fields.clear(); calls.clear(); queue.clear();
   release?.();
   const reason = callbackCandidate;
-  for (const site of resolved) {
-    if ((++checked & 1023) === 0 && check()) return false;
-    if (site.expression !== undefined) {
+  for (const site of sites) {
+    if (stopped()) return false;
+    const callee = site.callee;
+    if (callee) {
       const targets = new Map<string, Location>();
-      eachTarget(site.targets, id => targets.set(id, index.symbol(id)!.location));
-      observe(site.key, site.expression, targets);
+      eachTarget(callee, id => targets.set(id, index.symbol(id)!.location));
+      observe(readSite(site), targets);
     }
-    site.carriers?.forEach(({ carrier, targets }) => {
-      if (!targets) return;
+    site.carriers?.forEach(carrier => {
+      const n = typeof carrier === 'number' ? carrier : carrier.n;
+      const arg = site.args[n];
+      if (!slots.targets(arg)) return;
       const evidence = new Map<string, { location: Location; reason: string }[]>();
-      eachTarget(targets, id => evidence.set(id, [{ location: index.symbol(id)!.location, reason }]));
-      args.addSite(carrier,evidence,true,true,[reason]);
+      eachTarget(arg, id => evidence.set(id, [{ location: index.symbol(id)!.location, reason }]));
+      const saved = typeof carrier === 'number' ? argumentSite(readSite(site), n) : carrier;
+      args.addSite(saved,evidence,true,true,limited ? [reason, callbackTargetLimit] : [reason]);
     });
   }
   options.workBudget?.consumeProject(evaluations + factsAdded, 'callbacks');

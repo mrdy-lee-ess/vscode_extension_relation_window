@@ -283,6 +283,16 @@ test('function typedef declarations bind to definitions across files without con
     for (const name of ['p', 'q', 'cb', 'local']) assert.equal(value.symbolsNamed(name)[0].kind, 'variable', name);
   }
 });
+test('a typedef from a header still promotes declarations when the symbol page is reloaded', () => {
+  const caller = parse('#include "types.h"\nFn target; Fn *ptr;');
+  const header = parse('typedef int Fn(void);', 'file:///demo/types.h');
+  const original = caller.symbols;
+  Object.defineProperty(caller, 'symbols', { get: () => structuredClone(original) });
+  const [file] = analyzer.basic([caller, header]);
+  assert.equal(file.symbols.find(symbol => symbol.name === 'target')?.kind, 'function');
+  assert.equal(file.symbols.find(symbol => symbol.name === 'ptr')?.kind, 'variable');
+});
+
 test('included function typedefs bind declarations in basic and detailed analysis and track header edits', () => {
   const caller = parse('#include "types.h"\nFn target; Fn *ptr; int run(void){return target();}');
   const definition = parse('int target(void){return 2;}', 'file:///demo/b.c');

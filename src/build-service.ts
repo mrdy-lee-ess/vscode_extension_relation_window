@@ -1,12 +1,17 @@
 import * as vscode from 'vscode';
 import type { WorkspaceIndex } from './workspace';
 import { BuildMetadataCache } from './build-discovery';
-import { BuildEntry, BuildFileSystem, BuildProfile, BuildIssue, buildEntryDialect, fingerprintBuildInput, resolveBuildUri, splitBuildWords } from './build-context';
+import { BuildEntry, BuildFileSystem, BuildProfile, BuildIssue, buildEntryDialect, countUsableCompileCommands, fingerprintBuildInput, resolveBuildUri, splitBuildWords } from './build-context';
 
 const storageKey = 'buildConfiguration-v1';
 export function registerBuildConfigurations(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
   const missing = (error: unknown) => ['FileNotFound', 'ENOENT'].includes((error as { code?: string }).code ?? '');
   const fs: BuildFileSystem = {
+    exists: async uri => {
+      if (workspace.analysisRunnable === false && !await workspace.waitForAnalysis()) throw new Error('Build check cancelled');
+      try { await vscode.workspace.fs.stat(vscode.Uri.parse(uri)); return true; }
+      catch (error) { if (missing(error)) return false; throw error; }
+    },
     readText: async uri => {
       if (workspace.analysisRunnable === false && !await workspace.waitForAnalysis()) return;
       try {
@@ -27,6 +32,16 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   workspace.buildPending = !!selected;
   const sources = () => workspace.buildSourceUris;
   const changed = () => workspace.changed.fire();
+  let usable = 0;
+  function suggestedDatabase() {
+    if (!current || usable) return;
+    const { entryUri, rootUri } = current.entry;
+    return entries.find(entry => entry.dialect === 'compilation-database' && entry.rootUri === rootUri && entry.entryUri !== entryUri);
+  }
+  function commandSummary(profile: BuildProfile) {
+    if (!usable) return 'No usable C commands';
+    return profile.units.length === 1 ? '1 C command usable' : `${usable} of ${profile.units.length} C commands usable`;
+  }
   async function refresh(force = false, initial = false) {
     if (!initial) await workspace.ready;
     if (workspace.analysisRunnable === false && !await workspace.waitForAnalysis()) return;
@@ -54,15 +69,19 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
       if (selected) {
         const entry = entries.find(e => e.entryUri === selected!.entryUri && e.rootUri === selected!.rootUri);
         if (!entry) { await workspace.setBuildProfile(undefined); throw new Error('The selected build entry is outside the open workspace. Select a build configuration again.'); }
-        current = await cache.profile({ ...entry, id: selected.id, args: selected.args }, files, process.env);
+        const profile = await cache.profile({ ...entry, id: selected.id, args: selected.args }, files, process.env);
         if (disposed || epoch !== revision) return;
         // Scope is part of the meaning of a build projection, not of the Make files themselves.
-        current = { ...current, fingerprint: fingerprintBuildInput([current.fingerprint, scopes]) };
+        current = { ...profile, fingerprint: fingerprintBuildInput([profile.fingerprint, scopes]) };
+        usable = countUsableCompileCommands(current, files);
         await workspace.setBuildProfile(current);
         if (disposed || epoch !== revision) return;
       }
       const resolved = current?.units.filter(unit => unit.status === 'resolved').length ?? 0;
-      workspace.buildStatus = { label: selected ? decodeURIComponent(selected.entryUri.split('/').pop()!) : `No build selected · ${entries.length} found${discoveryIssues.length?' · Discovery incomplete':''}`,
+      const label = current
+        ? `${decodeURIComponent(current.entry.entryUri.split('/').pop()!)} · ${commandSummary(current)}${suggestedDatabase() ? ' · Try compile_commands.json' : ''}`
+        : `No build selected · ${entries.length} found${discoveryIssues.length?' · Discovery incomplete':''}`;
+      workspace.buildStatus = { label,
         state: discoveryIssues.length||current && (current.coverage !== 'complete' || current.units.length !== resolved) ? 'partial' : 'ready', candidates: entries.length, resolved, unresolved: (current?.units.length ?? 0) - resolved };
       changed();
     } catch (error) {
@@ -78,7 +97,10 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
       if(!discoveryIssues.length)return;
       return vscode.workspace.openTextDocument({language:'plaintext',content:discoveryIssues.map(issue=>issue.code+': '+issue.message).join('\n')}).then(document=>vscode.window.showTextDocument(document,{preview:true}));
     }
-    const lines = [`Build configuration: ${current.entry.entryUri}`, `Arguments: ${current.entry.args.join(' ')}`, `Source coverage: ${current.coverage}`, '',
+    const suggestion = suggestedDatabase();
+    const lines = [`Build configuration: ${current.entry.entryUri}`, `Arguments: ${current.entry.args.join(' ')}`, `Source coverage: ${current.coverage}`,
+      commandSummary(current), 'Usable commands match a workspace source and have explicit options that can be applied. Driver defaults may remain unknown.',
+      ...(suggestion ? [`Try ${suggestion.entryUri} in Select Build Configuration if it matches this checkout.`] : []), '',
       ...current.units.flatMap(unit => [unit.sourceUri, `  ${unit.status} · ${unit.compiler} · compile membership: ${unit.membership}`, `  cwd: ${unit.cwdUri}`, `  ${unit.argv.join(' ')}`, ...unit.evidence.map(e => `  ${e.uri}:${e.line + 1}: ${e.expression}`), ...unit.issues.map(issue=>`  ${issue.code}: ${issue.message}`), '']),
       'Source coverage describes the final build/link set; partial coverage can still contain verified compile commands.',
       ...[...discoveryIssues,...current.issues].map(issue => `${issue.code}: ${issue.message}${issue.evidence?`\n  ${issue.evidence.uri}:${issue.evidence.line+1}: ${issue.evidence.expression}`:''}`)];
@@ -86,7 +108,10 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   }
   async function select() {
     await ready; await refresh();
-    const choices = entries.map(entry => ({ label: decodeURIComponent(entry.entryUri.split('/').pop()!), description: entry.entryUri, entry }));
+    const suggestion = suggestedDatabase();
+    const candidates = suggestion ? [suggestion, ...entries.filter(entry => entry !== suggestion)] : entries;
+    const choices = candidates.map(entry => ({ label: decodeURIComponent(entry.entryUri.split('/').pop()!), description: entry.entryUri, entry,
+      detail: entry === suggestion ? 'Suggested because the selected build has no usable C commands. Check that the database matches this checkout.' : undefined }));
     const choice = await vscode.window.showQuickPick([...choices, { label: 'Choose build entry file…', description: '', entry: undefined }, { label: 'Use basic source analysis', description: 'Clear the selected build configuration', entry: undefined }], { title: 'Select build configuration' });
     if (!choice || disposed) return;
     let entry = choice.entry;

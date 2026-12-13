@@ -1,6 +1,7 @@
 import { cIdentifierNames } from './c-tokens';
 import { includeSuffix } from './include-path';
 import { FileAnalysis } from './model';
+import { hasSharedCallbackLimit } from './callback-graph';
 
 // Store names rather than symbol objects or locations. Unresolved names are
 // needed too: a newly added provider can change an already published call.
@@ -8,6 +9,7 @@ export interface SnapshotDependencies {
   types: string[]; names: string[]; uses: string[]; values: string[]; declarations: string[]; fields: string[];
   externs: string[]; runtime: boolean; pendingSignatures: boolean;
   includes: string[]; paste: string[]; macroNames: string[]; opaque: boolean;
+  sharedCallbackLimit?: true;
 }
 
 export function snapshotDependencies(raw: FileAnalysis, derived?: FileAnalysis): SnapshotDependencies {
@@ -49,7 +51,8 @@ export function snapshotDependencies(raw: FileAnalysis, derived?: FileAnalysis):
   return { types: [...types], names: [...names], uses: [...uses], values: [...values], declarations: [...declarations], fields: [...fields],
     externs: [...externs], runtime, pendingSignatures: !!raw.pendingSignatures,
     includes: raw.includes.slice(), paste: [...paste], macroNames: [...macroNames],
-    opaque: !!raw.context };
+    opaque: !!raw.context,
+    ...(derived && hasSharedCallbackLimit(derived) && { sharedCallbackLimit: true }) };
 }
 
 export function affectedSources(saved: ReadonlyMap<string, SnapshotDependencies>,
@@ -74,7 +77,9 @@ export function affectedSources(saved: ReadonlyMap<string, SnapshotDependencies>
   for (const [uri, snapshots] of files) {
     add(byName, uri.split('/').pop()!, uri);
     for (const f of snapshots) {
-      if (f.opaque) return all();
+      // An unrelated component can free candidate space for this one.
+      // The warning lives on only one file, including after a deletion.
+      if (f.opaque || f.sharedCallbackLimit) return all();
       if (f.runtime) runtime.add(uri);
       // In the absence of a definition, extern declarations still identify
       // shared storage. Join its users without joining all includers.

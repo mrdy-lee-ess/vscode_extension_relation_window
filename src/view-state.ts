@@ -23,7 +23,7 @@ export interface ViewState {
   buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number;selected?:boolean};
   linkMaps?: LinkMapStatus;
   buildMatch?: string;
-  status: string; fileCount: number; issues: string[];
+  status: string; fileCount: number; issues: string[]; issueCount?: number;
   mode: RelationMode; accessFilter: AccessFilter; depth: number; locked: boolean; skipInactive: boolean;
   calleeSort: CalleeSort; contextLayout: ContextLayout;
   callGraphDirection: 'callers-left' | 'callees-left';

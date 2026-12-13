@@ -1,3 +1,4 @@
+import { maxIndexEntries, maxIndexMetadataBytes, SourceInventory } from './index-budget';
 import * as vscode from 'vscode';
 import { isNavigationPacket, recordsFromPacket } from './navigation-pages';
 import { SearchStore } from './search-store';
@@ -13,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { ANALYSIS_CACHE_VERSION, CacheIncompatibility, CacheSaveResult, readPublishedManifest } from './analysis-cache';
 import { CallbackProgress, FileAnalysis, fileKey } from './model';
 import { RelationIndex } from './relations';
-import { sourceDecoder } from './source-encoding';
+import { checkSourceSize, sourceDecoder } from './source-encoding';
 import { runNavigation, sameNavigationQuery, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
 import { Minimatch } from 'minimatch';
 import { getHeapStatistics } from 'node:v8';
@@ -21,7 +22,7 @@ import { BuildEpoch, BuildProfile, BuildSourceScope, sameBuildEpoch } from './bu
 import { CopilotWaitReason, Diagnostics, IndexDiagnostics, RebuildReason, RebuildRecord, SourceEvent, WorkerDiagnostics } from './diagnostics';
 
 const builtInExcludes = ['**/node_modules/**', '**/.git/**', '**/.vscode-test/**'];
-const maxFiles = 10_000;
+const sourcePattern = '**/*.{c,h,C,H}';
 const relationUpdateDelay = 60 * 60 * 1000;
 
 interface RebuildIntent { reason: RebuildReason; settings?: string[]; started: boolean }
@@ -44,6 +45,15 @@ export class WorkspaceIndex implements vscode.Disposable {
   get buildSourceUris() { return this.startupSourceUris ?? [...this.sourceIndex.files.keys()]; }
   setBuildInitializer(initialize: () => Promise<void>) { this.buildInitializer = initialize; }
   get buildProfile() { return this.selectedBuild; }
+  get buildMembershipUnknown() {
+    const profile = this.selectedBuild;
+    return !!profile && profile.coverage !== 'complete' && !profile.units.some(unit => unit.membership === 'included');
+  }
+  // A partial build without any known unit is source-only. Keep its identity
+  // for diagnostics and cache isolation without loading a second empty graph.
+  private get buildProjection() {
+    return this.skipInactive && !this.buildMembershipUnknown ? this.selectedBuild : undefined;
+  }
   buildMembership(uri:string) {
     if(!this.selectedBuild)return;
     return this.selectedBuild.units.some(unit=>unit.sourceUri===uri&&unit.membership==='included')||this.buildCurrent&&this.buildIndex?.contextsAt(uri).length?'included':this.selectedBuild.coverage==='complete'?'excluded':'unknown';
@@ -68,7 +78,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.buildIndex?.clear();
     if (profile) this.buildIndex ??= new RelationIndex('paged', this.search);
     this.buildCurrent = false; this.appliedBuild.clear();
-    this.revision++; this.savedRevision = -1; this.derivedRevision = -1;
+    this.advanceRevision(); this.savedRevision = -1; this.derivedRevision = -1;
     this.sourceChanged.fire('configuration'); this.changed.fire();
     if (this.initializing) return;
     const refresh = async () => {
@@ -130,7 +140,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private pendingRelationsDirty = false;
   private pendingWriteError = false;
   private versions = new Map<string, number>();
-  private reservedFiles = new Set<string>();
+  private readonly reservedFiles: SourceInventory;
   private fileLimitReached = false;
   private disposables: vscode.Disposable[] = [];
   private serial = 0;
@@ -153,6 +163,22 @@ export class WorkspaceIndex implements vscode.Disposable {
     }
     if (this.rebuilding && this.indexing && !files?.discoveryComplete) return 'Discovering C sources…';
     if (this.status === 'Checking saved index…') return this.status + ' ' + (this.indexDiagnostics.cache?.restored ?? 0);
+    if (this.activeAnalysis && (this.status.startsWith('Basic navigation ready') || this.status === 'Preparing basic relations…')) {
+      const progress = this.callbackProgress;
+      const counts = progress?.functionsTotal ? ' ' + progress.functionsDone + '/' + progress.functionsTotal : '';
+      switch (this.workerDiagnostics?.phase) {
+        case 'sources': return this.status + (progress?.stage === 'registrations' ? counts : '');
+        case 'build': return 'Preprocessing build configuration…';
+        case 'macros': return 'Expanding macros…';
+        case 'callbacks': {
+          if (progress?.stage === 'registrations') return 'Callback registrations…' + counts;
+          if (progress?.stage === 'propagation' && progress.functionsDone === progress.functionsTotal)
+            return 'Resolving callback targets…';
+          return 'Callbacks…' + counts;
+        }
+        case 'transfer': return 'Transferring relations…';
+      }
+    }
     return this.status;
   }
   setForeground(active: boolean) {
@@ -222,6 +248,11 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.jobs.clear();
     return ++this.epoch;
   }
+  private advanceRevision() {
+    // A failed pass stays pending until its inputs change or the user retries.
+    this.revision++;
+    this.failures.delete('derived');
+  }
   get stable() { return !this.pendingRelations.size && !this.deferredSources.size && !this.buildPending && !this.disposed && !this.analysisPaused && !this.cacheBlocked && !this.workerError && !this.indexing && !this.jobs.size && !this.timers.size && this.derivedRevision === this.revision; }
   private get relationsWaiting() { return this.relationUpdateAt !== undefined && Date.now() < this.relationUpdateAt; }
   get hasDirtySources() { return vscode.workspace.textDocuments.some(doc => !doc.isClosed && doc.isDirty && this.eligible(doc.uri)); }
@@ -241,8 +272,21 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.derivedRevision !== this.revision) return 'relations';
     return undefined;
   }
+  private limits?: { index: RelationIndex; version: number; macroFiles: number; callbackFiles: number };
+  private analysisLimits() {
+    const index = this.index;
+    if (this.limits?.index === index && this.limits.version === index.version) return this.limits;
+    // Multiple translation units can supply distinct contexts for the same header.
+    const macros = new Set<string>(), callbacks = new Set<string>();
+    for (const file of index.files.values()) for (const issue of file.issues) {
+      const match = /^(Macro|Callback) .*(limit|budget)/i.exec(issue);
+      if (match) (match[1].toLowerCase() === 'macro' ? macros : callbacks).add(file.uri);
+    }
+    return this.limits = { index, version: index.version, macroFiles: macros.size, callbackFiles: callbacks.size };
+  }
   get diagnostics(): Diagnostics {
     const heap = getHeapStatistics();
+    const { macroFiles, callbackFiles } = this.analysisLimits();
     const basicReady = this.basicReady;
     const failedSources = [...this.failures.keys()].filter(key => key !== 'derived' && key !== 'worker').length;
     return { environment: `${process.platform} ${process.arch} · ${vscode.env.remoteName ?? 'local'} · VS Code ${vscode.version}`,
@@ -253,7 +297,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         deferredUpdate: this.pendingRelations.size ? { at: this.relationUpdateAt!, files: this.pendingRelations.size, persistenceError: this.pendingWriteError || undefined } : undefined,
         basicWaitReason: basicReady ? undefined : this.copilotWaitReason,
         detailedCurrent: !this.pendingRelations.size && !this.deferredSources.size && this.derivedRevision === this.revision, callbackAnalysis: { paused: this.analysisPaused, running: !!this.activeAnalysis,
-        limited: [...this.index.files.values()].some(file=>file.issues.some(issue=>/^(Macro|Callback) .*(limit|budget)/i.test(issue))),
+        limited: !!(macroFiles || callbackFiles), macroFiles, callbackFiles,
         progress: this.callbackProgress }, cache: this.indexDiagnostics.cache && { ...this.indexDiagnostics.cache }, rebuilds: this.indexDiagnostics.rebuilds.map(record => ({ ...record,
         files: record.files ? { ...record.files } : undefined })) },
       worker: this.workerDiagnostics, workerError: this.workerError
@@ -283,13 +327,20 @@ export class WorkspaceIndex implements vscode.Disposable {
       if (this.disposed || this.worker !== worker) return;
       const packet = message.file ?? message.result?.file ?? message.result;
       if (packet?.navigation?.search) this.search?.track(packet,packet.navigation.search.id);
-      const { id, result, error, type, diagnostics, progress, requestId, buildEpoch } = message;
+      const { id, result, error, type, diagnostics, progress, requestId, buildEpoch, sourceEpoch } = message;
       if (type === 'basic-file' || type === 'basic-ready' || type === 'derived-file' || type === 'build-file') {
         void this.receiveRelationFile(worker, message);
         return;
       }
-      const expected = this.buildEpoch;
-      if (['diagnostics', 'callback-progress'].includes(type) && (expected || buildEpoch) && (!expected || !buildEpoch || !sameBuildEpoch(expected, buildEpoch))) return;
+      // A source reply advances sourceRevision before the next build pass.
+      // Source samples follow the indexing epoch, while relation work must
+      // still match the exact profile and source revision.
+      if (type === 'diagnostics' && sourceEpoch !== undefined) {
+        if (sourceEpoch !== this.epoch) return;
+      } else if (type === 'diagnostics' || type === 'callback-progress') {
+        const expected = this.buildEpoch;
+        if ((expected || buildEpoch) && (!expected || !buildEpoch || !sameBuildEpoch(expected, buildEpoch))) return;
+      }
       if (type === 'diagnostics') { this.workerDiagnostics = diagnostics; this.diagnosticsChanged.fire(); return; }
       if (type === 'callback-progress') {
         if (requestId === this.activeAnalysis?.id) { this.callbackProgress = progress; this.diagnosticsChanged.fire(); }
@@ -382,12 +433,14 @@ export class WorkspaceIndex implements vscode.Disposable {
       this.scopes.clear();
     } catch { /* No prior workspace policy. */ }
   }
-  constructor(private extensionPath: string, private storagePath?: string, foreground = true, private resolveEngine?: (signal: AbortSignal) => Promise<string>) {
+  constructor(private extensionPath: string, private storagePath?: string, foreground = true, private resolveEngine?: (signal: AbortSignal) => Promise<string>,
+    private readonly metadataBytes = maxIndexMetadataBytes) {
+    this.reservedFiles = new SourceInventory(metadataBytes);
     if (storagePath) this.restoreLegacyPolicy(path.join(storagePath, 'analysis-cache'));
     this.restorePendingRelations();
     if (!foreground) this.setForeground(false);
     else if (!resolveEngine) this.startWorker();
-    const watch = vscode.workspace.createFileSystemWatcher('**/*.{c,h}');
+    const watch = vscode.workspace.createFileSystemWatcher(sourcePattern);
     this.disposables.push(watch, watch.onDidCreate(uri => this.schedule(uri, 'file-create')), watch.onDidChange(uri => this.schedule(uri, 'file-change')),
       watch.onDidDelete(uri => this.schedule(uri, 'file-delete')),
       vscode.workspace.onDidChangeTextDocument(event => { if (event.contentChanges.length) this.schedule(event.document.uri, 'editor-change'); }),
@@ -474,30 +527,41 @@ export class WorkspaceIndex implements vscode.Disposable {
     return { skip: this.skipInactive, ...policy, encoding };
   }
   private async readSource(uri: vscode.Uri, encoding: string) {
+    // Providers return the entire buffer. Check before requesting it, then
+    // check the actual length as well in case the source was replaced.
+    if (vscode.workspace.fs.stat) checkSourceSize(0, (await vscode.workspace.fs.stat(uri)).size);
     const data = await vscode.workspace.fs.readFile(uri);
+    checkSourceSize(0, data.byteLength);
     const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     const decoder = sourceDecoder(bytes, encoding);
     return decoder.write(bytes) + (decoder.end() ?? '');
   }
   private async discover(epoch = this.epoch, publishedOrder?: readonly string[]) {
-    const seen = new Map<string, vscode.Uri>(); let searchResults = 0;
+    const seen = new Map<string, vscode.Uri>(), inventory = new SourceInventory(this.metadataBytes);
+    let searchResults = 0, limited = false;
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       const scope = this.scope(folder), exclude = `{${scope.exclude.join(',')}}`;
-      for (const include of scope.include.length ? scope.include : ['**/*.{c,h}']) {
+      for (const include of scope.include.length ? scope.include : [sourcePattern]) {
         if (!this.analysisRunnable && !await this.waitForAnalysis()) return { uris: [], searchResults };
-        const found = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, include), exclude, scope.include.length ? undefined : maxFiles + 1 - seen.size);
+        const pattern = include === '**' || include === '**/*' ? sourcePattern : include;
+        const found = await vscode.workspace.findFiles(new vscode.RelativePattern(folder, pattern), exclude, scope.include.length ? undefined : maxIndexEntries + 1);
         if (this.disposed || epoch !== this.epoch) return { uris: [], searchResults };
         searchResults += found.length;
-        for (const uri of found) { if (this.eligible(uri)) seen.set(uri.toString(), uri); if (seen.size > maxFiles) break; }
-        if (seen.size > maxFiles) break;
+        for (const uri of found) {
+          if (!this.eligible(uri)) continue;
+          const key = uri.toString();
+          if (!inventory.reserve(key)) { limited = true; break; }
+          seen.set(key, uri);
+        }
+        if (limited) break;
       }
-      if (seen.size > maxFiles) break;
+      if (limited) break;
     }
-    this.fileLimitReached = seen.size > maxFiles;
+    this.fileLimitReached = limited;
     // Discovery order can change between VS Code sessions. An identical inventory
     // must keep its published traversal order, including files that need reparsing.
     const uris = !this.fileLimitReached && publishedOrder?.length === seen.size && publishedOrder.every(key => seen.has(key))
-      ? publishedOrder.map(key => seen.get(key)!) : [...seen.values()].slice(0, maxFiles);
+      ? publishedOrder.map(key => seen.get(key)!) : [...seen.values()];
     return { uris, searchResults };
   }
   private initCache(includeOrder = false) {
@@ -533,9 +597,10 @@ export class WorkspaceIndex implements vscode.Disposable {
         try {
           const options = this.options(uri);
           const text = uri.scheme === 'file' ? undefined : await this.readSource(uri, options.encoding);
+          if (text !== undefined) checkSourceSize(text.length);
           if (this.disposed || epoch !== this.epoch) return;
           if (version !== (this.versions.get(key) ?? 0)) { if (!this.deleted.has(key)) await this.enqueue(uri); continue; }
-          const request = this.request<{ hit: boolean; invalid?: boolean; file?: FileAnalysis; stamp?: number }>({ type: 'cache-restore', uri: key, text, ...options });
+          const request = this.request<{ hit: boolean; invalid?: boolean; file?: FileAnalysis; stamp?: number }>({ type: 'cache-restore', sourceEpoch: epoch, uri: key, text, ...options });
           const result = await request.promise;
           if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
           if (this.disposed || epoch !== this.epoch) return;
@@ -543,7 +608,8 @@ export class WorkspaceIndex implements vscode.Disposable {
           if (version !== (this.versions.get(key) ?? 0)) { this.rawVersions.delete(key); if (!this.deleted.has(key)) await this.enqueue(uri); continue; }
           if (result.hit && result.file && result.stamp !== undefined) {
             this.rawVersions.set(key, request.id); this.appliedDerived.set(key, result.stamp); this.rawOptions.set(key, JSON.stringify(options));
-            this.reservedFiles.add(key); this.sourceIndex.update(compactIndexFile(result.file)); this.revision++;
+            if (!this.reservedFiles.reserve(key)) throw new Error('Source inventory exceeds metadata limit');
+            this.sourceIndex.update(compactIndexFile(result.file)); this.advanceRevision();
             this.indexDiagnostics.cache.restored++;
           } else await this.enqueue(uri);
         } catch (error) {
@@ -551,15 +617,19 @@ export class WorkspaceIndex implements vscode.Disposable {
           this.failures.set(key, String(error));
         }
       }
-      const { valid } = await this.request<{ valid: boolean }>({ type: 'cache-validate', versions: this.workerVersions(), analyzeCallbacks: this.analyzeCallbacks }).promise;
+      const { valid } = await this.request<{ valid: boolean }>({ type: 'cache-validate', versions: this.workerVersions(),
+        analyzeCallbacks: this.analyzeCallbacks, buildEpoch: this.buildEpoch }).promise;
       if (this.disposed || epoch !== this.epoch) return;
-      if (valid && !this.selectedBuild && !this.jobs.size && !this.timers.size && !this.failures.size) this.derivedRevision = this.revision;
+      if (valid && !this.buildProjection && !this.jobs.size && !this.timers.size && !this.failures.size) this.derivedRevision = this.revision;
       if (valid && !this.hasDirtySources && !this.jobs.size && !this.timers.size && !this.failures.size && this.pendingRelations.size) this.clearPendingRelations();
       this.savedRevision = valid ? this.revision : -1;
       this.indexing = false;
       for (const document of vscode.workspace.textDocuments) if (!document.isClosed && document.isDirty && this.eligible(document.uri))
         await this.enqueue(document.uri, this.pendingRelations.has(document.uri.toString()) ? undefined : Date.now());
-      if (valid) this.indexDiagnostics.cache.state = 'restored';
+      if (valid) {
+        this.indexDiagnostics.cache.state = this.failures.size ? 'partial' : 'restored';
+        if (this.failures.size) this.indexDiagnostics.cache.reason = 'source-failed';
+      }
       await this.derive();
       if (this.disposed || epoch !== this.epoch) return;
       this.status = this.completedStatus();
@@ -586,7 +656,8 @@ export class WorkspaceIndex implements vscode.Disposable {
     // A newer revision may have finished analysis while the previous save was in flight.
     while (this.saving) await this.saving;
     if (!this.storagePath || !this.stable || this.savedRevision === this.revision || this.failedSaveRevision === this.revision ||
-      this.failures.size || this.fileLimitReached) return;
+      this.failures.has('derived') || this.failures.has('worker') || this.fileLimitReached ||
+      (this.failures.size && !this.rawVersions.size)) return;
     if (this.hasDirtySources) { if (this.indexDiagnostics.cache) this.indexDiagnostics.cache.state = 'deferred'; return; }
     const revision = this.revision, epoch = this.epoch;
     this.saving = (async () => {
@@ -597,8 +668,8 @@ export class WorkspaceIndex implements vscode.Disposable {
         if (this.disposed || save.cancelled || epoch !== this.epoch || revision !== this.revision) return;
         if (result.saved) {
           this.savedRevision = revision;
-          this.indexDiagnostics.cache = { state: result.skipped ? 'partial' : 'updated',
-            ...(result.skipped && { reason: 'size-limit' as const }), restored: this.indexDiagnostics.cache?.restored ?? 0,
+          this.indexDiagnostics.cache = { state: result.skipped || this.failures.size ? 'partial' : 'updated',
+            reason: result.skipped ? 'size-limit' : this.failures.size ? 'source-failed' : undefined, restored: this.indexDiagnostics.cache?.restored ?? 0,
             saved: this.rawVersions.size - (result.skipped ?? 0), version: ANALYSIS_CACHE_VERSION, savedVersion: ANALYSIS_CACHE_VERSION };
         } else {
           this.cacheWriteFailed(result.limitReached);
@@ -652,13 +723,13 @@ export class WorkspaceIndex implements vscode.Disposable {
       try {
         for (const key of this.rawVersions.keys()) if (!this.eligible(vscode.Uri.parse(key))) this.remove(vscode.Uri.parse(key));
         if (this.storagePath) await this.initCache();
-        const { uris } = rediscover ? await this.discover() : { uris: [...this.sourceIndex.files.keys()].map(uri => vscode.Uri.parse(uri)) };
+        const { uris } = rediscover || this.failures.size ? await this.discover() : { uris: [...this.sourceIndex.files.keys()].map(uri => vscode.Uri.parse(uri)) };
         if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         if (this.disposed || epoch !== this.epoch) return;
         const active = new Set(uris.map(uri => uri.toString()));
         for (const key of this.rawVersions.keys()) if (!active.has(key)) this.remove(vscode.Uri.parse(key));
         for (const key of this.failures.keys()) if (key !== 'derived' && key !== 'worker' && !active.has(key)) this.failures.delete(key);
-        this.revision++;
+        this.advanceRevision();
         for (const uri of uris) { if (this.disposed || epoch !== this.epoch) return; this.deleted.delete(uri.toString()); await this.enqueue(uri); }
         this.indexing = false; await this.derive();
       } catch (error) { if (epoch === this.epoch) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = `Index error: ${String(error)}. Run Rebuild Index.`; } }
@@ -696,9 +767,9 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.deleted.add(key);
     this.versions.set(key, (this.versions.get(key) ?? 0) + 1);
     clearTimeout(this.timers.get(key)); this.timers.delete(key);
-    this.buildCurrent = false; this.sourceIndex.remove(key); this.rawVersions.delete(key); this.rawOptions.delete(key); this.appliedDerived.delete(key); this.revision++;
+    this.buildCurrent = false; this.sourceIndex.remove(key); this.rawVersions.delete(key); this.rawOptions.delete(key); this.appliedDerived.delete(key); this.advanceRevision();
     this.reservedFiles.delete(key);
-    this.worker.postMessage({ type: 'remove', uri: key });
+    this.worker.postMessage({ type: 'remove', sourceEpoch: this.epoch, deferred: this.relationsWaiting, uri: key });
     this.failures.delete(key); this.changed.fire();
     if (!this.indexing) void this.derive();
   }
@@ -759,14 +830,13 @@ export class WorkspaceIndex implements vscode.Disposable {
   private enqueue(uri: vscode.Uri, changedAt?: number) {
     if (this.disposed || this.cacheBlocked || !this.eligible(uri)) return Promise.resolve();
     const key = uri.toString();
-    if (!this.reservedFiles.has(key) && this.reservedFiles.size >= maxFiles) {
+    // Reserve before IO so simultaneous new files cannot exceed the limit.
+    if (!this.reservedFiles.reserve(key)) {
       this.fileLimitReached = true;
       if (!this.indexing) this.status = this.completedStatus();
       this.changed.fire();
       return this.derive();
     }
-    // Reserve before IO so simultaneous new files cannot exceed the limit.
-    this.reservedFiles.add(key);
     const job = this.analyze(uri, changedAt);
     this.jobs.add(job);
     void job.finally(() => { this.jobs.delete(job); if (!this.indexing && !this.jobs.size && !this.timers.size) void this.derive(); });
@@ -793,18 +863,19 @@ export class WorkspaceIndex implements vscode.Disposable {
       // preserve the existing raw input and its derived callback results.
       if (this.rawVersions.has(key) && this.sourceIndex.files.get(key)?.text === text && this.rawOptions.get(key) === JSON.stringify(options)) return;
       if (changedAt !== undefined) this.deferRelations(key, changedAt);
+      if (text !== undefined) checkSourceSize(text.length);
       // Ignore duplicate watcher/close events before interrupting a live pass.
       this.cancelActiveAnalysis(); this.buildCurrent = false;
       // Once dispatched, the Worker may hold this input even if its response is
       // superseded. Do not reuse the old host text until a new result is accepted.
       this.rawVersions.delete(key);
       if (!readByEngine) this.indexDiagnostics.sourceParses++;
-      const request = this.request<FileAnalysis>(readByEngine ? { type: 'analyze-disk', uri: key, ...options }
-        : { uri: key, text, reuseSourceText: true, ...options });
+      const request = this.request<FileAnalysis>({ uri: key, sourceEpoch: epoch, deferred: this.relationsWaiting, ...options,
+        ...(readByEngine ? { type: 'analyze-disk' } : { text, reuseSourceText: true }) });
       const result = await request.promise;
       if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       if (this.disposed || epoch !== this.epoch || version !== this.versions.get(key)) return;
-      this.rawVersions.set(key, request.id); this.appliedDerived.delete(key); this.revision++;
+      this.rawVersions.set(key, request.id); this.appliedDerived.delete(key); this.advanceRevision();
       this.rawOptions.set(key, JSON.stringify(options));
       if (text !== undefined) result.text = text;
       else this.indexDiagnostics.sourceParses++;
@@ -812,9 +883,10 @@ export class WorkspaceIndex implements vscode.Disposable {
     } catch (error) {
       // A lost engine cannot invalidate the last source it successfully indexed.
       if (this.disposed || this.workerError || epoch !== this.epoch || version !== this.versions.get(key)) return;
-      this.sourceIndex.remove(key); this.rawVersions.delete(key); this.appliedDerived.delete(key); this.revision++;
+      this.cancelActiveAnalysis(); this.buildCurrent = false;
+      this.sourceIndex.remove(key); this.rawVersions.delete(key); this.appliedDerived.delete(key); this.advanceRevision();
       this.reservedFiles.delete(key);
-      this.worker.postMessage({ type: 'remove', uri: key });
+      this.worker.postMessage({ type: 'remove', sourceEpoch: epoch, deferred: this.relationsWaiting, uri: key });
       this.failures.set(key, String(error)); this.changed.fire();
     }
   }
@@ -921,10 +993,11 @@ export class WorkspaceIndex implements vscode.Disposable {
     if ([...this.failures.values()].some(error => error.includes('memory budget')) ||
       [...this.index.files.values()].some(file => file.issues.some(issue => issue.includes('memory budget'))))
       return 'Partial index: memory budget reached. Narrow Include/Exclude, then Rebuild index.';
-    if (this.fileLimitReached) return 'Partial index: 10,000 file limit reached';
+    if (this.fileLimitReached) return 'Partial index: source metadata limit reached';
     if (this.failures.size) return `Partial index: ${this.failures.size} file(s) failed. See Analysis notices.`;
     if (this.pendingRelations.size) return `Relations pending · ${this.pendingRelations.size} changed C/H file(s) · Updates 1 hour after the last change.${this.pendingWriteError ? ' Pending update could not be saved for restart.' : ''}`;
-    if ([...this.index.files.values()].some(file => file.issues.some(issue => /^(Macro|Callback) .*(limit|budget)/i.test(issue))))
+    const { macroFiles, callbackFiles } = this.analysisLimits();
+    if (macroFiles || callbackFiles)
       return 'Partial index: analysis limits reached. See Analysis notices.';
     if (this.buildCacheFailed) return 'Navigation available · Build cache could not be saved.';
     if (this.indexDiagnostics.cache?.state === 'error') return 'Navigation available · Disk cache could not be saved. See Diagnostics.';
@@ -933,6 +1006,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   }
   private derive(): Promise<void> {
     if (this.deriving) return this.deriving;
+    if (this.failures.has('derived')) return Promise.resolve();
     if (this.disposed || this.analysisPaused || this.cacheBlocked || this.workerError || this.indexing || this.jobs.size || this.timers.size || this.deferredSources.size) return Promise.resolve();
     if (!this.analysisRunnable) return this.waitForAnalysis().then(active => { if (active) return this.derive(); });
     if (this.hasDirtySources || this.relationsWaiting) { this.status = this.completedStatus(); this.changed.fire(); this.diagnosticsChanged.fire(); return Promise.resolve(); }
@@ -945,7 +1019,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         this.callbackProgress = undefined;
         this.status = 'Preparing basic relations…';
         const request = this.request<RelationResult>({ type: 'derive', versions,
-          analyzeCallbacks: this.analyzeCallbacks, buildProfile:this.skipInactive?this.selectedBuild:undefined, buildScope:this.buildScope(), buildEpoch:this.buildEpoch, buildPending:this.buildPending,
+          analyzeCallbacks: this.analyzeCallbacks, buildProfile:this.buildProjection, buildScope:this.buildScope(), buildEpoch:this.buildEpoch, buildPending:this.buildPending,
           buildVersions: this.appliedBuild.size ? [...this.appliedBuild] : undefined });
         const active = this.activeAnalysis = { id: request.id, revision, epoch, key, cancelled: false };
         if (!this.workerError) { this.changed.fire(); this.diagnosticsChanged.fire(); }
@@ -953,6 +1027,9 @@ export class WorkspaceIndex implements vscode.Disposable {
         try {
           result = await request.promise;
           if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
+        } catch (error) {
+          if (revision !== this.revision || epoch !== this.epoch) continue;
+          throw error;
         }
         finally { if (this.activeAnalysis?.id === request.id) this.activeAnalysis = undefined; this.diagnosticsChanged.fire(); }
         if (this.disposed || revision !== this.revision || epoch !== this.epoch || key !== this.analysisKey ||
@@ -972,7 +1049,7 @@ export class WorkspaceIndex implements vscode.Disposable {
           this.appliedBuild = versions; this.buildCurrent = true;
         }
         this.buildCacheFailed = !!result.buildCacheFailed;
-        this.derivedRevision = revision; this.failures.delete('derived');
+        this.derivedRevision = revision;
         this.clearPendingRelations();
         this.status = this.completedStatus();
         this.startupSourceUris = undefined;
@@ -1020,7 +1097,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   async resumeAnalysis() {
     if (this.disposed || !this.worker || this.cacheBlocked || this.workerError) return;
     await this.runIndexWork(async () => {
-      this.analysisPaused = false; this.revision++;
+      this.analysisPaused = false; this.advanceRevision();
       this.sourceChanged.fire('configuration');
       await this.deriving; await this.whenIdle();
       this.releaseRelationDelay(); await this.derive();
@@ -1143,10 +1220,10 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
       this.startWorker();
     }
-    this.rawVersions.clear(); this.rawOptions.clear(); this.appliedDerived.clear(); this.appliedBuild.clear(); this.buildCurrent = false; this.revision++;
+    this.rawVersions.clear(); this.rawOptions.clear(); this.appliedDerived.clear(); this.appliedBuild.clear(); this.buildCurrent = false; this.advanceRevision();
     this.deleted.clear();
     this.reservedFiles.clear();
-    this.worker.postMessage({ type: 'reset' });
+    this.worker.postMessage({ type: 'reset', sourceEpoch: epoch });
     this.scopes.clear();
     if (this.storagePath) await this.initCache();
     if (this.disposed || epoch !== this.epoch) return;
@@ -1160,7 +1237,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
       if (epoch === this.epoch) {
         this.indexing = false;
-        this.status = 'Basic navigation ready · Detailed analysis…'; this.changed.fire();
+        this.status = 'Preparing basic relations…'; this.changed.fire();
         await this.derive();
         if (epoch !== this.epoch) return;
         if (this.workerError) return;
@@ -1182,14 +1259,15 @@ export class WorkspaceIndex implements vscode.Disposable {
   }
   async whenIdle() {
     if (this.initializing) await this.ready;
-    while (this.jobs.size || this.timers.size || this.deferredSources.size || this.drainingSources || this.indexing || this.deriving || this.saving || this.reconciling || !this.hasDirtySources && !this.relationsWaiting && this.derivedRevision !== this.revision) {
+    while (this.jobs.size || this.timers.size || this.deferredSources.size || this.drainingSources || this.indexing || this.deriving || this.saving || this.reconciling ||
+      !this.failures.has('derived') && !this.hasDirtySources && !this.relationsWaiting && this.derivedRevision !== this.revision) {
       if (this.deferredSources.size && !this.analysisRunnable && !await this.waitForAnalysis()) break;
       this.drainDeferredSources();
       await this.drainingSources;
       await Promise.all([...this.jobs]);
       await this.reconciling; await this.saving;
       await this.derive();
-      if (this.disposed || this.analysisPaused || this.cacheBlocked || this.workerError || this.failures.has('derived')) break;
+      if (this.disposed || this.analysisPaused || this.cacheBlocked || this.workerError) break;
       if (this.jobs.size || this.timers.size || this.indexing) await new Promise(r => setTimeout(r, 30));
     }
     await this.pendingWrite;

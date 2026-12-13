@@ -1,7 +1,8 @@
 import type { CacheIncompatibility } from './analysis-cache';
 import type { CallbackProgress } from './model';
 
-export type AnalysisPhase = 'sources' | 'macros' | 'callbacks' | 'transfer';
+export const analysisPhases = ['sources', 'build', 'macros', 'callbacks', 'transfer'] as const;
+export type AnalysisPhase = typeof analysisPhases[number];
 export const copilotWaitMessages = {
   'panel-hidden': 'Open the Dynsight panel in the active VS Code window to resume analysis.',
   'unsaved-sources': 'Save all modified C/H files in the analysis scope to continue.',
@@ -20,7 +21,7 @@ export type CopilotWaitReason = keyof typeof copilotWaitMessages;
 export function copilotWaitMessage(reason?: CopilotWaitReason) {
   return reason ? copilotWaitMessages[reason] : 'Waiting for the saved source index to become ready.';
 }
-export interface MemorySample { at: number; heapUsed: number; heapLimit: number; external: number }
+export interface MemorySample { at: number; heapUsed: number; heapLimit: number; analysisGuard?: number; external: number }
 export type RebuildReason = 'startup' | 'configuration' | 'workspace-folders' | 'command' | 'toolbar';
 export type SourceEvent = 'editor-change' | 'editor-save' | 'editor-close' | 'file-create' | 'file-change' | 'file-delete';
 export interface RebuildRecord {
@@ -35,11 +36,11 @@ export interface IndexDiagnostics {
   basicReady?: boolean; detailedCurrent?: boolean;
   deferredUpdate?: { at: number; files: number; persistenceError?: boolean };
   failedSources?: number; basicWaitReason?: CopilotWaitReason; fileLimitReached?: boolean;
-  callbackAnalysis?: { paused: boolean; running: boolean; limited?: boolean; progress?: CallbackProgress };
+  callbackAnalysis?: { paused: boolean; running: boolean; limited?: boolean; macroFiles?: number; callbackFiles?: number; progress?: CallbackProgress };
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
   cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'partial' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
-    reason?: CacheIncompatibility | 'size-limit' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
+    reason?: CacheIncompatibility | 'size-limit' | 'source-failed' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {
   residentFiles?: number; analysisThread?: number;

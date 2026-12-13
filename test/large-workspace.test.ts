@@ -34,7 +34,7 @@ export async function run() {
     const selectionMs = Date.now() - selectionStart;
     await Promise.race([withinDeadline, api.workspace.ready.then(() => api.workspace.whenIdle())]);
     assert.equal(api.workspace.status, 'Index ready');
-    assert.equal(api.workspace.index.files.size, 2501, 'excluded files do not consume the 10,000-file limit');
+    assert.equal(api.workspace.index.files.size, 2501, 'excluded files do not consume the source metadata budget');
     assert.equal(api.workspace.failures.size, 0);
     const target = api.workspace.index.symbols().find((s: any) => s.name === 'target' && s.definition);
     const queryStart = Date.now();

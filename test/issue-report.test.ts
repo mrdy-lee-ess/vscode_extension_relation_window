@@ -16,12 +16,31 @@ function input(): IssueReportInput {
         phases: { callbacks: { before: sample, after: sample } }, firstLimit: { phase: 'callbacks', sample },
         counts: { files: 1820, sourceChars: 6000000, references: 82000, programs: 12000, macroFiles: 196 } } } };
 }
+test('large file rejections remain identifiable without including paths', () => {
+  const value = input();
+  value.state.issues = ['secret/device.h: File exceeds the 8,000,000 character analysis limit'];
+  assert.match(createIssueReport(value), /"file-size-limit": 1/);
+});
 test('report contains actionable version, state, counts and memory checkpoints', () => {
   const report = createIssueReport(input());
   for (const text of ['0.1.40', '1.105.0', 'wsl', '1820', '256', '1024', 'callbacks', 'memory-budget', 'syntax', 'worker-out-of-memory', 'sampleAgeSeconds', 'Reproduction steps']) assert.ok(report.includes(text), text);
   assert.match(report, /"analyzeCallbacks": false/);
   assert.ok(report.includes('public'));
   assert.ok(report.includes('not total system RAM'));
+});
+test('reports the build preprocessing checkpoint and the actual worker guard', () => {
+  const value = input();
+  const worker = value.diagnostics.worker!;
+  const guarded = { ...sample, analysisGuard: sample.heapLimit * 0.75 };
+  worker.phase = 'idle';
+  worker.sample = guarded;
+  worker.phases = { build: { before: sample, after: guarded } };
+  worker.firstLimit = { phase: 'build', sample: guarded };
+  const report = createIssueReport(value);
+  const data = JSON.parse(report.split('```json\n')[1].split('\n```')[0]);
+  assert.equal(data.worker.guardPercent, 75);
+  assert.equal(data.worker.firstLimit.phase, 'build');
+  assert.equal(data.worker.checkpoints.build.after.heapUsedMiB, 256);
 });
 test('report distinguishes watchdog failures without exporting the raw error', () => {
   const value = input();

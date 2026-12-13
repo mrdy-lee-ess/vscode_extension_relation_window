@@ -768,7 +768,7 @@ function render(state: ViewState) {
   footer.append(copilotProgress); renderCopilot(state.diagnostics?.copilot);
   diagnostics?.update(state.diagnostics, state);
   if (state.issues.length) {
-    const details = el('details', 'warning'); details.append(el('summary', '', `Analysis notices: ${state.issues.length}`), el('pre', '', state.issues.slice(0, 100).join('\n'))); footer.append(details);
+    const details = el('details', 'warning'); details.append(el('summary', '', `Analysis notices: ${state.issueCount ?? state.issues.length}`), el('pre', '', state.issues.slice(0, 100).join('\n'))); footer.append(details);
   }
   if (state.graph?.truncated) {
     const omitted = state.graph.omittedDirect;

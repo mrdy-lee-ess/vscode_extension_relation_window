@@ -18,6 +18,14 @@ test('inactive masks preserve UTF-16 offsets and CRLF', () => {
   assert.equal(masked.indexOf('z'), text.indexOf('z'));
   assert.ok(!masked.includes('wrong'));
 });
+test('directive rewrites and inactive ranges share source offsets, including spliced lines', () => {
+  const text = '#if OPT \\\r\n && X\r\nvoid wrong(){}\r\n#endif\r\nint tail;';
+  const body = text.indexOf('void');
+  const masked = maskInactive(text, [{ start: body, end: text.indexOf('#endif') }], [{ start: 0, end: body, value: '#if 0' }]);
+  assert.ok(masked.startsWith('#if 0') && !masked.includes('wrong'));
+  assert.equal(masked.indexOf('tail'), text.indexOf('tail'));
+  assert.equal(masked.indexOf('\r\n'), text.indexOf('\r\n'));
+});
 test('defined zero, source redefine and undef use the environment at each position', async () => {
   const source = '#ifdef FLAG\nvoid defined_zero(){}\n#endif\n#if FLAG\nvoid wrong(){}\n#endif\n#undef FLAG\n#define FLAG 1\n#if FLAG\nvoid active(){}\n#endif';
   const { result } = await prepare(source, ['-DFLAG=0']);
@@ -31,6 +39,25 @@ test('unknown builtins and unknown conditional redefinitions remain uncertain', 
   const masked = result.occurrences.at(-1)!.maskedText;
   assert.ok(masked.includes('void yes')); assert.ok(masked.includes('void no'));
 });
+test('merging conditional branches does not serialize unchanged macro definitions per branch', async t => {
+  const definitions = Array.from({ length: 64 }, (_, n) => '#define STABLE_' + n + ' 1').join('\n');
+  const choices = Array.from({ length: 16 }, (_, n) => `#if UNKNOWN_${n}\n#define OPTION_${n} 0\n#else\n#undef OPTION_${n}\n#endif`).join('\n');
+  const text = definitions + '\n' + choices +
+    '\n#if STABLE_5\nvoid retained(){}\n#else\nvoid discarded(){}\n#endif' +
+    '\n#ifdef OPTION_4\nvoid yes(){}\n#else\nvoid no(){}\n#endif';
+  const stringify = JSON.stringify;
+  let serialized = 0;
+  t.mock.method(JSON, 'stringify', (...args: Parameters<typeof stringify>) => {
+    const result = stringify(...args);
+    if (result?.includes('STABLE_')) serialized++;
+    return result;
+  });
+  const { result } = await prepare(text);
+  const masked = result.occurrences[0].maskedText;
+  assert.ok(masked.includes('retained') && !masked.includes('discarded'));
+  assert.ok(masked.includes('void yes') && masked.includes('void no'));
+  assert.ok(serialized < 16, `serialized stable definitions ${serialized} times`);
+});
 test('include search order and returned header defines affect following source', async () => {
   const { result } = await prepare('#include "config.h"\n#if MODE==1\nvoid yes(){}\n#else\nvoid wrong(){}\n#endif', ['-Ione', '-Itwo'],
     { 'one/config.h': '#define MODE 1', 'two/config.h': '#define MODE 2' });
@@ -38,6 +65,35 @@ test('include search order and returned header defines affect following source',
   assert.equal(result.occurrences[0].uri, 'file:///p/one/config.h');
   assert.ok(!result.occurrences.at(-1)!.maskedText.includes('wrong'));
   assert.ok(result.missingCandidates.includes('file:///p/config.h'));
+});
+test('repeated includes share stable inherited events but keep context and redefinitions separate', async () => {
+  const { result } = await prepare('#define STABLE 1\n#define FLAG 1\n#include "config.h"\n#undef FLAG\n#include "config.h"', [], {
+    'config.h': '#if FLAG\n#define ACTIVE 1\n#else\n#define INACTIVE 1\n#endif'
+  });
+  const [first, second] = result.occurrences;
+  assert.notEqual(first.key, second.key);
+  assert.equal(first.timeline[0], second.timeline[0]);
+  assert.equal(first.timeline[1].value.kind, 'define');
+  assert.equal(second.timeline[1].value.kind, 'undef');
+  assert.ok(first.maskedText.includes('define ACTIVE') && !first.maskedText.includes('define INACTIVE'));
+  assert.ok(second.maskedText.includes('define INACTIVE') && !second.maskedText.includes('define ACTIVE'));
+  for (const file of [first, second]) {
+    const define = file.timeline.find(item => !item.inherited)!.value;
+    assert.equal(define.location.context, file.key);
+    assert.ok(define.kind === 'define' && define.macro.location.context === file.key);
+  }
+});
+test('nested includes restore branch-local macro changes before testing alternatives', async () => {
+  const { result } = await prepare([
+    '#define KEEP 1', '#undef NEVER', '#if UNKNOWN', '#include "first.h"',
+    '#elif KEEP', '#define SECOND 1', '#else', '#define WRONG 1', '#endif',
+    '#ifdef KEEP', 'int on;', '#else', 'int off;', '#endif',
+    '#ifdef NEVER', 'int unreachable;', '#endif', '#ifdef SECOND', 'int maybe;', '#endif'
+  ].join('\n'), [], { 'first.h': '#if KEEP\n#undef KEEP\n#define ONLY_IN_FIRST 1\n#endif' });
+  const main = result.occurrences.at(-1)!;
+  assert.ok(main.maskedText.includes('int on;') && main.maskedText.includes('int off;'));
+  assert.ok(!main.maskedText.includes('int unreachable;') && !main.maskedText.includes('define WRONG'));
+  assert.ok(main.maskedText.includes('int maybe;'));
 });
 test('excluded header is not read and cannot be skipped in favor of a later matching header', async () => {
   const { result, reads } = await prepare('#include "config.h"\n#if MODE\nvoid yes(){}\n#else\nvoid no(){}\n#endif', ['-Ione', '-Itwo'],
@@ -52,6 +108,17 @@ test('a conventional guard prevents repeated definitions even when its initial v
   const headers=result.occurrences.filter(file=>file.uri.endsWith('/guard.h'));
   assert.equal(headers.filter(file=>file.maskedText.includes('void guarded')).length,1);
 });
+test('included macro events reuse immutable branch paths within an arm and keep alternatives separate', async () => {
+  const { result } = await prepare('#if OUTER\n#include "config.h"\n#endif', [], {
+    'config.h': '#if INNER\n#define A 1\n#define B 2\n#else\n#define C 3\n#endif'
+  });
+  const [a, b, c] = result.occurrences.at(-1)!.timeline.map(item => item.value);
+  assert.deepEqual(a.conditions, ['#if OUTER', '#if INNER']);
+  assert.deepEqual(c.conditions, ['#if OUTER', 'else of #if INNER']);
+  assert.equal(a.conditions, b.conditions);
+  assert.equal(a.branches, b.branches);
+  assert.notEqual(a.branches, c.branches);
+});
 test('idirafter cannot bypass unknown compiler default search directories',async()=>{
   const {result,reads}=await prepare('#include <config.h>\n#if MODE\nvoid yes(){}\n#else\nvoid no(){}\n#endif',['-idirafter','after'],{'after/config.h':'#define MODE 1'});
   assert.ok(!reads.includes('file:///p/after/config.h'));
@@ -60,4 +127,81 @@ test('idirafter cannot bypass unknown compiler default search directories',async
 test('angle header names preserve literal spaces',async()=>{
   const {result}=await prepare('#include <a b.h>', ['-Ione'], {'one/a b.h':'#define FOUND 1'});
   assert.ok(result.occurrences.some(file=>file.uri==='file:///p/one/a%20b.h'));
+});
+
+test('a conventional include guard prevents recursive and repeated expansion across unavailable includes', async () => {
+  const files = {
+    'api.h': '#ifndef API_H\n#define API_H\n#include <stdint.h>\n#include "nested.h"\n#include "nested.h"\nvoid api();\n#endif',
+    'nested.h': '#ifndef NESTED_H\n#define NESTED_H\n#include "api.h"\nvoid nested();\n#endif'
+  };
+  const { result } = await prepare('#include "api.h"\n#include "api.h"', [], files);
+  for (const name of ['api', 'nested'])
+    assert.equal(result.occurrences.filter(o => o.maskedText.includes('void ' + name)).length, 1);
+  assert.ok(result.issues.some(x => x.code === 'unresolved-include'));
+  assert.ok(!result.issues.some(x => x.code === 'preprocessor-limit'));
+  assert.equal(result.occurrences.at(-1)!.resolvedIncludes.length, 2);
+});
+
+test('explicit undef, independent conditional arms and unguarded tails retain their own header occurrences', async () => {
+  const files = {
+    'guard.h': '#ifndef ACTIVE_H\n#define ACTIVE_H\n#include <stdint.h>\nvoid guarded();\n#endif',
+    'tail.h': '#ifndef TAIL_H\n#define TAIL_H\n#endif\n#if UNKNOWN\nvoid tail();\n#endif'
+  };
+  for (const input of ['#include "guard.h"\n#undef ACTIVE_H\n#include "guard.h"',
+    '#if SWITCH\n#include "guard.h"\n#else\n#include "guard.h"\n#endif']) {
+    const { result } = await prepare(input, [], files);
+    assert.equal(result.occurrences.filter(o => o.maskedText.includes('void guarded')).length, 2);
+  }
+  const { result } = await prepare('#include "tail.h"\n#include "tail.h"', [], files);
+  assert.equal(result.occurrences.filter(o => o.maskedText.includes('void tail')).length, 2);
+});
+
+test('a guarded include reached via an uncertain parent does not suppress a later configuration', async () => {
+  for (const start of ['#ifndef G\n#define G\n', '#pragma once\n']) {
+    const files = {
+      'parent.h': '#ifndef P\n#define P\n#include "child.h"\n#endif',
+      'child.h': start + '#if PICK\nvoid available();\n#else\nvoid fallback();\n#endif' + (start.startsWith('#ifndef') ? '\n#endif' : '')
+    };
+    const { result } = await prepare('#if UNKNOWN\n#define P\n#endif\n#define PICK 0\n#include "parent.h"\n#undef PICK\n#define PICK 1\n#include "child.h"', [], files);
+    assert.ok(result.occurrences.some(o => o.maskedText.includes('void available')));
+    assert.ok(result.occurrences.some(o => o.maskedText.includes('void fallback')));
+  }
+});
+
+test('an indirect conditional undef may invalidate a conventional guard', async () => {
+  const { result } = await prepare('#define PICK 0\n#include "g.h"\n#undef PICK\n#define PICK 1\n#include "g.h"', [], {
+    'g.h': '#ifndef G\n#define G\n#include "drop.h"\n#if PICK\nvoid available();\n#endif\n#endif',
+    'drop.h': '#if UNKNOWN\n#undef G\n#endif'
+  });
+  assert.ok(result.occurrences.some(o => o.maskedText.includes('void available')));
+});
+
+test('speculative include replays cannot starve later headers or other translation units', async () => {
+  const f = buildFixture({ 'section.h': '#define SET_X 4\nint member;', 'tail.h': 'int final_value;' });
+  const workBudget = new AnalysisWorkBudget({ functionWork: 3, projectWork: 1000 }, true);
+  for (const name of ['a.c', 'b.c']) {
+    const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p',
+      argv: ['gcc', '-c', name], dialect: 'posix', evidence: [] }, f.fs);
+    const text = '#include "section.h"\n#if UNKNOWN\n#include "section.h"\n#endif\n#include "section.h"\n#include "tail.h"';
+    const result = await preparePreprocessorContext(unit, f.fs, text, { workBudget, eligibleHeader: () => true });
+    assert.equal(result.issues.filter(issue => issue.code === 'include-alternatives').length, 1);
+    assert.equal(result.occurrences.filter(o => o.uri.endsWith('/section.h')).length, 2);
+    assert.equal(result.occurrences.filter(o => o.uri.endsWith('/tail.h')).length, 1);
+    assert.ok(result.occurrences.at(-1)!.timeline.some(event => event.value.kind === 'include'));
+    assert.ok(!result.issues.some(issue => issue.code === 'unresolved-include'));
+  }
+});
+
+test('a direct include after a possible guarded include is never speculative work', async () => {
+  const f = buildFixture({
+    'guard.h': '#ifndef G\n#define G\n#if PICK\nvoid final();\n#else\nvoid provisional();\n#endif\n#endif'
+  });
+  const workBudget = new AnalysisWorkBudget({ functionWork: 3, projectWork: 1000 }, true);
+  const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/main.c', cwdUri: 'file:///p',
+    argv: ['gcc', '-c', 'main.c'], dialect: 'posix', evidence: [] }, f.fs);
+  const text = '#define PICK 0\n#if UNKNOWN\n#include "guard.h"\n#endif\n#undef PICK\n#define PICK 1\n#include "guard.h"';
+  const result = await preparePreprocessorContext(unit, f.fs, text, { workBudget, eligibleHeader: () => true });
+  assert.ok(result.occurrences.some(o => o.maskedText.includes('void final')));
+  assert.ok(result.occurrences.some(o => o.maskedText.includes('void provisional')));
+  assert.ok(!result.issues.some(issue => issue.code === 'include-alternatives'));
 });

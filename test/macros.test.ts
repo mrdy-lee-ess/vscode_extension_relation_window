@@ -562,6 +562,36 @@ test('memory-limited preprocessing retains source arguments and retries when pre
   assert.ok(recovered[0].references.some(ref => ref.name === 'svc' && ref.expansion));
 });
 
+test('repeated ambiguous headers retain both candidates and the final local macro override', () => {
+  const common = Array.from({ length: 32 }, (_, i) => '#define D' + i + ' ' + i + '\n').join('');
+  const index = project({
+    'a/board.h': common + '#define BOARD() board_a()\n',
+    'b/board.h': common + '#define BOARD() board_b()\n',
+    'main.c': '#define CALL() stale()\n' + '#include <board.h>\n'.repeat(626) +
+      '#undef CALL\n#define CALL() actual()\nvoid run(void){ CALL(); BOARD(); }'
+  });
+  const file = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(file.issues.filter(issue => /Macro include.*limit/.test(issue)), []);
+  const targets = new Set(file.references.filter(r => r.callKind === 'expanded').map(r => r.name));
+  assert.deepEqual(targets, new Set(['actual', 'board_a', 'board_b']));
+});
+
+test('joining ambiguous headers preserves nested include guards and guard postludes', () => {
+  const guarded = '#ifndef SKIP_BOARD_H\n#define SKIP_BOARD_H\n#define PICK() skipped()\n#endif\n#define EXTRA() postlude()\n';
+  const common = Array.from({ length: 32 }, (_, i) => '#define D' + i + ' ' + i + '\n').join('');
+  const index = project({
+    'a/board.h': '#include "guard.h"\n', 'b/board.h': '#include "guard.h"\n',
+    'a/guard.h': guarded, 'b/guard.h': guarded,
+    'a/other.h': common, 'b/other.h': common,
+    'main.c': '#define SKIP_BOARD_H\n#define PICK() correct()\n#include <board.h>\n' +
+      '#include <other.h>\n'.repeat(626) + 'void run(void){ PICK(); EXTRA(); }'
+  });
+  const file = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(file.issues.filter(issue => /Macro include.*limit/.test(issue)), []);
+  const targets = new Set(file.references.filter(r => r.callKind === 'expanded').map(r => r.name));
+  assert.deepEqual(targets, new Set(['correct', 'postlude']));
+});
+
 test('include traversal is bounded even when repeated headers produce no macro events', () => {
   const sources: Record<string, string> = { 'main.c': '#include "h18.h"\nvoid target(void){} void run(void){target();}', 'h0.h': '' };
   for (let n = 1; n <= 18; n++) sources[`h${n}.h`] = `#include "h${n-1}.h"\n#include "h${n-1}.h"\n`;
@@ -569,6 +599,18 @@ test('include traversal is bounded even when repeated headers produce no macro e
   assert.ok(file.issues.some(issue => /Macro include.*limit/.test(issue)));
   const target = calls(index).find(group => group.name === 'target'); assert.ok(target);
   assert.ok(target.sites.every(site => site.ambiguous && site.inference?.incomplete));
+});
+
+test('a true event overflow keeps the original call incomplete instead of expanding a stale definition', () => {
+  const index = project({
+    'only.h': Array.from({ length: 40 }, (_, i) => '#define D' + i + ' ' + i + '\n').join(''),
+    'main.c': '#define CALL() stale()\n' + '#include "only.h"\n'.repeat(1001) +
+      '#undef CALL\n#define CALL() actual()\nvoid run(void){ CALL(); }'
+  });
+  const file = index.files.get('file:///demo/main.c')!;
+  assert.ok(file.issues.includes('Macro include/event limit reached'));
+  assert.ok(file.references.some(r => r.name === 'CALL' && r.inference?.incomplete));
+  assert.ok(!file.references.some(r => r.callKind === 'expanded'));
 });
 
 test('incomplete include environments retain source calls without fabricated expansions', () => {
@@ -591,6 +633,21 @@ test('limited include results reuse cache identity and recover after header edit
   const recovered = analyzer.derive(edited)[0];
   assert.equal(recovered.issues.some(issue => /Macro include.*limit/.test(issue)), false);
   assert.ok(recovered.references.some(ref => ref.name === 'target' && ref.expansion));
+});
+
+test('a definition beyond the include depth cannot leave an earlier expansion in the index', () => {
+  const sources: Record<string, string> = { 'main.c': '#define CALL() stale()\n#include "h1.h"\nvoid run(void){CALL();}' };
+  for (let n = 1; n <= 65; n++) sources[`h${n}.h`] = `#include "h${n+1}.h"\n`;
+  sources['h66.h'] = '';
+  const raw = Object.entries(sources).map(([name, text]) => analyzer.analyze('file:///demo/' + name, text));
+  const callsIn = () => analyzer.derive(raw)[0].references.filter(r => r.kind === 'call');
+  assert.ok(callsIn().some(r => r.name === 'stale' && r.callKind === 'expanded'));
+  raw[66] = analyzer.analyze(raw[66].uri, '#undef CALL\n#define CALL() actual()');
+  const limited = callsIn();
+  assert.ok(!limited.some(r => r.callKind === 'expanded'));
+  assert.ok(limited.some(r => r.name === 'CALL' && r.inference?.incomplete));
+  raw[63] = analyzer.analyze(raw[63].uri, '#undef CALL\n#define CALL() actual()');
+  assert.ok(callsIn().some(r => r.name === 'actual' && r.callKind === 'expanded'));
 });
 
 test('existing include-depth limits preserve previously supported macro expansions', () => {
@@ -806,6 +863,22 @@ test('duplicate expansion paths compare changed tokens without serializing the c
   const variants = new MacroExpander(name => name === 'ALIAS' ? [macro, macro, { ...macro, body: 'other' }].map(macro => ({ macro, branches: [] })) : []).expand(tokens);
   assert.deepEqual(variants.map(v => v.tokens[0].text).sort(), ['other', 'target']);
   assert.equal(reads, 2, 'only the two remaining variants look up the tail');
+});
+
+test('guarded register blocks do not tokenize unused bodies for each translation unit', () => {
+  const defs = Array.from({ length: 1400 }, (_, i) => `#define REG_${i} (${i}U << SHIFT)`).join('\n');
+  const device = analyzer.analyze('file:///device.h',
+    `#ifndef DEVICE_H\n#define DEVICE_H\n${defs}\n#define TARGET_7() hit()\n#endif\n`);
+  let reads = 0;
+  for (const event of device.preprocessor!) if (event.kind === 'define' && event.macro.name.startsWith('REG_')) {
+    const body = event.macro.body;
+    Object.defineProperty(event.macro, 'body', { enumerable: true, get() { reads++; return body; } });
+  }
+  const files = Array.from({ length: 4 }, (_, n) => analyzer.analyze(`file:///app${n}.c`,
+    '#include "device.h"\n#define RUN(n) TARGET_##n()\nvoid hit(void){} void start(void){RUN(7);}'));
+  for (const file of analyzer.expand([device, ...files]).slice(1))
+    assert.ok(file.references.some(r => r.name === 'hit' && r.callKind === 'expanded'));
+  assert.equal(reads, 0);
 });
 
 test('a large register block keeps later definitions and token-pasted callees', async () => {

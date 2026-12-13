@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {extractStaticBuildOptions} from '../src/build-options';
 import {BuildMetadataCache,discoverBuildEntries} from '../src/build-discovery';
-import {buildEntryDialect} from '../src/build-context';
+import {buildEntryDialect, canUseCompileOptions} from '../src/build-context';
 import {buildFixture} from './build-fixtures';
 
 const entry={id:'database',rootUri:'file:///p',entryUri:'file:///p/compile_commands.json',cwdUri:'file:///p',dialect:'compilation-database' as const,args:[],evidence:[]};
@@ -66,6 +66,37 @@ test('database edits invalidate cached profiles and discovery',async()=>{
   assert.equal(cache.invalidate(entry.entryUri),true);
   const next=await cache.profile(entry,[],{});assert.notEqual(next.fingerprint,first.fingerprint);
   assert.equal(next.units[0].macroActions[0].replacement,'2');
+});
+
+for (const name of ['nano.specs', 'nosys.specs']) test(`GCC ${name} is only trusted in the absence of a local override`, async () => {
+  const record = command({ directory: '/p/build', file: '../app/a.c', arguments: ['gcc', '--specs=' + name, '-DMODE=1', '-c', '../app/a.c'] });
+  const fixture = buildFixture({ 'compile_commands.json': JSON.stringify([record]), [name]: 'unrelated root file' });
+  const fs = name === 'nano.specs' ? { ...fixture.fs, exists: async (uri: string) => fixture.texts.has(uri) } : fixture.fs;
+  const cache = new BuildMetadataCache(fs), local = 'file:///p/build/' + name;
+  const initial = await cache.profile(entry, [], {});
+  assert.equal(initial.units[0].status, 'partial');
+  assert.equal(canUseCompileOptions(initial.units[0]), true);
+  assert.ok(initial.dependencies.some(d => d.uri === local));
+  fixture.texts.set(local, '*cpp_unique_options:\n+ -UMODE -DMODE=2\n\n');
+  assert.equal(cache.invalidate(local, true), true);
+  const shadowed = await cache.profile(entry, [], {});
+  assert.notEqual(shadowed.fingerprint, initial.fingerprint);
+  assert.equal(shadowed.units[0].membership, 'included');
+  assert.equal(canUseCompileOptions(shadowed.units[0]), false);
+  fixture.texts.delete(local);
+  assert.equal(cache.invalidate(local, true), true);
+  const restored = await cache.profile(entry, [], {});
+  assert.equal(restored.fingerprint, initial.fingerprint);
+  assert.equal(canUseCompileOptions(restored.units[0]), true);
+});
+
+test('an inaccessible GCC specs path leaves the command included but its options unverified', async () => {
+  const f = buildFixture({ 'compile_commands.json': JSON.stringify([command({ arguments: ['gcc', '-specs=nano.specs', '-c', 'app/a.c'] })]) });
+  const cache = new BuildMetadataCache({ ...f.fs, exists: async () => { throw new Error('Access denied'); } });
+  const [unit] = (await cache.profile(entry, [], {})).units;
+  assert.equal(unit.membership, 'included');
+  assert.equal(canUseCompileOptions(unit), false);
+  assert.ok(unit.issues.some(i => /Cannot rule out local GCC specs/.test(i.message)));
 });
 
 test('Windows command quoting yields the same compile context as literal arguments', async () => {

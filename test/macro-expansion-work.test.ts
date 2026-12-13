@@ -41,6 +41,59 @@ test('header lookup skips names outside its index and keeps local writes and unk
   assert.equal(environment([indexed, unknown], new Set(), false, names)('unlisted', 2).length, 1);
 });
 
+test('indexed lookup bounds replay per name and discards an incomplete prefix', async () => {
+  const { environment } = await import('../src/project-analysis');
+  const { locationIn } = await import('../src/c-tokens');
+  const location = locationIn('x', 'file:///defs.h')(0, 1);
+  const directive = { kind: 'define' as const, location, conditions: [],
+    macro: { name: 'ID', location, conditions: [], body: 'first' } };
+  const writes = Array(10_000).fill(directive);
+  let reads = 0;
+  const events = Array.from({length: 8}, (_, offset) => ({
+    offset, value: directive, lookup: () => { reads++; return writes; }
+  }));
+  const issues = new Set<string>();
+  assert.equal(environment(events.slice(0, 4), issues)('ID', 8)[0].macro?.body, 'first');
+  assert.equal(issues.size, 0);
+  reads = 0;
+  const lookup = environment(events, issues);
+  assert.deepEqual(lookup('ID', 8), []);
+  assert.deepEqual(lookup('ID', 8), []);
+  assert.deepEqual([...issues], ['Macro include/event limit reached']);
+  assert.equal(reads, 5);
+});
+
+test('basic navigation bounds the combined writes of the final candidate include', async () => {
+  const { bindMacroReferences } = await import('../src/project-analysis');
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const raw = parser.analyze('file:///demo/main.c', '#include <board.h>\nvoid run(void){ PICK(); }');
+  const header = (name: string, count: number) => {
+    const file = parser.analyze('file:///demo/' + name + '/board.h', '#define PICK() ' + name + '()\n');
+    file.preprocessor = Array(count).fill(file.preprocessor![0]);
+    return file;
+  };
+  const bind = (count: number) => bindMacroReferences([raw, header('first', 20_000), header('second', count)], parser.analyze)[0];
+  const limit = 'Macro definition lookup/event limit reached';
+  assert.ok(!bind(20_000).issues.includes(limit));
+  const over = bind(20_001);
+  assert.ok(over.issues.includes(limit));
+  const ref = over.references.find(ref => ref.name === 'PICK')!;
+  assert.equal(ref.macroUncertain, true);
+  assert.equal(ref.macroIds?.length, 2);
+});
+
+test('repeated candidate headers cannot hide excess writes to a token-pasted name', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const header = (name: string) => parser.analyze('file:///demo/' + name + '/board.h',
+    ('#undef PICK\n#define PICK() ' + name + '()\n').repeat(16));
+  const raw = parser.analyze('file:///demo/main.c', '#include <board.h>\n'.repeat(626) +
+    '#define MAKE(a,b) a##b\nvoid run(void){ MAKE(PI,CK)(); }');
+  const [result] = parser.expand([raw, header('first'), header('second')]);
+  assert.ok(result.issues.includes('Macro include/event limit reached'));
+  assert.ok(result.references.some(ref => ref.kind === 'call' && ref.inference?.incomplete));
+  assert.ok(!result.references.some(ref => ref.callKind === 'expanded'));
+});
+
 test('duplicate macro choices compare shared token origins once and retain distinct origins', async () => {
   const { MacroExpander } = await import('../src/macro-expansion');
   const { tokenizeC, locationIn } = await import('../src/c-tokens');

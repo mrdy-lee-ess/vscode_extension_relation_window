@@ -1231,14 +1231,15 @@ try {
   assert.ok(await page.locator('.relation').isVisible());
   assert.equal(await divider.isVisible(), false);
   await page.setViewportSize({ width: 900, height: 500 });
-  await configure({issues:fixture.limitNotices});
+  await configure({issues:fixture.limitNotices, issueCount:43443});
+  assert.equal(await page.locator('footer summary').textContent(), 'Analysis notices: 43443');
   await page.locator('footer summary').click();
   assert.match(await page.locator('footer pre').textContent(), /update.*Callback mutation limit/);
   assert.match(await page.locator('footer pre').textContent(), /stage=propagation.*evaluations=/s);
   assert.match(await page.locator('footer pre').textContent(), /first omitted=.*data\[256\]/);
   assert.match(await page.locator('footer pre').textContent(), /update.*runs=\d+.*cache hits=\d+/);
   await page.screenshot({path:'output/playwright/callback-limit-locations.png',fullPage:true});
-  await configure({issues:[]});
+  await configure({issues:[],issueCount:0});
   const MiB = 1024 * 1024, at = Date.now();
   const memory = used => ({ at, heapUsed: used * MiB, heapLimit: 2048 * MiB, external: 128 * MiB });
   const diagnostics = { environment: 'linux x64 · wsl · VS Code test', host: memory(180), worker: {
@@ -1257,6 +1258,10 @@ try {
     await configure({diagnostics:{...diagnostics,index:{deferredUpdate:{at:at+3_600_000,files:3},basicWaitReason,callbackAnalysis:{paused:false,running:false}}}});
     assert.ok(await updateNow.isDisabled(), 'Update now respects '+basicWaitReason);
   }
+  await configure({diagnostics:{...diagnostics,index:{callbackAnalysis:{
+    paused:false,running:false,limited:true,macroFiles:3,callbackFiles:1
+  }}}});
+  assert.ok(await page.getByText('Macros limited in 3 files · Callbacks limited in 1 file',{exact:true}).isVisible());
   for(const [paused,limited,outcome,label,action] of [
     [false,true,'work','Local analysis limited','Re-run local'],
     [false,true,'completed','Local analysis limited','Re-run local'],
@@ -1331,6 +1336,13 @@ try {
   await diagnosticDialog.getByRole('button', { name: 'Close' }).click();
   await configure({ diagnostics });
   assert.equal(await diagnosticDialog.isVisible(), false, 'dismissing the same incident is respected');
+  diagnostics.worker.phases = { sources: diagnostics.worker.phases.sources, build: { before: memory(240), after: memory(1300) } };
+  diagnostics.worker.firstLimit = { phase: 'build', sample: { ...memory(1300), at: at + 1 } };
+  await configure({ diagnostics });
+  assert.match(await diagnosticDialog.textContent(), /First budget hit: Build preprocessing/);
+  assert.match(await diagnosticDialog.getByRole('row').filter({ hasText: 'Build preprocessing' }).textContent(), /1300\.0 MiB/);
+  assert.doesNotMatch(await diagnosticDialog.textContent(), /In progress/);
+  await diagnosticDialog.getByRole('button', { name: 'Close' }).click();
   diagnostics.workerError = 'Worker terminated due to reaching memory limit: JS heap out of memory';
   await configure({ diagnostics });
   assert.ok(await diagnosticDialog.isVisible());

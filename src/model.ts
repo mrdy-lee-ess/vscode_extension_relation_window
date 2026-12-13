@@ -89,6 +89,7 @@ export interface CallbackProgress {
 }
 export interface CallbackAnalysisOptions {
   archivedFlowWeight?: number;
+  onFileProgress?: () => void;
   storageLimit?: number;
   workLimits?: import('./analysis-budget').AnalysisWorkLimits;
   workBudget?: import('./analysis-budget').AnalysisWorkBudget;
@@ -107,8 +108,13 @@ export interface CallbackDiagnostic {
     retained: number; omitted: string; sample: string[] };
   costs?: { symbol: string; location?: Location; runs: number; cacheHits: number; evaluations: number; elapsedMs: number; invalidations?: Partial<Record<'first-run' | 'parameters' | 'heap' | 'callees' | 'regions' | 'shapes', number>> }[];
 }
+export interface BuildMacroSummary {
+  macros: { name: string; body: string }[];
+  macrosTruncated: boolean;
+}
 export interface FileAnalysis {
-  context?: { profileId: string; unitId: string; key: string; configurationFingerprint?: string; prepared: import('./preprocessor-context').PreparedOccurrence };
+  context?: { profileId: string; unitId: string; key: string; configurationFingerprint?: string;
+    prepared: import('./preprocessor-context').PreparedOccurrence; macroSummary?: BuildMacroSummary };
   analysisPolicy?: FileAnalysisPolicy;
   uri: string; text: string; symbols: SymbolRecord[]; references: ReferenceRecord[];
   includes: string[]; issues: string[]; systemIncludes?: string[]; includeSites?: { start: number; system: boolean; conditional: boolean }[];
@@ -128,6 +134,26 @@ export interface FileAnalysis {
   callbackRegistrations?: ReferenceRecord[];
   callbackDiagnostics?: CallbackDiagnostic[];
   statementConditions?: { start: number; conditions: string[] }[];
+}
+// Navigation snapshots carry only the inherited definitions used in AI prompts.
+// Keep their order and bounds identical when inspecting full analysis facts.
+export function inheritedMacroSummary(context: NonNullable<FileAnalysis['context']>): BuildMacroSummary {
+  if (context.macroSummary) return context.macroSummary;
+  const macros: BuildMacroSummary['macros'] = [];
+  let macrosTruncated = false;
+  for (const event of context.prepared.timeline ?? []) {
+    if (!event.inherited || event.value.kind !== 'define') continue;
+    if (macros.length === 16) { macrosTruncated = true; break; }
+    const { name, body } = event.value.macro;
+    if (name.length > 64 || body.length > 128) { macrosTruncated = true; continue; }
+    macros.push({ name, body });
+  }
+  return { macros, macrosTruncated };
+}
+// A paged table may decode into a different array on each read. Revisions
+// that share its accessor still publish exactly the same symbols.
+export function symbolRevision(file: FileAnalysis): object {
+  return Object.getOwnPropertyDescriptor(file, 'symbols')?.get ?? file.symbols;
 }
 export const fileKey = (file: FileAnalysis) => file.context?.key ?? file.uri;
 export const locationKey = (location: Location) => location.context ?? location.uri;

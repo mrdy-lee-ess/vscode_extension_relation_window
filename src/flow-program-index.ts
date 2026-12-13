@@ -24,24 +24,32 @@ export function readFormal(program: FlowProgram, name: Name, read: number[]) {
     if (n >= 0 && !read.includes(n)) read.push(n);
   }
 }
+export type FlowRow = Pick<FlowProgram, 'body' | 'locals'>;
 interface ProgramIndex {
   locals: string[];
   persistent: FlowLocal[];
   arguments?: string[];
   read: number[];
+  page?: () => FlowRow[];
+  row: number;
 }
 export const pagedFlow = new WeakMap<FlowProgram, ProgramIndex>();
 const emptyNames: string[] = [], emptyLocals: FlowLocal[] = [], emptyReads: number[] = [];
+export function detachText(value: string) {
+  return Buffer.from(value, 'utf16le').toString('utf16le');
+}
 // Scan live bodies before spilling them. Share recurring names and parameter
 // lists within this page, and fall back to the body when the name filter fills.
-export function indexFlowPage(programs: FlowProgram[]) {
+export function indexFlowPage(programs: FlowProgram[], page?: () => FlowRow[]) {
   const strings = new Map<string, string>(), argumentNames = new Map<string, string[]>(), formals = new Map<string, number[]>();
   function intern(name: string) {
     const found = strings.get(name);
     if (found !== undefined) return found;
-    strings.set(name, name); return name;
+    // A sliced identifier can otherwise pin its entire translation unit.
+    const owned = detachText(name);
+    strings.set(owned, owned); return owned;
   }
-  for (const program of programs) {
+  for (const [row, program] of programs.entries()) {
     const names = new Set<string>(), read: number[] = [];
     visitArguments(program.body, call => {
       for (const arg of call.args) if (names.size <= 16) literalArguments(arg, name => {
@@ -61,7 +69,11 @@ export function indexFlowPage(programs: FlowProgram[]) {
       formals.set(key, used);
     }
     const persistent = program.locals.filter(local => local.persistent);
-    pagedFlow.set(program, { locals: program.locals.length ? program.locals.map(local => intern(local.name)) : emptyNames,
-      persistent: persistent.length ? persistent : emptyLocals, arguments: args, read: used });
+    // Local IDs start with the function ID, including the full source URI.
+    // Share that prefix and keep only an independent copy of the suffix.
+    if (page && program.params.length) program.params = program.params.map(id =>
+      id.startsWith(program.id) ? program.id + detachText(id.slice(program.id.length)) : detachText(id));
+    pagedFlow.set(program, { page, row, locals: program.locals.length ? program.locals.map(local => intern(local.name)) : emptyNames,
+      persistent: persistent.length ? structuredClone(persistent) : emptyLocals, arguments: args, read: used });
   }
 }

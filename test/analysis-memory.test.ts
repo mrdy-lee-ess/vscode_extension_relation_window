@@ -18,11 +18,13 @@ import { bindMacroReferences, environment, includedSignatures } from '../src/pro
 import fs, { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { reviseAnalysis, WorkerReferences } from '../src/worker-references';
+import { localNames, persistentLocals, readSymbolPage, reviseAnalysis, WorkerReferences, workerSymbolPageSize } from '../src/worker-references';
+import { pagedFlow } from '../src/flow-program-index';
 import { IncrementalAnalysis } from '../src/incremental-analysis';
 import { CallbackContextBuilder } from '../src/copilot-context';
 
 const create = () => createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+
 test('a register header retains one branch path per conditional arm', async () => {
   const parser = await create();
   const registers = Array.from({ length: 512 }, (_, i) => '#define REG_' + i + ' ' + i).join('\n');
@@ -139,15 +141,19 @@ test('the first incremental edit releases decoded references while the component
   assert.equal(incremental.derive(edited, () => assert.fail('unchanged files were analyzed again'))[0], caller);
 });
 
-test('callback context reads a paged symbol table once per file', async t => {
+test('callback context reads a paged symbol table once even when calls alternate between pages', async t => {
   const parser = await create(), paged = new RelationIndex('paged');
   t.after(() => paged.dispose());
-  const uri = 'file:///bindings.h';
-  paged.update(parser.analyze(uri, Array.from({ length: 512 }, (_, i) => 'int g' + i + ';').join('\n')));
+  const uri = 'file:///bindings.c';
+  const definitions = Array.from({ length: 260 }, (_, i) => 'void f' + i + '(void){}').join('\n');
+  paged.update(parser.analyze(uri, definitions + '\nvoid run(void){' + 'f0();f259();'.repeat(8) + '}'));
   const file = paged.files.get(uri)!, read = Object.getOwnPropertyDescriptor(file, 'symbols')!.get!;
   let reads = 0;
   Object.defineProperty(file, 'symbols', { get() { reads++; return read.call(file); } });
-  new CallbackContextBuilder().addFile(file);
+  const context = new CallbackContextBuilder();
+  context.addFile(file);
+  context.collectSites(file);
+  assert.equal(context.sites.length, 0);
   assert.equal(reads, 1, 'bindings and context should share decoded symbol objects');
 });
 
@@ -651,6 +657,46 @@ test('opaque traversal queues a shared pointee only once per call', async () => 
   assert.ok(checks < width + 64, 'repeated queue visits: ' + checks);
 });
 
+test('paged program hints and parameter IDs do not retain the source behind identifier slices', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-flow-names-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  function retainProgram() {
+    const text = '/*' + 'x'.repeat(6 * 1024 ** 2) + '*/\nvoid run(int long_parameter_name){' +
+      'static int persistent_variable_name; int ordinary_variable_name;' + 'register_handler(long_callback_name);'.repeat(140) + '}';
+    const file = store.retain(parser.analyze('file:///retained.c', text));
+    return file.programs![0];
+  }
+  await collect();
+  const before = process.memoryUsage().heapUsed;
+  const program = retainProgram();
+  store.clear();
+  await collect();
+  const retained = process.memoryUsage().heapUsed - before;
+  assert.deepEqual(localNames(program), ['long_parameter_name', 'persistent_variable_name', 'ordinary_variable_name']);
+  assert.deepEqual(pagedFlow.get(program)?.arguments, ['long_callback_name']);
+  assert.equal(persistentLocals(program)[0].name, 'persistent_variable_name');
+  assert.equal(program.params[0], program.locals[0].id);
+  assert.ok(retained < 3 * 1024 ** 2, 'program hints retained ' + retained + ' bytes');
+});
+
+test('paged programs share accessors while retaining independent bodies and locals', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-flow-readers-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  const file = parser.analyze('file:///readers.c', 'void first(int a){' + 'f(a);'.repeat(100) + '}void second(int b){g(b);}');
+  const [first, second] = file.programs!;
+  const expected = structuredClone(file.programs!);
+  store.retain(file);
+  for (const field of ['body', 'locals'] as const) {
+    const get = Object.getOwnPropertyDescriptor(first, field)!.get;
+    assert.ok(get);
+    assert.equal(get, Object.getOwnPropertyDescriptor(second, field)!.get);
+  }
+  store.clear();
+  assert.deepEqual(file.programs, expected);
+});
+
 test('raw and expanded flow pages release bodies, locals and large initializers without changing callbacks', async t => {
   const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-flow-pages-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
@@ -696,7 +742,7 @@ test('sparse callback inference can emit saved argument evidence after releasing
       return values;
     } });
   });
-  assert.ok(callbackGraph([file], index, args, {}, () => false, id => { retired = id === program.id; }, () => {}, () => { releases++; }));
+  assert.ok(callbackGraph([file], index, args, {}, () => false, id => { retired = id === program.id; }, () => {}, () => assert.fail('unexpected target limit'), () => { releases++; }));
   assert.equal(releases, 1);
   assert.ok(retired);
   const [row] = args.forFile(uri);
@@ -911,4 +957,169 @@ test('binding layouts share the ordered fields of one aggregate and refresh afte
   assert.deepEqual(updated.map(field => field.name), ['two', 'three']);
   assert.equal(updated, again);
   assert.notEqual(first, updated);
+});
+
+test('paged analysis releases medium reference and initializer tables and reloads callback evidence', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-medium-tables-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true), uri = 'file:///registry.c';
+  const text = 'void handle(void){}\n' + Array.from({ length: 32 }, (_, i) =>
+    'void (*slot' + i + ')(void) = handle;').join('\n') + '\nvoid run(void){slot0();}';
+  const expected = parser.analyze(uri, text), actual = store.retain(parser.analyze(uri, text));
+  assert.ok(actual.references.length >= 24 && actual.references.length < 128);
+  for (const field of ['references', 'initializers'] as const) {
+    assert.ok(Object.getOwnPropertyDescriptor(actual, field)?.get, field);
+    store.clear();
+    assert.deepEqual(actual[field], expected[field]);
+  }
+  const [ordinary] = parser.derive([expected]);
+  const [paged] = parser.derive([actual]);
+  store.clear();
+  assert.deepEqual(paged.references, ordinary.references);
+  assert.deepEqual(paged.callbackRegistrations, ordinary.callbackRegistrations);
+});
+
+test('included signature reparsing keeps worker source and reference pages across analysis passes', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-signatures-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true), uri = 'file:///main.c';
+  const text = '#include "decl.h"\nvoid regular(void){' + 'target();'.repeat(300) +
+    '}\nFN(int, run) { ' + 'target();'.repeat(200) + ' return 1; }\n';
+  const header = parser.analyze('file:///decl.h', '#define FN(ret,name) static ret name(void)\n');
+  const [expected] = parser.basic([parser.analyze(uri, text), header]);
+  assert.equal(Object.getOwnPropertyDescriptor(expected, 'references')?.get, undefined);
+  const raw = store.retain(parser.analyze(uri, text));
+  assert.equal(raw.references.length, 300);
+  const [basic] = parser.basic([raw, header]), [expanded] = parser.expand([raw, header]);
+  store.clear();
+  for (const file of [basic, expanded]) {
+    assert.equal(file.references.length, 500);
+    assert.ok(Object.getOwnPropertyDescriptor(file, 'references')?.get, 'reparsed references stayed resident');
+    assert.ok(Object.getOwnPropertyDescriptor(file, 'text')?.get, 'reparsed source stayed resident');
+    assert.equal(file.text, text);
+    assert.deepEqual(file.symbols, expected.symbols);
+  }
+  assert.deepEqual(basic.references, expected.references);
+  assert.equal(parser.basic([raw, header])[0], basic);
+});
+
+test('worker source pages release parsed tables and preserve macros, arguments and callbacks through revisions', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-sources-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true), uri = 'file:///경로/caller.c';
+  const text = '#if BOARD\n' + Array.from({ length: 96 }, (_, i) => '#define FLAG_' + i + ' ' + i).join('\n') +
+    '\n#endif\n#define RUN(x) x()\ntypedef void (*CB)(void); void accept(CB); void target(void){}\n' +
+    Array.from({ length: 64 }, (_, i) => 'void run_' + i + '(void){\n#if BOARD\naccept(target);\n#endif\nCB cb=target;RUN(cb);}\n').join('');
+  const input = () => parser.analyze(uri, text);
+  const expected = input(), file = input(), first = file.programs![0];
+  const fields = ['symbols', 'preprocessor', 'functions', 'directives', 'statementConditions'] as const;
+  const original = fields.map(key => new WeakRef(file[key]!));
+  store.retain(file);
+  const revision = reviseAnalysis(file, { issues: ['edited'] });
+  for (const key of [...fields, 'text'] as const) {
+    const get = Object.getOwnPropertyDescriptor(file, key)?.get;
+    assert.ok(get, key + ' was not paged');
+    assert.equal(Object.getOwnPropertyDescriptor(revision, key)?.get, get);
+  }
+  await collect();
+  for (const ref of original) assert.equal(!!ref.deref(), false, 'kept the parsed table alive');
+  const loaded = fields.map(key => new WeakRef(file[key]!));
+  assert.equal(file.preprocessor![0].branches, file.preprocessor![1].branches);
+  assert.equal(file.symbols, revision.symbols);
+  assert.equal(file.programs![0], first);
+  store.clear();
+  await collect();
+  for (const ref of loaded) assert.equal(!!ref.deref(), false, 'kept a decoded table after clear');
+  for (const key of fields) assert.deepEqual(revision[key], expected[key]);
+  const navigation = Object.defineProperties({}, Object.getOwnPropertyDescriptors(revision)) as typeof file;
+  navigation.text = '';
+  assert.equal(navigation.text, '');
+  assert.equal(file.text, text);
+  assert.equal(revision.text, text);
+  const [actual] = parser.derive([file]);
+  assert.ok(Object.getOwnPropertyDescriptor(actual, 'functionArguments')?.get);
+  store.clear();
+  const [baseline] = parser.derive([expected]);
+  assert.deepEqual(actual.references, baseline.references);
+  assert.deepEqual(actual.functionArguments, baseline.functionArguments);
+  assert.deepEqual(actual.callbackRegistrations, baseline.callbackRegistrations);
+});
+
+test('worker source revisions do not reopen unchanged pages or overwrite previous symbols', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-revisions-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  const raw = store.retain(parser.analyze('file:///before.c', 'int variable;\n'.repeat(256)));
+  const symbols = raw.symbols.map(s => ({ ...s, name: 'updated' }));
+  store.clear();
+  const reads = t.mock.method(fs, 'readFileSync');
+  const edited = reviseAnalysis(raw, { symbols });
+  const derived = reviseAnalysis(edited, { issues: ['new notice'] });
+  assert.equal(reads.mock.callCount(), 0);
+  assert.ok(Object.getOwnPropertyDescriptor(edited, 'symbols')?.get);
+  assert.notEqual(Object.getOwnPropertyDescriptor(raw, 'symbols')?.get, Object.getOwnPropertyDescriptor(edited, 'symbols')?.get);
+  assert.equal(derived.symbols, edited.symbols);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(raw.symbols[0].name, 'variable');
+  assert.deepEqual(derived.symbols, symbols);
+  const tiny = parser.analyze('file:///small.c', 'int x;');
+  const original = tiny.symbols;
+  assert.equal(store.retain(tiny).symbols, original);
+});
+
+test('worker bindings read one symbol block and keep shared pages alive after replacing a file', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-symbol-blocks-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  const count = 3 * workerSymbolPageSize + 2;
+  function revise() {
+    const file = store.retain(parser.analyze('file:///symbols.h', Array.from({ length: count }, (_, i) => 'int f' + i + ';').join('\n')));
+    return { revised: reviseAnalysis(file, { issues: ['edited'] }), original: new WeakRef(file) };
+  }
+  const { revised, original } = revise();
+  await collect();
+  assert.equal(original.deref(), undefined);
+  const bindings = new RelationIndex('bindings'), decoded = revised.symbols;
+  bindings.update(revised, decoded);
+  store.clear();
+  const reads = t.mock.method(fs, 'readSync');
+  assert.deepEqual(bindings.symbol(decoded.at(-1)!.id), decoded.at(-1));
+  assert.equal(reads.mock.callCount(), 1, 'worker lookup retained the whole decoded table');
+  const last = readSymbolPage(revised, 3 * workerSymbolPageSize)!;
+  assert.deepEqual(last.map(row => row.name), ['f' + (count - 2), 'f' + (count - 1)]);
+  assert.equal(readSymbolPage(revised, 3 * workerSymbolPageSize), last);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(readSymbolPage(revised, 0)![0].name, 'f0');
+  assert.equal(reads.mock.callCount(), 2);
+  assert.deepEqual(last, revised.symbols.slice(-2));
+});
+
+test('worker source cache evicts old decoded tables by uncompressed size', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-eviction-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  const file = store.retain(parser.analyze('file:///saved.h', 'int variable;\n'.repeat(32)));
+  const initial = file.symbols;
+  for (let i = 0; i < 4; i++) {
+    const large = reviseAnalysis(file, { text: String(i).repeat(7 * 1024 ** 2) });
+    assert.equal(large.text[0], String(i));
+  }
+  assert.ok(file.symbols !== initial);
+  assert.deepEqual(file.symbols, initial);
+});
+
+test('worker source pages preserve guard conditions and quoted and system include paths', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-includes-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  const text = '#ifndef HEADER_INCLUDED\n#define HEADER_INCLUDED\n#include "설정/configuration.h"\n' +
+    '#include <vendor/board_specific.h>\n/*' + '긴 설명'.repeat(1500) + '*/\n#endif\n';
+  const input = () => parser.analyze('file:///config.h', text);
+  const expected = input(), file = store.retain(input());
+  store.clear();
+  assert.equal(file.text, text);
+  assert.equal(file.guard?.name, 'HEADER_INCLUDED');
+  assert.deepEqual(file.guard, expected.guard);
+  assert.deepEqual(file.includes, ['설정/configuration.h', 'vendor/board_specific.h']);
+  assert.deepEqual(file.systemIncludes, ['vendor/board_specific.h']);
 });

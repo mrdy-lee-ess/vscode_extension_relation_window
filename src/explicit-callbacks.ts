@@ -217,6 +217,7 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       }
       if (value.kind === 'name') {
         if (value.localId) return aliases.get(value.localId) ?? { root: value.localId, path: [], evidence: [], address: false };
+        if (!index.mayHaveVariable(value.name)) return undefined;
         const symbols = resolve(value);
         if (symbols.length === 1 && symbols[0].kind === 'variable') return { root: symbols[0].id, path: [], evidence: [], address: false };
       }

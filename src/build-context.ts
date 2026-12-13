@@ -4,6 +4,7 @@ export interface BuildEvidence { uri: string; line: number; expression: string }
 export interface BuildIssue { code: string; message: string; evidence?: BuildEvidence }
 export interface BuildFileSystem {
   readText(uri: string): Promise<string | undefined>;
+  exists?(uri: string): Promise<boolean>;
   list(uri: string): Promise<readonly { uri: string; kind: 'file' | 'directory' | 'link' }[]>;
 }
 export interface BuildEntry {
@@ -37,6 +38,19 @@ export interface BuildProfile {
 }
 export interface BuildEpoch { profileId: string; fingerprint: string; contextRevision: number; sourceRevision: number }
 export interface BuildSourceScope { rootUri: string; include: string[]; exclude: string[]; nocase?: boolean }
+// Standard embedded GCC specs leave driver defaults unknown. Any other gap
+// (including a missing response file) can change the explicit options themselves.
+export function canUseCompileOptions(unit: CompileUnitContext): boolean {
+  return unit.membership === 'included' && (unit.status === 'resolved' ||
+    unit.compiler === 'gcc' && unit.status === 'partial' && unit.issues.length > 0 &&
+    unit.issues.every(issue => issue.code === 'gcc-driver-specs'));
+}
+export function countUsableCompileCommands(profile: BuildProfile, sourceUris: readonly string[]): number {
+  if (!profile.units.length) return 0;
+  const sources = new Set(sourceUris.map(uri => canonicalBuildUri(uri)));
+  return profile.units.filter(unit => canUseCompileOptions(unit) && sources.has(canonicalBuildUri(unit.sourceUri))).length;
+}
+
 // Observed RBMS Diab 5.9.6.7 option forms. Target/dialect builtins remain unknown.
 const diabCompileOptions = new Set([
   '-tPPCE200Z4251N3VES:simple', '-Xdialect-ansi', '-XO', '-Xsize-opt',
@@ -45,6 +59,14 @@ const diabCompileOptions = new Set([
   '-ee1481', '-ei1827', '-ei1711', '-ei1546', '-ei1606', '-ei1824', '-Xmacro-undefined-warn',
   '-W:as:,-l', '-Wa,-Xisa-vle', '-Xmake-dependency=4', '-Xlint=0x50', '-Xstop-on-warning'
 ]);
+function recognizedCompileOption(compiler: 'gcc' | 'diab', arg: string): boolean {
+  if (compiler === 'diab') return diabCompileOptions.has(arg) || /^(?:-c|-S|-E|-g\d*|-O\d*|-w)$/.test(arg);
+  // -Wp,... forwards arbitrary arguments to the preprocessor.
+  return /^(?:-c|-S|-E|-g\w*|-O\w*|-pedantic|-pipe|-M(?:D|MD|P)?)$/.test(arg) ||
+    /^-W(?!p,)[\w=,-]*$/.test(arg) || /^-std=[\w+]+$/.test(arg) || /^-m[\w=.+-]+$/.test(arg) ||
+    /^-f(?:no-)?(?:un)?signed-(?:char|bitfields)$/.test(arg) ||
+    /^-f(?:no-)?(?:builtin|common|strict-aliasing|function-sections|data-sections|omit-frame-pointer|unwind-tables|asynchronous-unwind-tables)$/.test(arg);
+}
 export function fingerprintBuildInput(value: unknown): string {
   const normalize = (item: unknown): unknown => Array.isArray(item) ? item.map(normalize) : item && typeof item === 'object'
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)).map(([key, child]) => [key, normalize(child)])) : item;
@@ -127,6 +149,7 @@ export async function normalizeCompileContext(invocation: CompileInvocation, fs:
     return out;
   }
   const args = await response(invocation.argv.slice(1));
+  const specs = new Set<string>();
   if (compiler === 'unknown') issue('unsupported-compiler-options', `Compiler options have not been verified for ${binary || 'this command'}`);
   for (let n = 0; n < args.length && compiler !== 'unknown'; n++) {
     const arg = args[n];
@@ -148,11 +171,33 @@ export async function normalizeCompileContext(invocation: CompileInvocation, fs:
         else unit.forcedInputs.push({ kind: forced === '-imacros' ? 'macros' : 'header', uri });
       } else if (arg === '-o') { const output = args[++n]; if (output) unit.outputUri = resolveBuildUri(invocation.cwdUri, output); else issue('missing-option-value', 'Missing output path'); }
       else if (/^-M[FQT]/.test(arg)) {if(arg.length===3&&!args[++n])issue('missing-option-value',`Missing dependency output: ${arg}`);}
-      else if (arg === '-x') { if (!args[++n]) issue('missing-option-value', 'Missing language'); }
-      else if (arg.startsWith('-') && !(compiler==='diab'&&diabCompileOptions.has(arg)) && !(compiler==='diab'?/^(?:-c|-S|-E|-g\d*|-O\d*|-w)$/ : /^(?:-c|-S|-E|-g\w*|-O[\w]*|-W[\w=,-]*|-std=[\w+]+|-f(?:no-)?(?:builtin|common|strict-aliasing|function-sections|data-sections|omit-frame-pointer|unwind-tables|asynchronous-unwind-tables)|-m[\w=.+-]+|-M(?:D|MD|P)?|-pipe)$/).test(arg))
+      else if (arg === '-x') {
+        const language = args[++n];
+        if (!language) issue('missing-option-value', 'Missing language');
+        else if (compiler === 'gcc' && language !== 'c' && language !== 'none') issue('unsupported-option', `Unsupported input language: ${language}`);
+      } else if (compiler === 'gcc' && /^--?specs=(?:nano|nosys)\.specs$/.test(arg)) {
+        specs.add(arg.slice(arg.indexOf('=') + 1));
+        issue('gcc-driver-specs', `GCC driver defaults and system search paths are unverified for ${arg}`);
+      } else if (arg.startsWith('-') && !recognizedCompileOption(compiler, arg))
         issue(compiler==='diab'?'unsupported-compiler-options':'unsupported-option', `Option semantics not resolved: ${arg}`);
     }
   }
+  // GCC can load a bare specs filename from the invocation directory. A local
+  // file can replace even explicit -D/-I options, regardless of its name.
+  for (const name of specs) {
+    const uri = resolveBuildUri(invocation.cwdUri, name);
+    let present: boolean | undefined;
+    try { present = fs.exists ? await fs.exists(uri) : await fs.readText(uri) !== undefined; }
+    catch (error) {
+      if (['ENOENT', 'FileNotFound'].includes((error as { code?: string })?.code ?? '')) present = false;
+    }
+    unit.dependencies.push({ uri, digest: fingerprintBuildInput(present ?? null) });
+    if (present !== false) issue('unsupported-option', present
+      ? `Local GCC specs may override explicit options: ${uri}`
+      : `Cannot rule out local GCC specs: ${uri}`);
+  }
+  if (specs.has('nano.specs') && unit.includeSearch.some(directory => directory.kind === 'system'))
+    issue('unsupported-option', 'nano.specs may add a system directory before explicit -isystem paths.');
   unit.id = fingerprintBuildInput([invocation.profileId, invocation.sourceUri, unit.outputUri, invocation.cwdUri, invocation.argv]);
   unit.fingerprint = fingerprintBuildInput({ ...unit, id: undefined, fingerprint: undefined, evidence: undefined });
   return unit;

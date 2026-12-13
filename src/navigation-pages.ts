@@ -4,7 +4,7 @@ import path from 'node:path';
 import { deserialize, serialize } from 'node:v8';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { SearchRevision, SearchStore } from './search-store';
-import { FileAnalysis, ReferenceRecord, SymbolRecord } from './model';
+import { FileAnalysis, ReferenceRecord, SymbolRecord, inheritedMacroSummary } from './model';
 import { createScratchDirectory } from './scratch-directory';
 
 type Row = SymbolRecord | ReferenceRecord;
@@ -67,7 +67,7 @@ function queryPacket(packet: NavigationPacket, source?: Block) {
   return JSON.stringify({ uri, projectScoped, includes, systemIncludes, includeSites, guard, navigation, issues: [],
     text: navigation.source ? '' : packet.text, symbols: packet.symbols, references: packet.references,
     functionArguments: packet.functionArguments, callbackRegistrations: packet.callbackRegistrations,
-    context: context && { ...context, prepared: { key: context.key, uri, text: '', maskedText: '',
+    context: context && { ...context, macroSummary: undefined, prepared: { key: context.key, uri, text: '', maskedText: '',
       entryEnvironmentFingerprint: '', inactive: [], timeline: [], resolvedIncludes: context.prepared.resolvedIncludes } } } satisfies NavigationPacket);
 }
 
@@ -108,8 +108,18 @@ function readSymbolPages(entry: PublishedSymbols) {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
+function compactNavigationContext(context: NonNullable<FileAnalysis['context']>) {
+  if (context.macroSummary) return context;
+  // Avoid reading paged preprocessing text. Navigation reads the file's own source.
+  const { key, uri, entryEnvironmentFingerprint, inactive, resolvedIncludes, macrosOnly } = context.prepared;
+  return { ...context, macroSummary: inheritedMacroSummary(context), prepared: {
+    key, uri, entryEnvironmentFingerprint, inactive, resolvedIncludes, macrosOnly, text: '', maskedText: '', timeline: []
+  } };
+}
+
 export function encodeNavigation(file: FileAnalysis, store?: SearchStore, symbolCache?: PublishedSymbolPages): FileAnalysis {
   const { text, symbols, references, functionArguments, callbackRegistrations, ...metadata } = file;
+  if (metadata.context) metadata.context = compactNavigationContext(metadata.context);
   const records = { symbols, references, functionArguments, callbackRegistrations };
   const shared = !!store?.navigationFormat && store.filename !== ':memory:';
   // Across runtimes the host may write with a newer V8 format than the engine can read.
@@ -118,7 +128,7 @@ export function encodeNavigation(file: FileAnalysis, store?: SearchStore, symbol
   const largeTable = symbols.length + references.length >= pageSize || shared && navigationFields.some(field => records[field]?.length);
   const pageSource = store && store.filename !== ':memory:' && (shared || !file.context) && text.length >= sourceThreshold;
   if (!largeTable && !pageSource) {
-    if (!store) return file;
+    if (!store) return metadata.context ? { ...metadata, text, ...records } : file;
     const packet: NavigationPacket = { ...metadata, text, ...records, navigation: { search: store.write(records), pages: {} } };
     return packet;
   }

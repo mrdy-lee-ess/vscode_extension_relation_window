@@ -1,4 +1,8 @@
 import type { Diagnostics } from '../src/diagnostics';
+function limitSummary(macroFiles = 0, callbackFiles = 0) {
+  const count = (name: string, n: number) => n ? `${name} limited in ${n} file${n === 1 ? '' : 's'}` : '';
+  return [count('Macros', macroFiles), count('Callbacks', callbackFiles)].filter(Boolean).join(' · ') || 'Local analysis limited';
+}
 export function createLocalProgress(send:(type:string,value?:Record<string,unknown>)=>void) {
   const root=document.createElement('div');root.className='local-progress';root.hidden=true;
   const summary=document.createElement('div');summary.className='local-summary';
@@ -32,10 +36,10 @@ export function createLocalProgress(send:(type:string,value?:Record<string,unkno
     root.hidden=!deferred&&!analysis?.running&&!analysis?.paused&&!analysis?.limited&&!['cancelled','time','memory','work','limited'].includes(progress?.outcome??'');
     stop.hidden=!analysis?.running;retry.hidden=!!analysis?.running;stop.disabled=!!analysis?.paused;stop.textContent=analysis?.paused?'Stopping…':'Stop local';
     const ms=(progress?.scopeElapsedMs??0)+(analysis?.running?Math.max(0,Date.now()-sampledAt):0);
-    text.textContent=analysis?.running?`Local · ${(ms/1000).toFixed(1)}s${ms>=5000?' · Taking longer':''} · `:analysis?.paused?'Local analysis paused':deferred?`Relations pending · ${deferred.files} changed C/H file(s)`:fixed?'Local analysis limited':'Local analysis interrupted';
+    text.textContent=analysis?.running?`Local · ${(ms/1000).toFixed(1)}s${ms>=5000?' · Taking longer':''} · `:analysis?.paused?'Local analysis paused':deferred?`Relations pending · ${deferred.files} changed C/H file(s)`:fixed?limitSummary(analysis?.macroFiles,analysis?.callbackFiles):'Local analysis interrupted';
     retry.textContent=analysis?.paused?'Resume local':deferred?'Update now':fixed?'Re-run local':'Retry local';
     retry.disabled=!!deferred&&['unsaved-sources','cache-rebuild-required','worker-unavailable','closed'].includes(value?.index?.basicWaitReason??'');
-    retry.title=deferred?retry.disabled?value?.index?.basicWaitReason==='unsaved-sources'?'Save modified C/H files before updating relations.':'Check the index status before updating relations.':'Update affected relations now without waiting one hour.':fixed?'Uses the same analysis limits. Review Analysis notices and narrow Smart Analysis Include/Exclude before re-running.':'Retry local analysis with the current source index.';
+    retry.title=deferred?retry.disabled?value?.index?.basicWaitReason==='unsaved-sources'?'Save modified C/H files before updating relations.':'Check the index status before updating relations.':'Update affected relations now without waiting one hour.':fixed?'Uses the same analysis limits. Check Analysis notices and the selected build configuration before re-running.':'Retry local analysis with the current source index.';
     name.hidden=!analysis?.running||!progress?.symbol;name.textContent=progress?.symbol??'';name.setAttribute('aria-label',`Function ${progress?.symbol??''}`);
     summary.title=deferred&&!analysis?.running?`Updates one hour after the last source change · ${new Date(deferred.at).toLocaleTimeString()}${deferred.persistenceError?' · Pending update could not be saved for restart.':''}`:`${progress?.stage??'Local analysis'} · ${progress?.functionsDone??0}/${progress?.functionsTotal??0} functions · ${progress?.scopeEvaluations??0} evaluations${progress?.workBatches ? ` · Work batch ${progress.workBatches}` : ''}`;
   }

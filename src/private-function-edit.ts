@@ -8,6 +8,7 @@ import { reviseAnalysis } from './worker-references';
 import { includeSuffix } from './include-path';
 import { CallbackAnalysisOptions, FileAnalysis, FlowExpression, FlowStatement, SymbolRecord } from './model';
 import { flowWeight, ResidentAnalysis } from './resident-analysis';
+import { largeSourceReservation } from './source-encoding';
 
 const scalarKeywords = new Set('static void signed unsigned char short int long float double const volatile _Bool return if else while do for break continue switch case default sizeof'.split(' '));
 type Analyzer = Awaited<ReturnType<typeof createAnalyzer>>;
@@ -208,11 +209,11 @@ function hasGeneratedUse(files: FileAnalysis[], target: string, names: Set<strin
 }
 
 export async function derivePrivateEdit(parser: Analyzer, archive: ResidentAnalysis, after: FileAnalysis,
-  ordered: readonly [string, number, number][], skip: boolean, validPrevious: boolean, options: CallbackAnalysisOptions, memoryPressure: () => boolean, checkpoint: () => void) {
+  ordered: readonly [string, number, number][], skip: boolean, validPrevious: boolean, options: CallbackAnalysisOptions, memoryPressure: (reserve?: number) => boolean, checkpoint: () => void) {
   if (!validPrevious || after.context || after.pendingSignatures || !archive.callbacks || !archive.files.size || !/\.c$/i.test(after.uri) ||
       !archive.hasPublishedOrder(ordered) || archive.files.size + 1 !== ordered.length) return;
   const previous = archive.previousPage(after.uri);
-  if (!previous) return;
+  if (!previous || memoryPressure(largeSourceReservation(previous.entry.largeSourceChars ?? 0))) return;
   const record = await AnalysisCache.loadPinned(previous);
   if (record.skip !== skip || record.raw.expandMacros !== after.expandMacros || record.raw.analysisPolicy?.propagateCallbacks !== after.analysisPolicy?.propagateCallbacks) return;
   const threshold = Math.min(defaultWorkLimits.projectWork, defaultWorkLimits.functionWork);
@@ -240,6 +241,7 @@ export async function derivePrivateEdit(parser: Analyzer, archive: ResidentAnaly
     checkpoint();
     if (options.shouldCancel?.() || memoryPressure() || held.weight === undefined || after.uri.startsWith(uri)) return;
     const deps = archive.dependencies.get(uri);
+    if (deps?.sharedCallbackLimit && !change.exact) return;
     if (!deps || deps.opaque || deps.includes.some(inc => new URL(inc, uri).href === after.uri || decodeURIComponent(after.uri).endsWith('/' + includeSuffix(inc)))) return;
     if (change.changedLocals?.size && deps.uses.some(name => change.changedLocals!.has(name))) return;
     if (!change.stable && AnalysisCache.pinnedMentions(held.page, terms)) return;
@@ -255,9 +257,9 @@ export async function derivePrivateEdit(parser: Analyzer, archive: ResidentAnaly
       const matches = !event.system && archive.files.has(rel) ? [rel] :
         (names.get(encodeURIComponent(suffix.split('/').pop()!)) ?? []).filter(candidate => decodeURIComponent(candidate).endsWith('/' + suffix));
       for (const path of matches) if (!translation.has(path)) {
-        const page = archive.files.get(path)?.page;
-        if (!page) return;
-        translation.set(path, (await AnalysisCache.loadPinned(page)).raw);
+        const held = archive.files.get(path);
+        if (!held || memoryPressure(largeSourceReservation(held.counts.sourceChars))) return;
+        translation.set(path, (await AnalysisCache.loadPinned(held.page)).raw);
       }
     }
   }
