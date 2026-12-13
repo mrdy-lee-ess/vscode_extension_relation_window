@@ -9,6 +9,7 @@ import { AnalysisCache } from '../src/analysis-cache';
 import { FileAnalysis } from '../src/model';
 import { fileCounts, flowWeight, ResidentAnalysis } from '../src/resident-analysis';
 import { snapshotDependencies } from '../src/snapshot-dependencies';
+import { callbackTargetLimit } from '../src/callback-graph';
 
 let parser: Awaited<ReturnType<typeof createAnalyzer>>;
 before(async () => { parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm'); });
@@ -54,7 +55,7 @@ test('recognizes callback-equivalent arithmetic inside a public function with ca
 
 const facts = (f: FileAnalysis) => JSON.parse(JSON.stringify([f.symbols, f.references, f.functionArguments, f.callbackRegistrations, f.issues, f.callbackDiagnostics, f.projectScoped]));
 async function compareEdit(oldText: string, newText: string, others: Record<string, string>, shouldReuse: boolean,
-  memoryPressure: (reserve?: number) => boolean = () => false) {
+  memoryPressure: (reserve?: number) => boolean = () => false, sharedLimit = false) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'dynsight-edit-'));
   const archive = new ResidentAnalysis();
   const parse = (name: string, text: string) => Object.assign(parser.analyze('file:///project/' + name, text, true), { expandMacros: true });
@@ -63,6 +64,7 @@ async function compareEdit(oldText: string, newText: string, others: Record<stri
   try {
     parser.reset();
     const first = parser.derive(before);
+    if (sharedLimit) first[1] = { ...first[1], issues: [callbackTargetLimit] };
     const cache = await AnalysisCache.open(directory, 'test');
     const saved = await cache.save(before.map((raw, i) => ({ raw, derived: first[i], skip: true, expandMacros: true, flowWeight: flowWeight(first[i]) })));
     assert.ok(saved.saved);
@@ -79,6 +81,7 @@ async function compareEdit(oldText: string, newText: string, others: Record<stri
     assert.ok(result, 'can reuse cached relations when one source differs after restart');
     parser.reset();
     const fresh = parser.derive([after, ...before.slice(1)]);
+    if (sharedLimit) fresh[1] = { ...fresh[1], issues: [callbackTargetLimit] };
     assert.deepEqual([result, ...first.slice(1)].map(facts), fresh.map(facts), 'all files match full recomputation');
     assert.equal(flowWeight(result), flowWeight(fresh[0]), 'future runs retain the full solver weight');
     assert.equal(result.text, newText);
@@ -89,6 +92,13 @@ async function compareEdit(oldText: string, newText: string, others: Record<stri
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+test('under a shared callback limit only equivalent private edits may reuse other files', async () => {
+  const other = { 'independent.c': 'int unrelated(void){return 7;}' };
+  const text = 'int calculate(int a){return a + 8;}';
+  await compareEdit(text, text + prepend, other, false, undefined, true);
+  await compareEdit(text, text.replace('a + 8', 'a - 9'), other, true, undefined, true);
+});
 
 test('private edits respect large-source reservations for the previous C file and included headers', async () => {
   const padding = '/*' + 'x'.repeat(2_000_000) + '*/\n';

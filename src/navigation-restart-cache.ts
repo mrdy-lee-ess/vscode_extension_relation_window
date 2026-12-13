@@ -8,6 +8,7 @@ import type { SearchStore } from './search-store';
 import type { FileAnalysis } from './model';
 import type { FileCounts } from './resident-analysis';
 import type { SnapshotDependencies } from './snapshot-dependencies';
+import { hasSharedCallbackLimit } from './callback-graph';
 
 export interface NavigationSnapshot {
   file: FileAnalysis;
@@ -79,6 +80,8 @@ export function readNavigationSnapshot(directory: string, digest: string, uri: s
     if (!checksum(digest, metadata, pages).equals(bytes.subarray(0, 32))) return;
     const snapshot: NavigationSnapshot = deserialize(inflateRawSync(metadata, { maxOutputLength: maximum }));
     if (snapshot.file.uri !== uri || snapshot.callbacks !== callbacks) return;
+    // Early v28 navigation pages stored this only on the derived file.
+    if (hasSharedCallbackLimit(snapshot.file)) snapshot.dependencies.sharedCallbackLimit = true;
     if (snapshot.pages) snapshot.pages.bytes = pages;
     return snapshot;
   } catch { /* Fall back to the canonical analysis record. */ }

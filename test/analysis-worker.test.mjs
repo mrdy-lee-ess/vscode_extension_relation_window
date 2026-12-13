@@ -28,18 +28,72 @@ test('large inputs use the current heap allowance and leave the worker usable af
   const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') },
     resourceLimits: { maxOldGenerationSizeMb: 128 } });
   t.after(() => worker.terminate());
-  function parse(id, text) {
+  function request(data) {
     return new Promise(resolve => {
       function onMessage(msg) {
-        if (msg.id === id) { worker.off('message', onMessage); resolve(msg); }
+        if (msg.id === data.id) { worker.off('message', onMessage); resolve(msg); }
       }
       worker.on('message', onMessage);
-      worker.postMessage({ id, uri: 'file:///device.h', text, skip: true });
+      worker.postMessage(data);
     });
   }
+  const parse = (id, text, uri = 'file:///device.h') => request({ id, uri, text, skip: true });
   assert.match((await parse(1, ' '.repeat(2_100_000))).error ?? '', /memory budget/);
+  const refused = await snapshot(worker);
+  assert.equal(refused.phase, 'idle');
+  assert.ok(refused.phases.sources.after);
+  assert.equal(refused.firstLimit.phase, 'sources');
+  assert.deepEqual((await snapshot(worker)).firstLimit, refused.firstLimit, 'refresh preserves a failed run');
   assert.match((await parse(2, ' '.repeat(8_000_001))).error ?? '', /8,000,000 character/);
-  assert.equal((await parse(3, '#define SMALL 1')).result.symbols[0].name, 'SMALL');
+  const uri = 'file:///small.h';
+  assert.equal((await parse(3, '#define SMALL 1', uri)).result.symbols[0].name, 'SMALL');
+  const derive = { type: 'derive', versions: [[uri, 3, -3]] };
+  assert.ok((await request({ id: 4, ...derive })).result);
+  const partial = await snapshot(worker);
+  assert.equal(partial.run, refused.run, 'one failed input must not split a rebuild into multiple runs');
+  assert.deepEqual(partial.firstLimit, refused.firstLimit);
+  assert.deepEqual(partial.phases.sources.before, refused.phases.sources.before);
+  assert.ok(partial.phases.transfer.after);
+  assert.equal(partial.counts.files, 1);
+  assert.ok((await request({ id: 5, ...derive })).result);
+  const retry = await snapshot(worker);
+  assert.notEqual(retry.run, partial.run);
+  assert.equal(retry.firstLimit, undefined);
+});
+
+test('build preprocessing failures close their checkpoint and retries start a separate run', async t => {
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });
+  t.after(() => worker.terminate());
+  const request = data => new Promise(resolve => {
+    const receive = message => {
+      if (message.id !== data.id) return;
+      worker.off('message', receive);
+      resolve(message);
+    };
+    worker.on('message', receive); worker.postMessage(data);
+  });
+  const uri = 'file:///project/main.c';
+  const relation = { type: 'derive', versions: [[uri, 1, -1]] };
+  await request({ id: 1, uri, text: 'void run(void){}', skip: true });
+  assert.ok((await request({ id: 2, ...relation })).result);
+  const complete = await snapshot(worker);
+  assert.ok(complete.phases.transfer.after);
+  const buildProfile = { id: 'p', fingerprint: 'bad-metadata', entry: { rootUri: 'file:///project' },
+    units: [{ membership: 'included', sourceUri: 'invalid URI' }] };
+  assert.match((await request({ id: 3, ...relation, buildProfile })).error, /Invalid URL/);
+  const failed = await snapshot(worker);
+  assert.notEqual(failed.run, complete.run);
+  assert.equal(failed.phase, 'idle');
+  assert.ok(failed.phases.build.after);
+  assert.equal(failed.phases.transfer, undefined);
+  assert.equal(failed.phases.callbacks, undefined);
+  assert.deepEqual(failed.counts, complete.counts);
+  assert.ok((await request({ id: 4, ...relation })).result);
+  const retry = await snapshot(worker);
+  assert.notEqual(retry.run, failed.run);
+  assert.equal(retry.phase, 'idle');
+  assert.equal(retry.phases.build, undefined);
+  assert.deepEqual(retry.counts, complete.counts);
 });
 
 test('disk analysis decodes the Korean Windows code page and indexes BOM files at editor offsets', async t => {
@@ -357,10 +411,12 @@ test('Worker applies macro folder policy without removing raw calls or unchecked
     const app = actual.get(sources[1][0]);
     assert.ok(app.references.some(ref => ref.name === 'changed' && ref.expansion));
     assert.equal(app.references.some(ref => ref.name === 'target' && ref.expansion), false);
-    assert.equal((await snapshot(worker)).counts.files, 3, 'editing files does not accumulate counters');
+    const edited = await snapshot(worker);
+    assert.equal(edited.counts.files, 3, 'editing files does not accumulate counters');
+    assert.notEqual(edited.run, measured.run);
     worker.postMessage({ type: 'reset' });
-    const reset = await snapshot(worker, value => value.run !== measured.run);
-    assert.notEqual(reset.run, measured.run);
+    const reset = await snapshot(worker, value => value.run !== edited.run);
+    assert.notEqual(reset.run, edited.run);
     assert.equal(reset.counts.files, 0);
     assert.deepEqual(reset.phases, {}, 'a rebuild starts a new diagnostic session');
   } finally { await worker.terminate(); }
@@ -408,9 +464,13 @@ for (const youngGenerationSize of [undefined, 192]) test(`independent macro grow
     assert.ok(['macros', 'callbacks'].includes(incident.phase));
     assert.ok(diagnostics.every(sample => Object.keys(sample.phases).length <= 4), 'diagnostics history stays bounded');
     assert.ok(diagnostics.every(sample => JSON.stringify(sample).length < 10000), 'measurements never copy source or reference arrays');
+    assert.deepEqual((await snapshot(worker)).firstLimit, incident, 'refresh preserves the incident even after memory is reclaimed');
     const next = await request({ uri: 'file:///next.c', text: 'void next(void){}', skip: true }).promise;
     assert.ok(next.symbols.some(symbol => symbol.name === 'next'), 'the Worker still accepts source changes');
-    assert.deepEqual((await snapshot(worker)).firstLimit, incident, 'refresh preserves the incident even after memory is reclaimed');
+    const fresh = await snapshot(worker);
+    assert.equal(fresh.firstLimit, undefined);
+    assert.deepEqual(Object.keys(fresh.phases), ['sources'], 'edits do not mix old and new checkpoints');
+    assert.equal(fresh.counts.files, sources.length + 1);
   } finally { clearTimeout(timer); await worker.terminate(); }
 });
 

@@ -79,7 +79,7 @@ function fixture(t, files = [], options = {}) {
       if (name === 'node:os' && options.temporaryDirectory) return { ...os, tmpdir: () => options.temporaryDirectory };
       return require(name);
     } });
-  const workspace = new module.exports.WorkspaceIndex(options.extensionPath ?? process.cwd(), options.storage, options.foreground, options.resolveEngine);
+  const workspace = new module.exports.WorkspaceIndex(options.extensionPath ?? process.cwd(), options.storage, options.foreground, options.resolveEngine, options.metadataBytes);
   t.after(async () => { const worker = workspace.worker; workspace.dispose(); await worker?.terminate(); });
   return { workspace, adapter, created, changed, deleted, closed, edited, saved, configuration, folders };
 }
@@ -943,6 +943,41 @@ test('one-hour idle update manual resume skips the wait without reparsing', asyn
   clock.advance(3_600_000); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.relationPasses, before.relationPasses + 1, 'no obsolete timer after a manual update');
 });
+test('a failed relation update waits for one explicit retry or a new source revision', async t => {
+  const clock = idleClock(), file = uri('idle-failure.c'), sources = new Map([[file.toString(), latest]]);
+  const { workspace, changed } = fixture(t, [file], { sources, clock });
+  await workspace.ready;
+  const passes = workspace.diagnostics.index.relationPasses, request = workspace.request;
+  workspace.request = function(message) {
+    if (message.type === 'derive') return { id: -1, promise: Promise.reject(new Error('Source analysis memory budget reached')) };
+    return request.call(this, message);
+  };
+  sources.set(file.toString(), latest.replaceAll('new_target', 'first_target'));
+  changed.fire(file); await bounded(workspace.whenIdle());
+  clock.advance(3_600_000); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 1);
+  assert.equal(workspace.diagnostics.index.deferredUpdate.files, 1);
+  assert.equal(workspace.diagnostics.index.detailedCurrent, false);
+  assert.match(workspace.failures.get('derived'), /memory budget/);
+
+  workspace.setForeground(false); workspace.setForeground(true);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  changed.fire(file); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 1, 'focus and duplicate events cannot retry failed inputs');
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 2, 'Update now makes only one attempt');
+
+  workspace.request = request;
+  sources.set(file.toString(), latest.replaceAll('new_target', 'second_target'));
+  changed.fire(file); await bounded(workspace.whenIdle());
+  assert.equal(workspace.failures.has('derived'), false);
+  assert.equal(workspace.copilotWaitReason, 'analysis-deferred');
+  clock.advance(3_600_000); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 3);
+  assert.equal(workspace.diagnostics.index.detailedCurrent, true);
+  assert.equal(workspace.diagnostics.index.deferredUpdate, undefined);
+  assert.ok(workspace.index.files.get(file.toString()).references.some(ref => ref.callKind === 'inferred' && ref.name === 'second_target'));
+});
 test('one-hour idle update waits for saved content when the deadline expires while dirty', async t => {
   const clock = idleClock(), file = uri('idle-dirty.c'), sources = new Map([[file.toString(), latest]]);
   const { workspace, adapter, edited, saved } = fixture(t, [file], { sources, clock });
@@ -1085,6 +1120,33 @@ test('selected unresolved Build exposes the same basic callback index used by na
   await workspace.setBuildProfile({...workspace.buildProfile,fingerprint:'verified-empty',coverage:'complete'});
   assert.equal(workspace.index.files.size,0,'a verified empty build remains an empty projection');
   assert.equal(workspace.buildMembership(file.toString()),'excluded');
+});
+test('selected build accepts current source diagnostics while detailed relations wait', async t => {
+  const file = uri('profile.c'), sources = new Map([[file.toString(), 'void p(){}']]), clock = idleClock();
+  const { workspace, changed } = fixture(t, [file], { sources, clock });
+  await bounded(workspace.ready);
+  await bounded(workspace.setBuildProfile({ id: 'database', fingerprint: 'profile',
+    entry: { rootUri: 'file:///review' }, units: [], coverage: 'partial' }));
+  const before = workspace.buildEpoch, passes = workspace.diagnostics.index.relationPasses;
+  const text = 'void renamed_function(){}';
+  sources.set(file.toString(), text);
+  changed.fire(file);
+  await bounded(workspace.whenIdle());
+  const accepted = workspace.diagnostics.worker;
+  assert.equal(accepted.counts.sourceChars, text.length);
+  assert.equal(accepted.phase, 'idle', 'a deferred edit is no longer parsing');
+  assert.ok(accepted.phases.sources.after);
+  const refreshed = once(workspace.worker, 'message');
+  workspace.refreshDiagnostics();
+  const [message] = await bounded(refreshed);
+  assert.equal(message.type, 'diagnostics');
+  assert.equal(workspace.diagnostics.worker, message.diagnostics, 'refresh accepts source samples between build epochs');
+  assert.equal(message.diagnostics.run, accepted.run);
+  assert.equal(message.diagnostics.counts.sourceChars, text.length);
+  assert.equal(workspace.diagnostics.index.relationPasses, passes);
+  workspace.worker.emit('message', { type: 'diagnostics', buildEpoch: before, diagnostics: accepted });
+  workspace.worker.emit('message', { type: 'diagnostics', sourceEpoch: workspace.epoch - 1, diagnostics: accepted });
+  assert.equal(workspace.diagnostics.worker, message.diagnostics, 'stale build and previous indexing samples stay rejected');
 });
 test('a recorded compile command confirms membership while an unrecorded source stays unknown',async t=>{
   const recorded=uri('recorded.c'),unrecorded=uri('unrecorded.c');
@@ -1591,21 +1653,32 @@ test('a persistent Worker version mismatch is reported instead of Index ready', 
   assert.equal(workspace.status, 'Index ready');
 });
 
-test('watcher events respect the file limit while existing files can update and deletion frees capacity', async t => {
-  const files = Array.from({ length: 10001 }, (_, n) => uri(`f${n}.h`));
-  const { workspace, adapter, created, changed, deleted } = fixture(t, files);
+test('a full C/H inventory with long paths fits beyond 10,000 entries without losing late files', async t => {
+  const files = Array.from({ length: 12144 }, (_, n) => uri('submodules/' + 'sdk/'.repeat(30) + n + '.h'));
+  const { workspace, adapter } = fixture(t);
   await workspace.ready;
-  assert.equal(workspace.index.files.size, 10000);
+  adapter.findFiles = async (_pattern, _exclude, max) => files.slice(0, max);
+  const found = await workspace.discover();
+  assert.equal(found.uris.length, files.length);
+  assert.equal(found.uris.at(-1).toString(), files.at(-1).toString());
+  assert.equal(workspace.diagnostics.index.fileLimitReached, false);
+});
+
+test('watcher events respect the file limit while existing files can update and deletion frees capacity', async t => {
+  const files = Array.from({ length: 5 }, (_, n) => uri(`f${n}.h`));
+  const { workspace, adapter, created, changed, deleted } = fixture(t, files, { metadataBytes: 4300 });
+  await workspace.ready;
+  assert.equal(workspace.index.files.size, 4);
   assert.equal(workspace.diagnostics.index.rebuilds[0].files.discoveryComplete, false,
     'a file-limit stop must not claim complete discovery');
   assert.equal(workspace.diagnostics.index.detailedCurrent, true);
   assert.equal(workspace.diagnostics.index.callbackAnalysis.limited, false);
   assert.equal(workspace.diagnostics.index.fileLimitReached, true, 'source scope limits must remain distinguishable from callback limits');
   const extra = uri('extra.h');
-  created.fire(extra); changed.fire(files[10000]); await bounded(workspace.whenIdle());
-  assert.equal(workspace.index.files.size, 10000);
+  created.fire(extra); changed.fire(files[4]); await bounded(workspace.whenIdle());
+  assert.equal(workspace.index.files.size, 4);
   assert.equal(workspace.index.files.has(extra.toString()), false);
-  assert.match(workspace.status, /10,000 file limit/);
+  assert.match(workspace.status, /metadata limit/);
   // Finish a current edit while the last watcher event is still debounced.
   const timer = setTimeout(() => {}, 10000);
   workspace.timers.set(extra.toString(), timer);
@@ -1619,7 +1692,7 @@ test('watcher events respect the file limit while existing files can update and 
   changed.fire(files[0]); await bounded(workspace.whenIdle());
   assert.ok(workspace.index.symbols().some(symbol => symbol.name === 'updated'));
   deleted.fire(files[0]); created.fire(extra); await bounded(workspace.whenIdle());
-  assert.equal(workspace.index.files.size, 10000);
+  assert.equal(workspace.index.files.size, 4);
   assert.equal(workspace.index.files.has(extra.toString()), true);
   adapter.findFiles = async () => [];
   await workspace.reindex();
@@ -1630,8 +1703,8 @@ test('watcher events respect the file limit while existing files can update and 
 });
 
 test('in-flight new files reserve capacity and a failed read frees its slot', async t => {
-  const files = Array.from({ length: 9999 }, (_, n) => uri(`f${n}.h`));
-  const { workspace, adapter } = fixture(t, files);
+  const files = Array.from({ length: 3 }, (_, n) => uri(`f${n}.h`));
+  const { workspace, adapter } = fixture(t, files, { metadataBytes: 4300 });
   await workspace.ready;
   const read = deferred(), reads = [];
   adapter.fs.readFile = file => { reads.push(file.toString()); return read.promise; };
@@ -1648,10 +1721,10 @@ test('in-flight new files reserve capacity and a failed read frees its slot', as
   workspace.remove(first);
   const failed = workspace.enqueue(second);
   await failed;
-  assert.equal(workspace.index.files.size, 9999, 'a current failed read frees its slot');
+  assert.equal(workspace.index.files.size, 3, 'a current failed read frees its slot');
   adapter.fs.readFile = async () => Buffer.from('void recovered(void){}');
   await workspace.enqueue(second); await bounded(workspace.whenIdle());
-  assert.equal(workspace.index.files.size, 10000);
+  assert.equal(workspace.index.files.size, 4);
   assert.ok(workspace.index.symbols().some(symbol => symbol.name === 'recovered'));
 });
 
@@ -2494,4 +2567,33 @@ test('editing a source keeps the published file order for incremental analysis a
   sources.set(files[1].toString(), 'void edited(void){}');
   await bounded(workspace.enqueue(files[1]));
   assert.deepEqual(order(), files.map(String));
+});
+
+test('status bar follows the live detailed pass and does not carry a phase into the next source scan', async t => {
+  const { workspace } = fixture(t);
+  await workspace.ready;
+  workspace.indexWork = 1;
+  workspace.activeAnalysis = { id: 55 };
+  workspace.status = 'Basic navigation ready · Detailed analysis…';
+  workspace.workerDiagnostics = { phase: 'macros' };
+  assert.match(workspace.indexProgress, /Expanding macros/);
+  workspace.workerDiagnostics.phase = 'callbacks';
+  workspace.callbackProgress = { stage: 'propagation', functionsDone: 890, functionsTotal: 2100 };
+  assert.match(workspace.indexProgress, /Callbacks.*890\/2100/);
+  workspace.callbackProgress.functionsDone = 2100;
+  assert.match(workspace.indexProgress, /Resolving callback targets/);
+  workspace.callbackProgress = { stage: 'registrations', functionsDone: 12, functionsTotal: 2105 };
+  assert.match(workspace.indexProgress, /Callback registrations.*12\/2105/);
+  workspace.workerDiagnostics.phase = 'sources';
+  workspace.status = 'Preparing basic relations…';
+  assert.match(workspace.indexProgress, /Preparing basic relations.*12\/2105/);
+  workspace.status = 'Basic navigation ready · Detailed analysis…';
+  workspace.workerDiagnostics.phase = 'transfer';
+  assert.match(workspace.indexProgress, /Transferring/);
+  workspace.status = 'Preparing basic relations…';
+  assert.match(workspace.indexProgress, /Transferring/, 'basic-only passes skip the basic-ready event');
+  workspace.status = 'Indexing C sources…';
+  assert.match(workspace.indexProgress, /^Indexing C sources/);
+  workspace.activeAnalysis = undefined;
+  workspace.indexWork = 0;
 });

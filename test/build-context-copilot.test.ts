@@ -7,6 +7,8 @@ import { callbackContexts } from '../src/copilot-context';
 import { applyCallbackHints } from '../src/copilot-relations';
 import { RelationIndex } from '../src/relations';
 import { CallbackOverrideStore, makeCallbackOverride } from '../src/callback-overrides';
+import { encodeNavigation } from '../src/navigation-pages';
+import { SearchStore } from '../src/search-store';
 
 async function facts() {
   const parser = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm'));
@@ -57,3 +59,41 @@ test('build metadata cannot bypass the bounded AI source context',async()=>{
   assert.ok(context.build!.macros.every(macro=>macro.body.length<=128));
   assert.equal(context.build!.macrosTruncated,true);
 });
+
+for (const paged of [false, true]) test('build navigation retains bounded AI inputs without preprocessing data, paged=' + paged,
+  { skip: paged && !SearchStore.supported }, async t => {
+    const [file] = await facts(), location = file.symbols[0].location, prepared = file.context!.prepared;
+    if (paged) file.text += ' '.repeat(8192);
+    file.inactive = prepared.inactive = [{ start: 0, end: 1 }];
+    prepared.resolvedIncludes.push({ start: 1, uri: 'file:///p/api.h', key: 'api-a' });
+    const define = (name: string, body: string, inherited = true) => prepared.timeline.push({ offset: -1, inherited,
+      value: { kind: 'define', location, conditions: [], macro: { name, body, location, conditions: [] } } });
+    define('LOCAL', 'not inherited', false);
+    if (paged) { define('X'.repeat(65), '1'); define('LARGE', 'x'.repeat(20_000)); }
+    const expected = Array.from({ length: 16 }, (_, i) => ({ name: 'FLAG_' + i, body: String(i) }));
+    for (const macro of expected) define(macro.name, macro.body);
+    if (paged) for (let i = 0; i < 1000; i++) define('OTHER_' + i, String(i));
+    prepared.timeline.push({ offset: -1, inherited: true, value: { kind: 'undef', location, conditions: [], name: 'FLAG_0' } });
+    const before = callbackContexts([file])[0], size = prepared.timeline.length;
+    assert.deepEqual(before.build!.macros, expected);
+    assert.equal(before.build!.macrosTruncated, paged);
+    // The worker may have paged both of these separately from the source.
+    for (const field of ['text', 'maskedText']) Object.defineProperty(prepared, field, {
+      enumerable: true, get() { throw new Error('unexpected read of prepared.' + field); }
+    });
+    const store = paged ? SearchStore.temporary('portable') : undefined, index = new RelationIndex('paged', store);
+    t.after(() => { index.dispose(); store?.cleanup(); });
+    const packet = structuredClone(encodeNavigation(file, store));
+    assert.equal(prepared.timeline.length, size, 'the worker retains the unmodified context');
+    assert.deepEqual(packet.context!.prepared.timeline, []);
+    assert.equal(packet.context!.prepared.text, '');
+    assert.equal(packet.context!.prepared.maskedText, '');
+    if (paged) assert.equal(packet.text, '');
+    index.update(packet);
+    const accepted = index.files.get(file.context!.key)!;
+    assert.equal(accepted.text, file.text);
+    assert.deepEqual(accepted.inactive, file.inactive);
+    assert.deepEqual(accepted.context!.prepared.resolvedIncludes, prepared.resolvedIncludes);
+    assert.equal(accepted.context!.prepared.entryEnvironmentFingerprint, prepared.entryEnvironmentFingerprint);
+    assert.deepEqual(callbackContexts([accepted])[0], before);
+  });

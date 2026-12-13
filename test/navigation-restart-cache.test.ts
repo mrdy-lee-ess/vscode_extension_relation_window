@@ -6,7 +6,30 @@ import path from 'node:path';
 import { readNavigationSnapshot, writeNavigationSnapshot } from '../src/navigation-restart-cache';
 import type { FileAnalysis } from '../src/model';
 import { fileCounts } from '../src/resident-analysis';
-import { snapshotDependencies } from '../src/snapshot-dependencies';
+import { affectedSources, snapshotDependencies } from '../src/snapshot-dependencies';
+import { callbackTargetLimit } from '../src/callback-graph';
+
+test('a shared callback limit ties archived components together on edit, including older navigation pages', () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dynsight-callback-restart-'));
+  try {
+    const input: FileAnalysis = { uri: 'file:///a.c', text: '', symbols: [], references: [], includes: [], issues: [] };
+    const other = { ...input, uri: 'file:///b.c' };
+    const warning = { ...input, issues: [callbackTargetLimit + ' (additional locations omitted; 64 diagnostic records retained)'] };
+    const old = { file: warning, counts: fileCounts(input), dependencies: snapshotDependencies(input), weight: 1, callbacks: true };
+    const digest = 'b'.repeat(64);
+    assert.ok(writeNavigationSnapshot(directory, digest, old, 65536) > 0);
+    const restored = readNavigationSnapshot(directory, digest, input.uri, true)!;
+    for (const deps of [snapshotDependencies(input, warning), restored.dependencies]) {
+      const saved = new Map([[input.uri, deps], [other.uri, snapshotDependencies(other)]]);
+      assert.equal(affectedSources(saved, new Map()).size, 0);
+      for (const changed of [input, other]) {
+        const edits = new Map([[changed.uri, snapshotDependencies(changed)]]);
+        assert.deepEqual([...affectedSources(saved, edits)].sort(), [input.uri, other.uri]);
+        assert.equal(affectedSources(saved, new Map([[changed.uri, undefined]])).size, 2);
+      }
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
 
 test('restart facts are bound to the analysis and policy, and optional when damaged or over budget', () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dynsight-nav-save-'));

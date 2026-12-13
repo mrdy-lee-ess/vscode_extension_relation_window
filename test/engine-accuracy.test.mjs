@@ -141,6 +141,51 @@ test('cancelling a queued cache save keeps the previous manifest', { timeout: 50
   assert.equal(await readFile(manifest, 'utf8'), previous);
 });
 
+test('the Linux analysis thread keeps its total heap limit below decimal 2 GB', {
+  timeout: 6000, skip: process.platform !== 'linux' || !['x64', 'arm64'].includes(process.arch)
+}, async t => {
+  const child = fork(path.resolve('dist/analysis-worker.cjs'), [], {
+    execArgv: [], stdio: ['pipe', 'ignore', 'inherit', 'ipc'], serialization: 'advanced'
+  });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  const reply = once(child, 'message', { signal: t.signal });
+  child.stdin.write('{"type":"diagnostics"}\n');
+  const [data] = await reply;
+  const { heapLimit, analysisGuard } = deserialize(data).diagnostics.sample;
+  assert.ok(heapLimit > 0 && heapLimit <= 2_000_000_000, 'analysis heap limit ' + heapLimit);
+  assert.equal(analysisGuard, heapLimit * 0.75);
+  assert.ok(heapLimit - analysisGuard >= 448 * 1024 ** 2);
+  child.stdin.end();
+});
+
+test('the capped Linux engine keeps source headroom and releases it only while computing callbacks', {
+  timeout: 10000, skip: process.platform !== 'linux'
+}, async t => {
+  const engine = new AnalysisProcess(path.resolve('dist'));
+  t.after(() => engine.terminate());
+  const uri = 'file:///budget.c', samples = new Map();
+  const completed = new Promise((resolve, reject) => {
+    engine.on('error', reject);
+    engine.on('message', event => {
+      if (event.error) { reject(new Error(event.error)); return; }
+      if (event.diagnostics) samples.set(event.diagnostics.phase, event.diagnostics.sample);
+      if (['basic-file', 'basic-ready', 'derived-file'].includes(event.type))
+        engine.postMessage({ type: 'transfer-ack', id: event.requestId, accepted: true });
+      if (event.id === 1) engine.postMessage({ id: 2, type: 'derive', versions: [[uri, 1, -1]] });
+      if (event.diagnostics?.phase === 'idle' && samples.has('transfer')) resolve();
+    });
+  });
+  engine.postMessage({ id: 1, uri, text: 'void f(){} void g(){ void (*p)()=f; p(); }', skip: true });
+  await completed;
+  for (const phase of ['sources', 'macros', 'callbacks', 'transfer', 'idle']) {
+    const sample = samples.get(phase);
+    assert.ok(sample, phase);
+    assert.ok(sample.heapLimit <= 2_000_000_000);
+    const reserve = phase === 'callbacks' ? 336 : 468;
+    assert.equal((sample.heapLimit - sample.analysisGuard) / 1024 ** 2, reserve, phase);
+  }
+});
+
 test('closing the engine command pipe exits even while analysis is paused and IPC stays connected', { timeout: 6000 }, async t => {
   const child = fork(path.resolve('dist/analysis-worker.cjs'), [], { stdio: ['pipe', 'ignore', 'inherit', 'ipc'], serialization: 'advanced' });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
@@ -575,7 +620,7 @@ test('an idle engine hands verified state to a fresh process while its public co
       const m=JSON.parse(line);
       if (m.type==='watchdog-ping') return process.send({type:'watchdog-pong',sequence:m.sequence});
       if (m.type==='foreground') return;
-      process.send(serialize({id:m.id,result:{pid:process.pid,mark}}));
+      process.send(serialize({id:m.id,result:{pid:process.pid,mark,args:process.execArgv}}));
       if (m.type==='cache-save') {
         fs.writeFileSync(path.join(process.argv[2], 'checkpoint-'+process.pid),serialize('restored'));
         process.send({type:'engine-idle-checkpoint',sequence:1});
@@ -595,6 +640,9 @@ test('an idle engine hands verified state to a fresh process while its public co
   const [{ result: second }] = await next;
   assert.notEqual(second.pid, first.pid);
   assert.equal(second.mark, 'restored');
+  if (process.platform === 'linux' && ['x64','arm64'].includes(process.arch))
+    assert.ok(first.args.includes('--max-old-space-size=1824'));
+  assert.deepEqual(second.args, first.args, 'checkpoint replacement must preserve the engine budget');
 });
 
 test('an edit arriving during idle handoff keeps the engine that accepted the edit', {timeout:7000}, async t => {

@@ -26,6 +26,23 @@ export function maskInactive(text: string, ranges: readonly { start: number; end
 }
 type Truth = boolean | undefined;
 type Environment = Map<string, MacroDefinition | null | undefined>;
+// Recognize only a single outer #ifndef with no alternative or trailing
+// declarations. Multi-inclusion headers (e.g. section maps) must run again.
+function wholeHeaderGuard(tokens: ReturnType<typeof tokenizeC>) {
+  if (tokens[0]?.text !== '#' || tokens[1]?.text !== 'ifndef' || tokens[3]?.text !== '#' ||
+      tokens[4]?.text !== 'define' || tokens[5]?.text !== tokens[2].text ||
+      tokens.at(-2)?.text !== '#' || tokens.at(-1)?.text !== 'endif') return;
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].text !== '#' || i && tokens[i - 1].location.line === tokens[i].location.line) continue;
+    const directive = tokens[i + 1]?.text;
+    if (directive === 'if' || directive === 'ifdef' || directive === 'ifndef') depth++;
+    if (depth === 1 && (directive === 'else' || directive?.startsWith('elif'))) return;
+    if (directive === 'undef' && tokens[i + 2]?.text === tokens[2].text) return;
+    if (directive === 'endif' && --depth === 0 && i !== tokens.length - 2) return;
+  }
+  return depth === 0 ? tokens[2].text : undefined;
+}
 const both = (a: Truth, b: Truth): Truth => a === false || b === false ? false : a === true && b === true ? true : undefined;
 const inverse = (a: Truth): Truth => a === undefined ? undefined : !a;
 
@@ -72,15 +89,35 @@ function integerCondition(expression: string, env: Environment, closed: boolean,
 
 export async function preparePreprocessorContext(unit: CompileUnitContext, fs: BuildFileSystem, text: string,
   control: { shouldCancel?: () => boolean; workBudget: AnalysisWorkBudget; eligibleHeader: (uri: string) => boolean;
+    onOccurrence?: (occurrence: PreparedOccurrence) => void;
     checkMemory?: (chars: number) => void }): Promise<PreparedContext> {
   const result: PreparedContext = { occurrences: [], dependencies: [], missingCandidates: [], issues: [], fingerprint: '' };
   const environment: Environment = new Map(), texts = new Map<string, string | undefined>([[unit.sourceUri, text]]), stack = new Set<string>();
   let serial = 0, stopped = false, definitionVersion = 0, opaqueVersion = 0;
   const versions = new Map<string, number>(), identities = new Map<string, string>();
-  const once = new Set<string>();
+  const once = new Map<string, MacroBranch[][]>();
+  // Keep structural guard evidence separate from values made unknown by a
+  // missing system header. Never infer a numeric macro value from this map.
+  const guarded = new Map<string, { uri: string; path: MacroBranch[] }[]>();
+  let replayLimited = false;
+  const expandedUris = new Set<string>();
   const addIssue = (code: string, message: string) => { if (result.issues.length < 128) result.issues.push({ code, message }); };
   const envFingerprint = (env: Environment) => fingerprintBuildInput([...env].map(([name, macro]) => [name, macro, macro === undefined]));
-  const opaque = (env: Environment) => { opaqueVersion++; for (const name of env.keys()) env.set(name, undefined); };
+  // Nested includes share one environment. Record mutations made since each
+  // #if so even a tiny conditional need not clone every visible definition.
+  const changes: { name: string; previous: MacroDefinition | null | undefined; present: boolean }[] = [];
+  let branchDepth = 0;
+  function assign(name: string, value: MacroDefinition | null | undefined) {
+    const previous = environment.get(name);
+    if (previous === value && (previous !== undefined || environment.has(name))) return;
+    if (branchDepth) changes.push({ name, previous, present: environment.has(name) });
+    environment.set(name, value);
+  }
+  const opaque = (env: Environment) => { opaqueVersion++; for (const name of env.keys()) assign(name, undefined); };
+  const inherited = new Map<MacroDefinition | string, PreparedOccurrence['timeline'][number]>();
+  const headerTokens = new Map<string, ReturnType<typeof tokenizeC>>();
+  const skippedMasks = new Map<string, string>();
+  let cachedTokens = 0;
   function conditionIdentity(kind: string, expression: string, env: Environment, fallback: string) {
     kind = kind.replace(/^elif/, 'if');
     const names = new Set(tokenizeC(expression, locationIn(expression, '')).filter(t => /^[A-Za-z_]\w*$/.test(t.text) && t.text !== 'defined').map(t => t.text));
@@ -105,26 +142,73 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     const fn = /^(\w+)\(([^)]*)\)$/.exec(action.name), name = fn?.[1] ?? action.name;
     environment.set(name, action.kind === 'undef' ? null : { name, body: action.replacement ?? '1', parameters: fn ? fn[2].split(',').map(v => v.trim()).filter(Boolean) : undefined, location: origin, conditions: [] });
   }
-  async function visit(uri: string, source: string, env: Environment, depth: number): Promise<PreparedOccurrence | undefined> {
+  async function visit(uri: string, source: string, env: Environment, depth: number, pathConditions: MacroBranch[] = []): Promise<PreparedOccurrence | undefined | null> {
     control.checkMemory?.(source.length);
     const entryEnvironmentFingerprint = envFingerprint(env);
     const key = fingerprintBuildInput([unit.id, uri, entryEnvironmentFingerprint, ++serial]);
-    if (control.shouldCancel?.() || depth > 32 || serial > 40_000 || stack.has(uri + ':' + entryEnvironmentFingerprint)) {
+    if (control.shouldCancel?.() || depth > 32 || serial > 40_000) {
       addIssue(control.shouldCancel?.() ? 'cancelled' : 'preprocessor-limit', `Preprocessor traversal stopped at ${uri}`); opaque(env); return;
     }
     const originalLocation = locationIn(source, uri), locate: ReturnType<typeof locationIn> = (start, end) => ({ ...originalLocation(start, end), context: key });
-    const tokens = tokenizeC(source, locate);
-    if (control.workBudget.consumeProject(tokens.length, 'macros') !== 'ok') { addIssue('preprocessor-limit', 'Preprocessor work limit'); stopped = true; opaque(env); return; }
+    // Only offsets and line numbers are read from tokens. Attach the
+    // occurrence's own context when creating each directive or macro below.
+    let tokens = headerTokens.get(uri);
+    if (!tokens) {
+      tokens = tokenizeC(source, originalLocation);
+      if (depth && cachedTokens + tokens.length <= 64 * 1024) {
+        headerTokens.set(uri, tokens);
+        cachedTokens += tokens.length;
+      }
+    }
     const occurrence: PreparedOccurrence = { key, uri, text: source, entryEnvironmentFingerprint, maskedText: source, inactive: [], timeline: [], resolvedIncludes: [] };
-    if (once.has(uri)) { occurrence.inactive = [{start:0,end:source.length}]; occurrence.maskedText = maskInactive(source, occurrence.inactive); result.occurrences.push(occurrence); return occurrence; }
-    const guardName = tokens[0]?.text === '#' && tokens[1]?.text === 'ifndef' && tokens.at(-2)?.text === '#' && tokens.at(-1)?.text === 'endif' ? tokens[2]?.text : undefined;
-    const guardDefine = guardName && tokens[3]?.text === '#' && tokens[4]?.text === 'define' && tokens[5]?.text === guardName;
-    const hasGuardUndef = guardName && tokens.some((token, n) => token.text === '#' && tokens[n+1]?.text === 'undef' && tokens[n+2]?.text === guardName);
+    const guardName = wholeHeaderGuard(tokens);
+    const covered = (path: MacroBranch[]) => path.every(b => pathConditions.some(other => b.key === other.key && b.value === other.value));
+    const visits = guardName ? guarded.get(guardName)?.filter(v => v.uri === uri) : undefined;
+    const skipped = once.get(uri)?.some(covered) || visits?.some(v => covered(v.path));
+    // A missing compiler header can leave many mutually exclusive paths
+    // unresolved. Bound speculative replays per unit. A new header, a
+    // guard reopened by #undef, or a direct multi-include stays eligible.
+    const replay = pathConditions.length && (guardName ? visits?.length : expandedUris.has(uri));
+    const work = !skipped && replay && control.workBudget.progressive
+      ? control.workBudget.consume('replays:' + unit.id, tokens.length, 'macros')
+      : control.workBudget.consumeProject(tokens.length, 'macros');
+    if (work === 'project-limit') { addIssue('preprocessor-limit', 'Preprocessor work limit'); stopped = true; opaque(env); return; }
+    if (work === 'function-limit') {
+      if (!replayLimited) {
+        replayLimited = true;
+        if (result.issues.length === 128) result.issues.pop();
+        addIssue('include-alternatives', 'Conditional include alternative limit. Some build-specific relationships may be missing.');
+      }
+      return null;
+    }
+    if (skipped) {
+      occurrence.inactive = [{start:0,end:source.length}];
+      let mask = skippedMasks.get(uri);
+      if (mask === undefined) {
+        mask = maskInactive(source, occurrence.inactive);
+        skippedMasks.set(uri, mask);
+      }
+      occurrence.maskedText = mask;
+      result.occurrences.push(occurrence);
+      return occurrence;
+    }
+    if (stack.has(uri + ':' + entryEnvironmentFingerprint)) {
+      addIssue('preprocessor-limit', `Preprocessor traversal stopped at ${uri}`); opaque(env); return;
+    }
+    expandedUris.add(uri);
     let guardBranch: MacroBranch | undefined;
     const guardOpaqueVersion = opaqueVersion;
-    for (const [name, macro] of env) if (macro !== undefined && !macro?.opaque) occurrence.timeline.push({ offset: -1, inherited: true,
-      value: macro ? { kind: 'define', location: macro.location, conditions: [], macro: { ...macro, conditions: [], branches: [] } } : { kind: 'undef', location: origin, conditions: [], name } });
-    const conditional: { parent: Truth; remaining: Truth; branch: Truth; base: Environment; outcomes: Environment[]; choices: MacroBranch[]; remainingChoices: MacroBranch[]; key: string; label: string }[] = [];
+    for (const [name, macro] of env) if (macro !== undefined && !macro?.opaque) {
+      let item = inherited.get(macro ?? name);
+      if (!item) {
+        item = { offset: -1, inherited: true, value: macro
+          ? { kind: 'define', location: macro.location, conditions: [], macro: { ...macro, conditions: [], branches: [] } }
+          : { kind: 'undef', location: origin, conditions: [], name } };
+        inherited.set(macro ?? name, item);
+      }
+      occurrence.timeline.push(item);
+    }
+    const conditional: { parent: Truth; remaining: Truth; branch: Truth; start: number; outcomes: Environment[]; choices: MacroBranch[]; remainingChoices: MacroBranch[] }[] = [];
     const replacements: DirectiveRewrite[] = [];
     let active: Truth = true, cursor = 0;
     // Consecutive directives in one arm share an immutable branch path.
@@ -137,19 +221,37 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       return arm;
     };
     const defineEvent = (event: PreprocessorEvent, offset: number) => occurrence.timeline.push({ offset, value: event });
-    const restore = (value: Environment) => { env.clear(); value.forEach((macro, name) => env.set(name, macro)); };
+    const finishArm = (state: typeof conditional[number]) => {
+      if (state.branch !== false) {
+        const changed: Environment = new Map();
+        for (let i = state.start; i < changes.length; i++) {
+          const { name } = changes[i];
+          changed.set(name, env.get(name));
+        }
+        state.outcomes.push(changed);
+      }
+      while (changes.length > state.start) {
+        const { name, previous, present } = changes.pop()!;
+        if (present) env.set(name, previous);
+        else env.delete(name);
+      }
+    };
     const merge = (outcomes: Environment[]) => {
-      if (outcomes.length === 1) return restore(outcomes[0]);
-      const names = new Set(outcomes.flatMap(value => [...value.keys()])); env.clear();
+      if (outcomes.length === 1) {
+        for (const [name, value] of outcomes[0]) assign(name, value);
+        return;
+      }
+      const names = new Set(outcomes.flatMap(value => [...value.keys()]));
       for (const name of names) {
-        const first = outcomes[0].get(name);
-        // Branch snapshots are shallow copies. Only distinct definitions can
-        // require a structural comparison. An explicit undef differs from unknown.
+        // An omitted entry keeps the original value. Explicit undef (null)
+        // and an uncertain value (undefined) must not inherit it.
+        const read = (outcome: Environment) => outcome.has(name) ? outcome.get(name) : env.get(name);
+        const first = read(outcomes[0]);
         const same = outcomes.every(outcome => {
-          const other = outcome.get(name);
+          const other = read(outcome);
           return first === other || (first && other && fingerprintBuildInput(first) === fingerprintBuildInput(other));
         });
-        env.set(name, same ? first : undefined);
+        assign(name, same ? first : undefined);
       }
     };
     stack.add(uri + ':' + entryEnvironmentFingerprint);
@@ -176,16 +278,16 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       if (['if', 'ifdef', 'ifndef'].includes(directive)) {
         arm = undefined;
         const value = test(directive), label = raw, branchKey = conditionIdentity(directive, expression, env, key + ':' + location.start);
-        conditional.push({ parent: active, remaining: inverse(value), branch: both(active, value), base: new Map(env), outcomes: [], key: branchKey, label,
+        branchDepth++;
+        conditional.push({ parent: active, remaining: inverse(value), branch: both(active, value), start: changes.length, outcomes: [],
           choices: value === undefined ? [{ key: branchKey, value: true, condition: label }] : [], remainingChoices: value === undefined ? [{key:branchKey,value:false,condition:`else of ${label}`}] : [] });
-        if (guardDefine && !hasGuardUndef && token === tokens[0]) guardBranch = conditional[0].choices[0];
+        if (guardName && token === tokens[0]) guardBranch = conditional[0].choices[0];
         active = both(active, value);
         if (value !== undefined) replacements.push({ start: location.start, end, value: `#if ${value ? 1 : 0}` });
       } else if (['elif', 'elifdef', 'elifndef', 'else'].includes(directive)) {
         arm = undefined;
         const state = conditional.at(-1); if (!state) { addIssue('invalid-condition', `Unexpected #${directive} in ${uri}`); continue; }
-        if (state.branch !== false) state.outcomes.push(new Map(env));
-        restore(state.base);
+        finishArm(state);
         const value = directive === 'else' ? true : test(directive), branch = both(state.remaining, value);
         const branchKey = conditionIdentity(directive, expression, env, key + ':' + location.start);
         state.choices = [...state.remainingChoices, ...(value === undefined ? [{key:branchKey,value:true,condition:raw}] : [])];
@@ -198,8 +300,9 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
         // Keep uncertainty for ordinary preprocessing. Signature recovery can
         // recognize the positive branch of a whole-header include guard.
         if (guardBranch && state.choices[0] === guardBranch && last === tokens.length) guardBranch.includeGuard = true;
-        if (state.branch !== false) state.outcomes.push(new Map(env));
-        if (state.remaining !== false || state.parent === false) state.outcomes.push(state.base);
+        finishArm(state);
+        branchDepth--;
+        if (state.remaining !== false || state.parent === false) state.outcomes.push(new Map());
         merge(state.outcomes); active = state.parent;
       } else if (active === false) occurrence.inactive.push({ start: location.start, end });
       else if (directive === 'define') {
@@ -210,15 +313,20 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
           location: locate(tail[0].location.start, tail[0].location.end), conditions, branches };
         if(macro.parameters?.at(-1)?.endsWith('...'))macro.variadic=macro.parameters.pop()!.slice(0,-3).trim()||'__VA_ARGS__';
         versions.set(macro.name,++definitionVersion);
-        env.set(macro.name, macro); defineEvent({ kind: 'define', macro, location, conditions, branches }, location.start);
+        if (macro.name === guardName && token === tokens[3]) {
+          const paths = guarded.get(guardName) ?? [];
+          paths.push({ uri, path: pathConditions });
+          guarded.set(guardName, paths);
+        }
+        assign(macro.name, macro); defineEvent({ kind: 'define', macro, location, conditions, branches }, location.start);
       } else if (directive === 'undef') {
-        const name = tail[0]?.text; if (name) { env.set(name, null); versions.set(name,++definitionVersion); const { branches, conditions } = currentArm(); defineEvent({ kind: 'undef', name, location, conditions, branches }, location.start); }
+        const name = tail[0]?.text; if (name) { guarded.delete(name); assign(name, null); versions.set(name,++definitionVersion); const { branches, conditions } = currentArm(); defineEvent({ kind: 'undef', name, location, conditions, branches }, location.start); }
       } else if (directive === 'include') {
         const rawName = tail.length ? source.slice(tail[0].location.start,tail.at(-1)!.location.end).replace(/\\\r?\n/g,'').trim() : '', macro = env.get(rawName);
         const expanded = macro && !macro.parameters ? macro.body : rawName;
         const path = /^"([^"\n]+)"$/.exec(expanded) ?? /^<([^>\n]+)>$/.exec(expanded);
         const { branches, conditions } = currentArm(), system = expanded.startsWith('<');
-        let included: PreparedOccurrence | undefined;
+        let included: PreparedOccurrence | undefined | null;
         if (path) {
           const ordered = [...(!system ? [{ kind: 'quote', uri: buildDirectory(uri) }] : []), ...unit.includeSearch.filter(i => !system || i.kind !== 'quote')]
             .sort((a, b) => ['quote', 'user', 'system', 'after'].indexOf(a.kind) - ['quote', 'user', 'system', 'after'].indexOf(b.kind));
@@ -228,7 +336,8 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
             // A blocked earlier search candidate cannot silently be bypassed.
             if (!control.eligibleHeader(candidate)) { addIssue('header-out-of-scope', `Required header search is outside Include/Exclude: ${candidate}`); break; }
             const header = await read(candidate); if (header === undefined) continue;
-            included = await visit(candidate, header, env, depth + 1);
+            included = await visit(candidate, header, env, depth + 1,
+              [...pathConditions, ...branches]);
             if (included) {
               occurrence.resolvedIncludes.push({ start: location.start, uri: candidate, key: included.key });
               let joined: { child: PreprocessorEvent; conditions: string[]; branches: MacroBranch[] } | undefined;
@@ -240,23 +349,32 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
                 }
                 defineEvent({ ...value, conditions: joined.conditions, branches: joined.branches }, location.start);
               }
+              control.onOccurrence?.(included);
             }
             break;
           }
         }
         if (!included) {
-          opaque(env); addIssue('unresolved-include', `Header not resolved at ${uri}:${location.line + 1}: ${expression}`);
+          opaque(env);
+          if (included !== null) addIssue('unresolved-include', `Header not resolved at ${uri}:${location.line + 1}: ${expression}`);
           defineEvent({ kind: 'include', path: path?.[1] ?? expression, system, location, conditions, branches }, location.start);
         }
       } else if (!['pragma', 'error', 'warning', 'line'].includes(directive)) {
         opaque(env); addIssue('unsupported-directive', `Unsupported #${directive} in ${uri}`);
-      } else if (directive === 'pragma' && /push_macro|pop_macro/.test(expression)) { opaque(env); addIssue('unsupported-directive', `Unsupported pragma in ${uri}`); }
-      else if (directive === 'pragma' && expression === 'once' && active === true) once.add(uri);
+      } else if (directive === 'pragma' && /push_macro|pop_macro/.test(expression)) { guarded.clear(); opaque(env); addIssue('unsupported-directive', `Unsupported pragma in ${uri}`); }
+      else if (directive === 'pragma' && expression === 'once' && active === true) {
+        const paths = once.get(uri) ?? [];
+        paths.push(pathConditions);
+        once.set(uri, paths);
+      }
     }
     if (active === false && cursor < source.length) occurrence.inactive.push({ start: cursor, end: source.length });
-    if (conditional.length) { addIssue('invalid-condition', `Unclosed preprocessor conditional in ${uri}`); opaque(env); }
-    if (guardName && guardDefine && !hasGuardUndef && opaqueVersion === guardOpaqueVersion && env.get(guardName) === undefined)
-      env.set(guardName,{name:guardName,body:'',opaque:true,location:origin,conditions:[]});
+    if (conditional.length) {
+      branchDepth -= conditional.length;
+      addIssue('invalid-condition', `Unclosed preprocessor conditional in ${uri}`); opaque(env);
+    }
+    if (guardName && guarded.has(guardName) && opaqueVersion === guardOpaqueVersion && env.get(guardName) === undefined)
+      assign(guardName,{name:guardName,body:'',opaque:true,location:origin,conditions:[]});
     occurrence.maskedText = maskInactive(source, occurrence.inactive, replacements);
     result.occurrences.push(occurrence);
     stack.delete(uri + ':' + entryEnvironmentFingerprint); return occurrence;
@@ -271,11 +389,18 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     if (occurrence) {
       forcedEvents.push(...occurrence.timeline.filter(e => !e.inherited).map(e => ({ ...e, offset: -1 })));
       if(input.kind==='macros')for(const file of result.occurrences.slice(begin))file.macrosOnly=true;
-      else forcedHeaders.push({start:-1,uri:input.uri,key:occurrence.key});
+      else {
+        forcedHeaders.push({start:-1,uri:input.uri,key:occurrence.key});
+        control.onOccurrence?.(occurrence);
+      }
     }
   }
   const main = await visit(unit.sourceUri, text, environment, 0);
-  if (main) {main.timeline.unshift(...forcedEvents);main.resolvedIncludes.unshift(...forcedHeaders);}
+  if (main) {
+    main.timeline.unshift(...forcedEvents);
+    main.resolvedIncludes.unshift(...forcedHeaders);
+    control.onOccurrence?.(main);
+  }
   if (stopped) result.occurrences = [];
   result.fingerprint = fingerprintBuildInput([unit.fingerprint, result.dependencies, result.missingCandidates, result.issues]);
   return result;

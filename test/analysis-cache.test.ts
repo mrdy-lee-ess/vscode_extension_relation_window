@@ -317,7 +317,21 @@ test('an oversized file leaves the other records restorable in a partial generat
   assert.equal((await readdir(path.join(directory, manifest.generation))).length, 2);
 }));
 
-test('a record that cannot fit in the manifest leaves room for a following record', async () => temporary(async directory => {
+test('a generation spanning 12,144 long source paths preserves all entries and restores the last file', async () => temporary(async directory => {
+  const prefix = 'file:///project/' + 'generated/platform/'.repeat(8);
+  const uris = Array.from({ length: 12_144 }, (_, i) => prefix + i + '.h');
+  const cache = await AnalysisCache.open(directory, 'full-workspace');
+  function* records() { for (const uri of uris) yield entry(uri); }
+  assert.deepEqual(await cache.save(records()), { saved: true });
+  assert.ok((await stat(path.join(directory, 'manifest.json'))).size > 4 * 1024 * 1024);
+  const reopened = await AnalysisCache.open(directory, 'full-workspace');
+  assert.equal(reopened.matches(uris), true);
+  assert.deepEqual(reopened.publishedOrder, uris);
+  const last = entry(uris.at(-1)!);
+  assert.ok(await reopened.restore(last.raw.uri, last.raw.text, true, false));
+}));
+
+test('an overlong URI is skipped without displacing the following record', async () => temporary(async directory => {
   const large = entry('file:///' + 'a'.repeat(4 * 1024 * 1024) + '.c'), small = entry();
   const cache = await AnalysisCache.open(directory, 'workspace-v1');
   assert.deepEqual(await cache.save([large, small]), { saved: true, skipped: 1, limitReached: true });

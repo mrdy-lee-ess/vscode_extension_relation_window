@@ -1,9 +1,9 @@
 import type { Diagnostics, AnalysisPhase, RebuildReason } from '../src/diagnostics';
-import { copilotWaitMessage } from '../src/diagnostics';
+import { analysisPhases, copilotWaitMessage } from '../src/diagnostics';
 import type { ViewState } from '../src/view-state';
 
 const phaseNames: Record<AnalysisPhase | 'idle', string> = {
-  sources: 'Source parsing', macros: 'Macro expansion', callbacks: 'Callback resolution', transfer: 'Result transfer', idle: 'Idle'
+  sources: 'Source parsing', build: 'Build preprocessing', macros: 'Macro expansion', callbacks: 'Callback resolution', transfer: 'Result transfer', idle: 'Idle'
 };
 const mib = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MiB`;
 const time = (at: number) => new Date(at).toLocaleTimeString('en-GB', { hour12: false });
@@ -98,14 +98,15 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
         const card = el('div'); card.append(el('span', label), el('strong', value, warning ? 'warning' : '')); cards.append(card);
       }
       metric('Worker JS used / limit', `${mib(sample.heapUsed)} / ${mib(sample.heapLimit)}`);
-      metric('Analysis guard (60% of JS limit)', mib(sample.heapLimit * 0.6), !!worker.firstLimit);
+      metric('Analysis guard', mib(sample.analysisGuard ?? sample.heapLimit * 0.6), !!worker.firstLimit);
       metric('Worker sampled JS peak', mib(worker.peakHeap));
       metric('Worker external memory (separate)', mib(sample.external));
       body.append(cards);
       body.append(el('div', `Last Worker sample: ${time(sample.at)} · ${phaseNames[worker.phase]} · Run ${worker.run}`, 'muted'));
       const table = el('table');
       const heading = el('tr'); ['Latest stage checkpoints', 'Before', 'After'].forEach(label => heading.append(el('th', label))); table.append(heading);
-      for (const phase of ['sources', 'macros', 'callbacks', 'transfer'] as const) {
+      for (const phase of analysisPhases) {
+        if (phase === 'build' && !worker.phases.build) continue;
         const checkpoint = worker.phases[phase], row = el('tr');
         row.append(el('td', phaseNames[phase]), el('td', checkpoint ? mib(checkpoint.before.heapUsed) : '—'),
           el('td', checkpoint?.after ? mib(checkpoint.after.heapUsed) : worker.phase === phase ? 'In progress' : '—'));
@@ -113,8 +114,8 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
       }
       body.append(table);
       const hit = worker.firstLimit;
-      body.append(el('div', hit ? `First budget hit: ${phaseNames[hit.phase]} · ${mib(hit.sample.heapUsed)} / guard ${mib(hit.sample.heapLimit * 0.6)} · ${time(hit.sample.at)}`
-        : 'First budget hit: none recorded in this rebuild', hit ? 'diagnostics-incident warning' : 'diagnostics-incident'));
+      body.append(el('div', hit ? `First budget hit: ${phaseNames[hit.phase]} · ${mib(hit.sample.heapUsed)} / guard ${mib(hit.sample.analysisGuard ?? hit.sample.heapLimit * 0.6)} · ${time(hit.sample.at)}`
+        : 'First budget hit: none recorded in this run', hit ? 'diagnostics-incident warning' : 'diagnostics-incident'));
       const counts = worker.counts;
       body.append(el('div', `Worker inputs: ${counts.files.toLocaleString('en-US')} files · ${(counts.sourceChars / 1e6).toFixed(2)} M source characters · ${counts.macroFiles.toLocaleString('en-US')} macro-enabled files`));
       body.append(el('div', `Raw references: ${counts.references.toLocaleString('en-US')} · Flow programs: ${counts.programs.toLocaleString('en-US')}`));

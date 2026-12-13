@@ -1,3 +1,4 @@
+import { linuxHeap } from './analysis-heap';
 import { isMainThread, Worker, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -97,7 +98,7 @@ if (isMainThread) {
     if (worker) return worker;
     const scratch = process.argv[2];
     const pages = scratch && mkdtempSync(path.join(scratch, 'pages-'));
-    const current = worker = new Worker(__filename, { workerData: {
+    const current = worker = new Worker(__filename, { resourceLimits: linuxHeap, workerData: {
       assets: path.dirname(__filename), referenceDirectory: pages, scratch, searchPath,
       navigationEnabled, isolated: true, foreground: foreground.buffer, resume
     }, transferList: resume ? [resume.buffer as ArrayBuffer] : [] });
@@ -160,7 +161,7 @@ if (isMainThread) {
     }
     if (request.type === 'navigation' && navigationEnabled) {
       if (!reader) {
-        reader = new Worker(__filename, { workerData: { searchPath, foreground: foreground.buffer, navigationReader: true } });
+        reader = new Worker(__filename, { resourceLimits: linuxHeap, workerData: { searchPath, foreground: foreground.buffer, navigationReader: true } });
         monitor(reader, reply => {
           relay(reply);
           const finished = activeNavigation!;

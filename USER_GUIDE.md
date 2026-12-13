@@ -804,7 +804,7 @@ the same incident will not keep reopening it.
    measurements, and share it when reporting the problem.
 
 It shows the environment (including WSL), index status, Worker JS heap used/limit,
-the 60% analysis guard, sampled peak, external memory, source/macro/callback/transfer
+the active analysis guard, sampled peak, external memory, source/macro/callback/transfer
 checkpoints, first budget hit and raw input counts. **Last Worker sample** is
 timestamped; a busy Worker may not answer Refresh immediately. **Worker stopped**
 preserves the last available sample rather than presenting it as current memory.
@@ -841,7 +841,7 @@ the entire source file from ordinary symbol navigation.
 
 1. Check **Following selection** versus **Pinned · Follow paused**.
 2. Check the status and file count. If **Index ready** shows zero files, use **Settings** to check Include paths, casing and Exclude matches. An empty folder or a folder without C/H files also produces zero files.
-3. **Partial index: 10,000 file limit reached** means the initial scan or later file changes exceeded the cap, including pending reads. Existing files still update; deletion or a failed read frees a slot for later events. Narrow Include or add Exclude patterns, then rebuild to select the intended files. Scope filtering happens before this limit.
+3. **Partial index: source metadata limit reached** means some C/H paths did not fit in the 32 MiB inventory budget. Each unique path reserves 1 KiB plus the UTF-8 size of its URI, including pending reads. Existing files still update. Deletion and failed reads release space. The status bar shows source counts, basic relations, macro expansion, callbacks, transfer and cache saving as they run.
 4. Expand **Analysis notices**. For files over 2,000,000 UTF-16 code units the worker checks available heap before analysis. The upper bound is 8,000,000 units. The worker never indexes a truncated prefix. If a file fails, Dynsight can cache the successful files and retry missing files at startup. Unsupported C syntax can also produce notices. **Index ready** means indexing finished, not that every file was analyzed without errors.
 5. **Rebuild index** repeats analysis with the current settings. It does not change the scope or limits.
 
@@ -862,13 +862,21 @@ Open **Build** in the Relation footer to see the current linker MAP and optional
 
 You can also select an existing **compile_commands.json** using **Dynsight: Select Build Configuration**. Databases are discovered in the indexed sources' parent directories; choose a file manually for a separate build directory. Recorded C compile commands establish membership even if some preprocessing options remain unsupported. The database is read without running its commands. An incremental or stale database can omit files: absent files remain **build membership unknown**, not excluded. Select a current database produced for the same workspace and configuration; paths from another machine or project copy are not guessed or remapped. File changes and response-file changes invalidate the metadata cache. The supported format follows the [Clang compilation database specification](https://clang.llvm.org/docs/JSONCompilationDatabase.html).
 
+In **Diagnostics**, **Source parsing** covers source input and **Build preprocessing** covers headers and conditional macros for the selected compile commands. **Failed** counts source failures. If a later relation update fails, check **First budget hit** for the affected stage. Returning focus to VS Code leaves the failed update idle. Use **Update now**, change the source or rebuild to retry.
+
+Dynsight reuses a header guard only along paths that already passed it. Each compile command has a budget for repeatedly exploring the same header under uncertain conditions. **Conditional include alternative limit** means some possible relationships may be missing. Direct includes and other commands can still run. Indirect call results for the affected command are marked incomplete.
+
 Run **Dynsight: Select Build Configuration**, or use **Build → Choose compiler settings…** in Relation, to choose an existing Makefile or shell/batch build entry. Discovery starts from the C/H files selected by general Include/Exclude and checks their parent directories up to the workspace root. It finds multiple module `.mk` files and follows actual include and script calls. A nearby `.mk` alone is not treated as proof that its options apply. Use **Choose build entry file…** when a nested entry was not discovered.
 
 The selected configuration is remembered for this workspace. A read-only preview shows each compile command, working directory, source locations and unresolved reasons. Required script arguments can be entered when selecting that script. Existing compiler commands are inspected without executing scripts, Make, or the compiler; no compilation database is required.
 
 **No compiler settings selected · N entries found** means compiler settings are available to select. The MAP selection is independent. Nested Makefiles use their own directory. Bounded computed variable names, outer `eval(call …)` module includes, `MAKEFILE_LIST` and simple final-component wildcard source lists are read statically. Nested eval inside call/foreach scopes and unsupported wildcard forms remain unresolved. Creating/removing a wildcard source invalidates cached build metadata.
 
-If the saved analysis cache predates version 29, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
+In WSL the pinned Linux engine limits the analysis worker’s JavaScript heap to 1,872 MiB. The analysis guard normally activates at 1,404 MiB. During callback computation, new source parsing is suspended and the guard allows 1,536 MiB, leaving 336 MiB free. External buffers and total process memory are separate measurements.
+
+On large projects, **Callback target limit** means that copying wide sets of possible targets across variables exhausted the graph's shared storage for extra candidates. Each value still has room for 64 candidates. Direct function arguments remain available. Inferred calls may omit targets and are marked as uncertain.
+
+If the saved analysis cache predates version 30, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
 
 **No usable C commands** means the chosen build provides no usable C command in the current scope. Dynsight suggests a compilation database discovered in the same workspace folder and waits for you to select it. Other JSON files do not enter the C/H index. When the only unknown options are GCC `nano.specs` or `nosys.specs`, Dynsight uses the explicit defines and include paths and marks the command as partial because driver defaults are unknown.
 

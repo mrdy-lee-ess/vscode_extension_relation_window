@@ -1,3 +1,4 @@
+import { WorkerReferences } from '../src/worker-references';
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -428,5 +429,166 @@ for (const included of ['wrap.h', 'wrap.c']) test(`a shared wrapper in ${include
     const helper = index.symbolsNamed('helper').find(s => index.files.get(s.location.context!)!.context!.unitId === unit)!;
     assert.deepEqual(index.relations(wrapper.id, 'callees').map(g => g.symbol?.id), [helper.id]);
     assert.deepEqual(index.relations(helper.id, 'callers').map(g => g.symbol?.id), [wrapper.id]);
+  }
+});
+
+test('a build keeps contextual headers, macro timelines and source positions intact after worker page eviction', async () => {
+  const text = Array.from({ length: 180 }, (_, i) => `#define VALUE_${i} ${i}\nstatic int counter_${i};\n`).join('');
+  const f = buildFixture({ 'shared.h': text + '#if MODE == 1\n#define TARGET one\n#else\n#define TARGET two\n#endif\n',
+    'a.c': '#include "shared.h"\nvoid one(void){} void a(void){ TARGET(); }',
+    'b.c': '#include "shared.h"\nvoid two(void){} void b(void){ TARGET(); }' });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const units = await Promise.all(['a.c', 'b.c'].map((name, i) => normalizeCompileContext({
+    profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p', dialect: 'posix', evidence: [],
+    argv: ['gcc', '-DMODE=' + (i + 1), '-c', name]
+  }, f.fs)));
+  const profile = { ...(await fixture()).profile, units };
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-pages-'));
+  try {
+    const store = new WorkerReferences(directory, true);
+    const prepare = (build: BuildAnalysis) => build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    const expected = await prepare(new BuildAnalysis());
+    const build = new BuildAnalysis(store);
+    await build.setCache(path.join(directory, 'cache'), 'paged');
+    const prepared = await prepare(build);
+    store.clear();
+    for (const file of prepared) {
+      assert.ok(Object.getOwnPropertyDescriptor(file.context!.prepared, 'timeline')?.get);
+      if (file.uri.endsWith('shared.h')) {
+        assert.ok(Object.getOwnPropertyDescriptor(file, 'symbols')?.get);
+        assert.ok(Object.getOwnPropertyDescriptor(file.context!.prepared, 'maskedText')?.get);
+      }
+    }
+    assert.deepEqual(prepared, expected);
+    const derived = parser.derive(prepared);
+    assert.deepEqual(derived, parser.derive(expected));
+    assert.ok((await build.save(prepared, derived))?.saved);
+    store.clear();
+    const warm = new BuildAnalysis(store);
+    await warm.setCache(path.join(directory, 'cache'), 'paged');
+    const restored = await prepare(warm);
+    const cached = warm.cachedDerived(restored);
+    assert.ok(cached);
+    store.clear();
+    assert.deepEqual(restored.map(x => x.context), expected.map(x => x.context));
+    assert.deepEqual(cached.map(x => x.references), derived.map(x => x.references));
+    for (const file of cached) assert.ok(Object.getOwnPropertyDescriptor(file.context!.prepared, 'timeline')?.get);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('worker keeps indirect names and token pasting but avoids retaining unrelated macro histories', async () => {
+  const header = Array.from({length: 1200}, (_, n) => `#define UNUSED_${n} ${n}\n`).join('') +
+    '#define STEP FINAL\n#define FINAL one\n#define JOIN(a,b) a ## b\n#define TARGET two\n';
+  const f = buildFixture({ 'shared.h': header,
+    'a.c': '#include "shared.h"\nvoid one(void){} void a(void){ STEP(); }',
+    'b.c': '#include "shared.h"\nvoid two(void){} void b(void){ JOIN(TAR,GET)(); }' });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const units = await Promise.all(['a.c', 'b.c'].map(name => normalizeCompileContext({
+    profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p', dialect: 'posix', evidence: [],
+    argv: ['gcc', '-DMODE=1', '-c', name]
+  }, f.fs)));
+  const profile = { ...(await fixture()).profile, units };
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-macros-'));
+  try {
+    const store = new WorkerReferences(directory, true);
+    const prepare = (build: BuildAnalysis) => build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    const expected = await prepare(new BuildAnalysis());
+    const files = await prepare(new BuildAnalysis(store));
+    store.clear();
+    const a = files.find(f => f.uri.endsWith('a.c'))!;
+    assert.ok(a.context!.prepared.timeline.length < 10);
+    assert.ok(a.context!.prepared.timeline.some(event => event.inherited));
+    assert.deepEqual(parser.derive(files).map(f => f.references), parser.derive(expected).map(f => f.references));
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a translation unit may include a second occurrence of its own source with a paged macro timeline', async () => {
+  const text = '#ifndef FIRST\n#define FIRST\n#include "main.c"\n#endif\n' +
+    Array.from({length: 1024}, (_, n) => `#define ITEM_${n} ${n}\n`).join('');
+  const f = buildFixture({ 'main.c': text });
+  const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/main.c', cwdUri: 'file:///p',
+    argv: ['gcc', '-UFIRST', '-c', 'main.c'], dialect: 'posix', evidence: [] }, f.fs);
+  const profile = { ...(await fixture()).profile, units: [unit] };
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-recursive-build-'));
+  try {
+    const build = new BuildAnalysis(new WorkerReferences(directory, true));
+    const result = await build.prepare(parser, [parser.analyze(unit.sourceUri, text)], profile, new AnalysisWorkBudget());
+    assert.equal(result.length, 2);
+    assert.notEqual(result[0].context!.key, result[1].context!.key);
+    assert.ok(result.every(file => file.context!.prepared.timeline.length >= 1024));
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a speculative include replay limit keeps build-specific pointer results uncertain', async () => {
+  const source = '#define MODE 1\n#include "section.h"\n#undef MODE\n#define MODE 2\n#if UNKNOWN\n#include "section.h"\n#endif\n' +
+    'typedef void(*CB)(void);void first(void){}void second(void){}CB cb=TARGET;void run(void){cb();}';
+  const f = buildFixture({ 'a.c': source, 'section.h': '#if MODE==1\n#define TARGET first\n#else\n#define TARGET second\n#endif' });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p',
+    argv: ['gcc', '-c', 'a.c'], dialect: 'posix', evidence: [] }, f.fs);
+  const profile = { ...(await fixture()).profile, units: [unit] };
+  const build = new BuildAnalysis();
+  const input = await build.prepare(parser, raw, profile, new AnalysisWorkBudget({ functionWork: 3, projectWork: 1000 }, true));
+  const calls = parser.derive(input).flatMap(file => file.references).filter(ref => ref.callKind === 'inferred');
+  assert.ok(calls.length);
+  assert.ok(calls.every(ref => ref.inference?.incomplete && ref.inference.reasons.some(reason => /include alternative limit/.test(reason))));
+});
+
+test('a warm build cannot mix an unchanged caller from an older generation with a new callee', async () => {
+  const main = (target: string) => 'typedef void(*CB)(void);void one(void){}void two(void){}CB get(void){return ' + target + ';}';
+  const f = buildFixture({ 'main.c': main('one'), 'use.c': 'typedef void(*CB)(void);extern CB get(void);void run(void){CB cb=get();cb();}' });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const units = await Promise.all(['main.c', 'use.c'].map(name => normalizeCompileContext({
+    profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p', dialect: 'posix', evidence: [],
+    argv: ['gcc', '-c', name]
+  }, f.fs)));
+  const profile = { ...(await fixture()).profile, units };
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-generations-'));
+  try {
+    const pages = new WorkerReferences(directory, true);
+    const open = async () => {
+      const build = new BuildAnalysis(pages);
+      await build.setCache(directory, 'generation');
+      return build;
+    };
+    const run = async (build: BuildAnalysis, target: string, warm = false) => {
+      pages.clear();
+      const prepared = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+      const cached = build.cachedDerived(prepared);
+      if (warm) assert.ok(cached);
+      const derived = cached ?? parser.derive(prepared);
+      const calls = derived[1].references.filter(r => r.callKind === 'inferred').map(r => r.name);
+      assert.deepEqual(calls, [target]);
+      assert.ok((await build.save(prepared, derived))?.saved);
+    };
+    await run(await open(), 'one');
+    const active = await open();
+    await run(active, 'one', true);
+    for (let i = 0; i < 2; i++) {
+      raw[0] = parser.analyze(raw[0].uri, main('two'));
+      await run(active, 'two');
+    }
+    await run(await open(), 'two', true);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test('per-call uncertainty shares a summary while the file retains every header notice', async () => {
+  const missing = Array.from({length: 48}, (_, i) => '#include "absent_' + i + '.h"').join('\n');
+  const text = missing + '\nvoid peer(void){} void run(void){peer();peer();peer();}';
+  const f = buildFixture({ 'a.c': text });
+  const unit = await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    argv:['gcc','-c','a.c'],dialect:'posix',evidence:[]},f.fs);
+  const profile = { ...(await fixture()).profile, units: [unit] };
+  const input = await new BuildAnalysis().prepare(parser, [parser.analyze(unit.sourceUri, text)], profile, new AnalysisWorkBudget());
+  const [file] = parser.derive(input);
+  const calls = file.references.filter(ref => ref.kind === 'call' && ref.access);
+  assert.equal(calls.length, 3);
+  assert.equal(file.issues.filter(issue => issue.includes('Header not resolved')).length, 48);
+  assert.ok(calls.every(ref => ref.inference?.incomplete && ref.analysis?.status === 'unresolved'));
+  for (const ref of calls) {
+    assert.ok(ref.inference!.reasons.some(reason => reason.includes('48') && reason.includes('Analysis notices')));
+    assert.ok(!ref.inference!.reasons.some(reason => reason.includes('absent_')));
+    assert.equal(ref.inference!.reasons, calls[0].inference!.reasons);
+    assert.equal(ref.analysis, calls[0].analysis);
   }
 });

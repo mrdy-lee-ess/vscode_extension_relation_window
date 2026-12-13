@@ -560,7 +560,11 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     files = bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
     const index = new RelationIndex('bindings'); files.forEach(file=>index.update(file));
     const argumentsFound = new FunctionArguments(files,index);
-    const facts=files.map(file=>{const values=argumentsFound.forFile(fileKey(file));return values.length?reviseAnalysis(file, {functionArguments:values}):file;});
+    const facts = files.map(file => {
+      options.onFileProgress?.();
+      const values = argumentsFound.forFile(fileKey(file));
+      return values.length ? reviseAnalysis(file, { functionArguments: values }) : file;
+    });
     return suggestExplicitCallbacks(files,facts,options,[],index);
   }, reset() {
     clearMacroCache(analyzer.analyze); clearPointerCache(analyzer.analyze);
@@ -589,18 +593,35 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const partial = !memoryLimited && analyzeCallbacks && !options.shouldCancel?.() ? suggestPartialCallbacks(expanded, derived, memoryPressure, options.shouldCancel, now) : derived;
     const sources = macros.map((file, i) => registrationSources.get(file) ?? files[i]);
     return (memoryLimited ? partial : suggestExplicitCallbacks(sources, partial, control, expanded)).map(file => {
+      options.onFileProgress?.();
       const cached = statusCache.get(file); if(cached && !options.shouldCancel?.())return cached;
-      const buildReasons=file.context?file.issues.filter(issue=>/^(?:Build preprocessing:|Build options are incomplete)/.test(issue)):[];
+      // Keep path-rich diagnostics once per file. Repeating every unresolved
+      // header on every expanded call can dwarf the source and symbol tables.
+      const buildReasons = file.context ? file.issues.filter(issue =>
+        /^(?:Build options are incomplete|Macro analysis: Conditional include alternative limit)/.test(issue)) : [];
+      if (file.context) {
+        const notices = file.issues.filter(issue => issue.startsWith('Build preprocessing:'));
+        if (notices.length === 1 && notices[0].length <= 256) buildReasons.push(notices[0]);
+        else if (notices.length) buildReasons.push(`Build preprocessing reported ${notices.length} issue(s). See Analysis notices.`);
+      }
       if (!mayHaveCalls(file, buildReasons.length ? 'calls' : 'unresolvedCalls')) return file;
+      const buildAnalysis = buildReasons.length ? { status: 'unresolved' as const, reasons: buildReasons } : undefined;
       const source = file.references;
       const references = source.map((ref): ReferenceRecord => {
-      if(buildReasons.length&&ref.kind==='call'&&ref.access)return{...ref,inference:{expression:ref.inference?.expression??ref.name,evidence:ref.inference?.evidence??[],incomplete:true,reasons:[...new Set([...(ref.inference?.reasons??[]),...buildReasons])]},analysis:{status:'unresolved',reasons:buildReasons}};
-      if(ref.kind !== 'call' || !ref.access || (!ref.indirect && !ref.inference?.incomplete))return ref;
-      const reasons = ref.inference?.reasons ?? [];
-      const status = options.shouldCancel?.() ? 'cancelled' : memoryLimited || reasons.some(reason=>/memory/i.test(reason)) ? 'memory-limit' :
-        reasons.some(reason=>/work limit|budget/i.test(reason)) ? 'work-limit' : file.analysisPolicy?.propagateCallbacks === false || reasons.some(reason=>reason.includes('outside Smart Analysis Include/Exclude')) ? 'out-of-scope' :
-        reasons.some(reason=>reason.includes('has no indexed body')) ? 'missing-definition' : 'unresolved';
-      return { ...ref, analysis: { status, reasons: reasons.length ? reasons : [status === 'out-of-scope' ? 'Detailed analysis is disabled for this file.' : 'Callback target is not fully resolved.'] } };
+        if (buildAnalysis && ref.kind === 'call' && ref.access) {
+          const reasons = ref.inference?.reasons.length
+            ? [...new Set([...ref.inference.reasons, ...buildReasons])] : buildReasons;
+          return { ...ref, analysis: buildAnalysis, inference: {
+            expression: ref.inference?.expression ?? ref.name,
+            evidence: ref.inference?.evidence ?? [], incomplete: true, reasons
+          } };
+        }
+        if(ref.kind !== 'call' || !ref.access || (!ref.indirect && !ref.inference?.incomplete))return ref;
+        const reasons = ref.inference?.reasons ?? [];
+        const status = options.shouldCancel?.() ? 'cancelled' : memoryLimited || reasons.some(reason=>/memory/i.test(reason)) ? 'memory-limit' :
+          reasons.some(reason=>/work limit|budget/i.test(reason)) ? 'work-limit' : file.analysisPolicy?.propagateCallbacks === false || reasons.some(reason=>reason.includes('outside Smart Analysis Include/Exclude')) ? 'out-of-scope' :
+          reasons.some(reason=>reason.includes('has no indexed body')) ? 'missing-definition' : 'unresolved';
+        return { ...ref, analysis: { status, reasons: reasons.length ? reasons : [status === 'out-of-scope' ? 'Detailed analysis is disabled for this file.' : 'Callback target is not fully resolved.'] } };
       });
       if(references.every((ref,n)=>ref === source[n]))return file;
       const result = reviseAnalysis(file, { references });

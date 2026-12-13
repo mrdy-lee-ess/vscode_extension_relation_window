@@ -28,6 +28,20 @@ test('report contains actionable version, state, counts and memory checkpoints',
   assert.ok(report.includes('public'));
   assert.ok(report.includes('not total system RAM'));
 });
+test('reports the build preprocessing checkpoint and the actual worker guard', () => {
+  const value = input();
+  const worker = value.diagnostics.worker!;
+  const guarded = { ...sample, analysisGuard: sample.heapLimit * 0.75 };
+  worker.phase = 'idle';
+  worker.sample = guarded;
+  worker.phases = { build: { before: sample, after: guarded } };
+  worker.firstLimit = { phase: 'build', sample: guarded };
+  const report = createIssueReport(value);
+  const data = JSON.parse(report.split('```json\n')[1].split('\n```')[0]);
+  assert.equal(data.worker.guardPercent, 75);
+  assert.equal(data.worker.firstLimit.phase, 'build');
+  assert.equal(data.worker.checkpoints.build.after.heapUsedMiB, 256);
+});
 test('report distinguishes watchdog failures without exporting the raw error', () => {
   const value = input();
   for (const [code, kind] of [

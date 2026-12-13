@@ -285,12 +285,11 @@ export class RelationView implements vscode.Disposable {
     this.state.linkMaps = this.linkMaps?.status;
     this.state.fileCount = new Set(files.map(file=>file.uri)).size;
     this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
-    this.state.issues = [
-      ...[...this.workspace.failures].map(([uri, error]) => `${vscode.workspace.asRelativePath(vscode.Uri.parse(uri))}: ${error}`),
-      ...analysisNotices(files, uri => vscode.workspace.asRelativePath(vscode.Uri.parse(uri)),
-        this.workspace.buildMembershipUnknown &&
-          this.state.buildStatus?.state === 'partial' ? this.state.buildStatus.label : undefined)
-    ];
+    const notices = analysisNotices(files, uri => vscode.workspace.asRelativePath(vscode.Uri.parse(uri)),
+      this.workspace.buildMembershipUnknown && this.state.buildStatus?.state === 'partial' ? this.state.buildStatus.label : undefined,
+      this.workspace.failures);
+    this.state.issues = notices.issues;
+    this.state.issueCount = notices.issueCount;
     if (this.root) {
       const root = this.root, previous = this.graphSnapshot, options = this.slotOptions();
       const operation = this.graphQuery(root, options, { ...this.expanded });

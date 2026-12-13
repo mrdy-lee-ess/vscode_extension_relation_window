@@ -3,11 +3,11 @@ import { CType, Location, SymbolRecord, TypedExpression, locationKey } from './m
 interface ResolvedType { id: string; name?: string; tag?: CType['tag']; layers: CType['layers']; conditions: string[]; scalar?: boolean }
 type TypeContext = Pick<SymbolRecord, 'location' | 'scope'>;
 interface Lookup {
-  symbols(name: string): SymbolRecord[];
+  symbols(name: string, declaration: string, root: string): SymbolRecord[];
   symbol(id: string): SymbolRecord | undefined;
   fields(id: string, name?: string): SymbolRecord[];
   anonymous(id: string): SymbolRecord[];
-  visibleFiles(uri: string): Set<string>;
+  visibleFiles(uri: string): Pick<Set<string>, 'has'>;
   identifier(name: string, location: Location): SymbolRecord[];
 }
 
@@ -17,7 +17,9 @@ export class MemberResolver {
 
   private namedTypes(type: CType, declaration: TypeContext, unitUri: string): SymbolRecord[] {
     const at = declaration.location;
-    const all = this.lookup.symbols(type.name).filter(s => s.kind === 'type' && s.aggregate === type.tag && !s.memberOf);
+    const root = type.tag ? unitUri : locationKey(at);
+    const all = this.lookup.symbols(type.name, locationKey(at), root)
+      .filter(s => s.kind === 'type' && s.aggregate === type.tag && !s.memberOf);
     if (!all.length) return all;
     const scoped = all.filter(s => locationKey(s.location) === locationKey(at) && s.scope && s.scope.start <= at.start && s.scope.end > at.start);
     const locals = scoped.filter(s => s.location.start <= at.start);
@@ -32,7 +34,7 @@ export class MemberResolver {
     const sameFile = all.filter(s => !s.scope && locationKey(s.location) === locationKey(at) && (type.tag || s.location.start <= at.start));
     // A header's opaque tag can be completed by the consuming C file. Only
     // global tags participate here; local typedef shadows keep declaration scope.
-    const visible = this.lookup.visibleFiles(type.tag ? unitUri : locationKey(at));
+    const visible = this.lookup.visibleFiles(root);
     const outer = all.filter(s => !s.scope && visible.has(locationKey(s.location)) && (locationKey(s.location) !== locationKey(at) || type.tag || s.location.start <= at.start));
     if (type.tag && !locals.length) {
       // `struct T *p` introduces a local tag only if no outer T is visible.

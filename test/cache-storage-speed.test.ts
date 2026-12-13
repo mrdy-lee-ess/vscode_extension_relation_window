@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AnalysisCache } from '../src/analysis-cache';
+import { maxIndexMetadataBytes } from '../src/index-budget';
 
 test('pinned compressed bytes require the current source, analysis options, and intact private copy', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'dynsight-cache-verification-'));
@@ -66,18 +67,27 @@ test('optional compressed digests leave room for all records when the manifest i
       const raw = { uri, text: '', symbols: [], references: [], issues: [], includes: [] };
       return { raw, derived: raw, skip: true, expandMacros: false };
     }
-    const one = record('file:///a.c'), two = record('file:///z.c');
-    assert.deepEqual(await cache.save([one, two]), { saved: true });
+    // Fill the manifest without hitting the separate per-URI limit.
+    const small = Array.from({length: 10}, (_, n) => record('file:///' + n + '.c'));
+    assert.deepEqual(await cache.save(small), { saved: true });
     const file = path.join(dir, 'manifest.json'), first = JSON.parse(await readFile(file, 'utf8'));
     for (const e of first.entries) delete e.compressedDigest;
     first.previous = first.generation;
-    const room = 4 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(first));
-    const large = record(one.raw.uri + 'a'.repeat(room - 20));
-    assert.deepEqual(await cache.save([large, two]), { saved: true });
+    const room = maxIndexMetadataBytes - Buffer.byteLength(JSON.stringify(first));
+    const padding = 'a'.repeat(Math.floor((room - 20) / small.length));
+    const large = small.map(item => record(item.raw.uri + padding));
+    assert.deepEqual(await cache.save(large), { saved: true });
     const saved = JSON.parse(await readFile(file, 'utf8'));
-    assert.equal(saved.entries.length, 2);
+    assert.equal(saved.entries.length, large.length);
     assert.ok(saved.entries.every((e: {compressedDigest?: string}) => !e.compressedDigest));
-    assert.ok((await AnalysisCache.open(dir, 'test')).matches([large.raw.uri, two.raw.uri]));
+    assert.ok((await AnalysisCache.open(dir, 'test')).matches(large.map(item => item.raw.uri)));
+    // Leave room for the last required record, but not an oversized insertion.
+    const overflow = record('file:///overflow/' + padding + 'z'.repeat(4096));
+    const withOverflow = [...large.slice(0, -1), overflow, large.at(-1)!];
+    assert.deepEqual(await cache.save(withOverflow), { saved: true, skipped: 1, limitReached: true });
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    assert.deepEqual(stored.entries.map((e: { uri: string }) => e.uri.length), large.map(item => item.raw.uri.length));
+    assert.equal(stored.entries.at(-1).uri, large.at(-1)!.raw.uri);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

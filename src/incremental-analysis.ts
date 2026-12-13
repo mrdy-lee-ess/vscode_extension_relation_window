@@ -3,6 +3,7 @@ import { includeSuffix } from './include-path';
 import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 import { cIdentifierNames, identifier, tokenizeC } from './c-tokens';
+import { hasSharedCallbackLimit } from './callback-graph';
 
 interface Facts { uses: Set<string>; macroUses: Set<string>; pasting: Set<string>; runtime: boolean; flowNames: { name: string; location: ReferenceRecord['location'] }[]; globalFallback: Set<string>; fields: Set<string> }
 interface Group { inputs: FileAnalysis[]; members: FileAnalysis[] }
@@ -13,26 +14,37 @@ interface Component extends Group { results: FileAnalysis[]; analyzeCallbacks: b
 export class IncrementalAnalysis {
   private facts = new WeakMap<FileAnalysis, Facts>();
   private cached = new Map<string, Component>();
-  private cold?: { files: FileAnalysis[]; dependencies: FileAnalysis[]; results: FileAnalysis[]; callbacks: boolean };
+  private cold?: { files: FileAnalysis[]; dependencies?: FileAnalysis[]; results: FileAnalysis[]; callbacks: boolean };
   constructor(private checkpoint?: () => void) {}
 
   derive(files: FileAnalysis[], derive: (files: FileAnalysis[]) => FileAnalysis[], analyzeCallbacks = true, dependencyFiles = files): FileAnalysis[] {
     const cold = this.cold;
     if (cold && cold.callbacks === analyzeCallbacks) {
-      if ((cold.files === cold.dependencies) === (files === dependencyFiles) && cold.files.length === files.length &&
-          files.every((file, i) => file === cold.files[i] && dependencyFiles[i] === cold.dependencies[i]) &&
-          !this.limited(cold.results)) return cold.results.slice();
-      this.seedComponents(cold.files, cold.results, cold.dependencies, cold.callbacks);
+      // The allowance is spent in project order. Even an independent edit
+      // can free targets for a later file that carries no warning of its own.
+      const sharedLimit = analyzeCallbacks && cold.results.some(hasSharedCallbackLimit);
+      const sameInputs = cold.files.length === files.length && files.every((file, i) => file === cold.files[i]);
+      // A validated disk snapshot has no prepared macro identities yet.
+      if (sameInputs && sharedLimit && !cold.dependencies)
+        cold.dependencies = dependencyFiles === files ? cold.files : dependencyFiles.slice();
+      const previous = cold.dependencies ?? cold.results;
+      if (sameInputs && (cold.files === previous) === (files === dependencyFiles) &&
+          files.every((_, i) => dependencyFiles[i] === previous[i]) && !this.limited(cold.results)) return cold.results.slice();
+      if (!sharedLimit) this.seedComponents(cold.files, cold.results, previous, cold.callbacks);
     }
     this.cold = undefined;
-    if (!this.cached.size && files.length) {
-      // Every input is dirty on startup. Only an incremental edit needs to
-      // partition the previous snapshot into reusable components.
-      const inputs = files.slice(), fresh = new Map(derive(inputs.slice()).map(file => [fileKey(file), file]));
-      const results = inputs.map(file => fresh.get(fileKey(file))!);
+    const remember = (results: FileAnalysis[]) => {
+      this.clear();
+      const inputs = files.slice();
       this.cold = { files: inputs, dependencies: dependencyFiles === files ? inputs : dependencyFiles.slice(), results, callbacks: analyzeCallbacks };
       return results.slice();
-    }
+    };
+    const deriveAll = () => {
+      const fresh = new Map(derive(files.slice()).map(file => [fileKey(file), file]));
+      return remember(files.map(file => fresh.get(fileKey(file))!));
+    };
+    // Only an incremental edit needs to partition the previous snapshot.
+    if (!this.cached.size && files.length) return deriveAll();
     const groups = this.components(files, dependencyFiles, analyzeCallbacks), next = new Map<string, Component>();
     const unchanged = (key: string, group: Group) => {
       const previous = this.cached.get(key);
@@ -57,6 +69,12 @@ export class IncrementalAnalysis {
         output.forEach(file => results.set(fileKey(file), file));
         next.set(key, { ...group, results: output, analyzeCallbacks, complete: !this.limited(group.inputs.map(file => analyzed.get(fileKey(file))!)) });
       }
+      if (analyzeCallbacks && fresh.some(hasSharedCallbackLimit)) {
+        const merged = files.map(file => results.get(fileKey(file))!);
+        // The warning may belong to a context file whose previous output
+        // was reused. Never publish a truncated snapshot without its marker.
+        return merged.some(hasSharedCallbackLimit) ? remember(merged) : deriveAll();
+      }
     }
     this.cached = next;
     return files.map(file => results.get(fileKey(file))!);
@@ -67,7 +85,7 @@ export class IncrementalAnalysis {
   seed(rawFiles: FileAnalysis[], derivedFiles: FileAnalysis[], analyzeCallbacks = true): void {
     this.clear();
     if (rawFiles.length !== derivedFiles.length || rawFiles.some((file, n) => fileKey(file) !== fileKey(derivedFiles[n]))) return;
-    this.cold = { files: rawFiles.slice(), dependencies: derivedFiles.slice(), results: derivedFiles.slice(), callbacks: analyzeCallbacks };
+    this.cold = { files: rawFiles.slice(), results: derivedFiles.slice(), callbacks: analyzeCallbacks };
   }
 
   private seedComponents(rawFiles: FileAnalysis[], derivedFiles: FileAnalysis[], dependencies: FileAnalysis[], analyzeCallbacks: boolean) {

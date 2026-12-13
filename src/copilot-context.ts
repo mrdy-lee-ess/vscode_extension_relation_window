@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { FileAnalysis, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
+import { BuildMacroSummary, FileAnalysis, Location, ReferenceRecord, SymbolRecord, fileKey, inheritedMacroSummary, locationKey } from './model';
 import { RelationIndex } from './relations';
 
 export interface CallbackContext {
@@ -8,7 +8,7 @@ export interface CallbackContext {
   snippets: {id: string; location: Location; text: string}[];
   targets: {id: string; name: string; evidenceIds: string[]; trace?: {evidenceId: string; reason: string}[]}[];
   truncated: boolean; preferredTargetId?: string;
-  build?: {profileId:string;unitId:string;fingerprint?:string;linkage:'unverified';macros:{name:string;body:string}[];macrosTruncated:boolean};
+  build?: BuildMacroSummary & {profileId:string;unitId:string;fingerprint?:string;linkage:'unverified'};
 }
 export interface CallbackSite { key: string; file: FileAnalysis; call: ReferenceRecord; expression: string }
 export const callbackDigest = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -157,10 +157,10 @@ export class CallbackContextBuilder {
       selection: 'local-candidates', targets, snippets, truncated: true};
   }
   private buildContext(file:FileAnalysis):CallbackContext['build'] {
-    const context=file.context;if(!context)return;
-    const all=context.prepared.timeline.filter(event=>event.inherited&&event.value.kind==='define').flatMap(event=>event.value.kind==='define'?[{name:event.value.macro.name,body:event.value.macro.body}]:[]);
-    const macros=all.filter(macro=>macro.name.length<=64&&macro.body.length<=128).slice(0,16);
-    return{profileId:context.profileId,unitId:context.unitId,fingerprint:context.configurationFingerprint,linkage:'unverified',macros,macrosTruncated:macros.length!==all.length};
+    const context = file.context;
+    if (!context) return;
+    return { profileId: context.profileId, unitId: context.unitId, fingerprint: context.configurationFingerprint,
+      linkage: 'unverified', ...inheritedMacroSummary(context) };
   }
   private range(file: FileAnalysis, start: number, end: number) {
     let ordered = this.ordered.get(fileKey(file));

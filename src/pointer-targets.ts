@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { callbackGraph, callbackCandidate } from './callback-graph';
+import { callbackGraph, callbackCandidate, callbackTargetLimit } from './callback-graph';
 import { localNames, mayHaveCalls, reviseAnalysis, releaseFlowPages } from './worker-references';
 import { CallbackAnalysisOptions, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
@@ -46,6 +46,7 @@ const projectCache = new WeakMap<object, { inputs: FileAnalysis[]; results: File
 const callbackCancelled = 'Callback analysis cancelled; targets may be incomplete. Resume local analysis to retry.';
 const callbackMemoryLimit = 'Callback analysis memory budget reached; targets may be incomplete. Narrow Include/Exclude scope.';
 const fileCaches = new WeakMap<object, WeakMap<FileAnalysis, { fingerprint: string; result: FileAnalysis }>>();
+// Paged references should not remain in the heap as duplicate JSON strings.
 const fingerprintOf = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export function clearPointerCache(owner: object) { projectCache.delete(owner); fileCaches.delete(owner); }
 const arrayIndices = new WeakMap<Map<string, Value>, Map<string, Set<string>>>();
@@ -196,10 +197,15 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   }
   const functionsTotal = ids.size;
   ids.clear();
+  function resolvesVariable(ref: ReferenceRecord) {
+    // Member and ID lookups can return a symbol whose name differs from the call text.
+    if (!ref.member && !ref.targetId && !ref.macroIds?.length && !index.mayHaveVariable(ref.name)) return false;
+    return index.resolveReference(ref).some(symbol => symbol.kind === 'variable');
+  }
   function hasIndirectSite() {
     // Reference pages are decoded on demand. Never pin every page for an existence check.
     return files.some(file => mayHaveCalls(file) && file.references.some(ref => ref.kind === 'call' && ref.flowKey &&
-      (ref.indirect || localIdentifiers.has(ref.name) || index.resolveReference(ref).some(s => s.kind === 'variable'))));
+      (ref.indirect || localIdentifiers.has(ref.name) || resolvesVariable(ref))));
   }
   const memoryLimited = analyzeCallbacks && memoryPressure?.() === true;
   const directOnly = !analyzeCallbacks || memoryLimited || (!options.shouldCancel?.() && !hasIndirectSite());
@@ -207,6 +213,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   const functionArguments = new FunctionArguments(files, index, sparse);
   if (directOnly) {
     const results = files.map(file => {
+      options.onFileProgress?.();
       const references = uniqueCalls(file.references), argumentsFound = functionArguments.forFile(fileKey(file));
       const warnings = memoryLimited && file === files[0] ? [callbackMemoryLimit] : [];
       if (references === file.references && !argumentsFound.length && !warnings.length) return file;
@@ -1537,14 +1544,32 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   if (sparse) {
     stage = 'propagation'; roundNumber = 1; progress(true);
     const done = new Set<string>();
-    converged = callbackGraph(files, index, functionArguments, options, expired, (id, total) => {
-      activeSymbol = index.symbol(id); evaluations = total; done.add(id); functionsDone = done.size;
+    const evidence = new Map<string, Evidence[]>();
+    converged = callbackGraph(files, index, functionArguments, options, (force, total, id) => {
+      if (total !== undefined) {
+        evaluations = total;
+        if (activeSymbol?.id !== id) activeSymbol = id ? index.symbol(id) : undefined;
+      }
+      return expired(force);
+    }, (id, total) => {
+      activeSymbol = undefined; evaluations = total; done.add(id); functionsDone = done.size;
       functionStart = now(); functionStartEvaluations = total;
     }, (call, candidates) => {
       const reason = callbackCandidate;
       const targets = new Map<string, Evidence[]>();
-      for (const [id, location] of candidates) targets.set(id, [{location, reason}]);
+      for (const [id, location] of candidates) {
+        let chain = evidence.get(id);
+        if (!chain) evidence.set(id, chain = [{location, reason}]);
+        targets.set(id, chain);
+      }
       observations.set(call.key, { expression: expressionText(call.callee), kind: 'variable', value: {...unknown(reason), targets} });
+    }, () => {
+      // Joins also happen after the last function visit. That function is
+      // not necessarily responsible for the limit.
+      const previous = activeSymbol;
+      activeSymbol = undefined;
+      notice(callbackTargetLimit);
+      activeSymbol = previous;
     });
     releaseFlowPages(files[0]);
   } else propagateOrdered();
@@ -1735,12 +1760,13 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   const warningSource = files.find(file => mayHaveCalls(file) && file.references.some(ref => ref.kind === 'call')) ?? files[0];
   const warningFile = warningSource && fileKey(warningSource);
   const results = files.map(file => {
+    options.onFileProgress?.();
     let modified = false; const refs: ReferenceRecord[] = [];
     for (const ref of mayHaveCalls(file) ? file.references : []) {
       const observation = ref.kind === 'call' && ref.flowKey ? observations.get(ref.flowKey) : undefined;
       if (!observation) {
         if (!converged && (timedOut || projectIncomplete) && ref.kind === 'call' && ref.flowKey &&
-          (ref.indirect || index.resolveReference(ref).some(symbol => symbol.kind === 'variable'))) {
+          (ref.indirect || resolvesVariable(ref))) {
           modified = true;
           refs.push({ ...ref, inference: { expression: ref.name, evidence: [], incomplete: true,
             reasons: ['Callback call was not evaluated before analysis stopped; no target resolution is available.', ...projectNotices] } });

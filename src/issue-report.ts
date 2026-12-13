@@ -1,5 +1,5 @@
-import type { AnalysisPhase, Diagnostics, MemorySample, RebuildRecord } from './diagnostics';
-import { copilotWaitMessages } from './diagnostics';
+import type { Diagnostics, MemorySample, RebuildRecord } from './diagnostics';
+import { analysisPhases, copilotWaitMessages } from './diagnostics';
 import type { ViewState } from './view-state';
 
 export const ISSUE_URL = 'https://github.com/mrdylee/vscode_extension_relation_window/issues/new?' + new URLSearchParams({
@@ -10,7 +10,7 @@ export interface IssueReportInput {
   state: ViewState; diagnostics: Diagnostics;
   scopes: { include: number; exclude: number; macroMode: 'all' | 'selected' | 'none'; macroPatterns: number }[];
 }
-const phases: (AnalysisPhase | 'idle')[] = ['sources', 'macros', 'callbacks', 'transfer', 'idle'];
+const phases = [...analysisPhases, 'idle'];
 const choice = (value: string, allowed: readonly string[]) => allowed.includes(value) ? value : 'other';
 const number = (value: number | undefined) => value !== undefined && Number.isFinite(value) && value >= 0 ? value : null;
 export function reportFileCounts(files: RebuildRecord['files']) {
@@ -113,11 +113,11 @@ export function createIssueReport(input: IssueReportInput): string {
     } : 'unavailable',
     worker: worker ? {
       phase: choice(worker.phase, phases), ...memory(worker.sample), sampledPeakMiB: number(Math.round(worker.peakHeap / 104857.6) / 10),
-      guardPercent: 60,
+      guardPercent: worker.sample.analysisGuard === undefined ? 60 : number(Math.round(100 * worker.sample.analysisGuard / worker.sample.heapLimit)),
       counts: { files: number(worker.counts.files), sourceChars: number(worker.counts.sourceChars), references: number(worker.counts.references),
         programs: number(worker.counts.programs), macroFiles: number(worker.counts.macroFiles) },
-      checkpoints: Object.fromEntries(phases.filter(p => p !== 'idle').flatMap(p => {
-        const checkpoint = worker.phases[p as AnalysisPhase];
+      checkpoints: Object.fromEntries(analysisPhases.flatMap(p => {
+        const checkpoint = worker.phases[p];
         return checkpoint ? [[p, { before: memory(checkpoint.before), after: checkpoint.after ? memory(checkpoint.after) : null }]] : [];
       })),
       firstLimit: worker.firstLimit ? { phase: choice(worker.firstLimit.phase, phases), ...memory(worker.firstLimit.sample) } : null

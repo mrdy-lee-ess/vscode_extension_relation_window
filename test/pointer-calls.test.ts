@@ -131,6 +131,37 @@ test('callback selection does not steal a nested direct factory call', () => {
   assert.equal(index.resolveAt(uri, source.indexOf('factory()()'))[0]?.name, 'factory');
 });
 
+test('assembling callback results reports real file progress even after the memory guard', () => {
+  const raw = ['a','b','c'].map(name => analyzer.analyze('file:///demo/' + name + '.c',
+    prelude + 'void run(void){CB fp=foo;fp();}'));
+  for (const limited of [true, false]) {
+    let assembled = 0;
+    const result = inferPointerCalls(raw, () => limited, {}, true, { onFileProgress: () => assembled++ });
+    assert.equal(assembled, raw.length);
+    assert.equal(result.some(file => file.issues.some(issue => /memory budget/.test(issue))), limited);
+  }
+});
+
+test('a memory stop skips function-only lookups and still marks indirect and explicitly bound pointer calls', t => {
+  const source = analyzer.analyze('file:///demo/guard.c', [
+    'void direct(void) {} void (*fp)(void); struct Ops { void (*cb)(void); } ops;',
+    'void run(void) { direct(); fp(); alias(); expanded(); ops.cb(); }'
+  ].join('\n'));
+  const pointer = source.symbols.find(symbol => symbol.name === 'fp')!;
+  // These bindings can refer to a variable with a different spelling.
+  source.references.find(ref => ref.name === 'alias')!.targetId = pointer.id;
+  source.references.find(ref => ref.name === 'expanded')!.macroIds = [pointer.id];
+  const file = { ...source, get symbols() { return source.symbols; } };
+  const resolve = t.mock.method(RelationIndex.prototype, 'resolveReference');
+  let checks = 0;
+  const [result] = inferPointerCalls([file], () => ++checks > 1);
+  assert.ok(result.issues.some(issue => issue.includes('memory budget')));
+  assert.deepEqual(result.references.filter(ref => ref.inference?.incomplete).map(ref => ref.name),
+    ['fp', 'alias', 'expanded', 'ops.cb']);
+  const calls = resolve.mock.calls.map(call => call.arguments[0]).filter(ref => ref.kind === 'call');
+  assert.equal(calls.filter(ref => ref.name === 'direct').length, 0);
+});
+
 test('callback memory pressure preserves literal arguments and retries propagation after recovery', () => {
   const raw = [analyzer.analyze('file:///demo/memory.c', prelude + 'void svc(CB);void run(void){CB fp=foo;svc(foo);fp();}')];
   const partial = inferPointerCalls(raw, () => true);

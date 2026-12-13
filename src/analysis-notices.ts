@@ -1,12 +1,28 @@
 import { FileAnalysis } from './model';
 
-// Show actionable limits before the UI's bounded syntax-notice list.
-export function analysisNotices(files: FileAnalysis[], relative: (uri: string) => string, emptyBuild?: string): string[] {
-  const limits: string[] = [], ordinary: string[] = [];
-  if (emptyBuild) limits.push(`${emptyBuild}. Showing source relationships. Use Select Build Configuration to choose a matching build.`);
+// Bound the work and IPC payload here, before converting paths for the panel.
+// Keep the full source issues for reports and keep counting after the page fills.
+const pageSize = 100;
+export function analysisNotices(files: FileAnalysis[], relative: (uri: string) => string,
+  emptyBuild?: string, failures?: ReadonlyMap<string, string>) {
+  const issues: string[] = [], ordinary: {uri: string; message: string}[] = [];
+  let issueCount = failures?.size ?? 0;
+  for (const [uri, error] of failures ?? []) {
+    if (issues.length >= pageSize) break;
+    issues.push(`${relative(uri)}: ${error}`);
+  }
+  if (emptyBuild) {
+    issueCount++;
+    if (issues.length < pageSize)
+      issues.push(`${emptyBuild}. Showing source relationships. Use Select Build Configuration to choose a matching build.`);
+  }
+  const format = (uri: string, message: string) => message.startsWith('Callback ')
+    ? `Project callback analysis: ${message}` : `${relative(uri)}: ${message}`;
   for (const file of files) {
     const details = file.callbackDiagnostics ?? [];
+    issueCount += details.length;
     for (const detail of details) {
+      if (issues.length >= pageSize) break;
       const where = detail.location ? `${relative(detail.location.uri)}:${detail.location.line + 1}${detail.symbol ? ` · ${detail.symbol}` : ''}` : 'Project callback analysis';
       const cost = `stage=${detail.stage} · project=${detail.elapsedMs}ms · scope=${detail.scopeElapsedMs}ms · evaluations=${detail.scopeEvaluations}/${detail.evaluations}`;
       const work = detail.work ? `\n  work: macro=${detail.work.scope.macros}/${detail.work.project.macros} · propagation=${detail.work.scope.callbacks}/${detail.work.project.callbacks} · total=${detail.work.scope.total}/${detail.work.project.total} (scope/project) · function limit=${detail.work.limits.functionWork} per phase · ${detail.work.batches ? `batches=${detail.work.batches} · batch size` : 'project limit'}=${detail.work.limits.projectWork}` : '';
@@ -15,13 +31,21 @@ export function analysisNotices(files: FileAnalysis[], relative: (uri: string) =
       const storage = detail.storage ? `\n  ${detail.storage.operation} · retained=${detail.storage.retained} · first omitted=${detail.storage.omitted}\n  retained sample (up to 8): ${detail.storage.sample.join(', ')}` : '';
       const costs = detail.costs?.length ? '\n  Highest propagation evaluation counts (cumulative):' + detail.costs.map(item =>
         `\n    ${item.location ? `${relative(item.location.uri)}:${item.location.line + 1} · ` : ''}${item.symbol} · runs=${item.runs} · cache hits=${item.cacheHits} · evaluations=${item.evaluations} · total=${item.elapsedMs}ms${item.invalidations ? ' · cache misses: ' + Object.entries(item.invalidations).map(([reason, count]) => `${reason}=${count}`).join(', ') : ''}`).join('') : '';
-      limits.push(`${prefix}: ${detail.message}\n  ${cost}${detail.slots === undefined ? '' : ` · slots=${detail.slots}`}${work}${storage}${costs}${action}`);
+      issues.push(`${prefix}: ${detail.message}\n  ${cost}${detail.slots === undefined ? '' : ` · slots=${detail.slots}`}${work}${storage}${costs}${action}`);
     }
-    for (const issue of file.issues) {
-      if (details.some(detail => detail.message === issue)) continue;
-      const text = issue.startsWith('Callback ') ? `Project callback analysis: ${issue}` : `${relative(file.uri)}: ${issue}`;
-      (/^(Callback|Macro) .*(limit|budget|cancelled)/i.test(issue) ? limits : ordinary).push(text);
+    // Delay ordinary path formatting until all higher-priority notices are known.
+    const explained = details.length ? new Set(details.map(detail => detail.message)) : undefined;
+    for (const message of file.issues) {
+      if (explained?.has(message)) continue;
+      issueCount++;
+      if (issues.length >= pageSize) continue;
+      if (/^(Callback|Macro) .*(limit|budget|cancelled)/i.test(message)) issues.push(format(file.uri, message));
+      else if (ordinary.length + issues.length < pageSize) ordinary.push({ uri: file.uri, message });
     }
   }
-  return [...limits, ...ordinary];
+  for (const {uri, message} of ordinary) {
+    if (issues.length === pageSize) break;
+    issues.push(format(uri, message));
+  }
+  return { issues, issueCount };
 }

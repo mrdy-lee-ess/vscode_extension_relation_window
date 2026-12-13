@@ -241,6 +241,7 @@ export async function derivePrivateEdit(parser: Analyzer, archive: ResidentAnaly
     checkpoint();
     if (options.shouldCancel?.() || memoryPressure() || held.weight === undefined || after.uri.startsWith(uri)) return;
     const deps = archive.dependencies.get(uri);
+    if (deps?.sharedCallbackLimit && !change.exact) return;
     if (!deps || deps.opaque || deps.includes.some(inc => new URL(inc, uri).href === after.uri || decodeURIComponent(after.uri).endsWith('/' + includeSuffix(inc)))) return;
     if (change.changedLocals?.size && deps.uses.some(name => change.changedLocals!.has(name))) return;
     if (!change.stable && AnalysisCache.pinnedMentions(held.page, terms)) return;

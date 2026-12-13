@@ -3,6 +3,8 @@ import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
 import { includeSuffix } from './include-path';
 import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys } from './navigation-pages';
+import { BindingSymbols } from './binding-symbols';
+import { hasWorkerSymbolPages } from './worker-references';
 
 const maxPrefixEntries = 4_096;
 type DeclarationLimits = Map<string, { end: number; conditional: boolean }>;
@@ -63,6 +65,17 @@ class FileBuckets<T extends SymbolRecord | ReferenceRecord> {
   }
 }
 
+// A common header can be reachable from thousands of translation units.
+// Retain one bit per file instead of clearing the entire cache mid-lookup.
+const visibilityBudget = 24 * 1024 ** 2;
+class VisibleFiles {
+  constructor(private order: ReadonlyMap<string, number>, private bits: Uint32Array) {}
+  has(key: string) {
+    const id = this.order.get(key);
+    return id !== undefined && !!(this.bits[id >>> 5] & (1 << (id & 31)));
+  }
+}
+
 export class RelationIndex {
   files = new Map<string, FileAnalysis>();
   private pages?: NavigationPages;
@@ -82,7 +95,11 @@ export class RelationIndex {
     if (this.files.size) throw new Error('Cannot switch search store with active files');
     this.store = store; this.search = store.newView(this.load);
   }
-  get symbolCount() { return this.search?.symbolCount ?? this.byId.size; }
+  private bindings?: BindingSymbols;
+  private cachedTargets = 0;
+  private cachedFields = 0;
+  private cachedVisibility = 0;
+  get symbolCount() { return this.search?.symbolCount ?? this.bindings?.count ?? this.byId.size; }
   private load = <T extends SymbolRecord | ReferenceRecord>(row: Stored<T>): T =>
     typeof row === 'number' ? this.pages!.get<T>(row) : row;
   dispose(prune = true) { this.clear(prune); this.pages?.dispose(); }
@@ -103,12 +120,13 @@ export class RelationIndex {
   private members = new Map<string, Map<string, Stored<SymbolRecord>[]>>();
   private anonymousMembers = new Map<string, Stored<SymbolRecord>[]>();
   private filesByName = new Map<string, Set<string>>();
-  private visibility = new Map<string, Set<string>>();
+  private visibility = new Map<string, Pick<Set<string>, 'has'>>();
   private includeEdges = new Map<string, { key: string; start: number; conditional?: boolean }[]>();
   private includers?: Map<string, Set<string>>;
   private prefix?: { root: string; key: string; lower: number; upper: number; limits: DeclarationLimits };
   private clearIncludes() {
     this.includers = undefined; this.includeEdges.clear();
+    this.visibility.clear(); this.cachedVisibility = 0;
     this.prefix = undefined;
   }
   // A flow page's temporary locals must not outlive the decoded program.
@@ -116,20 +134,25 @@ export class RelationIndex {
   private layoutFields = new Map<string, SymbolRecord[]>();
   private fieldsFor(id: string, name?: string) {
     if (this.search) return this.search.members(id, name);
-    const fields = this.members.get(id);
-    if (!fields) return [];
-    if (name !== undefined) return (fields.get(name) ?? []).map(this.load);
+    if (name !== undefined) return this.bindings?.fields(id, name) ?? (this.members.get(id)?.get(name) ?? []).map(this.load);
     const previous = this.layoutFields.get(id);
     if (previous) return previous;
-    const rows = [...fields.values()].flat().map(this.load);
-    if (this.mode === 'bindings') this.layoutFields.set(id, rows);
+    const fields = this.members.get(id);
+    const rows = this.bindings?.fields(id) ?? (fields ? [...fields.values()].flat().map(this.load) : []);
+    if (this.bindings && this.cachedFields + rows.length > 8192) {
+      this.layoutFields.clear(); this.cachedFields = 0;
+    }
+    if (this.mode === 'bindings' && rows.length && (!this.bindings || rows.length <= 8192)) {
+      this.layoutFields.set(id, rows); this.cachedFields += rows.length;
+    }
     return rows;
   }
   private memberResolver = new MemberResolver({
-    symbols: name => this.symbolsNamed(name),
+    symbols: (name, declaration, root) =>
+      this.bindings?.typesNamed(name, declaration, root, () => this.visibleFiles(root)) ?? this.symbolsNamed(name),
     symbol: id => this.symbol(id),
     fields: (id, name) => this.fieldsFor(id, name),
-    anonymous: id => this.search ? this.search.anonymous(id) : (this.anonymousMembers.get(id) ?? []).map(this.load),
+    anonymous: id => this.search ? this.search.anonymous(id) : this.bindings?.fields(id, undefined, true) ?? (this.anonymousMembers.get(id) ?? []).map(this.load),
     visibleFiles: uri => this.visibleFiles(uri),
     identifier: (name, location) => this.resolve({ id: '', name, location, kind: 'reference', conditions: [] })
   });
@@ -139,13 +162,14 @@ export class RelationIndex {
     inheritedRoots: Map<string, Set<string>> }>();
   clear(prune = true) {
     this.search?.clear(prune);
+    this.bindings = undefined;
     this.generation++;
     if (this.pages) for (const file of this.files.values()) this.pages.release(file);
     this.files.clear(); this.byName.clear(); this.byId.clear(); this.references.clear();
     this.functionNames.clear(); this.fileOrder.clear(); this.nextOrder = 0; this.targets.clear(); this.outgoing.clear();
     this.functionArguments.clear(); this.outgoingArguments.clear();
     this.callbackRegistrations.clear();
-    this.members.clear(); this.anonymousMembers.clear(); this.filesByName.clear(); this.visibility.clear();
+    this.members.clear(); this.anonymousMembers.clear(); this.filesByName.clear();
     this.clearIncludes();
     this.layoutFields.clear();
     this.layouts = new WeakMap();
@@ -184,6 +208,20 @@ export class RelationIndex {
     const keys = packed?.keys ?? file;
     if (this.search && packed?.search) {
       if (packed.search.hints) this.projected.add(current);
+      return;
+    }
+    // CallbackContextBuilder already holds decoded navigation symbols. Its
+    // getter reopens the whole table, whereas worker pages support row reads.
+    if (this.mode === 'bindings' && (this.bindings ||
+        (decodedSymbols ? hasWorkerSymbolPages(file) : Object.getOwnPropertyDescriptor(file, 'symbols')?.get))) {
+      if (!this.bindings) {
+        // Small files may precede the first paged table. Move their entries
+        // too, so all lookups use one consistent order and one index.
+        this.byName.clear(); this.byId.clear(); this.members.clear();
+        this.anonymousMembers.clear(); this.functionNames.clear();
+        this.bindings = new BindingSymbols(this.fileOrder);
+        for (const entry of this.files.values()) this.bindings.add(entry, entry === file ? decodedSymbols : undefined);
+      } else this.bindings.add(file, decodedSymbols);
       return;
     }
     const symbols = decodedSymbols ?? file.symbols, symbolKeys = packed?.keys?.symbols ?? symbols;
@@ -233,11 +271,12 @@ export class RelationIndex {
   }
   private remember(key: string, current: FileAnalysis) {
     this.clearIncludes();
+    this.cachedTargets = this.cachedFields = 0;
     this.targets.clear();
     const previous = this.files.get(key);
     if (previous) this.unindex(previous);
     this.layoutFields.clear();
-    this.layouts = new WeakMap(); this.visibility.clear();
+    this.layouts = new WeakMap();
     this.files.set(key, current);
     const basename = current.uri.split('/').pop()!;
     let paths = this.filesByName.get(basename);
@@ -264,16 +303,20 @@ export class RelationIndex {
   }
   private unindex(file: FileAnalysis) {
     this.clearIncludes();
+    this.cachedTargets = this.cachedFields = 0;
     this.targets.clear();
     this.layoutFields.clear();
     this.layouts = new WeakMap();
-    this.visibility.clear();
     const basename = file.uri.split('/').pop()!;
     const paths = this.filesByName.get(basename);
     paths?.delete(fileKey(file));
     if (!paths?.size) this.filesByName.delete(basename);
     if (this.search) {
       this.pages?.release(file); return;
+    }
+    if (this.bindings) {
+      this.bindings = this.bindings.remove(file);
+      return;
     }
     const keys = this.pages?.removalKeys(file);
     const ids = keys?.ids ?? file.symbols.map(s => s.id);
@@ -293,14 +336,21 @@ export class RelationIndex {
   symbols(): SymbolRecord[] {
     return Array.from(this.symbolRecords());
   }
-  *symbolRecords() { if (this.search) { yield* this.search.symbols(); return; } for (const row of this.byId.values()) yield this.load(row); }
+  *symbolRecords() {
+    if (this.search) { yield* this.search.symbols(); return; }
+    if (this.bindings) { yield* this.bindings.records(); return; }
+    for (const row of this.byId.values()) yield this.load(row);
+  }
   functionIdentifiers() {
+    if (this.bindings) return this.bindings.functionIdentifiers();
     if (this.mode === 'bindings') return new Set(this.functionNames.values());
     const names = new Set<string>();
     for (const symbol of this.symbolRecords()) if (symbol.kind === 'function') names.add(symbol.name);
     return names;
   }
+  mayHaveVariable(name: string) { return this.bindings?.mayHaveVariable(name) ?? true; }
   symbolsNamed(name: string) {
+    if (this.bindings) return this.bindings.named(name);
     return this.search ? this.search.symbolsNamed(name) : this.byName.get(name, this.fileOrder);
   }
   findFunctions(text: string, limit: number) {
@@ -333,6 +383,7 @@ export class RelationIndex {
     return groups.flat().slice(0, limit);
   }
   symbol(id: string) {
+    if (this.bindings) return this.bindings.symbol(id);
     if (this.search) return this.search.symbol(id);
     const row = this.byId.get(id); return row === undefined ? undefined : this.load(row); }
   linkageUncertain(location: import('./model').Location, target: SymbolRecord) {
@@ -367,12 +418,27 @@ export class RelationIndex {
       return matches.map(key => ({ key, start: site?.start ?? -1, conditional: site?.conditional || matches.length > 1 }));
     });
   }
-  private visibleFiles(uri: string): Set<string> {
+  private visibleFiles(uri: string): Pick<Set<string>, 'has'> {
     const cached = this.visibility.get(uri);
     if (cached) return cached;
     const visible = new Set([uri]), queue = [uri];
     for (let i = 0; i < queue.length; i++) {
       for (const { key } of this.includesOf(queue[i])) if (!visible.has(key)) { visible.add(key); queue.push(key); }
+    }
+    if (this.bindings) {
+      const words = Math.ceil(this.nextOrder / 32);
+      if (this.cachedVisibility + words * 4 > visibilityBudget) return visible;
+      const bits = new Uint32Array(words);
+      for (const key of visible) {
+        const id = this.fileOrder.get(key);
+        // A build context can reference a file outside this index.
+        if (id === undefined) return visible;
+        bits[id >>> 5] |= 1 << (id & 31);
+      }
+      const packed = new VisibleFiles(this.fileOrder, bits);
+      this.cachedVisibility += bits.byteLength;
+      this.visibility.set(uri, packed);
+      return packed;
     }
     this.visibility.set(uri, visible);
     return visible;
@@ -434,10 +500,11 @@ export class RelationIndex {
     const guard = this.files.get(locationKey(symbol.location))?.guard;
     return symbol.conditions.every(condition => condition === guard?.condition);
   }
-  private targetsFor(name: string, cache = this.pages ? undefined : this.targets) {
-    let targets = cache?.get(name);
+  private targetsFor(name: string, includeMacros: boolean, cache = this.pages ? undefined : this.targets) {
+    const cacheKey = this.bindings && !includeMacros ? '\0' + name : name;
+    let targets = cache?.get(cacheKey);
     if (!targets) {
-      const all = this.symbolsNamed(name).filter(s => !s.memberOf);
+      const all = this.bindings?.targetsNamed(name, includeMacros) ?? this.symbolsNamed(name).filter(s => !s.memberOf);
       const statics = all.filter(s => s.storage === 'static' && !s.scope);
       const prototypes = statics.filter(s => !s.definition && s.kind === 'function' && this.unconditional(s));
       const inheritedRoots = new Map<string, Set<string>>();
@@ -465,9 +532,17 @@ export class RelationIndex {
         return privateRoots.length < roots.length;
       });
       targets = { definitions, statics, inheritedRoots,
-        declarations: all.filter(s => (s.kind === 'function' || s.kind === 'variable') && !s.definition && !s.scope)
+        declarations: this.bindings ? (definitions.length ? [] : this.bindings.declarationsNamed(name))
+          : all.filter(s => (s.kind === 'function' || s.kind === 'variable') && !s.definition && !s.scope)
       };
-      if (cache !== this.targets || all.length) cache?.set(name, targets);
+      if (this.bindings && cache === this.targets) {
+        let size = definitions.length + statics.length + targets.declarations.length;
+        for (const roots of inheritedRoots.values()) size += roots.size;
+        if (this.cachedTargets + size > 16384 || cache.size >= 8192) {
+          cache.clear(); this.cachedTargets = 0;
+        }
+        if (size && size <= 16384) { cache.set(cacheKey, targets); this.cachedTargets += size; }
+      } else if (cache !== this.targets || all.length) cache?.set(cacheKey, targets);
     }
     return targets;
   }
@@ -483,7 +558,7 @@ export class RelationIndex {
     const macroIds = ref.macroIds ?? (this.files.get(locationKey(ref.location))?.projectScoped ? [] : undefined);
     const active = (symbol: SymbolRecord) => symbol.kind !== 'macro' || !macroIds || macroIds.includes(symbol.id);
     const key = locationKey(ref.location);
-    const here = (this.search ? this.search.symbolsNamed(ref.name, key)
+    const here = (this.bindings ? this.bindings.inFile(ref.name, key) : this.search ? this.search.symbolsNamed(ref.name, key)
       : this.byName.inFile(ref.name, key)).filter(s => !s.memberOf && s.kind !== 'type' && active(s));
     const locals = here.filter(s => s.scope && s.scope.start <= ref.location.start && s.scope.end > ref.location.start && s.location.start <= ref.location.start);
     let localTargets: SymbolRecord[] = [], externDeclarations: SymbolRecord[] = [];
@@ -505,7 +580,7 @@ export class RelationIndex {
     if (statics.some(s => s.conditions.length === 0)) return [...localTargets, ...statics];
     const sameFile = here.filter(s => s.storage === 'global' && s.definition && s.kind !== 'type');
     if (sameFile.some(s => s.conditions.length === 0)) return [...localTargets, ...statics, ...sameFile];
-    const targets = this.targetsFor(ref.name, targetsCache);
+    const targets = this.targetsFor(ref.name, !macroIds, targetsCache);
     const definitions = targets.definitions.filter(active), { declarations } = targets;
     const local = new Map(statics.map(s => [s.id, s]));
     let external = true;

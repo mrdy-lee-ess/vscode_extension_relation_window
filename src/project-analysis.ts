@@ -1,8 +1,8 @@
-import { reviseAnalysis } from './worker-references';
+import { retainReparsedAnalysis, reviseAnalysis } from './worker-references';
 import { registrationField } from './registration-storage';
 import { normalizeGuardedBraces } from './split-statements';
 import { AnalysisWorkBudget } from './analysis-budget';
-import { FileAnalysis, FlowExpression, FlowProgram, GlobalInitializer, Location, MacroBranch, MacroDefinition, PreprocessorEvent, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
+import { FileAnalysis, FlowExpression, FlowProgram, GlobalInitializer, Location, MacroBranch, MacroDefinition, PreprocessorEvent, ReferenceRecord, SymbolRecord, fileKey, locationKey, symbolRevision } from './model';
 import { identifier, joinTokens, locationIn, tokenizeC } from './c-tokens';
 import { MacroChoice, MacroExpander, macroMemoryLimit } from './macro-expansion';
 import { combineBranches, outsideBranches } from './preprocessor-branches';
@@ -15,6 +15,12 @@ interface Event {
   block?: { file: FileAnalysis; start: number; end: number };
 }
 interface IndexedDirective { file: FileAnalysis; position: number; directive: PreprocessorEvent }
+// Keep an index into a paged header. Holding each directive would retain
+// its decoded macro body and branch metadata for the entire project pass.
+class HeaderDirective implements IndexedDirective {
+  constructor(readonly file: FileAnalysis, readonly position: number) {}
+  get directive() { return this.file.preprocessor![this.position]; }
+}
 interface IncludeSummary {
   files: Map<FileAnalysis, number>; guards: Set<string>; missing: IndexedDirective[]; opaque?: boolean;
 }
@@ -46,7 +52,7 @@ function includeLookup(files: Map<string, FileAnalysis>) {
   for (const paths of byName.values()) if (paths.length > 1) paths.sort();
   // This lookup belongs to one file set. Consumers of a shared header
   // resolve the same directive against the same source URI.
-  const resolved = new Map<PreprocessorEvent, { uri: string; paths: string[] }>();
+  const resolved = new WeakMap<PreprocessorEvent, { uri: string; paths: string[] }>();
   function includeMatches(current: FileAnalysis, event: Extract<PreprocessorEvent,{kind:'include'}>) {
     const cached = resolved.get(event);
     if (cached?.uri === current.uri) return cached.paths;
@@ -73,6 +79,7 @@ function includeLookup(files: Map<string, FileAnalysis>) {
     const cached = headers.get(file);
     if (cached) return cached;
     const targets = new Set<string>(), written = new Set<string>(), missing: IndexedDirective[] = [];
+    const paged = Object.getOwnPropertyDescriptor(file, 'preprocessor')?.get;
     for (const [position, directive] of (file.preprocessor ?? []).entries()) {
       if (directive.kind === 'include') {
         const matches = includeMatches(file, directive);
@@ -82,7 +89,8 @@ function includeLookup(files: Map<string, FileAnalysis>) {
         const name = directive.kind === 'define' ? directive.macro.name : directive.name;
         if (guards.has(name)) written.add(name);
         const entries = directives.get(name) ?? [];
-        entries.push({ file, position, directive }); directives.set(name, entries);
+        entries.push(paged ? new HeaderDirective(file, position) : { file, position, directive });
+        directives.set(name, entries);
       }
     }
     const result = { targets, guards: written, missing, opaque: isOpaque(file) };
@@ -568,7 +576,8 @@ export function bindIncludedFunctionTypes(raw: FileAnalysis[]) {
   }
   return raw.map(file => {
     if (!file.includes.length && !file.context) return file;
-    const candidates = file.symbols.filter(s => s.kind === 'variable' && !s.scope && !s.memberOf && names.has(aliasBase(s) ?? ''));
+    const original = file.symbols;
+    const candidates = original.filter(s => s.kind === 'variable' && !s.scope && !s.memberOf && names.has(aliasBase(s) ?? ''));
     if (!candidates.length) return file;
     const aliases = new Map<SymbolRecord, SymbolRecord>();
     const visible = new Map<string, { declaration: SymbolRecord; target?: SymbolRecord; uncertain: boolean } | undefined>();
@@ -612,7 +621,7 @@ export function bindIncludedFunctionTypes(raw: FileAnalysis[]) {
     const previous = typedFiles.get(file);
     if (previous?.aliases.size === aliases.size && [...aliases].every(([symbol, alias]) => previous.aliases.get(symbol) === alias)) return previous.result;
     const declarations: ReferenceRecord[] = [];
-    const symbols = file.symbols.map(symbol => {
+    const symbols = original.map(symbol => {
       const alias = aliases.get(symbol);
       if (!alias) return symbol;
       if (symbol.definition) declarations.push({id:`${fileKey(file)}@${symbol.location.start}`, name:symbol.name,
@@ -645,8 +654,9 @@ export function includedSignatures(reparse: (file: FileAnalysis, lookup: ReturnT
         if (!issues.has(macroCancelled) && !issues.has(macroMemoryLimit)) cache.set(file, { paths, dependencies, result: file });
         return file;
       }
-      const result = reparse(file, environment(events, issues, false, file.context ? undefined : includes.directives));
+      const parsed = reparse(file, environment(events, issues, false, file.context ? undefined : includes.directives));
       if (issues.has(eventLimit)) return file;
+      const result = retainReparsedAnalysis(file, parsed);
       if (!issues.size) cache.set(file, {paths, dependencies, result});
       return result;
     });
@@ -655,7 +665,11 @@ export function includedSignatures(reparse: (file: FileAnalysis, lookup: ReturnT
 export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldCancel?: () => boolean, memoryPressure?: () => boolean): FileAnalysis[] {
   const files = new Map(raw.map(file => [fileKey(file), file])), definitions = new Map<string, string[]>();
   for (const file of raw) for (const symbol of file.symbols) if (symbol.kind === 'macro') {
-    const ids=definitions.get(symbol.name)??[];ids.push(symbol.id);definitions.set(symbol.name,ids);
+    const ids = definitions.get(symbol.name) ?? [];
+    // Reuse the source-key prefix instead of retaining a decoded URI per macro.
+    const key = fileKey(file);
+    ids.push(symbol.id.startsWith(key) ? key + symbol.id.slice(key.length) : symbol.id);
+    definitions.set(symbol.name, ids);
   }
   for (const ids of definitions.values()) if (ids.length > 1) ids.sort();
   const names = new Set(definitions.keys());
@@ -665,7 +679,7 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
   for (const uri of cache.keys()) if (!files.has(uri)) cache.delete(uri);
   return raw.map(file => {
     const previous = cache!.get(fileKey(file));
-    if (previous && previous.raw.symbols !== file.symbols) cache!.delete(fileKey(file));
+    if (previous && symbolRevision(previous.raw) !== symbolRevision(file)) cache!.delete(fileKey(file));
     if (file.projectScoped || shouldCancel?.() || memoryPressure?.()) return file;
     if (!file.references.some(ref => ref.kind !== 'declaration' && !ref.indirect && !ref.member && !ref.targetId)) { cache!.delete(fileKey(file)); return file; }
     if (previous?.raw === file && previous.names === nameKey && previous.paths === paths && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) {
