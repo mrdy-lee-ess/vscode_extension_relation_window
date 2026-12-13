@@ -33,6 +33,8 @@ export async function run() {
     while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
     assert.ok(condition(), `${message} (window focused=${vscode.window.state.focused}, panel visible=${api.view.webview?.visible})`);
   };
+  // A native selection event can supersede the explicit track request before the engine responds.
+  const waitForRoot = (name: string) => waitFor(() => api.view.state.graph?.root.name === name, `the selection displays ${name}`);
   // Electron integration test windows may never receive OS focus on headless runners.
   api.view.setWindowFocused(true);
   await vscode.commands.executeCommand('workbench.action.terminal.focus');
@@ -122,6 +124,7 @@ export async function run() {
       await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     }
     await new Promise(resolve => setTimeout(resolve, 250));
+    api.view.setWindowFocused(true);
     await api.workspace.whenIdle();
   } finally { closedDuringNavigation.dispose(); }
   assert.ok(navigationCloses > 0, 'exercise actual VS Code document-close events');
@@ -164,7 +167,7 @@ export async function run() {
   assert.equal(api.view.state.graph.root.name, 'check_fault');
   const controlOffset = document.getText().indexOf('control_task(void)');
   editor.selection = new vscode.Selection(document.positionAt(controlOffset), document.positionAt(controlOffset));
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await waitForRoot('control_task');
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   assert.equal(api.view.state.mode, 'callees');
   assert.equal(api.view.state.graph.root.name, 'control_task');
@@ -192,7 +195,7 @@ export async function run() {
   await api.view.handleMessage({ type: 'mode', value: 'invalid' });
   assert.equal(api.view.state.mode, 'callees', 'invalid mode rejected');
   editor.selection = new vscode.Selection(document.positionAt(offset), document.positionAt(offset));
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await waitForRoot('check_fault');
   await api.view.handleMessage({ type: 'mode', value: 'callers' });
   assert.equal(api.view.state.graph.root.children.some((g: any) => g.name === 'fault_handlers'), false);
   await api.view.handleMessage({ type: 'depth', value: 2 });
@@ -281,7 +284,7 @@ export async function run() {
   const ambiguousPosition = ambiguousDocument.positionAt(ambiguousDocument.getText().indexOf('PORT_READY'));
   ambiguousEditor.selection = new vscode.Selection(ambiguousPosition, ambiguousPosition);
   await api.view.track(ambiguousEditor);
-  assert.equal(api.view.state.candidates.length, 2);
+  await waitFor(() => api.view.state.candidates.length === 2, 'the selection displays both macro definitions');
   assert.equal(api.view.state.graph, undefined, 'ambiguous new symbol clears previous graph');
   assert.equal(api.view.state.context, undefined, 'ambiguous new symbol clears previous Context');
   await api.view.refresh();
@@ -299,7 +302,7 @@ export async function run() {
   const variablePosition = variableDocument.positionAt(variableDocument.getText().indexOf('state'));
   variableEditor.selection = new vscode.Selection(variablePosition, variablePosition);
   await api.view.track(variableEditor);
-  assert.equal(api.view.state.graph.root.name, 'state');
+  await waitForRoot('state');
   assert.equal(api.view.state.mode, 'callers', 'function preference persists for variable selection');
   assert.equal(api.view.state.graph.root.children.length, 4);
   await api.view.handleMessage({ type: 'access', value: 'write' });
@@ -614,6 +617,7 @@ export async function run() {
   const includePosition = includeDocument.positionAt(includeSource.indexOf('include_task'));
   includeEditor.selection = new vscode.Selection(includePosition, includePosition);
   await api.view.track(includeEditor, true);
+  await waitForRoot('include_task');
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   assert.equal(api.view.state.graph.root.name, 'include_task');
   assert.equal(api.view.state.graph.root.children[0].name, 'include_target');
@@ -629,10 +633,12 @@ export async function run() {
   const includeArgumentPosition = includeDocument.positionAt(includeSource.indexOf('include_argument(void)'));
   includeEditor.selection = new vscode.Selection(includeArgumentPosition, includeArgumentPosition);
   await api.view.track(includeEditor, true);
+  await waitForRoot('include_argument');
   await api.view.handleMessage({ type: 'mode', value: 'callers' });
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['include_task']);
   includeEditor.selection = new vscode.Selection(includePosition, includePosition);
   await api.view.track(includeEditor, true);
+  await waitForRoot('include_task');
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(includeRoot, 'h27.h'), Buffer.from(''));
   await includeIdle();
@@ -803,6 +809,7 @@ export async function run() {
   for (const name of ['sparse_run', 'sparse_array']) {
     const position = sparseDocument.positionAt(sparseSource.indexOf(name + '('));
     sparseEditor.selection = new vscode.Selection(position,position); await api.view.track(sparseEditor,true);
+    await waitForRoot(name);
     const target = api.view.state.graph.root.children.find((node:any)=>node.name==='sparse_target');
     assert.equal(target.callKind,'inferred');
     assert.ok(target.sites.every((site:any)=>site.inference.incomplete===false));
@@ -850,6 +857,7 @@ export async function run() {
   const layoutPosition = layoutDocument.positionAt(layoutSource.indexOf('layout_pivot(void)'));
   layoutEditor.selection = new vscode.Selection(layoutPosition, layoutPosition);
   await api.view.track(layoutEditor, true);
+  await waitForRoot('layout_pivot');
   await api.view.handleMessage({ type: 'mode', value: 'both' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
   assert.equal(api.view.state.graph.root.name, 'layout_pivot');
@@ -916,6 +924,7 @@ export async function run() {
   const selectArgumentSymbol = async (name: string) => {
     const pos = argumentsDocument.positionAt(argumentsSource.indexOf(name + '(void)'));
     argumentsEditor.selection = new vscode.Selection(pos, pos); await api.view.track(argumentsEditor, true);
+    await waitForRoot(name);
   };
   await selectArgumentSymbol('arg_target'); await api.view.handleMessage({ type: 'mode', value: 'callers' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
@@ -1045,6 +1054,7 @@ export async function run() {
   const slotPosition = slotDocument.positionAt(slotSource.indexOf('slot_A('));
   slotEditor.selection = new vscode.Selection(slotPosition, slotPosition);
   api.view.state.locked = false; await api.view.track(slotEditor, true);
+  await waitForRoot('slot_A');
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
   await api.view.handleMessage({ type: 'selectNode', key: api.view.state.graph.root.children.find((node: any) => node.name === 'slot_Side').key });
