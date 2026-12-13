@@ -2,6 +2,7 @@ import { CallbackDiagnostic, AccessFilter, CallbackTargets, CalleeSort, GraphDat
 import { SyntaxToken } from './syntax';
 import { Diagnostics } from './diagnostics';
 import type { SlotSummary } from './relation-slots';
+import type { LinkMapStatus } from './link-map';
 
 export function nodePreviewId(node: GraphNode): string | undefined {
   if (['ai-candidate','user-confirmed'].includes(node.callKind??'') && node.symbolId) return node.symbolId;
@@ -19,7 +20,9 @@ export interface ViewState {
   graph?: GraphData; context?: Preview; candidates: SymbolRecord[];
   callback?: CallbackTargets;
   callbackDiagnostics?: CallbackDiagnostic[];
-  buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number};
+  buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number;selected?:boolean};
+  linkMaps?: LinkMapStatus;
+  buildMatch?: string;
   status: string; fileCount: number; issues: string[];
   mode: RelationMode; accessFilter: AccessFilter; depth: number; locked: boolean; skipInactive: boolean;
   calleeSort: CalleeSort; contextLayout: ContextLayout;

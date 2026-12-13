@@ -11,6 +11,7 @@ import { migrateSettings, prepareUpgrade } from './branding-migration';
 import { registerCopilotCallbacks } from './copilot-service';
 import { registerScopeFolders } from './scope-folders';
 import { registerBuildConfigurations } from './build-service';
+import { registerLinkMaps } from './link-map';
 import { registerMarkdownPreview } from './markdown-preview';
 
 let activeWorkspace: WorkspaceIndex | undefined;
@@ -35,7 +36,7 @@ export async function activate(context: vscode.ExtensionContext) {
   });
   registerBuildConfigurations(context, workspace);
   const copilot = registerCopilotCallbacks(context, workspace);
-  const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState);
+  const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState, registerLinkMaps(context, workspace));
   registerIssueReporting(context, workspace, view);
   const reveal = () => vscode.commands.executeCommand('dynsight.explorer.focus');
   const progress = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);

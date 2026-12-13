@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.109
+
+- Open **Build** in the Relation footer to see the active linker MAP, matching evidence and optional compiler settings. Dynsight discovers GNU ld MAP files automatically and remembers the selected target per workspace.
+- Resolve duplicate global C functions at the cursor when the linked objects and both GCC `.d` files identify a single definition. Keep the file chooser when evidence is missing, stale or ambiguous.
+- Improve macro and callback indexing, memory use and cache restoration in large projects. The analysis cache version is now 27. Run **Rebuild Index** if prompted after upgrading.
+
 ## 0.1.108
 
 - Update the panel’s analysis setting when the setting changes while VS Code is unfocused.

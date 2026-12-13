@@ -8,6 +8,7 @@ import type { CallbackActions } from './copilot-service';
 import { highlightC, SyntaxToken } from './syntax';
 import { matchSavedSymbol, readSlots, SavedBranch, SavedSlot, SavedSymbol, SlotViewOptions } from './relation-slots';
 import type { NavigationQuery, NavigationResult } from './navigation-query';
+import type { registerLinkMaps } from './link-map';
 
 type GraphQuery = Extract<NavigationQuery, { kind: 'graph' }>;
 type SlotRecall = { sequence: number; selectionRequest: number; editor?: vscode.TextEditor; selection?: vscode.Selection };
@@ -66,7 +67,7 @@ export class RelationView implements vscode.Disposable {
   private refreshRequest = 0;
   private disposed = false;
   constructor(private workspace: WorkspaceIndex, private extensionUri: vscode.Uri, private callbackActions?: CallbackActions,
-    private storage?: Pick<vscode.Memento, 'get' | 'update'>) {
+    private storage?: Pick<vscode.Memento, 'get' | 'update'>, private linkMaps?: ReturnType<typeof registerLinkMaps>) {
     this.savedSlots = readSlots(storage?.get('relationSlots-v1'));
     this.slotSummaries();
     this.diagnosticsListener = workspace.diagnosticsChanged.event(() => {
@@ -102,6 +103,13 @@ export class RelationView implements vscode.Disposable {
     });
     this.listener = workspace.changed.event(() => {
       this.publishSymbolSearchIndex();
+      const mapChanged = this.linkMaps?.status !== this.state.linkMaps;
+      const matchedIndexChanged = this.state.buildMatch && this.graphSnapshot &&
+        (this.graphSnapshot.index !== this.index || this.graphSnapshot.version !== this.graphSnapshot.index.version);
+      if (matchedIndexChanged || (mapChanged && (this.state.buildMatch || this.state.candidates.length))) {
+        this.state.buildMatch = undefined;
+        if (!this.state.locked) this.pendingTrack = true;
+      }
       clearTimeout(this.refreshTimer);
       if (!workspace.foreground) return;
       this.refreshTimer = setTimeout(async () => {
@@ -212,8 +220,11 @@ export class RelationView implements vscode.Disposable {
     const documentVersion = editor.document.version, version = index.version;
     this.pendingTrack = true;
     const reply = await this.query(index, { kind: 'selection', uri, key: this.contextKey(uri, index), offset });
+    const maps = this.linkMaps?.status;
+    const match = reply && !reply.value.callback && reply.value.candidates.length > 1
+      ? await this.linkMaps?.match(uri, reply.value.candidates) : undefined;
     const currentPosition = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
-    if (!reply || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
+    if (!reply || maps !== this.linkMaps?.status || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
       this.workspace.indexFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
       editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
     this.pendingTrack = false;
@@ -224,25 +235,31 @@ export class RelationView implements vscode.Disposable {
       this.activity.fire('callback-selection');
       this.callbackFocus = { uri, offset, text: callbackText };
       this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
+      this.state.buildMatch = undefined;
       this.state.graph = undefined; this.state.candidates = []; await this.refresh(true, callback); return true;
     }
     if (!candidates.length) { this.pendingTrack = true; return false; }
+    if (match?.symbol) {
+      await this.setRoot(match.symbol, match.message); return true;
+    }
     if (candidates.length > 1) {
-      await this.showCandidates(candidates); return true;
+      await this.showCandidates(candidates, match?.message); return true;
     }
     // Cursor movement inside an unchanged symbol must not resend a large graph to WSL.
-    if (this.root?.id === candidates[0].id && this.state.graph) return false;
+    if (this.root?.id === candidates[0].id && this.state.graph && !this.state.buildMatch) return false;
     this.activity.fire('editor-selection');
     await this.setRoot(candidates[0]);
     return true;
   }
-  private showCandidates(candidates: SymbolRecord[]) {
+  private showCandidates(candidates: SymbolRecord[], evidence?: string) {
+    this.state.buildMatch = evidence;
     this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
     this.callbackFocus = undefined; this.state.callback = undefined;
     this.state.graph = undefined; this.state.context = undefined;
     this.state.candidates = candidates; return this.refresh();
   }
-  private setRoot(symbol: SymbolRecord) {
+  private setRoot(symbol: SymbolRecord, evidence?: string) {
+    this.state.buildMatch = evidence;
     this.selectionRequest++;
     this.callbackFocus = undefined; this.state.callback = undefined;
     if (symbol.id !== this.root?.id) { this.expanded = {}; this.selection = symbol.id; this.selectedNodeKey = undefined; }
@@ -264,7 +281,8 @@ export class RelationView implements vscode.Disposable {
       if(membership==='unknown'||membership==='excluded')this.state.status+=' · Basic navigation: build membership '+membership;
       else if(!this.workspace.skipInactive)this.state.status+=' · All preprocessing branches shown';
     }
-    this.state.buildStatus = this.workspace.buildStatus;
+    this.state.buildStatus = this.workspace.buildStatus && { ...this.workspace.buildStatus, selected: !!this.workspace.buildProfile };
+    this.state.linkMaps = this.linkMaps?.status;
     this.state.fileCount = new Set(files.map(file=>file.uri)).size;
     this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
     this.state.issues = [
@@ -510,6 +528,7 @@ export class RelationView implements vscode.Disposable {
     if (!current()) return;
     Object.assign(this.state, slot.options);
     this.clearHistory();
+    this.state.buildMatch = undefined;
     this.state.candidates = []; this.state.callback = undefined;
     this.callbackFocus = undefined;
     this.root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
@@ -567,6 +586,8 @@ export class RelationView implements vscode.Disposable {
     const m = message as Record<string, unknown>;
     if (typeof m.type === 'string' && ['saveSlot', 'recallSlot', 'lockSlot', 'clearSlot'].includes(m.type)) return this.slotAction(m);
     if (m.type === 'selectBuildConfiguration') { await vscode.commands.executeCommand('dynsight.selectBuildConfiguration'); return; }
+    if (m.type === 'rescanLinkMaps') { await this.linkMaps?.scan(); return; }
+    if (m.type === 'selectLinkMap' && typeof m.value === 'string') { await this.linkMaps?.select(m.value); return; }
     if(m.type === 'copyFunctionName') {
       if(typeof m.requestId !== 'string'||!m.requestId.length||m.requestId.length>128)return;
       let ok=false;if(typeof m.name==='string'&&m.name.length>0&&m.name.length<=4096)try{await vscode.env.clipboard.writeText(m.name);ok=true;}catch{/* UI keeps selectable text on clipboard failure. */}
