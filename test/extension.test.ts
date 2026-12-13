@@ -166,8 +166,29 @@ export async function run() {
   assert.ok(editor.selection.active.isEqual(before), 'preview preserves main editor');
   assert.equal(api.view.state.graph.root.name, 'check_fault');
   const controlOffset = document.getText().indexOf('control_task(void)');
-  editor.selection = new vscode.Selection(document.positionAt(controlOffset), document.positionAt(controlOffset));
-  await waitForRoot('control_task');
+  const panel: vscode.Webview = api.view.webview.webview;
+  let renderedRoot: string | undefined, reloads = 0;
+  const panelListener = panel.onDidReceiveMessage(message => {
+    if (message.type === 'ready') reloads++;
+    if (message.type === 'panelStatus') renderedRoot = message.root;
+  });
+  const waitForPanel = async (name: string) => {
+    const check = () => panel.postMessage({ type: 'checkPanel', request: 'test' });
+    const timer = setInterval(check, 100);
+    try { await check(); await waitFor(() => renderedRoot === name, 'the Dynsight toolbar and graph display ' + name); }
+    finally { clearInterval(timer); }
+  };
+  try {
+    await waitForPanel('check_fault');
+    reloads = 0;
+    await vscode.commands.executeCommand('workbench.action.terminal.focus');
+    await waitFor(() => !api.view.webview.visible, 'Terminal hides Dynsight');
+    editor.selection = new vscode.Selection(document.positionAt(controlOffset), document.positionAt(controlOffset));
+    await vscode.commands.executeCommand('dynsight.explorer.focus');
+    await waitForRoot('control_task');
+    await waitForPanel('control_task');
+    assert.equal(reloads, 0, 'returning from Terminal reuses the healthy panel');
+  } finally { panelListener.dispose(); }
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   assert.equal(api.view.state.mode, 'callees');
   assert.equal(api.view.state.graph.root.name, 'control_task');

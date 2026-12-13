@@ -55,7 +55,8 @@ export async function activate(context: vscode.ExtensionContext) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const openGuide = registerMarkdownPreview(context);
   context.subscriptions.push(workspace, view, progress, workspace.changed.event(showProgress), workspace.diagnosticsChanged.event(showProgress),
-    vscode.window.registerWebviewViewProvider('dynsight.explorer', { resolveWebviewView: webview => view.resolveWebviewView(webview) }),
+    vscode.window.registerWebviewViewProvider('dynsight.explorer', { resolveWebviewView: webview => view.resolveWebviewView(webview) },
+      { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.window.registerWebviewViewProvider('dynsight.context', { resolveWebviewView: webview => view.resolveWebviewView(webview, true) }),
     vscode.commands.registerCommand('dynsight.open', async () => {
       await reveal();

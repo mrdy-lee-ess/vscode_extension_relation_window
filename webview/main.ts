@@ -814,6 +814,10 @@ function render(state: ViewState) {
   footer.append(button('Diagnostics', () => diagnostics?.open(), 'Show memory measurements for a screenshot'));
 }
 window.addEventListener('message', event => {
+  if (event.data?.type === 'checkPanel' && !contextOnly && toolbar.isConnected && graph.isConnected) {
+    send('panelStatus', { panel: document.body.dataset.panel, request: event.data.request,
+      root: graph.querySelector(':scope > .branch > .node > .node-title .symbol-name')?.textContent });
+  }
   if (event.data?.type === 'symbolSearchIndex' && !contextOnly) {
     symbolSearchActive = event.data.active === true;
     if (!symbolSearch.hidden) requestSymbols(true);
@@ -825,4 +829,5 @@ window.addEventListener('message', event => {
   if (event.data?.type === 'revealRoot' && !contextOnly && event.data.id === rootKey) revealRoot();
   if (event.data?.type === 'context' && contextOnly) renderContext(event.data.context);
 });
-send(contextOnly ? 'readyContext' : 'ready');
+document.getElementById('loading')?.remove();
+send(contextOnly ? 'readyContext' : 'ready', { panel: document.body.dataset.panel });

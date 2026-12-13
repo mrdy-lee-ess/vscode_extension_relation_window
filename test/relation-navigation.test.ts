@@ -33,7 +33,7 @@ async function harness(saved = new Map<string, unknown>()) {
   } };
   const vscode = { EventEmitter: Emitter,
     Range: class { constructor(public start: number, public column: number, public end: number, public endColumn: number) {} },
-    ViewColumn: { One: 1 }, Uri: { parse: (value: string) => ({ toString: () => value, path: value }) },
+    ViewColumn: { One: 1 }, Uri: { parse: (value: string) => ({ toString: () => value, path: value }), joinPath: (_base: unknown, file: string) => file },
     workspace: { getConfiguration: () => ({ get: (key: string, fallback: unknown) => config.get(key) ?? fallback }),
       onDidChangeConfiguration: settings.event, asRelativePath: (value: unknown) => String(value),
       openTextDocument: async (document: { toString(): string }) => ({ getText: (range?: { start: number; column: number; endColumn: number }) => {
@@ -88,6 +88,68 @@ test('a grouped caller previews and opens the non-first file and definition', as
     assert.equal(h.opened.at(-1).uri, 'file:///b/data.c');
     assert.equal(h.opened.at(-1).options.selection.start, 0);
   } finally { h.view.dispose(); }
+});
+
+async function openPanel() {
+  const h = await harness(), incoming = new Emitter(), visibility = new Emitter(), disposed = new Emitter();
+  const panel = h.view.webview;
+  Object.assign(panel.webview, { asWebviewUri: (file: string) => file, onDidReceiveMessage: incoming.event });
+  Object.assign(panel, { onDidChangeVisibility: visibility.event, onDidDispose: disposed.event });
+  h.view.resolveWebviewView(panel);
+  const html = (): string => panel.webview.html;
+  const id = () => html().match(/data-panel="(\d+)"/)?.[1];
+  const show = (visible: boolean) => { panel.visible = visible; visibility.fire(); };
+  return { ...h, html, id, incoming, show, close: () => { disposed.fire(); h.view.dispose(); } };
+}
+
+test('an unresponsive panel retries once, rejects late readiness and supports manual recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await openPanel();
+  try {
+    const first = p.html(), old = p.id();
+    t.mock.timers.tick(5000);
+    assert.notEqual(p.html(), first, 'reload a missing startup script');
+    assert.match(p.html(), /webview\.js/);
+    p.incoming.fire({ type: 'ready', panel: old });
+    t.mock.timers.tick(5000);
+    const failed = p.html();
+    assert.match(failed, /Retry/);
+    assert.doesNotMatch(failed, /webview\.js/);
+    t.mock.timers.tick(30000);
+    assert.equal(p.html(), failed, 'no retry loop');
+    p.incoming.fire({ type: 'retryPanel', panel: p.id() });
+    const recovered = p.html();
+    assert.match(recovered, /webview\.js/);
+    p.incoming.fire({ type: 'ready', panel: p.id() });
+    t.mock.timers.tick(15000);
+    assert.equal(p.html(), recovered);
+  } finally { p.close(); }
+});
+
+test('panel recovery suspends while hidden and checks the retained document on each return', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await openPanel();
+  try {
+    const first = p.html();
+    p.show(false);
+    t.mock.timers.tick(15000);
+    assert.equal(p.html(), first);
+    p.show(true);
+    const loaded = p.html();
+    assert.notEqual(loaded, first, 'immediately replace an uninitialized document on return');
+    p.incoming.fire({ type: 'ready', panel: p.id() });
+    p.show(false); p.show(true);
+    const check = p.messages.find(m => m.type === 'checkPanel');
+    assert.ok(check);
+    const reply = { type: 'panelStatus', panel: p.id(), request: check.request };
+    p.incoming.fire(reply);
+    t.mock.timers.tick(15000);
+    assert.equal(p.html(), loaded);
+    p.show(false); p.show(true);
+    p.incoming.fire(reply);
+    t.mock.timers.tick(5000);
+    assert.notEqual(p.html(), loaded, 'an old reply cannot mask a dead panel');
+  } finally { p.close(); }
 });
 
 test('symbol search opens indexed function and variable declarations from the current results', async () => {

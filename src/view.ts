@@ -143,17 +143,66 @@ export class RelationView implements vscode.Disposable {
     view.webview.options = { enableScripts: true, localResourceRoots: [assets] };
     const css = view.webview.asWebviewUri(vscode.Uri.joinPath(assets, 'webview.css'));
     const js = view.webview.asWebviewUri(vscode.Uri.joinPath(assets, 'webview.js'));
-    const nonce = randomBytes(18).toString('hex');
-    view.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource}; style-src ${view.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
-      <link rel="stylesheet" href="${css}"><title>Dynsight</title></head><body data-view="${contextOnly ? 'context' : 'relation'}"><div id="app"></div><script nonce="${nonce}" src="${js}"></script></body></html>`;
-    view.webview.onDidReceiveMessage(message => { void this.handleMessage(message).catch(error => vscode.window.showErrorMessage(`Dynsight: ${String(error)}`)); });
+    let panel = 0, request = 0, ready = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const current = () => !this.disposed && (contextOnly ? this.contextView : this.webview) === view;
+    const load = (failed = false) => {
+      ready = false;
+      const nonce = randomBytes(18).toString('hex');
+      const content = failed
+        ? `<p role="alert">Dynsight could not load the panel.</p><button id="retry">Retry</button>
+           <script nonce="${nonce}">const api = acquireVsCodeApi();
+             document.getElementById('retry').onclick = () => api.postMessage({ type: 'retryPanel', panel: document.body.dataset.panel });
+           </script>`
+        : `<div id="loading" role="status">Loading Dynsight…</div><div id="app"></div><script nonce="${nonce}" src="${js}"></script>`;
+      view.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource}; style-src ${view.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
+        ${failed ? '' : `<link rel="stylesheet" href="${css}">`}<title>Dynsight</title></head>
+        <body data-view="${contextOnly ? 'context' : 'relation'}" data-panel="${++panel}">${content}</body></html>`;
+    };
+    // Check only on startup and reveal. A slow or missing script gets one fresh document.
+    const waitForPanel = (retried = false) => {
+      timer = setTimeout(() => {
+        if (!current() || !view.visible) return;
+        if (retried) { load(true); return; }
+        load();
+        waitForPanel(true);
+      }, 5000);
+    };
+    const checkPanel = () => {
+      clearTimeout(timer);
+      if (!view.visible) return;
+      if (ready) void view.webview.postMessage({ type: 'checkPanel', request: ++request });
+      else load();
+      waitForPanel();
+    };
+    view.webview.onDidReceiveMessage(message => {
+      if (!current()) return;
+      if (message?.type === 'ready' || message?.type === 'panelStatus' || message?.type === 'retryPanel') {
+        if (contextOnly || message.panel !== String(panel)) return;
+        if (message.type === 'retryPanel') { checkPanel(); return; }
+        if (message.type === 'panelStatus') {
+          if (message.request === request) clearTimeout(timer);
+          return;
+        }
+        ready = true;
+        clearTimeout(timer);
+      }
+      void this.handleMessage(message).catch(error => vscode.window.showErrorMessage(`Dynsight: ${String(error)}`));
+    });
     view.onDidDispose(() => {
+      clearTimeout(timer);
       if (contextOnly && this.contextView === view) this.contextView = undefined;
       if (!contextOnly && this.webview === view) { this.webview = undefined; this.symbolSearch = undefined; this.updateForeground(); }
     });
+    load();
     if (!contextOnly) {
-      view.onDidChangeVisibility(() => { if (this.webview === view) this.updateForeground(); });
+      if (view.visible) waitForPanel();
+      view.onDidChangeVisibility(() => {
+        if (!current()) return;
+        checkPanel();
+        this.updateForeground();
+      });
       this.updateForeground();
       this.publish(); void this.applyPanelLayout();
     }
