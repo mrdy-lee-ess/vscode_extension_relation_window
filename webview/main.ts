@@ -45,6 +45,66 @@ graph.addEventListener('dblclick', event => {
 const graphHeader = el('div', 'pane-heading');
 const candidates = el('div', 'candidates');
 const footer = el('footer');
+const buildPanel = el('dialog', 'build-panel');
+buildPanel.setAttribute('aria-label', 'Build configuration');
+const buildHeading = el('div', 'diagnostics-heading');
+buildHeading.append(el('strong', '', 'Build configuration'), button('Close', () => buildPanel.close()));
+const buildBody = el('div');
+buildPanel.append(buildHeading, buildBody);
+if (!contextOnly) document.body.append(buildPanel);
+let buildSignature = '';
+function renderBuild(state: ViewState) {
+  const maps = state.linkMaps, config = state.buildStatus;
+  const active = maps?.files.find(file => file.uri === maps.active);
+  const compiler = config?.selected && config.resolved + config.unresolved > 0;
+  let label = 'None';
+  if (maps?.scanning) label = 'Scanning…';
+  else if (active) label = active.path.split(/[\\/]/).pop()!;
+  else if (maps && maps.mode !== 'auto' && maps.mode !== 'off') label = 'MAP unavailable';
+  else if (maps?.mode !== 'off' && maps?.files.some(file => file.valid)) label = 'Choose MAP';
+  else if (config?.state === 'discovering') label = 'Checking…';
+  else if (config?.state === 'error' || (config?.selected && !compiler)) label = 'Failed';
+  else if (compiler) label = config.state === 'partial' ? 'Partial' : config.label;
+  const control = button(`Build · ${label}`, () => buildPanel.showModal(), 'Inspect build evidence and choose a configuration');
+  control.className = 'build-button';
+  control.setAttribute('aria-haspopup', 'dialog');
+  footer.append(control);
+  const signature = JSON.stringify([maps, config, state.buildMatch, state.skipInactive]);
+  if (signature === buildSignature) return;
+  buildSignature = signature;
+  const select = (value: string) => send('selectLinkMap', { value });
+  const summary = active ? `${maps?.mode === 'auto' ? 'Auto-selected' : 'Selected'} · ${label}` :
+    maps?.scanning ? 'Looking for linker maps…' : maps?.message ?? 'No MAP selected.';
+  buildBody.replaceChildren(el('div', 'build-summary', summary));
+  if (state.buildMatch) buildBody.append(el('div', 'build-evidence', state.buildMatch));
+  buildBody.append(el('p', 'muted', 'Dynsight reads existing files without running a build. A GNU ld MAP and matching .d files can resolve duplicate function definitions.'));
+  const actions = el('div', 'build-actions');
+  actions.append(button('Browse MAP…', () => select('browse')), button('Rescan', () => send('rescanLinkMaps')));
+  if (maps?.mode !== 'auto') actions.append(button('Use automatic selection', () => select('auto')));
+  if (maps?.mode !== 'off') actions.append(button('Disable MAP', () => select('off')));
+  buildBody.append(actions);
+  for (const file of maps?.files ?? []) {
+    const row = el('div', 'build-entry'), name = el('div');
+    name.append(el('div', '', file.path), el('div', 'muted', file.detail));
+    row.append(name);
+    if (file === active) row.append(el('strong', 'build-active', 'Active'));
+    else if (file.valid) row.append(button('Apply', () => select(file.uri), `Apply ${file.path}`));
+    buildBody.append(row);
+  }
+  const details = el('div', 'build-compiler');
+  details.append(el('strong', '', 'Compiler settings (optional)'));
+  const result = config?.selected && config.state !== 'discovering' ? !compiler
+    ? 'No compile commands found. Choose a current compile_commands.json for this workspace.'
+    : `${config.resolved} resolved · ${config.unresolved} unresolved · ${config.state}` : '';
+  const name = config && !config.selected && (config.state === 'ready' || config.state === 'partial')
+    ? `No compiler settings selected · ${config.candidates} entries found${config.state === 'partial' ? ' · Discovery incomplete' : ''}` : config?.label;
+  details.append(el('div', '', name ?? 'Checking compiler settings…'));
+  if (result) details.append(el('div', 'muted', result));
+  if (!state.skipInactive) details.append(el('div', '', 'Enable Skip inactive branches to use compiler conditions.'));
+  details.append(button('Choose compiler settings…', () => { buildPanel.close(); send('selectBuildConfiguration'); },
+    'Select a Makefile, build script or compile_commands.json for defines and include paths'));
+  buildBody.append(details);
+}
 const local = createLocalProgress(send);
 const localProgress = local.element;
 const renderLocal = local.update;
@@ -643,6 +703,10 @@ function render(state: ViewState) {
     }
   }
   graphHeader.replaceChildren(el('strong', '', 'Relation'), el('span', 'muted', state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? 'Select a symbol'));
+  if (state.buildMatch) {
+    const match = el('span', 'build-match', state.buildMatch);
+    match.title = state.buildMatch; graphHeader.append(match);
+  }
   if (state.graph) graphHeader.dataset.rootName = state.graph.root.name; else delete graphHeader.dataset.rootName;
   const nextRoot = state.graph?.root.symbolId;
   const rootChanged = nextRoot !== rootKey;
@@ -700,10 +764,7 @@ function render(state: ViewState) {
   indexStatus.title = indexStatus.textContent ?? '';
   footer.replaceChildren(indexStatus);
   footer.append(localProgress); renderLocal(state.diagnostics);
-  if (state.buildStatus && (state.buildStatus.candidates || state.buildStatus.state === 'error' || state.buildStatus.state === 'partial')) {
-    const build = button('Build', () => send('selectBuildConfiguration'), `${state.buildStatus.label} · ${state.buildStatus.state}\nCommands: ${state.buildStatus.resolved} resolved · ${state.buildStatus.unresolved} unresolved`);
-    footer.append(build);
-  }
+  if (state.linkMaps || state.buildStatus) renderBuild(state);
   footer.append(copilotProgress); renderCopilot(state.diagnostics?.copilot);
   diagnostics?.update(state.diagnostics, state);
   if (state.issues.length) {

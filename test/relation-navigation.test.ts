@@ -1022,3 +1022,38 @@ test('a slot recall waiting for a write cannot replace a newer cursor selection'
     assert.equal(h.opened.length, 0);
   } finally { release(); await Promise.allSettled([writing, recall]); h.view.dispose(); }
 });
+
+test('changing MAP evidence rechecks an open definition chooser and removes a stale match', async () => {
+  const h = await harness();
+  const caller = 'file:///p/task.c', text = 'void run(void){report();}', offset = text.indexOf('report');
+  const editor = { document: { uri: { path: '/p/task.c', toString: () => caller },
+    getWordRangeAtPosition: () => ({ start: offset }), offsetAt: () => offset }, selection: { isEmpty: true, active: offset } };
+  try {
+    h.index.update(analyzer.analyze(caller, text));
+    for (const dir of ['a53','m7','mock','unit']) h.index.update(analyzer.analyze('file:///p/'+dir+'/service.c', 'void report(void){}'));
+    const matches = h.index.resolveAt(caller,offset);
+    assert.equal(matches.length,4);
+    const maps = h.view.linkMaps = {status:{files:[],mode:'auto'}, match: async()=>maps.status.active
+      ? {symbol:matches[1],message:'app.map · 4 definitions → 1 linked'} : undefined} as any;
+    await h.view.track(editor,true);
+    assert.equal(h.view.state.candidates.length,4);
+    maps.status={...maps.status,active:'file:///p/app.map'};
+    h.workspace.changed.fire();
+    await new Promise(resolve=>setTimeout(resolve,130));
+    assert.equal(h.view.state.graph?.root.location.uri,matches[1].location.uri);
+    assert.match(h.view.state.buildMatch,/4 definitions/);
+    const verify = maps.match;
+    maps.match = async () => ({ message:'Stale MAP' });
+    h.index.update(analyzer.analyze(matches[1].location.uri, 'void report(void){ /* edit */ }'));
+    h.workspace.changed.fire();
+    await new Promise(resolve=>setTimeout(resolve,130));
+    assert.equal(h.view.state.candidates.length,4,'recheck an existing MAP match after edits');
+    maps.match = verify;
+    await h.view.track(editor,true);
+    maps.status={files:[],mode:'auto'};
+    h.workspace.changed.fire();
+    await new Promise(resolve=>setTimeout(resolve,130));
+    assert.equal(h.view.state.candidates.length,4);
+    assert.equal(h.view.state.buildMatch,undefined);
+  } finally { h.view.dispose(); }
+});

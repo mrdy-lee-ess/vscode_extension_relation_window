@@ -258,11 +258,17 @@ Copilot은 VS Code 모델 API를 사용하고, Claude Code·Codex는 설치된 �
 
 ## 8. 빌드 설정
 
+Relation 하단의 **Build**를 누르면 현재 적용한 링커 MAP과 컴파일러 설정이 표시됩니다. 이 버튼으로 빌드가 실행되지는 않습니다.
+
+- 워크스페이스에서 읽을 수 있는 GNU ld MAP이 하나면 자동으로 선택합니다. 여러 개면 대상 경로를 확인하고 **Apply**를 누르세요. **Browse MAP…**으로 직접 지정할 수도 있습니다. 선택은 이 워크스페이스에 저장됩니다.
+- C 파일에서 동명의 전역 함수 호출을 선택하면 MAP의 `.text` 심볼과 오브젝트 옆의 GCC `.d` 파일로 호출부와 구현을 대조합니다. **4 definitions → 1 linked**는 네 후보 중 한 곳을 확인했다는 뜻이며, 뒤에 소스 경로와 줄 번호가 표시됩니다. 호출 관계 그래프 전체를 필터링하지는 않습니다.
+- 소스가 더 새롭거나 저장되지 않았거나, 경로가 모호하거나, 근거가 없으면 **Select a file**이 유지됩니다. 프로젝트를 다시 빌드한 뒤 **Rescan**을 누르세요. MAP과 선택에 사용한 `.d` 파일의 변경도 자동으로 감지합니다. **Disable MAP**은 MAP 사용을 중지하고 **Use automatic selection**은 자동 선택으로 돌아갑니다.
+
 기존 **compile_commands.json**도 **Dynsight: Select Build Configuration**에서 선택할 수 있습니다. 이 파일에 기록된 C 컴파일 명령으로 포함 여부를 확인하며, 명령을 실행하지 않습니다. 별도 빌드 폴더의 파일은 **Choose build entry file…**로 지정합니다. 증분 빌드 기록에 없는 파일은 `unknown`으로 유지하고 제외됐다고 단정하지 않습니다. 현재 작업 복사본·빌드 설정에 맞는 최신 기록을 사용하세요. 다른 컴퓨터나 프로젝트 복사본의 경로는 추측해서 바꾸지 않습니다.
 
-기본 탐색은 빌드 설정 없이 사용할 수 있습니다. 기존 Make/스크립트의 Define·Include를 반영하려면 Relation의 **Build** 또는 **Dynsight: Select Build Configuration**을 실행합니다.
+기본 탐색은 빌드 설정 없이 사용할 수 있습니다. 기존 Make/스크립트의 Define·Include를 반영하려면 Relation의 **Build → Choose compiler settings…** 또는 **Dynsight: Select Build Configuration**을 실행합니다.
 
-**No build selected · N found**는 빌드 후보만 발견했고 아직 적용하지 않았다는 뜻입니다. 하위 Makefile은 해당 폴더를 작업 디렉터리로 사용합니다. 변수 이름 조합, 바깥쪽 `eval(call …)` 모듈 include, `MAKEFILE_LIST`, 단순 파일명 wildcard를 실행 없이 읽습니다. call/foreach 안의 중첩 eval과 지원하지 않는 구문은 미해결로 남습니다. Diab 전용 옵션이나 생성 헤더를 확인하지 못하면 명령과 명시적 옵션이 추출돼도 `partial`을 유지합니다.
+**No compiler settings selected · N entries found**는 컴파일러 설정 후보를 찾았지만 아직 적용하지 않았다는 뜻입니다. MAP 선택은 별도로 유지됩니다. 하위 Makefile은 해당 폴더를 작업 디렉터리로 사용합니다. 변수 이름 조합, 바깥쪽 `eval(call …)` 모듈 include, `MAKEFILE_LIST`, 단순 파일명 wildcard를 실행 없이 읽습니다. call/foreach 안의 중첩 eval과 지원하지 않는 구문은 미해결로 남습니다. Diab 전용 옵션이나 생성 헤더를 확인하지 못하면 명령과 명시적 옵션이 추출돼도 `partial`을 유지합니다.
 
 1. 목록에서 기존 Makefile·셸·배치 빌드 항목을 고릅니다. 없으면 **Choose build entry file…** 항목으로 지정합니다.
 2. 스크립트 인자가 필요한 경우 입력합니다.

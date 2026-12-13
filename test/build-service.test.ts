@@ -44,3 +44,182 @@ for (const kind of ['make', 'compilation-database']) test(`${kind}: discovery st
     assert.equal(applied,undefined);assert.equal(previews.length,previousPreviews,'an unavailable selection does not preview the old build');
   } finally { service.dispose(); }
 });
+
+const gnuMap = `Discarded input sections
+ .text          0x00000000 0x80 out/obj/a53/service.o
+                0x00000010 report
+Linker script and memory map
+
+LOAD out/obj/task.o
+LOAD out/obj/sdk/service.o
+ .text          0x00001000 0x10 out/obj/task.o
+                0x00001002 run
+ .text.report
+                0x00002000 0x40 out/obj/sdk/service.o
+                0x00002004 report
+OUTPUT(out/app elf32-littlearm)
+`;
+
+async function mapHarness() {
+  const bundle = buildSync({ entryPoints: ['src/link-map.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode'] }).outputFiles[0].text;
+  const f = buildFixture({ 'out/app.map': gnuMap, 'out/web.js.map': '{}', 'out/other.map': 'not a linker map',
+    'out/obj/task.d': 'out/obj/task.o: \\\n platform/task.c include/a.h',
+    'out/obj/sdk/service.d': 'out/obj/sdk/service.o: /work/m7/sdk/service.c include/service.h' });
+  const sources = ['platform/task.c','m7/sdk/service.c','a53/sdk/service.c','unit/main.c','tests/stage.c'].map(p => 'file:///p/' + p);
+  const candidates = sources.slice(1).map((uri,id) => ({ id, name:'report', kind:'function', storage:'global', definition:true, location:{uri,line:11} }));
+  const uri = (value: string) => ({ toString: () => value, path:new URL(value).pathname });
+  const folder = { uri:uri('file:///p'), name:'p' }, saved = new Map(), times = new Map<string,number>();
+  const disposable = { dispose() {} }, listen = () => disposable;
+  const watchers = new Map<string,(file:ReturnType<typeof uri>)=>void>();
+  const workspace = { workspaceFolders:[folder], textDocuments:[] as any[], onDidChangeWorkspaceFolders:listen,
+    getWorkspaceFolder: (u:any) => u.toString().startsWith('file:///p/') ? folder : undefined,
+    asRelativePath: (u:any) => u.toString().slice('file:///p/'.length),
+    findFiles: async (_glob:string, exclude:unknown) => exclude === null ? [...f.texts.keys()].filter(s=>s.endsWith('.map')).map(uri) : [],
+    createFileSystemWatcher: (glob:string) => ({...disposable,onDidChange:listen,onDidCreate:listen,
+      onDidDelete: (fn:(file:ReturnType<typeof uri>)=>void) => { watchers.set(glob,fn); return disposable; } }),
+    fs: { stat: async (u:any) => {
+      if (!f.texts.has(u.toString()) && !sources.includes(u.toString())) throw new Error('missing');
+      return { size:f.texts.get(u.toString())?.length ?? 1, mtime:times.get(u.toString()) ?? 1000 };
+    }, readFile: async (u:any) => Buffer.from((await f.fs.readText(u.toString()))!) } };
+  const vscode = { workspace, Uri:{ parse:uri }, RelativePattern: class {}, window:{ showOpenDialog:async()=>[uri('file:///p/out/app.map')] } };
+  const module = {exports:{} as any};
+  runInNewContext(bundle, {module,exports:module.exports,Buffer,URL,process,setTimeout,clearTimeout,
+    require:(name:string)=>name==='vscode'?vscode:require(name)});
+  const context = {subscriptions:[] as any[],workspaceState:{get:(key:string)=>saved.get(key),update:async(key:string,v:any)=>saved.set(key,v)}};
+  const start = () => module.exports.registerLinkMaps(context, {ready:Promise.resolve(),changed:{fire(){}},buildSourceUris:sources});
+  const service = start();
+  await service.ready;
+  return { ...f, candidates, sources, times, workspace, service, start,
+    deleted:(path:string) => watchers.get('**/*.[dD]')?.(uri(path)), match:() => service.match(sources[0],candidates) };
+}
+
+test('GNU MAP resolves only verified caller and target, ignoring discarded sections and web source maps',async()=>{
+  const h=await mapHarness();
+  assert.equal(h.service.status.active,'file:///p/out/app.map');
+  assert.equal(h.service.status.files.length,2);
+  assert.ok(!h.reads.some(s=>s.endsWith('.js.map')));
+  assert.equal((await h.match()).symbol,h.candidates[0]);
+  assert.match((await h.match()).message,/4 definitions → 1 linked · m7\/sdk\/service.c:12/);
+  h.candidates[1].storage='static';
+  assert.equal((await h.match())?.symbol,undefined);
+  h.candidates[1].storage='global';
+  h.times.set(h.sources[0],2000);
+  assert.match((await h.match()).message,/newer|stale/i);
+  h.times.clear();
+  h.workspace.textDocuments.push({uri:h.sources[1],isDirty:true});
+  assert.equal((await h.match())?.symbol,undefined);
+  h.workspace.textDocuments.length=0;
+  h.texts.delete('file:///p/out/obj/task.d');
+  assert.equal((await h.match())?.symbol,undefined);
+  h.service.dispose();
+});
+
+test('MAP conflicts, changed output, stale paths and missing evidence preserve the original choices',async()=>{
+  const h=await mapHarness(), path='file:///p/out/app.map';
+  h.texts.set(path,gnuMap.replace('OUTPUT(', ' .text 0x3000 0x12 out/obj/a53/service.o\n  0x3002 report\nOUTPUT('));
+  await h.service.scan();
+  assert.equal((await h.match())?.symbol,undefined);
+  h.texts.set(path,gnuMap);
+  await h.service.scan();
+  h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/sdk/service.o: sdk/service.c');
+  assert.equal((await h.match())?.symbol,undefined,'ambiguous relative source');
+  h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/other.o: /work/m7/sdk/service.c');
+  assert.equal((await h.match())?.symbol,undefined,'wrong dependency target');
+  h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/sdk/service.o: /work/m7/sdk/service.c');
+  h.times.set(path,3000);
+  assert.equal((await h.match())?.symbol,undefined,'changed on disk after discovery');
+  h.service.dispose();
+});
+
+test('multiple MAP files need a choice, remember it, and never silently replace a missing selection',async()=>{
+  const h=await mapHarness();
+  h.texts.set('file:///p/out/second.map',gnuMap.replace('out/app ','out/second '));
+  await h.service.scan();
+  assert.equal(h.service.status.active,undefined);
+  await h.service.select('file:///p/out/app.map');
+  assert.equal((await h.match()).symbol,h.candidates[0]);
+  h.service.dispose();
+  const next=h.start(); await next.ready;
+  assert.equal(next.status.active,'file:///p/out/app.map');
+  h.texts.delete('file:///p/out/app.map'); await next.scan();
+  assert.equal(next.status.active,undefined);
+  assert.match(next.status.message,/missing|unavailable/i);
+  await next.select('off'); assert.equal(next.status.active,undefined);
+  await next.select('auto'); assert.equal(next.status.active,'file:///p/out/second.map');
+  next.dispose();
+});
+
+test('only live code sections establish a caller and unknown MAP choices cannot change the selection',async()=>{
+  const h=await mapHarness();
+  try {
+    const path='file:///p/out/app.map';
+    await h.service.select('file:///outside/fake.map');
+    assert.equal(h.service.status.active,path);
+    await h.service.select('browse');
+    assert.equal(h.service.status.mode,path);
+    h.texts.set(path,gnuMap.replace('.text          0x00001000','.debug_info    0x00001000'));
+    await h.service.scan();
+    assert.equal((await h.match())?.symbol,undefined);
+  } finally { h.service.dispose(); }
+});
+
+test('GNU Windows paths with spaces and CRLF retain verified source identity',async()=>{
+  const h=await mapHarness();
+  try {
+    const win = 'C:/build folder/out';
+    const paths=(s:string)=>s.replaceAll('out/',win+'/').replaceAll('/','\\').replaceAll('\n','\r\n');
+    h.texts.set('file:///p/out/app.map',paths(gnuMap));
+    h.texts.set('file:///p/out/obj/task.d',paths('out/obj/task.o: C:/p/platform/task.c').replace('build folder','build\\ folder'));
+    h.texts.set('file:///p/out/obj/sdk/service.d',paths('out/obj/sdk/service.o: C:/p/m7/sdk/service.c').replace('build folder','build\\ folder'));
+    await h.service.scan();
+    assert.equal((await h.match()).symbol,h.candidates[0]);
+  } finally { h.service.dispose(); }
+});
+
+test('relinking does not validate sources newer than the actual compile',async()=>{
+  const h=await mapHarness();
+  try {
+    for (const [source, dep] of [[h.sources[0],'task'],[h.sources[1],'sdk/service']]) {
+      h.times.clear();
+      h.times.set('file:///p/out/obj/'+dep+'.d',600);
+      h.times.set(source,800);
+      assert.equal((await h.match())?.symbol,undefined,source);
+    }
+  } finally { h.service.dispose(); }
+});
+
+test('a missing dependency invalidates the displayed match and disabled matching skips discovery',async()=>{
+  const h=await mapHarness(), path='file:///p/out/obj/task.d';
+  try {
+    assert.equal((await h.match()).symbol,h.candidates[0]);
+    const status=h.service.status;
+    h.deleted('file:///p/out/obj/unused.d');
+    assert.equal(h.service.status,status);
+    h.texts.delete(path); h.deleted(path);
+    assert.notEqual(h.service.status,status);
+    assert.equal((await h.match())?.symbol,undefined);
+    const reads=h.reads.length;
+    await h.service.select('off');
+    await h.service.scan();
+    assert.equal(h.reads.length,reads);
+  } finally { h.service.dispose(); }
+});
+
+test('an incomplete second link cannot silently switch the automatic target',async()=>{
+  const h=await mapHarness();
+  try {
+    h.texts.set('file:///p/out/second.map',gnuMap.split('OUTPUT(')[0]);
+    await h.service.scan();
+    assert.equal(h.service.status.active,undefined);
+    await h.service.select('file:///p/out/app.map');
+    assert.equal((await h.match())?.symbol,h.candidates[0]);
+  } finally { h.service.dispose(); }
+});
+
+test('a workspace root filename cannot match a foreign source by basename alone',async()=>{
+  const h=await mapHarness();
+  try {
+    h.candidates[0].location.uri=h.sources[1]='file:///p/service.c';
+    assert.equal((await h.match())?.symbol,undefined);
+  } finally { h.service.dispose(); }
+});

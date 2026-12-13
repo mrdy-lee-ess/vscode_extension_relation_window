@@ -138,8 +138,20 @@ body.vscode-light .highlight, body.vscode-light .selected, body.vscode-high-cont
 .syntax-keyword { color: var(--syntax-keyword); }.syntax-type { color: var(--syntax-type); }.syntax-function { color: var(--syntax-function); font-weight: 600; }.syntax-variable { color: var(--syntax-variable); }.syntax-macro { color: var(--syntax-macro); }.syntax-number { color: var(--syntax-number); }.syntax-string { color: var(--syntax-string); }.syntax-comment { color: var(--syntax-comment); }.syntax-preprocessor { color: var(--syntax-preprocessor); }
 
 .detail-kind { font-weight: 600; }
-.memory-diagnostics { color: var(--fg); background: var(--bg); border: 1px solid var(--accent); border-radius: 6px; padding: 10px 16px; width: min(880px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; font-size: 13px; line-height: 1.35; }
-.memory-diagnostics::backdrop { background: #0008; }
+.memory-diagnostics, .build-panel { color: var(--fg); background: var(--bg); border: 1px solid var(--accent); border-radius: 6px; padding: 10px 16px; width: min(880px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; font-size: 13px; line-height: 1.35; }
+.memory-diagnostics::backdrop, .build-panel::backdrop { background: #0008; }
+.build-button, .build-match { overflow: hidden; text-overflow: ellipsis; }
+.build-button { max-width: min(32vw, 200px); }
+.build-match, .build-active { color: var(--vscode-textLink-foreground, #79b8ff); }
+.build-panel { width: min(550px, calc(100vw - 16px)); overflow-wrap: anywhere; }
+.build-panel .diagnostics-heading { position: sticky; top: -10px; background: var(--bg); padding: 8px 0; }
+.build-summary { font-weight: 600; }
+.build-evidence { margin-top: 4px; }
+.build-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.build-entry, .build-compiler { border-top: 1px solid var(--border); padding: 9px 0; }
+.build-entry { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.build-entry > :last-child { flex-shrink: 0; }
+.build-compiler { display: grid; gap: 5px; justify-items: start; }
 .diagnostics-heading { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .diagnostics-heading strong { margin-right: auto; }
 .diagnostics-status, .diagnostics-selection { overflow-wrap: anywhere; }
