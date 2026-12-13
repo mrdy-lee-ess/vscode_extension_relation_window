@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.109
+## 0.1.110
 
 - Open **Build** in the Relation footer to see the active linker MAP, matching evidence and optional compiler settings. Dynsight discovers GNU ld MAP files automatically and remembers the selected target per workspace.
 - Resolve duplicate global C functions at the cursor when the linked objects and both GCC `.d` files identify a single definition. Keep the file chooser when evidence is missing, stale or ambiguous.
