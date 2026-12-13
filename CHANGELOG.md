@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.112
+## 0.1.113
 
 - Group same-name callers under each parent in Relation. The ×N badge counts call and reference locations across files and build contexts.
 - Click a counted function to preview individual locations. Double-click a location or press Enter to open it in the editor. Use **Open definition** to choose a grouped implementation.

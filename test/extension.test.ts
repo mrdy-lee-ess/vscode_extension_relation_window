@@ -35,8 +35,10 @@ export async function run() {
   };
   // A native selection event can supersede the explicit track request before the engine responds.
   const waitForRoot = (name: string) => waitFor(() => api.view.state.graph?.root.name === name, `the selection displays ${name}`);
-  // Electron integration test windows may never receive OS focus on headless runners.
-  api.view.setWindowFocused(true);
+  // Native dialogs can take OS focus on a headless runner. The test drives focus explicitly.
+  let focused = true;
+  const focusListener = vscode.window.onDidChangeWindowState(() => api.view.setWindowFocused(focused));
+  api.view.setWindowFocused(focused);
   await vscode.commands.executeCommand('workbench.action.terminal.focus');
   await waitFor(() => !api.workspace.foreground, 'Terminal does not activate Dynsight analysis');
   assert.equal(api.workspace.worker, undefined, 'cold startup leaves the analysis process unstarted');
@@ -697,8 +699,11 @@ export async function run() {
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
   assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'all-folder policy restores expansion automatically');
   await vscode.workspace.fs.delete(macroHeader);
-  await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.equal(api.view.state.graph.root.children.some((node: any) => node.name === 'changed_target'), false);
+  await waitFor(() => !api.workspace.sourceFiles.has(macroHeader.toString()), 'the deleted macro header leaves the index');
+  await updateRelations();
+  await waitFor(() => api.view.state.graph?.root.name === 'macro_run' &&
+    !api.view.state.graph.root.children.some((node: any) => node.name === 'changed_target'),
+    'deleting the macro header removes the expanded call');
   const pointerUri = vscode.Uri.joinPath(root, 'pointer-review.c');
   const pointerSource = '#define POINTER_CHECK(x) (x)\ntypedef void (*CB)(void);\nvoid pointer_leaf(void){} void pointer_target(void){pointer_leaf();} void pointer_changed(void){}\nstruct ReviewOps{CB run;};struct ReviewOps review_ops={.run=pointer_target};\nvoid pointer_run(void){if(POINTER_CHECK(1))review_ops.run();}\n';
   await vscode.workspace.fs.writeFile(pointerUri, Buffer.from(pointerSource));
@@ -712,10 +717,12 @@ export async function run() {
   assert.deepEqual(api.view.state.callback?.targets.map((s: any) => s.name), ['pointer_target'],
     'selecting a callback member exposes its inferred target');
   for (const enabled of [false, true]) {
-    api.view.setWindowFocused(false);
+    focused = false;
+    api.view.setWindowFocused(focused);
     await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.macro', enabled, vscode.ConfigurationTarget.Workspace);
     await waitFor(() => api.view.state.analyzeCallbacks === enabled, 'callback setting updates while the window is unfocused');
-    api.view.setWindowFocused(true);
+    focused = true;
+    api.view.setWindowFocused(focused);
     await updateRelations();
     await api.view.track(pointerEditor, true); await api.view.refresh();
     assert.equal(api.view.state.analyzeCallbacks, enabled);
@@ -736,7 +743,7 @@ export async function run() {
   await api.view.refresh();
   assert.equal(api.view.state.callback?.targets[0].name, 'pointer_target', 'stale candidate clicks preserve the call-site selection for recovery');
   await api.view.handleMessage({ type: 'choose', id: api.view.state.callback.targets[0].id });
-  assert.equal(api.view.state.graph.root.name, 'pointer_target');
+  await waitForRoot('pointer_target');
   assert.equal(api.view.state.callback, undefined);
   await api.view.handleMessage({ type: 'lock' });
   await api.view.track(pointerEditor, true);
@@ -1166,6 +1173,7 @@ export async function run() {
     assert.equal(currentConfig().inspect('smartAnalysis.ai')?.workspaceValue,undefined,'cancelling a User checkbox does not leave a hidden workspace override');
     console.log('Native AI setup passed: two real pickers, default/live-catalog model choice, checkbox enable/cancel, zero inference requests');
   }
+  focusListener.dispose();
   const foregroundUri = vscode.Uri.joinPath(root, 'foreground-check.c'), worker = api.workspace.worker;
   const beforeForeground = api.workspace.diagnostics.index;
   api.view.setWindowFocused(false);
