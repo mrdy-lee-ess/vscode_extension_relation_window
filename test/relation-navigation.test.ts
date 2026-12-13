@@ -67,6 +67,29 @@ async function harness(saved = new Map<string, unknown>()) {
 }
 const graph = (view: any) => JSON.stringify(view.state.graph);
 
+test('a grouped caller previews and opens the non-first file and definition', async () => {
+  const h = await harness();
+  try {
+    for (const folder of ['a', 'b']) h.index.update(analyzer.analyze('file:///' + folder + '/data.c',
+      'static void apply(void){\nD();\n}'));
+    h.view.state.mode = 'callers';
+    await h.root('D');
+    const group = h.node('apply');
+    assert.equal(group.sites.length, 2);
+    await h.view.handleMessage({ type: 'selectNode', key: group.key });
+    const id = group.sites[1].id;
+    await h.view.handleMessage({ type: 'preview', id });
+    assert.equal(h.view.state.context.location.uri, 'file:///b/data.c');
+    assert.equal(h.view.state.context.location.line, 1);
+    await h.view.handleMessage({ type: 'open', id });
+    assert.equal(h.opened.at(-1).uri, 'file:///b/data.c');
+    assert.equal(h.opened.at(-1).options.selection.start, 1);
+    await h.view.handleMessage({ type: 'open', id: group.definitionCandidates[1].id });
+    assert.equal(h.opened.at(-1).uri, 'file:///b/data.c');
+    assert.equal(h.opened.at(-1).options.selection.start, 0);
+  } finally { h.view.dispose(); }
+});
+
 test('symbol search opens indexed function and variable declarations from the current results', async () => {
   const h = await harness();
   try {

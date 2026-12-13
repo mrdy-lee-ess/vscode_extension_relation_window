@@ -577,7 +577,12 @@ test('native function search passes waiting graphs without losing their replies'
     const [reply] = next.value;
     assert.equal(reply.error, undefined);
     if (reply.id === 7) assert.equal(reply.result.value[0]?.name, 'quick_lookup');
-    else assert.equal(reply.result.value.graph.root.children.length, 48);
+    else {
+      const callers = reply.result.value.graph.root.children;
+      assert.equal(callers.length, 1);
+      assert.equal(callers[0].definitionCandidates.length, 48);
+      assert.equal(new Set(callers[0].sites.map(site => site.id)).size, 48 * 20);
+    }
     order.push(reply.id);
   }
   assert.deepEqual([...order].sort((a,b) => a-b), [2,3,4,5,6,7]);

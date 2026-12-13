@@ -1,5 +1,6 @@
 import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
+import { contextualizeFacts } from '../src/build-analysis';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { highlightC } from '../src/syntax';
@@ -51,7 +52,17 @@ async function main() {
   const argumentBothGraph = index.graph(index.symbols().find(s => s.name === 'arg_target')!.id, 'both', 1, {}, 'all', 'name', true);
   const limitFile = analyzer.analyze('file:///demo/limits.c', 'void target(void){}void(*data[300])(void);void update(void){'+Array.from({length:270},(_,n)=>`data[${n}]=target;`).join('\n')+'}void run(void){void(*cb)(void)=target;cb();}');
   const limitNotices = analysisNotices(analyzer.derive([limitFile]), uri => uri.replace('file:///demo/', '')).issues;
+  index.update(analyzer.analyze('file:///demo/init.c', 'void init(void){}'));
+  for (const folder of ['product', 'copy']) index.update(analyzer.analyze(`file:///demo/${folder}/data.c`,
+    `static void apply(void){\n    init(); /* ${folder} */\n}\nstatic void config(void){apply();}`));
+  const init = index.symbolsNamed('init')[0];
+  const initial = index.graph(init.id, 'callers', 1), expanded = index.graph(init.id, 'callers', 2);
+  const contexts = new RelationIndex();
+  contexts.update(index.files.get(init.location.uri)!);
+  for (const key of ['unit1', 'unit2']) contexts.update(contextualizeFacts(index.files.get('file:///demo/product/data.c')!,
+    { profileId: 'p', unitId: key, key, prepared: { resolvedIncludes: [] } as any }));
+  const grouped = { initial, expanded, contexts: contexts.graph(init.id, 'callers', 1) };
   await mkdir('test-results', { recursive: true });
-  await writeFile('test-results/ui-fixture.json', JSON.stringify({ limitNotices, graph, expandedGraph, calleeGraph, macroGraph, pointerGraph, aiGraph, aiUnresolvedGraph, registrationGraph, callback, memberGraph, variableGraphs, navigation, argumentGraph, argumentBothGraph, files: [...index.files.values()].map(file => ({ ...file, tokens: highlightC(file.text) })) }));
+  await writeFile('test-results/ui-fixture.json', JSON.stringify({ grouped, limitNotices, graph, expandedGraph, calleeGraph, macroGraph, pointerGraph, aiGraph, aiUnresolvedGraph, registrationGraph, callback, memberGraph, variableGraphs, navigation, argumentGraph, argumentBothGraph, files: [...index.files.values()].map(file => ({ ...file, tokens: highlightC(file.text) })) }));
 }
 void main();

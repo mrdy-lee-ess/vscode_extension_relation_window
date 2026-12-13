@@ -114,6 +114,7 @@ footer details pre { position: absolute; z-index: 10; bottom: 100%; left: 12px; 
 @media (max-width: 640px) { .panes { grid-template-columns: 1fr; grid-template-rows: 45% 55%; }.divider { display: none; }.context { border-right: 0; border-bottom: 1px solid var(--border); }.brand { display: none; }.skip { margin-left: 0; } }
 
 .node-title.selected { background: var(--vscode-editor-selectionBackground, #284668); }
+.node-title .site-count { margin-left: 0; padding: 1px 4px; border-radius: 4px; background: var(--vscode-badge-background, #45536b); color: var(--vscode-badge-foreground, #fff); font-weight: 600; }
 .symbol-icon[data-kind=function] { --function-color: #bd9cf7; color: var(--function-color); border-color: var(--function-color); }
 .symbol-icon[data-form=definition] { background: var(--function-color); color: #241735; background-clip: padding-box; }
 .node-title.uncertain .symbol-icon { border-style: dashed; }

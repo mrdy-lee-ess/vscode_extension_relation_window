@@ -358,6 +358,8 @@ try {
     node.children.forEach(collect);
   }
   collect(fixture.expandedGraph.root);
+  collect(fixture.grouped.expanded.root);
+  collect(fixture.grouped.contexts.root);
   collect(fixture.variableGraphs.all.root);
   collect(fixture.calleeGraph.root);
   collect(fixture.memberGraph.root);
@@ -395,6 +397,7 @@ try {
       preview(node.callKind === 'ai-candidate' && node.symbolId ? node.symbolId :
         node.callKind || node.direction || node.sites.some(s => s.argument || s.callKind === 'registered') || node.sites[0]?.access ? node.sites[0].id : node.symbolId ?? node.sites[0]?.id);
       if (node.name === 'control_task') state.graph = fixture.expandedGraph;
+      if (node.name === 'apply' && state.graph === fixture.grouped.initial) state.graph = fixture.grouped.expanded;
       if (node.name === 'entry') state.graph = fixture.navigation.bothExpanded;
     }
     if (message.type === 'expand') state.graph = fixture.expandedGraph;
@@ -420,6 +423,48 @@ try {
   });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('[data-node-name="check_fault"]').waitFor({ timeout: 3000 });
+  await configure({ graph: fixture.grouped.initial, mode: 'callers' });
+  const groupedCaller = page.locator('[data-node-name="apply"] .node-title');
+  const groupedDetails = page.getByRole('dialog', { name: 'Symbol details' });
+  assert.equal(await groupedCaller.count(), 1);
+  assert.match(await groupedCaller.textContent(), /×2/);
+  await groupedCaller.click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await groupedDetails.isVisible(), true, 'click opens sites immediately and expansion preserves them');
+  assert.match(await page.locator('[data-node-name="config"] .node-title').textContent(), /×2/);
+  const locations = groupedDetails.locator('.site[data-site]');
+  assert.equal(await locations.count(), 2);
+  assert.match(await locations.first().textContent(), /product\/data.c:2:5/);
+  assert.match(await locations.last().textContent(), /copy\/data.c:2:5/);
+  assert.equal(await locations.last().locator('.detail-path').textContent(), 'copy/data.c');
+  assert.equal(await locations.last().getAttribute('title'), 'file:///demo/copy/data.c');
+  await locations.last().click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await page.locator('.code-line.highlight').textContent(), /copy/);
+  await mkdir('output/playwright', { recursive: true });
+  await page.screenshot({ path: 'output/playwright/grouped-callers.png' });
+  await locations.last().dblclick();
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).id),
+    fixture.grouped.initial.root.children[0].sites[1].id);
+  await groupedDetails.getByRole('button', { name: 'copy/data.c:1', exact: true }).click();
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).id),
+    fixture.grouped.initial.root.children[0].definitionCandidates[1].id);
+  await groupedCaller.click();
+  await page.keyboard.press('Escape');
+  assert.ok(await groupedDetails.isHidden());
+  await configure({ graph: fixture.grouped.contexts });
+  await groupedCaller.click();
+  assert.equal(await locations.count(), 2);
+  assert.notEqual(await locations.first().textContent(), await locations.last().textContent(), 'two contexts at one position are distinguishable');
+  await locations.last().click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(state.context.location.context, 'unit2');
+  assert.equal(await groupedDetails.locator('.site.selected').count(), 1, 'the clicked context is highlighted');
+  assert.ok(await locations.last().evaluate(n => n.classList.contains('selected')));
+  await page.keyboard.press('Escape');
+  await page.mouse.move(10, 10);
+  preview(fixture.graph.root.symbolId);
+  await configure({ graph: fixture.graph, mode: 'references' });
   const mapPath = 'file:///p/m7/out/ebsc.map';
   const mapStatus = { mode:'auto', active:mapPath, files:[{uri:mapPath, path:'m7/out/ebsc.map', detail:'14 linked symbols', valid:true}] };
   await configure({ linkMaps:mapStatus, buildMatch:'ebsc.map · 4 definitions → 1 linked', buildStatus:{
@@ -819,9 +864,11 @@ try {
   await page.mouse.move(10, 10);
   await page.waitForTimeout(750);
   assert.equal(await popup.isVisible(), false, 'leaving cancels pending popup');
-  await caller.locator('.node-title').click();
+  await page.locator('[data-node-name="optional_task"] .node-title').click();
   await page.waitForTimeout(300);
-  assert.equal(await popup.isVisible(), false, 'mouse focus cannot bypass hover delay');
+  assert.equal(await popup.isVisible(), false, 'single-site mouse focus cannot bypass hover delay');
+  await caller.locator('.node-title').click();
+  assert.equal(await popup.isVisible(), true, 'a repeated call in one function shows its locations on click');
   await page.keyboard.press('Space');
   await popup.waitFor({ state: 'visible', timeout: 500 });
   await page.keyboard.press('Escape');
@@ -916,6 +963,7 @@ try {
   await page.locator('[data-root-name="outgoing"]').waitFor();
   const callee = page.locator('[data-node-name="check_fault"] .node-title');
   await callee.click();
+  assert.equal(await popup.isVisible(), true, 'repeated outgoing calls show locations on click');
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('check_fault(1);'));
   await callee.press('Enter');
   assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).id), fixture.calleeGraph.root.children.find(n => n.name === 'check_fault').sites[0].id);
@@ -1349,7 +1397,7 @@ try {
   assert.match(await diagnosticDialog.textContent(), /Worker stopped/);
   assert.match(await diagnosticDialog.textContent(), /Last Worker sample/);
   await diagnosticDialog.getByRole('button', { name: 'Close' }).click();
-  await writeFile('test-results/ui.json', JSON.stringify({ passed: true, functionArguments: true, checks: ['Settings entry point for sorting and layout', 'background panning without extension messages', 'reversible dual graph geometry and whole-graph left alignment', 'separate Context syntax/navigation and combined restoration', 'Context click coordinates and drag selection', 'Context UTF-16 and CRLF coordinates', 'variable filters R/W/RW/address', 'variable badges preserve one-line height', 'variable click and popup preview exact use sites', 'variable access colors in dark/light themes', 'function mode preserved', '500-ms stationary hover with movement reset and leave cancellation', 'mouse click does not bypass delay', 'popup tint and condition syntax in dark/light themes', 'single-line graph nodes', 'hover popup without layout shift', 'Context selected call and symbol', 'syntax colors in dark/light themes', 'keyboard popup access and Escape', 'root preserved', 'variable icon', 'keyboard expansion/collapse/special', 'explicit source open', 'lock toggle', 'split resize', 'narrow layout', '80 candidates keep graph space and distinguish paths'], errors }, null, 2));
+  await writeFile('test-results/ui.json', JSON.stringify({ passed: true, functionArguments: true, checks: ['Settings entry point for sorting and layout', 'background panning without extension messages', 'reversible dual graph geometry and whole-graph left alignment', 'separate Context syntax/navigation and combined restoration', 'Context click coordinates and drag selection', 'Context UTF-16 and CRLF coordinates', 'variable filters R/W/RW/address', 'variable badges preserve one-line height', 'variable click and popup preview exact use sites', 'variable access colors in dark/light themes', 'function mode preserved', '500-ms stationary hover with movement reset and leave cancellation', 'single-site click respects hover delay, grouped sites open immediately and retain their build context', 'popup tint and condition syntax in dark/light themes', 'single-line graph nodes', 'hover popup without layout shift', 'Context selected call and symbol', 'syntax colors in dark/light themes', 'keyboard popup access and Escape', 'root preserved', 'variable icon', 'keyboard expansion/collapse/special', 'explicit source open', 'lock toggle', 'split resize', 'narrow layout', '80 candidates keep graph space and distinguish paths'], errors }, null, 2));
   assert.deepEqual(errors, []);
   console.log('Browser UI checks passed, including Settings-based preferences, reversible branches and left-aligned graphs');
 } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }

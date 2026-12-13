@@ -12,6 +12,22 @@ type DeclarationLimits = Map<string, { end: number; conditional: boolean }>;
 const callsiteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
 const callbackTargetKey = (ref: ReferenceRecord) => `${callsiteKey(ref)}:${ref.targetId}`;
 
+// Fold only sibling callers in the display graph. Keep the first symbol as
+// the navigation anchor and retain all definitions for the next level.
+function groupCallers(groups: RelationGroup[], path: Set<string>) {
+  const rows = new Map<string, RelationGroup>();
+  return groups.filter(group => {
+    const symbol = group.symbol;
+    if (symbol?.kind !== 'function' || !symbol.definition) return true;
+    const key = path.has(symbol.id) ? 'cycle:' + symbol.name : symbol.name;
+    const row = rows.get(key);
+    if (!row) { rows.set(key, group); return true; }
+    (row.definitionCandidates ??= [row.symbol!]).push(symbol);
+    for (const site of group.sites) row.sites.push(site);
+    return false;
+  });
+}
+
 // Keep each file's contribution separate so edits never rebuild unrelated files.
 class FileBuckets<T extends SymbolRecord | ReferenceRecord> {
   private paged = false;
@@ -712,6 +728,9 @@ export class RelationIndex {
         return this.relations(candidates[0].id, mode, filter, sort, includeFunctionArguments);
     }
     if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments);
+    return this.incomingRelations(target, mode, filter, includeFunctionArguments);
+  }
+  private incomingRelations(target: SymbolRecord, mode: RelationMode, filter: AccessFilter, includeFunctionArguments: boolean, ids?: Set<string>): RelationGroup[] {
     const groups = new Map<string, RelationGroup>();
     const argumentsFound = includeFunctionArguments && target.kind === 'function' && (mode === 'callers' || mode === 'both')
       ? this.incoming('functionArguments', target.name) : [];
@@ -730,14 +749,15 @@ export class RelationIndex {
         if (ref.location.start === target.location.start && ref.location.uri === target.location.uri) continue;
       }
       const candidates = this.resolve(ref, targetsCache);
-      if (!candidates.some(s => s.id === id)) continue;
+      const match = candidates.find(s => ids ? ids.has(s.id) : s.id === target.id);
+      if (!match) continue;
       const ownerId = variable ? ref.functionId ?? ref.ownerId : ref.ownerId;
       const owner = ownerId ? this.symbol(ownerId) : undefined;
       const key = owner?.id ?? ref.id;
       const group = groups.get(key) ?? { key, symbol: owner, name: owner?.name ?? `${ref.name} (${ref.kind})`, kind: owner?.kind ?? target.kind, sites: [] };
       const conditional = candidates.some(s => s.conditions.length > 0);
       const headerStatic = candidates.some(s => s.storage === 'static' && s.location.uri !== ref.location.uri);
-      const linkage=this.linkageUncertain(ref.location,target);
+      const linkage=this.linkageUncertain(ref.location,match);
       const site=linkage?{...ref,inference:{expression:ref.inference?.expression??ref.name,evidence:ref.inference?.evidence??[],incomplete:true,reasons:[...new Set([...(ref.inference?.reasons??[]),'Build link membership is not verified across translation units'])]}}:ref;
       group.sites.push({ ...site, access: variable ? ref.access : undefined,
           ambiguous: linkage || ref.callKind === 'inferred' || !!ref.argument?.inferred || !!ref.inference?.incomplete || !!ref.macroUncertain || (!!ref.argument && ref.conditions.length > 0) || candidates.length > 1 || conditional || headerStatic, candidates: candidates.map(s => s.id) });
@@ -768,6 +788,7 @@ export class RelationIndex {
       if (symbol && levels > 0 && !cycle && (direction !== 'callees' || symbol.kind === 'function')) {
         node.expanded = true;
         const nextPath = new Set(path).add(symbol.id);
+        if (symbol.kind === 'function') for (const member of node.definitionCandidates ?? []) nextPath.add(member.id);
         pending.push({ node, levels, path: nextPath, direction });
       }
       return node;
@@ -781,8 +802,18 @@ export class RelationIndex {
     // when both directions actually need it.
     for (let i = 0; i < pending.length; i++) {
       const { node, direction, levels, path } = pending[i];
-      const groups = this.relations(node.symbolId!, direction, node === root ? filter : 'all', sort, includeFunctionArguments);
-      const incoming = node === root && callers ? this.relations(id, 'callers', 'all', 'name', includeFunctionArguments) : [];
+      const children = (side: Direction) => {
+        if (side === 'callees' || node.kind !== 'function')
+          return this.relations(node.symbolId!, side, node === root ? filter : 'all', sort, includeFunctionArguments);
+        // All members share a name. Scan incoming references once, including
+        // sites that resolve only to a non-first file or build context.
+        const groups = node.definitionCandidates
+          ? this.incomingRelations(this.symbol(node.symbolId!)!, side, 'all', includeFunctionArguments, new Set(node.definitionCandidates.map(s => s.id)))
+          : this.relations(node.symbolId!, side, 'all', sort, includeFunctionArguments);
+        return groupCallers(groups, path);
+      };
+      const groups = children(direction);
+      const incoming = node === root && callers ? children('callers') : [];
       const add = (items: RelationGroup[], output: GraphNode[], side: Direction, limit: number) => {
         const count = Math.min(items.length, limit);
         for (let n = 0; n < count; n++) {

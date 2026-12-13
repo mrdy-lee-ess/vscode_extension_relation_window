@@ -549,6 +549,44 @@ test('ambiguous external definitions remain labelled candidates', () => {
   const fault = value.symbols().find(s => s.name === 'fault')!;
   assert.equal(value.relations(fault.id, 'callers')[0].sites[0].ambiguous, true);
 });
+test('incoming function groups preserve every definition, site and caller branch', () => {
+  const value = index({
+    'root.c': 'void init(void){}',
+    'product/data.c': 'static void apply(void){init();init();} static void config(void){apply();} void start(void){config();}',
+    'copy/data.c': 'static void apply(void){init();} static void config(void){apply();} void other(void){config();}'
+  });
+  const id = value.symbolsNamed('init')[0].id;
+  assert.equal(value.relations(id, 'callers').length, 2);
+  for (const mode of ['callers', 'references', 'both'] as const) {
+    const graph = value.graph(id, mode, 3)!;
+    const rows = graph.callers ?? graph.root.children;
+    assert.equal(rows.length, 1, mode);
+    const apply = rows[0];
+    assert.equal(apply.name, 'apply');
+    assert.equal(new Set(apply.sites.map(site => site.id)).size, 3);
+    assert.deepEqual(apply.definitionCandidates?.map(s => s.id), value.symbolsNamed('apply').map(s => s.id));
+    assert.equal(apply.children.length, 1);
+    const config = apply.children[0];
+    assert.equal(config.name, 'config');
+    assert.equal(config.sites.length, 2);
+    assert.deepEqual(config.children.map(n => n.name), ['other', 'start']);
+    const collapsed = value.graph(id, mode, 3, { [apply.key]: 0 })!;
+    assert.equal((collapsed.callers ?? collapsed.root.children)[0].children.length, 0);
+  }
+});
+test('grouping precedes the node limit and stops recursive copies together', () => {
+  const sources: Record<string, string> = { 'root.c': 'void init(void){} void z(void){init();}' };
+  for (let i = 0; i < 301; i++) sources[i + '.c'] = 'static void apply(void){init();apply();}';
+  const value = index(sources);
+  const graph = value.graph(value.symbolsNamed('init')[0].id, 'callers', 4)!;
+  assert.equal(graph.truncated, false);
+  assert.deepEqual(graph.root.children.map(n => n.name), ['apply', 'z']);
+  const group = graph.root.children[0];
+  assert.equal(group.sites.length, 301);
+  assert.equal(group.children.length, 1);
+  assert.equal(group.children[0].cycle, true);
+  assert.equal(group.children[0].children.length, 0);
+});
 test('depth, selected-node expansion, and recursion produce finite graphs', () => {
   const value = index({ 'a.c': 'void c(void){}\nvoid b(void){c();}\nvoid a(void){b(); a();}' });
   const c = value.symbols().find(s => s.name === 'c')!;

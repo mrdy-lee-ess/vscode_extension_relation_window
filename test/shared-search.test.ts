@@ -342,11 +342,13 @@ test('a popular cross-file call graph does not scan all same-name declarations p
   const [target] = index.findFunctions('shared_target', 1);
   const statements = t.mock.method(store, 'statement');
   const graph = index.graph(target.id, 'callers', 1)!;
-  assert.equal(graph.root.children.length, 16);
+  assert.equal(graph.root.children.length, 1);
+  assert.equal(graph.root.children[0].definitionCandidates?.length, 16);
   assert.equal(graph.root.children.flatMap(node => node.sites).length, 160);
   const scans = statements.mock.calls.filter(call =>
     String(call.arguments[0]).includes('WHERE a.view=? AND r.field=0 AND r.name=?')).length;
   assert.equal(scans, 1, 'reused global definitions must not scan every cross-file declaration for each call');
+  assert.equal(index.relations(target.id, 'callers').length, 16);
 });
 
 test('SQLite automatic rollback preserves the capacity error and forgets provisional path IDs', options, async t => {

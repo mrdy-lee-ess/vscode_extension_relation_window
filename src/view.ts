@@ -334,7 +334,8 @@ export class RelationView implements vscode.Disposable {
     const visit = (node: GraphNode) => {
       this.nodes.set(node.key, node);
       if (node.symbolId) this.locations.set(node.symbolId, { location: node.location, label: node.name });
-      for (const definition of node.definitionCandidates ?? []) this.locations.set(definition.id, { location: definition.location, label: `Macro definition · ${node.name}` });
+      for (const definition of node.definitionCandidates ?? []) this.locations.set(definition.id, { location: definition.location,
+        label: node.kind === 'function' ? node.name : `Macro definition · ${node.name}` });
       for (const site of node.sites) {
         this.locations.set(site.id, { location: site.location, label: `${site.name} · ${site.argument ? `Function argument #${site.argument.position} via ${site.argument.callee}` : site.callKind === 'registered' && site.kind === 'reference' ? 'Registration' : site.kind}` });
         site.inference?.evidence.forEach((frame, i) => this.locations.set(site.id + ':evidence:' + i, { location: frame.location, label: frame.reason }));

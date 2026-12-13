@@ -1,4 +1,5 @@
 import type { Access, GraphNode, Kind } from '../src/model';
+import { locationKey } from '../src/model';
 import type { SymbolSearchResult, ViewState } from '../src/view-state';
 import { nodePreviewId, canExpandNode } from '../src/view-state';
 import type { Diagnostics } from '../src/diagnostics';
@@ -186,23 +187,25 @@ popup.setAttribute('role', 'dialog'); popup.setAttribute('aria-label', 'Symbol d
 app.append(popup);
 let popupAnchor: HTMLButtonElement | undefined;
 let popupKey: string | undefined;
+let clickedDetails = false;
 let closeTimer: ReturnType<typeof setTimeout> | undefined;
 let hoverTimer: ReturnType<typeof setTimeout> | undefined;
 let restoringFocus = false;
 function hideDetails(restoreFocus = false) {
   if(!restoreFocus&&popup.querySelector('.callback-actions[data-active="true"]'))return;
-  clearTimeout(hoverTimer); clearTimeout(closeTimer); popup.hidden = true; popupKey = undefined;
+  clearTimeout(hoverTimer); clearTimeout(closeTimer); popup.hidden = true; popupKey = undefined; clickedDetails = false;
   for(const element of Array.from(popup.querySelectorAll<HTMLElement>('.callback-actions')))element.dataset.active='false';
   popupAnchor?.setAttribute('aria-expanded', 'false');
   if (restoreFocus && popupAnchor?.isConnected) { restoringFocus = true; popupAnchor.focus(); restoringFocus = false; }
 }
 function scheduleClose() {
   clearTimeout(hoverTimer); clearTimeout(closeTimer);
+  if (clickedDetails) return;
   closeTimer = setTimeout(() => { if (!popup.contains(document.activeElement)) hideDetails(); }, 180);
 }
 function scheduleHover(node: GraphNode, anchor: HTMLButtonElement) {
   clearTimeout(hoverTimer); clearTimeout(closeTimer);
-  if (graph.classList.contains('panning') || !options.hidden) return;
+  if (clickedDetails || graph.classList.contains('panning') || !options.hidden) return;
   if (popupKey === node.key && !popup.hidden) return;
   hideDetails();
   hoverTimer = setTimeout(() => {
@@ -325,15 +328,29 @@ document.addEventListener('pointerdown', event => {
 graph.addEventListener('scroll', () => hideDetails());
 window.addEventListener('resize', () => hideDetails());
 window.addEventListener('blur', () => hideDetails());
-function showDetails(node: GraphNode, anchor: HTMLButtonElement) {
+function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false) {
   if (restoringFocus) return;
   clearTimeout(closeTimer);
-  if (popupKey === node.key && !popup.hidden) return;
+  if (popupKey === node.key && !popup.hidden) { clickedDetails ||= clicked; return; }
   hideDetails(); if(!popup.hidden)return; popupAnchor = anchor; popupKey = node.key;
+  clickedDetails = clicked;
   anchor.setAttribute('aria-expanded', 'true');
   popup.replaceChildren(el('strong', `detail-name syntax-${node.kind}`, node.symbolId ? node.name : node.sites[0]?.name ?? node.name));
+  const callers = node.kind === 'function' ? node.definitionCandidates : undefined;
+  let folder = callers ? node.location.uri.slice(0, node.location.uri.lastIndexOf('/') + 1) : '';
+  for (const { location } of callers ?? []) {
+    while (folder && !location.uri.startsWith(folder)) folder = folder.slice(0, folder.slice(0, -1).lastIndexOf('/') + 1);
+  }
+  const contexts = new Map<string, number>();
+  const pathLabel = (location: GraphNode['location']) => {
+    const path = decodeURIComponent(location.uri.startsWith(folder) ? location.uri.slice(folder.length) : location.uri).replace(/^file:\/\//, '');
+    if (!location.context || !callers) return path;
+    if (!contexts.has(location.context)) contexts.set(location.context, contexts.size + 1);
+    return `Context ${contexts.get(location.context)} · ${path}`;
+  };
   const meta = el('div', 'detail-meta');
-  meta.append(el('span', `detail-kind syntax-${node.kind}`, kindLabel(node)), document.createTextNode(' · '),
+  if (callers) meta.append(el('span', 'detail-kind syntax-function', `${callers.length} caller definitions`));
+  else meta.append(el('span', `detail-kind syntax-${node.kind}`, kindLabel(node)), document.createTextNode(' · '),
     el('span', 'detail-path', decodeURIComponent(node.location.uri)), el('span', 'detail-location', `:${node.location.line + 1}`));
   popup.append(meta);
   if (node.cycle) popup.append(el('div', 'condition detail-warning', 'Recursion: further expansion stopped on this path.'));
@@ -343,17 +360,20 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement) {
   if (node.sites.some(site => site.callKind === 'registered' && site.kind === 'call')) popup.append(el('div', 'condition detail-warning', 'Registered candidate: an explicit registration and local alias suggest this callback target. This is not proof of invocation.'));
   if (node.callKind === 'macro') popup.append(el('div', 'condition detail-warning', 'Macro invocation: expansion is unavailable, incomplete, or leaves this recursive call.'));
   if (node.sites.some(site => site.macroUncertain)) popup.append(el('div', 'condition detail-warning', 'The macro may be undefined, or its definition lookup is incomplete.'));
-  if (node.definitionCandidates?.length) {
-    popup.append(el('strong', 'detail-label', `${node.definitionCandidates.length} macro definition candidates`));
-    for (const candidate of node.definitionCandidates) {
-      const label = `${decodeURIComponent(candidate.location.uri).replace(/^file:\/\//,'')}:${candidate.location.line + 1}`;
-      const definition = button(label, () => { hideDetails(); send('open', {id:candidate.id}); }, `Open macro definition: ${decodeURIComponent(candidate.location.uri)}`);
+  const showDefinitions = (definitions: NonNullable<GraphNode['definitionCandidates']>) => {
+    popup.append(el('strong', 'detail-label', callers ? 'Open definition' : `${definitions.length} macro definition candidates`));
+    for (const candidate of definitions) {
+      const label = `${pathLabel(candidate.location)}:${candidate.location.line + 1}`;
+      const definition = button(label, () => { hideDetails(); send('open', { id: candidate.id }); },
+        callers ? decodeURIComponent(candidate.location.uri) : `Open macro definition: ${decodeURIComponent(candidate.location.uri)}`);
       definition.className = 'site'; popup.append(definition);
+      if (callers && candidate.conditions.length) popup.append(condition(candidate.conditions.join(' · ')));
     }
-  }
+  };
+  if (!callers && node.definitionCandidates?.length) showDefinitions(node.definitionCandidates);
   if (node.callKind === 'indirect') popup.append(el('div', 'condition detail-warning', 'Indirect call: the runtime function target has not been resolved.'));
   if (node.callKind === 'unresolved') popup.append(el('div', 'condition detail-warning', 'Unresolved call: no matching function or macro was found in the analyzed scope.'));
-  if (node.conditions.length) popup.append(condition(node.conditions.join(' · ')));
+  if (!callers && node.conditions.length) popup.append(condition(node.conditions.join(' · ')));
   if (node.sites.length) popup.append(el('strong', 'detail-label', `${node.sites.length} ${node.sites[0].access ? 'variable use' : 'call/reference'} locations`));
   if (node.sites.some(site => site.access === 'address')) popup.append(el('div', 'condition', 'This location uses the address. Writes inside the receiving function are not tracked.'));
   for (const site of node.sites) {
@@ -384,7 +404,7 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement) {
     }
     const b = button('', () => send('preview', { id: site.id }));
     const kind = el('span', 'site-kind', site.argument ? 'Function argument' : site.callKind === 'registered' && site.kind === 'reference' ? 'Registration' : site.kind === 'call' ? 'Call' : site.kind === 'declaration' ? 'Declaration' : 'Reference'); kind.dataset.kind = site.argument ? 'argument' : site.kind;
-    b.append(site.access ? accessBadge(site.access) : kind, el('span', 'detail-path', filename(site.location.uri)),
+    b.append(site.access ? accessBadge(site.access) : kind, el('span', 'detail-path', callers ? pathLabel(site.location) : filename(site.location.uri)),
       el('span', 'detail-location', `:${site.location.line + 1}:${site.location.column + 1}`));
     b.className = 'site'; b.dataset.site = site.id;
     b.title = [site.location.uri, ...site.conditions].join('\n');
@@ -393,13 +413,14 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement) {
     b.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); send('open', { id: site.id }); } };
     popup.append(b);
   }
+  if (callers) showDefinitions(callers);
   if (canExpandNode(node)) {
     const actions = el('div', 'node-actions');
     actions.append(button(node.expanded ? '− Collapse' : '+ Expand', () => send(node.expanded ? 'collapse' : 'expand', { key: node.key })),
       button('Levels…', () => send('expandSpecial', { key: node.key }), 'Levels to expand from this node (Shift+→)'));
     popup.append(actions);
   }
-  popup.hidden = false;
+  popup.hidden = false; popup.scrollTop = 0;
   const rect = anchor.getBoundingClientRect(), width = popup.offsetWidth, height = popup.offsetHeight;
   let left = rect.right + 6;
   if (left + width > innerWidth - 8) left = rect.left - width - 6;
@@ -412,12 +433,18 @@ function drawNode(node: GraphNode): HTMLElement {
   if (node.sites.length && node.sites.every(site => site.callKind === 'registered' && site.kind === 'reference')) branch.classList.add('function-registration');
   const card = el('article', 'node'); card.dataset.nodeName = node.name;
   const openId = nodePreviewId(node);
-  const title = button('', event => { if (event.detail <= 1) send('selectNode', { key: node.key }); }, '');
+  const showSites = node.kind === 'function' && node.sites.length > 1 && !node.sites[0].access;
+  const title = button('', event => {
+    if (event.detail > 1) return;
+    if (showSites) showDetails(node, title, true);
+    send('selectNode', { key: node.key });
+  }, '');
   title.className = 'node-title'; title.dataset.key = node.key;
   title.dataset.kind = node.kind;
   if (node.symbolId) title.dataset.symbolId = node.symbolId;
   if (openId) title.dataset.preview = openId;
   title.append(icon(node), el('span', 'symbol-name', node.symbolId ? node.name : node.sites[0]?.name ?? node.name));
+  if (showSites) title.append(el('span', 'badge site-count', `×${node.sites.length}`));
   if (node.sites.some(site => site.callKind === 'user-confirmed')) title.append(el('span', 'badge user-confirmed', 'User confirmed'));
   if (node.sites.some(site => site.callKind === 'ai-candidate')) title.append(el('span', 'badge', 'AI candidate'));
   if (node.sites.some(site => site.callKind === 'registered' && site.kind === 'reference')) title.append(el('span', 'badge', 'Registration'));
@@ -426,12 +453,14 @@ function drawNode(node: GraphNode): HTMLElement {
   for (const access of accesses) title.append(accessBadge(access, true));
   const status = [node.cycle ? 'Recursive' : '', node.ambiguous ? 'Candidate' : '', node.callKind === 'indirect' ? 'Indirect call' : node.callKind === 'unresolved' ? 'Unresolved call' : '', node.conditions.length || node.sites.some(s => s.conditions.length) ? 'Conditional' : ''].filter(Boolean).join(', ');
   if (status) title.classList.add('uncertain');
-  title.setAttribute('aria-label', [kindLabel(node) + ' ' + node.name, node.sites.some(site => site.argument) ? 'Function argument' : '', ...accesses.map(a => accessNames[a]), status].filter(Boolean).join(', '));
+  title.setAttribute('aria-label', [kindLabel(node) + ' ' + node.name, showSites ? `${node.sites.length} locations` : '', node.sites.some(site => site.argument) ? 'Function argument' : '', ...accesses.map(a => accessNames[a]), status].filter(Boolean).join(', '));
   title.setAttribute('aria-haspopup', 'dialog'); title.setAttribute('aria-controls', popup.id); title.setAttribute('aria-expanded', 'false');
   title.onmouseenter = () => scheduleHover(node, title);
   title.onmousemove = () => scheduleHover(node, title);
   title.onmouseleave = scheduleClose;
-  title.onfocus = () => { if (title.matches(':focus-visible')) showDetails(node, title); };
+  title.onfocus = () => {
+    if (title.matches(':focus-visible') || (showSites && clickedDetails)) showDetails(node, title, clickedDetails);
+  };
   title.onblur = event => { if (!popup.contains(event.relatedTarget as Node)) hideDetails(); };
   title.onkeydown = event => {
     if (event.key === ' ') { event.preventDefault(); showDetails(node, title); }
@@ -717,6 +746,7 @@ function render(state: ViewState) {
   const next = JSON.stringify([state.graph, direction, state.callback]);
   if (next !== signature) {
     const key = (document.activeElement as HTMLElement)?.dataset.key;
+    const restoreSites = clickedDetails && key === popupKey && !rootChanged;
     hideDetails(); closeOptions();
     signature = next; graph.replaceChildren();
     if (state.graph) {
@@ -742,7 +772,11 @@ function render(state: ViewState) {
       : state.candidates.length ? 'Select a symbol above to show its references.' : 'Click a function or variable name in C source to show its references.'));
     positionGraph();
     if (rootChanged || directionChanged) resetGraphPosition();
-    if (key) (Array.from(graph.querySelectorAll<HTMLButtonElement>('.node-title')).find(b => b.dataset.key === key) ?? graph).focus({ preventScroll: true });
+    if (key) {
+      const title = Array.from(graph.querySelectorAll<HTMLButtonElement>('.node-title')).find(b => b.dataset.key === key);
+      clickedDetails = restoreSites && !!title?.querySelector('.site-count');
+      (title ?? graph).focus({ preventScroll: true });
+    }
   }
   const rootTitle = graph.querySelector<HTMLButtonElement>(':scope > .branch > .node > .node-title');
   const marker = rootTitle?.querySelector('.pin-marker');
@@ -756,10 +790,11 @@ function render(state: ViewState) {
   } else { marker?.remove(); rootTitle?.removeAttribute('aria-description'); }
   const preview = state.context;
   if (state.contextLayout !== 'separate') renderContext(preview);
-  popup.querySelectorAll<HTMLElement>('.site').forEach(site => site.classList.toggle('selected', site.dataset.site === `${preview?.location.uri}@${preview?.location.start}`));
+  const previewFile = preview && locationKey(preview.location);
+  popup.querySelectorAll<HTMLElement>('.site').forEach(site => site.classList.toggle('selected', site.dataset.site === `${previewFile}@${preview?.location.start}`));
   graph.querySelectorAll<HTMLElement>('.node-title').forEach(title => title.classList.toggle('selected', state.selectedNodeKey
     ? title.dataset.key === state.selectedNodeKey
-    : title.dataset.preview === `${preview?.location.uri}#${preview?.location.start}` || title.dataset.preview === `${preview?.location.uri}@${preview?.location.start}`));
+    : title.dataset.preview === `${previewFile}#${preview?.location.start}` || title.dataset.preview === `${previewFile}@${preview?.location.start}`));
   const indexStatus = el('span', 'index-status', `${state.status} · ${state.fileCount} files`);
   indexStatus.title = indexStatus.textContent ?? '';
   footer.replaceChildren(indexStatus);
