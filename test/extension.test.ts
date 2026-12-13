@@ -700,7 +700,13 @@ export async function run() {
   assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'all-folder policy restores expansion automatically');
   await vscode.workspace.fs.delete(macroHeader);
   await waitFor(() => !api.workspace.sourceFiles.has(macroHeader.toString()), 'the deleted macro header leaves the index');
-  await updateRelations();
+  // A second watcher event can defer relations again while the first update is running.
+  const deletionDeadline = Date.now() + 5000;
+  do {
+    await updateRelations();
+  } while (api.workspace.diagnostics.index.deferredUpdate && Date.now() < deletionDeadline);
+  assert.equal(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion),
+    false, 'the source index drops the deleted macro expansion');
   await waitFor(() => api.view.state.graph?.root.name === 'macro_run' &&
     !api.view.state.graph.root.children.some((node: any) => node.name === 'changed_target'),
     'deleting the macro header removes the expanded call');
