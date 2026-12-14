@@ -661,7 +661,7 @@ export class RelationIndex {
     if (!this.files.has(uri)) {
       const choices = this.contextsAt(uri).flatMap(file => {const value = this.callbackAt(fileKey(file), offset); return value ? [value] : [];});
       if (!choices.length) return;
-      return {...choices[0], targets:[...new Map(choices.flatMap(value => value.targets).map(target => [target.id,target])).values()], incomplete:choices.some(value => value.incomplete), reasons:[...new Set(choices.flatMap(value => value.reasons))]};
+      return {...choices[0], localTargetIds: [...new Set(choices.flatMap(value => value.localTargetIds))], targets:[...new Map(choices.flatMap(value => value.targets).map(target => [target.id,target])).values()], incomplete:choices.some(value => value.incomplete), reasons:[...new Set(choices.flatMap(value => value.reasons))]};
     }
     const file = this.files.get(uri);
     if (!file) return;
@@ -687,11 +687,15 @@ export class RelationIndex {
     if (!token || offset < token.start || offset >= token.end) return;
     const sites = calls.filter(ref => ref.location.start === first.location.start && ref.location.end === first.location.end);
     const targets = new Map<string, SymbolRecord>();
+    const localTargetIds = new Set<string>();
     for (const site of sites) {
       const symbols = site.targetId ? [this.symbol(site.targetId)] : this.resolve(site);
-      for (const symbol of symbols) if (symbol?.kind === 'function') targets.set(symbol.id, symbol);
+      for (const symbol of symbols) if (symbol?.kind === 'function') {
+        targets.set(symbol.id, symbol);
+        if (site.callKind !== 'ai-candidate') localTargetIds.add(symbol.id);
+      }
     }
-    return { location: first.location, expression: first.inference?.expression ?? text,
+    return { location: first.location, expression: first.inference?.expression ?? text, localTargetIds: [...localTargetIds],
       targets: [...targets.values()], incomplete: !targets.size || sites.some(ref => ref.callKind !== 'inferred' || ref.inference?.incomplete),
       reasons: [...new Set(sites.flatMap(ref => ref.inference?.reasons ?? []))] };
   }
@@ -702,12 +706,13 @@ export class RelationIndex {
     }
     return { sites, targets };
   }
-  private callees(target: SymbolRecord, sort: CalleeSort, includeFunctionArguments: boolean): RelationGroup[] {
+  private callees(target: SymbolRecord, sort: CalleeSort, includeFunctionArguments: boolean, localOnly: boolean): RelationGroup[] {
     if (target.kind !== 'function') return [];
     const groups = new Map<string, RelationGroup>();
-    const calls = (this.search ? this.search.outgoing(target.id, includeFunctionArguments)
-      : [...(this.outgoing.get(target.id) ?? []), ...(includeFunctionArguments ? this.outgoingArguments.get(target.id) ?? [] : [])].map(this.load))
-      .sort((a, b) => a.location.start - b.location.start);
+    const outgoing = this.search ? this.search.outgoing(target.id, includeFunctionArguments)
+      : [...(this.outgoing.get(target.id) ?? []), ...(includeFunctionArguments ? this.outgoingArguments.get(target.id) ?? [] : [])].map(this.load);
+    const calls = localOnly ? outgoing.filter(ref => ref.callKind !== 'ai-candidate') : outgoing;
+    calls.sort((a, b) => a.location.start - b.location.start);
     const ai = this.aiReplacements(calls);
     const targetsCache: RelationIndex['targets'] | undefined = this.pages ? new Map() : undefined;
     for (const ref of calls) {
@@ -745,22 +750,23 @@ export class RelationIndex {
   private incoming(field: 'references' | 'functionArguments' | 'callbackRegistrations', name: string) {
     return this.search ? this.search.incoming(field, name) : this[field].get(name, this.fileOrder);
   }
-  relations(id: string, mode: RelationMode, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false): RelationGroup[] {
+  relations(id: string, mode: RelationMode, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false, localOnly = false): RelationGroup[] {
     const target = this.symbol(id);
     if (!target) return [];
     if (!target.definition && (target.kind === 'function' || target.kind === 'variable')) {
       const candidates = this.resolve({ id: '', name: target.name, kind: 'declaration', location: target.location, conditions: target.conditions, macroIds: [] });
       if (candidates.length === 1 && candidates[0].definition && candidates[0].kind === target.kind)
-        return this.relations(candidates[0].id, mode, filter, sort, includeFunctionArguments);
+        return this.relations(candidates[0].id, mode, filter, sort, includeFunctionArguments, localOnly);
     }
-    if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments);
-    return this.incomingRelations(target, mode, filter, includeFunctionArguments);
+    if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments, localOnly);
+    return this.incomingRelations(target, mode, filter, includeFunctionArguments, undefined, localOnly);
   }
-  private incomingRelations(target: SymbolRecord, mode: RelationMode, filter: AccessFilter, includeFunctionArguments: boolean, ids?: Set<string>): RelationGroup[] {
+  private incomingRelations(target: SymbolRecord, mode: RelationMode, filter: AccessFilter, includeFunctionArguments: boolean, ids?: Set<string>, localOnly = false): RelationGroup[] {
     const groups = new Map<string, RelationGroup>();
     const argumentsFound = includeFunctionArguments && target.kind === 'function' && (mode === 'callers' || mode === 'both')
       ? this.incoming('functionArguments', target.name) : [];
-    const references = [...this.incoming('references', target.name),
+    const references = localOnly ? this.incoming('references', target.name).filter(ref => ref.callKind !== 'ai-candidate')
+      : [...this.incoming('references', target.name),
       ...(target.kind === 'function' && (mode === 'callers' || mode === 'both') ? this.incoming('callbackRegistrations', target.name) : [])];
     const ai = target.kind === 'function' ? this.aiReplacements(references).targets : undefined;
     const targetsCache: RelationIndex['targets'] | undefined = this.pages ? new Map() : undefined;

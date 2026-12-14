@@ -102,6 +102,9 @@ Names below match the English Settings screen; exact keys work in any VS Code la
 | --- | --- |
 | Context Layout · `dynsight.contextLayout` | **`combined`** — Places Context with Relation or in a separate view. |
 | Call Graph Direction · `dynsight.callGraphDirection` | **`callers-left`** — Places incoming/outgoing branches in **Callers & Callees**. |
+| Salgu: Enabled · `dynsight.salgu.enabled` | **On** — Turn off to hide Salgu and the code guide. |
+| Salgu: Automatic · `dynsight.salgu.automatic` | **On** — Visits every 3–7 minutes while Relation is visible and VS Code is active. Turn off to use the header button on demand. |
+| Salgu: Code Guide · `dynsight.salgu.codeGuide` | **On** — Click **Salgu** in the Relation header or click the animated cat to ask about the root symbol. Explore callers, callees, references, variable reads and writes, definitions, declarations or index status. Select a result to open its source line. The guide uses the local index and sends no AI requests. |
 | Include · `dynsight.include` | **`[]`** — Selects general C/H scope. Empty means all subject to exclusions and limits. |
 | Exclude · `dynsight.exclude` | **Built-in list** — Skips test/mock, third-party and build/tool output folders. A saved list replaces the defaults; `[]` disables the configurable defaults. |
 | Smart Analysis: Include · `dynsight.smartAnalysis.include` | **`[]`** — Chooses files for extra Macro/AI work inside the general scope. |

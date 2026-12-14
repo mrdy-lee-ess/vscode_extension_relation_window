@@ -248,7 +248,21 @@
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Show Salgu, the animated cat in the Relation view. Uncheck to hide Salgu immediately."
+          "description": "Show Salgu in the Relation view. Turn this off to hide Salgu and the code guide."
+        },
+        "dynsight.salgu.automatic": {
+          "order": 13,
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Let Salgu visit every 3–7 minutes while the Relation view is active. Turn this off to use the Salgu button on demand."
+        },
+        "dynsight.salgu.codeGuide": {
+          "order": 14,
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Let Salgu answer questions about the selected symbol using only the local index. No AI requests are sent."
         },
         "dynsight.include": {
           "order": 20,

@@ -140,6 +140,9 @@
 | --- | --- |
 | **Context Layout** · `dynsight.contextLayout` | **`combined`** — Context를 함께 둘지 분리할지, 하단을 얼마나 넓게 쓸지 정합니다. |
 | **Call Graph Direction** · `dynsight.callGraphDirection` | **`callers-left`** — 양방향 모드의 Callers/Callees 좌우를 정합니다. |
+| **Salgu: Enabled** · `dynsight.salgu.enabled` | **켜짐** — 살구와 함께합니다. 끄면 애니메이션과 코드 안내가 모두 사라집니다. |
+| **Salgu: Automatic** · `dynsight.salgu.automatic` | **켜짐** — 창이 활성 상태이고 Relation이 보이면 3~7분 간격으로 찾아옵니다. 끄면 제목줄의 **Salgu** 버튼으로만 부를 수 있습니다. |
+| **Salgu: Code Guide** · `dynsight.salgu.codeGuide` | **켜짐** — Relation 제목줄의 **Salgu** 또는 움직이는 살구를 눌러 기준 심볼의 호출·참조, 변수 읽기·쓰기, 정의·선언 위치나 분석 상태를 영어로 확인합니다. 위치를 누르면 해당 줄이 열립니다. 로컬 분석 결과만 사용하며 AI 요청은 보내지 않습니다. |
 | **Include** · `dynsight.include` | **`[]`** — 기본적으로 읽을 C/H 범위입니다. 비우면 제외 규칙과 제한 안에서 전체를 읽습니다. |
 | **Exclude** · `dynsight.exclude` | **기본 제외 목록** — 기본 분석에서 빼는 폴더입니다. Include보다 우선합니다. 저장 목록은 기본 목록을 대체합니다. |
 | **Smart Analysis: Include** · `dynsight.smartAnalysis.include` | **`[]`** — 매크로·콜백·AI 추가 분석을 할 파일입니다. |

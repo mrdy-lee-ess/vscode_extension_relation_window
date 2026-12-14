@@ -46,7 +46,7 @@ export interface ReferenceRecord {
   unresolvedKind?: Kind;
 }
 export interface CallbackTargets {
-  location: Location; expression: string; targets: SymbolRecord[];
+  location: Location; expression: string; targets: SymbolRecord[]; localTargetIds: string[];
   incomplete: boolean; reasons: string[];
 }
 export type FlowExpression = { location: Location } & (

@@ -10,6 +10,7 @@ import { createDiagnostics } from './diagnostics';
 import { createLocalProgress } from './local-progress';
 import { createCallbackActions } from './callback-actions';
 import { createIdleMascot } from './idle-mascot';
+import { createSalguGuide } from './salgu-guide';
 declare const __EXTENSION_VERSION__: string;
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void };
 const api = acquireVsCodeApi();
@@ -150,7 +151,8 @@ divider.onpointermove = event => { if (divider.hasPointerCapture(event.pointerId
 divider.onpointerup = event => divider.releasePointerCapture(event.pointerId);
 divider.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); resize(split + (event.key === 'ArrowLeft' ? -3 : 3)); } };
 relation.append(graphHeader, candidates, graph);
-const mascot = contextOnly ? undefined : createIdleMascot(relation);
+const salgu = contextOnly ? undefined : createSalguGuide(send);
+const mascot = contextOnly ? undefined : createIdleMascot(relation, salgu?.open);
 panes.append(context, divider, relation);
 if (contextOnly) app.append(context); else app.append(toolbar, panes, footer);
 let signature: string | undefined = '', previewSignature: string | undefined = '';
@@ -779,6 +781,7 @@ function render(state: ViewState) {
     const match = el('span', 'build-match', state.buildMatch);
     match.title = state.buildMatch; graphHeader.append(match);
   }
+  if (salgu) graphHeader.append(salgu.trigger);
   if (state.graph) graphHeader.dataset.rootName = state.graph.root.name; else delete graphHeader.dataset.rootName;
   const nextRoot = state.graph?.root.symbolId;
   const rootChanged = nextRoot !== rootKey;
@@ -786,6 +789,7 @@ function render(state: ViewState) {
   currentDirection = direction;
   if (rootChanged) { rootKey = nextRoot; finishDrag(); }
   const next = JSON.stringify([state.graph, direction, state.callback, state.unresolvedStruct]);
+  salgu?.update(state, next !== signature);
   const key = next !== signature ? (document.activeElement as HTMLElement)?.dataset.key : undefined;
   const restoreSites = clickedDetails && key === popupKey && !rootChanged;
   let alignRoot = rootChanged || directionChanged;
@@ -871,7 +875,12 @@ window.addEventListener('message', event => {
     if (!searchPopup.hidden) requestSymbols(true);
   }
   if (event.data?.type === 'symbolSearchResults' && !contextOnly) showSymbolMatches(event.data.requestId, event.data.results, event.data.unavailable);
-  if (event.data?.type === 'mascotAvailability') mascot?.setAvailable(event.data.available === true);
+  if (event.data?.type === 'mascotAvailability') {
+    const { available, enabled, automatic, guide } = event.data;
+    mascot?.setAvailable(available === true && automatic !== false);
+    salgu?.enable(enabled === true && guide !== false, available === true);
+  }
+  if (event.data?.type === 'salguResult') salgu?.result(event.data);
   if (event.data?.type === 'diagnostics') { diagnostics?.update(event.data.diagnostics); renderCopilot(event.data.diagnostics?.copilot); renderLocal(event.data.diagnostics); }
   if (event.data?.type === 'state' && !contextOnly) render(event.data.state);
   if (event.data?.type === 'revealRoot' && !contextOnly && event.data.id === rootKey) revealRoot();

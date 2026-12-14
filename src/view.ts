@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import type { WorkspaceIndex } from './workspace';
 import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
-import { ViewState, nodePreviewId, canExpandNode, type SymbolSearchResult } from './view-state';
+import { ViewState, nodePreviewId, canExpandNode, type SalguItem, type SymbolSearchResult } from './view-state';
 import { analysisNotices } from './analysis-notices';
 import type { CallbackActions } from './copilot-service';
 import { highlightC, SyntaxToken } from './syntax';
@@ -64,6 +64,7 @@ export class RelationView implements vscode.Disposable {
   private slotRecallRequest = 0;
   private symbolSearch?: { requestId: number; build?: string; matches: SymbolSearchMatch[] };
   private symbolSearchRevision?: string;
+  private salguRequest?: { requestId: number; rootId: string; snapshot: RelationView['graphSnapshot']; locations: Location[] };
   private refreshRequest = 0;
   private disposed = false;
   constructor(private workspace: WorkspaceIndex, private extensionUri: vscode.Uri, private callbackActions?: CallbackActions,
@@ -78,7 +79,7 @@ export class RelationView implements vscode.Disposable {
     });
     this.readPreferences();
     this.preferences = vscode.workspace.onDidChangeConfiguration(event => {
-      if (event.affectsConfiguration('dynsight.salgu.enabled')) this.publishMascotAvailability();
+      if (['enabled', 'automatic', 'codeGuide'].some(key => event.affectsConfiguration(`dynsight.salgu.${key}`))) this.publishMascotAvailability();
       const analysisChanged = ['analyzeCallbacks', 'detailedAnalysisFolders', 'smartAnalysis.macro', 'smartAnalysis.include', 'smartAnalysis.exclude'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`));
       const graphOptionsChanged = event.affectsConfiguration('dynsight.calleeSort') || event.affectsConfiguration('dynsight.includeFunctionArguments');
       if (graphOptionsChanged || event.affectsConfiguration('dynsight.contextLayout') || analysisChanged) {
@@ -148,6 +149,7 @@ export class RelationView implements vscode.Disposable {
     const current = () => !this.disposed && (contextOnly ? this.contextView : this.webview) === view;
     const load = (failed = false) => {
       ready = false;
+      if (!contextOnly) this.salguRequest = undefined;
       const nonce = randomBytes(18).toString('hex');
       const content = failed
         ? `<p role="alert">Dynsight could not load the panel.</p><button id="retry">Retry</button>
@@ -230,11 +232,53 @@ export class RelationView implements vscode.Disposable {
     this.symbolSearchRevision = revision;
     void view.webview.postMessage({ type: 'symbolSearchIndex', active });
   }
+  private salguSettings() {
+    const config = vscode.workspace.getConfiguration('dynsight');
+    return { enabled: config.get('salgu.enabled', true), automatic: config.get('salgu.automatic', true), guide: config.get('salgu.codeGuide', true) };
+  }
   publishMascotAvailability() {
     const view = this.webview;
-    if (!view) return;
-    const enabled = vscode.workspace.getConfiguration('dynsight').get('salgu.enabled', true);
-    void view.webview.postMessage({ type: 'mascotAvailability', available: enabled && view.visible && this.windowFocused });
+    const { enabled, automatic, guide } = this.salguSettings();
+    const available = enabled && !!view?.visible && this.windowFocused;
+    if (!available || !guide) this.salguRequest = undefined;
+    void view?.webview.postMessage({ type: 'mascotAvailability', available, enabled, automatic, guide });
+  }
+  private currentSalguRoot(request: NonNullable<RelationView['salguRequest']>) {
+    const { rootId, snapshot } = request, { enabled, guide } = this.salguSettings();
+    if (!enabled || !guide || this.disposed || !this.workspace.foreground || !this.webview?.visible || !this.windowFocused ||
+        !snapshot?.graph || snapshot !== this.graphSnapshot || snapshot.graph !== this.state.graph ||
+        snapshot.index !== this.index || snapshot.version !== snapshot.index.version ||
+        snapshot.graph.root.symbolId !== rootId || this.root?.id !== rootId) return;
+    return this.root;
+  }
+  private async salguMessage(m: Record<string, unknown>) {
+    const { requestId, rootId, question } = m, view = this.webview;
+    if (!view || typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || typeof rootId !== 'string') return;
+    const result = { type: 'salguResult', requestId, rootId, items: [] as SalguItem[], truncated: false };
+    const unavailable = () => view.webview.postMessage({ ...result, unavailable: true });
+    if (m.type === 'salguOpen') {
+      const previous = this.salguRequest;
+      if (!previous || previous.requestId !== requestId || previous.rootId !== rootId || !this.currentSalguRoot(previous) ||
+          typeof m.index !== 'number' || !Number.isSafeInteger(m.index) || !previous.locations[m.index]) return unavailable();
+      return this.openSource(previous.locations[m.index]);
+    }
+    const snapshot = this.graphSnapshot;
+    const request = { requestId, rootId, snapshot, locations: [] as Location[] };
+    this.salguRequest = request;
+    const root = this.currentSalguRoot(request), kind = snapshot?.graph?.root.kind;
+    const calls = question === 'callers' || question === 'callees';
+    const access = question === 'read' || question === 'write';
+    if (!root || !snapshot || !(question === 'references' || (calls && kind === 'function') || (access && kind === 'variable'))) return unavailable();
+    const reply = await this.query(snapshot.index, { kind: 'salgu', id: rootId, mode: calls ? question : 'references',
+      filter: access ? question : 'all', sort: this.state.calleeSort });
+    if (this.disposed || this.webview !== view || this.salguRequest !== request) return;
+    if (!reply || !this.currentSalguRoot(request)) return unavailable();
+    result.truncated = reply.value.truncated;
+    for (const { name, location, candidate } of reply.value.items) {
+      request.locations.push(location);
+      result.items.push({ name, path: vscode.workspace.asRelativePath(vscode.Uri.parse(location.uri)), line: location.line + 1, candidate });
+    }
+    return view.webview.postMessage(result);
   }
   private get index() { const uri = this.root?.uri ?? this.lastEditor?.document.uri.toString(); return uri ? this.workspace.indexFor(uri) : this.workspace.index; }
   private contextKey(uri: string, index = this.index) { const key = this.contextChoices.get(uri); return key && index.files.has(key) ? key : uri; }
@@ -428,6 +472,11 @@ export class RelationView implements vscode.Disposable {
   private publish() {
     if (!this.workspace.foreground) return;
     const snapshot = this.graphSnapshot;
+    if (this.salguRequest && this.salguRequest.snapshot !== snapshot) {
+      const { requestId, rootId } = this.salguRequest;
+      this.salguRequest = undefined;
+      void this.webview?.webview.postMessage({ type: 'salguResult', requestId, rootId, items: [], truncated: false, unavailable: true });
+    }
     if (snapshot?.graph && snapshot.graph === this.state.graph) snapshot.options.callGraphDirection = this.state.callGraphDirection;
     this.state.selectedNodeKey = this.selectedNodeKey && this.selection === this.nodes.get(this.selectedNodeKey)?.symbolId
       ? this.selectedNodeKey : undefined;
@@ -672,6 +721,7 @@ export class RelationView implements vscode.Disposable {
     }
     if (typeof m.type === 'string' && ['selectNode', 'pinNode', 'navigateContext', 'choose', 'mode', 'depth', 'lock', 'skip', 'refresh', 'expand', 'collapse', 'expandSpecial', 'open'].includes(m.type)) this.activity.fire(m.type);
     switch (m.type) {
+      case 'salguQuery': case 'salguOpen': await this.salguMessage(m); break;
       case 'diagnostics': this.workspace.refreshDiagnostics(); break;
       case 'reportIssue': await vscode.commands.executeCommand('dynsight.reportIssue'); break;
       case 'copilotStop': await vscode.commands.executeCommand('dynsight.stopAiAnalysis'); break;

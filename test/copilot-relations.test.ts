@@ -176,7 +176,9 @@ test('replacement is per invocation, preserves multiple AI targets and keeps loc
     assert.equal(children.filter(node => node.callKind === 'ai-candidate').length, 2);
     assert.equal(children.filter(node => node.callKind === 'indirect').flatMap(node => node.sites).length, 1);
   }
-  assert.equal(index.callbackAt(file.uri, calls[0].location.end - 1)?.targets.length, 3);
+  const callback = index.callbackAt(file.uri, calls[0].location.end - 1)!;
+  assert.equal(callback.targets.length, 3);
+  assert.deepEqual(callback.localTargetIds, [local.id], 'Salgu only offers callback candidates supported by the local index');
   assert.equal(index.callbackAt(file.uri, calls[1].location.end - 1)?.targets.length, 0);
 });
 

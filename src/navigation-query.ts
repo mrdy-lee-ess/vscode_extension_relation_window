@@ -1,10 +1,11 @@
-import type { AccessFilter, CallbackTargets, CalleeSort, GraphData, RelationMode, SymbolRecord } from './model';
+import type { AccessFilter, CallbackTargets, CalleeSort, GraphData, Location, RelationMode, SymbolRecord } from './model';
 import type { RelationIndex } from './relations';
 import type { NavigationViewVersion } from './search-store';
 
 export type NavigationQuery =
   | { kind: 'selection'; uri: string; key: string; offset: number }
   | { kind: 'symbol'; id: string }
+  | { kind: 'salgu'; id: string; mode: 'callers' | 'callees' | 'references'; filter: AccessFilter; sort: CalleeSort }
   | { kind: 'graph'; root: { id: string; name: string; uri: string }; mode: RelationMode; depth: number;
       expanded: Record<string, number>; filter: AccessFilter; sort: CalleeSort; includeFunctionArguments: boolean }
   | { kind: 'functions'; text: string; limit: number }
@@ -13,6 +14,7 @@ export type NavigationQuery =
 interface NavigationResults {
   selection: { candidates: SymbolRecord[]; structTag?: string; callback?: CallbackTargets; callbackText?: string };
   symbol: SymbolRecord | undefined;
+  salgu: { items: { name: string; location: Location; candidate: boolean }[]; truncated: boolean };
   graph: { symbol?: SymbolRecord; graph?: GraphData };
   functions: SymbolRecord[];
   symbols: SymbolRecord[];
@@ -43,6 +45,19 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
     case 'symbol': return index.symbol(query.id);
     case 'functions': return index.findFunctions(query.text, query.limit);
     case 'symbols': return index.findSymbols(query.text, query.limit, query.excludeUris);
+    case 'salgu': {
+      // Filter before graph limits and AI substitutions. Only return the locations the guide can show.
+      const groups = index.relations(query.id, query.mode, query.filter, query.sort, false, true);
+      const items: NavigationResults['salgu']['items'] = [];
+      for (const group of groups) for (const site of group.sites) {
+        if (query.mode !== 'references' && (site.kind !== 'call' || site.argument || site.callKind === 'registered')) continue;
+        if (items.length === 60) return { items, truncated: true };
+        const candidate = site.ambiguous || site.conditions.length > 0 || !!group.symbol?.conditions.length || !!site.indirect ||
+          site.callKind === 'inferred' || group.callKind === 'unresolved' || group.callKind === 'indirect';
+        items.push({ name: group.name, location: site.location, candidate });
+      }
+      return { items, truncated: false };
+    }
     case 'graph': {
       const root = query.root;
       let symbol = index.symbol(root.id);

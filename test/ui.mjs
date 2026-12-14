@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 const fixture = JSON.parse(await readFile('test-results/ui-fixture.json', 'utf8'));
 const script = await readFile('dist/webview.js');
 const css = await readFile('dist/webview.css');
-const sprites = await readFile('dist/webview.salgu.webp');
+const sprites = await readFile('dist/webview.salgu.svg');
 const server = createServer((req, res) => {
   if (req.url === '/app.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(script); }
   else if (req.url === '/app.css') { res.setHeader('Content-Type', 'text/css'); res.end(css); }
-  else if (req.url === '/webview.salgu.webp') { res.setHeader('Content-Type', 'image/webp'); res.end(sprites); }
+  else if (req.url === '/webview.salgu.svg') { res.setHeader('Content-Type', 'image/svg+xml'); res.end(sprites); }
   else res.end(`<!doctype html><html lang="ko"><head><link rel="stylesheet" href="/app.css"></head><body data-view="${req.url === '/context' ? 'context' : 'relation'}"><div id="app"></div><script src="/app.js"></script></body></html>`);
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -19,7 +19,7 @@ try {
   const mascotPage = await browser.newPage({ viewport: { width: 540, height: 320 } });
   await mascotPage.clock.install({ time: new Date(0) });
   await mascotPage.clock.pauseAt(new Date(60_000));
-  await mascotPage.addInitScript(() => { window.acquireVsCodeApi = () => ({ postMessage() {} }); });
+  await mascotPage.addInitScript(() => { window.sent = []; window.acquireVsCodeApi = () => ({ postMessage(message) { window.sent.push(message); } }); });
   const url = `http://127.0.0.1:${server.address().port}`;
   await mascotPage.goto(url);
   const mascot = mascotPage.locator('.idle-mascot');
@@ -38,7 +38,7 @@ try {
   const startScene = async (index, ...draws) => {
     await draw(0, sceneDraw(index), ...draws);
     await setAvailable(true);
-    await mascotPage.clock.fastForward(10_000);
+    await mascotPage.clock.fastForward(180_000);
   };
   const assertSideExit = async scene => {
     const [start, middle, end] = await cat.evaluate(node => {
@@ -60,7 +60,7 @@ try {
   assert.equal(await mascot.count(), 1, 'the Relation view has one mascot');
   assert.ok(await mascot.isHidden(), 'the mascot waits for the visible, focused view');
   await showGraph(fixture.graph);
-  await draw(0, sceneDraw(0), .99999, sceneDraw(1), 0);
+  await draw(0, sceneDraw(0), .999999, sceneDraw(1), 0);
   await setAvailable(true);
   await mascotPage.clock.fastForward(5_000);
   await setAvailable(true);
@@ -82,11 +82,12 @@ try {
   await mascotPage.mouse.down();
   await mascotPage.mouse.move(titleBox.x + titleBox.width / 2, titleBox.y + titleBox.height / 2, { steps: 3 });
   await mascotPage.mouse.up();
-  await mascotPage.clock.fastForward(4_999);
-  assert.ok(await mascot.isHidden(), 'the first wait lasts at least 10 seconds');
+  await mascotPage.clock.fastForward(174_999);
+  assert.ok(await mascot.isHidden(), 'the first wait lasts at least 3 minutes');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'wheel, dragging over the graph or title, redraw and variable selection preserve the timer');
   assert.equal(await mascot.getAttribute('data-scene'), 'play');
+  assert.match(await cat.evaluate(node => getComputedStyle(node).backgroundImage), /webview\.salgu\.svg/);
   const spriteSize = await cat.evaluate(async node => {
     const image = new Image();
     image.src = getComputedStyle(node).backgroundImage.slice(5, -2);
@@ -117,8 +118,8 @@ try {
   await assertSideExit('play');
   await cat.evaluate(node => node.getAnimations()[0].finish());
   await mascot.waitFor({ state: 'hidden' });
-  await mascotPage.clock.fastForward(19_999);
-  assert.ok(await mascot.isHidden(), 'the next random interval can last 20 seconds');
+  await mascotPage.clock.fastForward(419_999);
+  assert.ok(await mascot.isHidden(), 'the next random interval can last 7 minutes');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'the next scene plays without further input');
   assert.equal(await mascot.getAttribute('data-scene'), 'gaze');
@@ -127,7 +128,7 @@ try {
   await draw(.5, sceneDraw(4), 0);
   await functionTitle.click();
   assert.ok(await mascot.isHidden(), 'clicking a function interrupts the current scene');
-  await mascotPage.clock.fastForward(14_999);
+  await mascotPage.clock.fastForward(299_999);
   assert.ok(await mascot.isHidden(), 'clicking a function replaces the pending interval');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'the fresh interval starts at the function click');
@@ -135,7 +136,7 @@ try {
   await setAvailable(false);
   await draw(0, sceneDraw(0));
   await setAvailable(true);
-  await mascotPage.clock.fastForward(9_999);
+  await mascotPage.clock.fastForward(179_999);
   await setAvailable(false);
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isHidden(), 'losing availability cancels a pending scene');
@@ -330,10 +331,10 @@ try {
   await setVSCodeReduceMotion(true);
   assert.ok(await mascot.isHidden());
   assert.equal(await cat.evaluate(node => node.getAnimations().length), 0, 'VS Code reduced motion stops an active scene');
-  await mascotPage.clock.fastForward(20_000);
+  await mascotPage.clock.fastForward(420_000);
   await draw(0, sceneDraw(1), 0);
   await setVSCodeReduceMotion(false);
-  await mascotPage.clock.fastForward(9_999);
+  await mascotPage.clock.fastForward(179_999);
   assert.ok(await mascot.isHidden(), 'disabling VS Code reduced motion starts a fresh wait');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'Salgu resumes after a fresh wait without moving focus');
@@ -341,6 +342,80 @@ try {
   await mascotPage.emulateMedia({ reducedMotion: 'reduce' });
   await startScene(0);
   assert.ok(await mascot.isHidden(), 'reduced motion suppresses the stroll');
+  const post = data => mascotPage.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), data);
+  const ask = mascotPage.getByRole('button', { name: 'Ask Salgu' });
+  const guide = mascotPage.getByRole('dialog', { name: 'Salgu code guide' });
+  const clickQuestion = name => guide.getByRole('button', { name }).click({ timeout: 2000 });
+  const lastMessage = () => mascotPage.evaluate(() => window.sent.at(-1));
+  const settings = { type: 'mascotAvailability', enabled: true, available: true, automatic: false, guide: true };
+  await post(settings);
+  assert.ok(await ask.isVisible(), 'the static guide is accessible with reduced motion');
+  await mascotPage.emulateMedia({ reducedMotion: 'no-preference' });
+  await mascotPage.clock.fastForward(420_000);
+  assert.ok(await mascot.isHidden(), 'on-demand mode waits for the user');
+  await showGraph(fixture.graph);
+  await ask.press('Enter');
+  assert.ok(await guide.isVisible());
+  assert.equal(await ask.innerText(), 'Salgu');
+  assert.equal(await guide.getAttribute('lang'), 'en');
+  assert.ok(await guide.getByRole('button', { name: 'Close' }).isVisible());
+  assert.match(await guide.innerText(), /What would you like to know/);
+  await clickQuestion('Who calls this function?');
+  const request = await lastMessage();
+  assert.deepEqual(request, { type: 'salguQuery', rootId: fixture.graph.root.symbolId, question: 'callers', requestId: request.requestId });
+  const result = { ...request, type: 'salguResult', items: [{ name: 'control_task', path: 'control.c', line: 8, candidate: true }], truncated: true };
+  await post({ ...result, requestId: request.requestId - 1 });
+  assert.doesNotMatch(await guide.innerText(), /control_task/);
+  await post(result);
+  assert.match(await guide.locator('[role=status]').innerText(), /Call sites · 1 result \(1 candidate\)/);
+  assert.match(await guide.innerText(), /Showing partial results/);
+  await clickQuestion(/control_task/);
+  assert.deepEqual(await lastMessage(), { type: 'salguOpen', rootId: request.rootId, requestId: request.requestId, index: 0 });
+  await ask.click();
+  await clickQuestion('Where is it defined?');
+  await clickQuestion(/fault.c/);
+  assert.deepEqual(await lastMessage(), { type: 'open', id: request.rootId });
+  await showGraph(fixture.variableGraphs.all);
+  await ask.click();
+  await clickQuestion('Where is it written?');
+  assert.equal((await lastMessage()).question, 'write');
+  const write = await lastMessage();
+  await post({ ...result, requestId: write.requestId, rootId: write.rootId });
+  assert.match(await guide.innerText(), /control_task/);
+  await post({ ...write, type: 'salguResult', items: [], unavailable: true, truncated: false });
+  assert.match(await guide.innerText(), /Results are unavailable/);
+  assert.doesNotMatch(await guide.innerText(), /control_task/);
+  await showGraph(fixture.graph);
+  await post(result);
+  assert.ok(await guide.isHidden(), 'a changed root dismisses stale answers');
+  const callback = fixture.callback;
+  await post({ type: 'state', state: { ...state, graph: undefined, callback: { ...callback, targets: [...callback.targets, { ...callback.targets[0], id: 'ai-only', name: 'ai_only' }] } } });
+  await ask.click();
+  await clickQuestion('What could this call?');
+  assert.doesNotMatch(await guide.innerText(), /ai_only/);
+  await clickQuestion(/callback_target/);
+  assert.deepEqual(await lastMessage(), { type: 'choose', id: callback.targets[0].id });
+  await showGraph(undefined);
+  await ask.click();
+  await clickQuestion('What’s the analysis status?');
+  assert.match(await guide.innerText(), /Index ready/);
+  assert.match(await guide.innerText(), /4 files · 0 issues/);
+  await mascotPage.keyboard.press('Escape');
+  assert.ok(await guide.isHidden());
+  await ask.click();
+  await post({ ...settings, guide: false });
+  assert.ok(await guide.isHidden() && await ask.isHidden());
+  await showGraph(fixture.graph);
+  await draw(0, sceneDraw(1));
+  await post({ ...settings, automatic: true });
+  await mascotPage.clock.fastForward(180_000);
+  await cat.press('Enter');
+  assert.ok(await heart.isVisible() && await guide.isVisible(), 'the animated cat opens the same code guide when enabled');
+  await post({ ...settings, enabled: false, available: false });
+  assert.ok(await guide.isHidden() && await mascot.isHidden());
+  assert.ok(await ask.isHidden());
+  assert.ok(await mascotPage.evaluate(() => window.sent.every(m =>
+    ['ready', 'preview', 'selectNode', 'salguQuery', 'salguOpen', 'open', 'choose'].includes(m.type))), 'no AI or graph mode messages');
   await mascotPage.goto(`${url}/context`);
   assert.equal(await mascot.count(), 0, 'the separate Context view does not create a second mascot');
   await mascotPage.close();

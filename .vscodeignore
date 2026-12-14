@@ -11,5 +11,7 @@
 !dist/engine-manifest.json
 !dist/dynsight-engine-LICENSE.txt
 !dist/*.wasm
-!dist/webview.*
+!dist/webview.js
+!dist/webview.css
+!dist/webview.salgu.svg
 !media/**
