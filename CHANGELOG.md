@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.120
+
+- Select a typedef, union or enum name in a C declaration to center Relation on that type and preview its definition in Context. Selecting a field still shows its reads and writes.
+- Type selection respects local names inside guarded headers and types introduced by earlier includes. When definitions are ambiguous, choose from the visible candidates. Missing definitions clear the previous graph and preview.
+
 ## 0.1.119
 
 - Salgu now wears a small apricot pendant on a coral collar. The updated artwork appears in the Relation header, code guide and all 40 animations.
