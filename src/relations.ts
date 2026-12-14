@@ -171,6 +171,8 @@ export class RelationIndex {
     fields: (id, name) => this.fieldsFor(id, name),
     anonymous: id => this.search ? this.search.anonymous(id) : this.bindings?.fields(id, undefined, true) ?? (this.anonymousMembers.get(id) ?? []).map(this.load),
     visibleFiles: uri => this.visibleFiles(uri),
+    includedBefore: (symbols, at) => this.includedBefore(symbols, locationKey(at), at.start),
+    unconditional: symbol => this.unconditional(symbol),
     identifier: (name, location) => this.resolve({ id: '', name, location, kind: 'reference', conditions: [] })
   });
   private fileOrder = new Map<string, number>();
@@ -624,25 +626,30 @@ export class RelationIndex {
   resolveAt(uri: string, offset: number): SymbolRecord[] {
     return this.selectionAt(uri, offset).candidates;
   }
+  // A header may use types from earlier includes in any translation unit that reads it.
+  private includedBefore(symbols: SymbolRecord[], key: string, offset: number) {
+    if (!symbols.length) return [];
+    const visible = new Set<SymbolRecord>();
+    for (const root of this.translationRoots(key)) {
+      const limits = this.declarationLimits(root, key, offset);
+      for (const s of symbols) if (s.location.start < (limits.get(locationKey(s.location))?.end ?? -1)) visible.add(s);
+      if (visible.size === symbols.length) break;
+    }
+    return [...visible];
+  }
   private typedefDefinitions(key: string, offset: number, name: string) {
     // Typedefs share the ordinary identifier namespace with variables and parameters.
     const names = this.symbolsNamed(name).filter(s => !s.memberOf && !s.aggregate && s.kind !== 'macro');
     const locals = names.filter(s => s.scope && locationKey(s.location) === key && s.scope.start <= offset &&
       offset < s.scope.end && s.location.start < offset);
-    const shadow = locals.reduce((start, s) => s.conditions.length ? start : Math.max(start, s.scope!.start), -1);
+    const shadow = locals.reduce((start, s) => this.unconditional(s) ? Math.max(start, s.scope!.start) : start, -1);
     const selected = locals.filter(s => s.kind === 'type' && s.scope!.start >= shadow);
     if (shadow >= 0) return selected.length ? selected : undefined;
 
-    // A header can use an alias from an earlier include in the same translation unit.
     const globals = names.filter(s => !s.scope && s.kind === 'type' && s.definition);
     if (globals.every(s => locationKey(s.location) === key))
       return [...selected, ...globals.filter(s => s.location.start < offset)];
-    const visible = new Set(selected);
-    for (const root of this.translationRoots(key)) {
-      const limits = this.declarationLimits(root, key, offset);
-      for (const s of globals) if (s.location.start < (limits.get(locationKey(s.location))?.end ?? -1)) visible.add(s);
-    }
-    return [...visible];
+    return [...selected, ...this.includedBefore(globals, key, offset)];
   }
   selectionAt(uri: string, offset: number): { candidates: SymbolRecord[]; selectedType?: Pick<CType, 'name' | 'tag'> } {
     const file = this.files.get(uri);

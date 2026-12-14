@@ -8,6 +8,8 @@ interface Lookup {
   fields(id: string, name?: string): SymbolRecord[];
   anonymous(id: string): SymbolRecord[];
   visibleFiles(uri: string): Pick<Set<string>, 'has'>;
+  includedBefore(symbols: SymbolRecord[], at: Location): SymbolRecord[];
+  unconditional(symbol: SymbolRecord): boolean;
   identifier(name: string, location: Location): SymbolRecord[];
 }
 
@@ -35,24 +37,28 @@ export class MemberResolver {
       // A visible forward tag can be completed later within the same scope.
       const level = (type.tag ? scoped : locals).filter(s => s.scope!.end - s.scope!.start === width);
       selected.push(...level);
-      if (level.some(s => s.conditions.length === 0)) return selected;
+      if (level.some(s => this.lookup.unconditional(s))) return selected;
     }
     const sameFile = all.filter(s => !s.scope && locationKey(s.location) === locationKey(at) && (type.tag || s.location.start <= at.start));
     // A header's opaque tag can be completed by the consuming C file. Only
     // global tags participate here; local typedef shadows keep declaration scope.
     const visible = this.lookup.visibleFiles(root);
     const outer = all.filter(s => !s.scope && visible.has(locationKey(s.location)) && (locationKey(s.location) !== locationKey(at) || type.tag || s.location.start <= at.start));
+    if (namedTagOnly) {
+      const siblings = all.filter(s => !s.scope && !visible.has(locationKey(s.location)));
+      outer.push(...this.lookup.includedBefore(siblings, at));
+    }
     if (type.tag && !locals.length) {
       // `struct T *p` introduces a local tag only if no outer T is visible.
       // A later definition in that same block completes it, not a later global T.
       const earlier = outer.filter(s => locationKey(s.location) !== locationKey(at) || s.location.start <= at.start);
       const later = scoped.filter(s => s.definition && s.location.start > at.start &&
         s.scope!.start === declaration.scope?.start && s.scope!.end === declaration.scope?.end);
-      if (later.length && !earlier.some(s => s.conditions.length === 0)) {
+      if (later.length && !earlier.some(s => this.lookup.unconditional(s))) {
         return [...later, ...earlier];
       }
     }
-    if (sameFile.some(s => s.conditions.length === 0 && (!type.tag || s.definition))) return [...selected, ...sameFile];
+    if (sameFile.some(s => this.lookup.unconditional(s) && (!type.tag || s.definition))) return [...selected, ...sameFile];
     return [...selected, ...outer];
   }
 

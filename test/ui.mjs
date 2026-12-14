@@ -1182,7 +1182,7 @@ try {
   preview(fixture.pointerGraph.root.children.find(node => node.name === 'callback_target').sites[0].id);
   for (const tag of ['struct', 'union', 'enum', undefined]) {
     await configure({ graph: undefined, unresolvedType: { name: 'Safety', tag } });
-    assert.equal(await page.locator('.graph .empty').textContent(), 'Definition not found for ' + (tag ?? 'typedef') + ' Safety.');
+    assert.equal(await page.locator('.graph .empty').textContent(), 'Definition not found for ' + (tag ?? 'type') + ' Safety.');
   }
   await configure({ graph: undefined, unresolvedType: undefined, callback: fixture.callback });
   const callbackChoice = page.getByRole('combobox', { name: 'Select callback target' });

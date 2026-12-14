@@ -61,6 +61,28 @@ test('typedef clicks respect include order across headers and exclude unrelated 
   assert.deepEqual(select(), [uri('b.h')]);
 });
 
+test('header guards preserve local typedef, variable and tag shadows', () => {
+  const header = '#ifndef API_H\n#define API_H\ntypedef int T; union Payload { int n; };\n' +
+    'static inline void f(void){ typedef long T; T value; union Payload { long n; }; union Payload p; }\n' +
+    'static inline void g(int T){ int n; T * n; }\n#endif';
+  const value = index({ 'api.h': header });
+  const select = (word: string) => value.resolveAt(uri('api.h'), header.indexOf(word)).map(s => s.location.start);
+  assert.deepEqual(select('T value'), [header.indexOf('T; T value')]);
+  assert.deepEqual(select('Payload p'), [header.indexOf('Payload { long')]);
+  assert.ok(!select('T * n').includes(header.indexOf('T;')));
+});
+
+test('tag clicks see earlier sibling headers and exclude later or unrelated definitions', () => {
+  const use = 'struct Packet { union Payload data; enum Mode mode; struct Device dev; };';
+  const types = 'union Payload { int n; }; enum Mode { ON }; struct Device { int id; };';
+  const value = index({ 'main.c': '#include "a.h"\n#include "packet.h"\n#include "b.h"', 'packet.h': use,
+    'a.h': types, 'b.h': types, 'other.h': types });
+  const select = (word: string) => value.resolveAt(uri('packet.h'), use.indexOf(word)).map(s => s.location.uri);
+  for (const word of ['Payload', 'Mode', 'Device']) assert.deepEqual(select(word), [uri('a.h')], word);
+  value.update(parse('#include "b.h"\n#include "packet.h"\n#include "a.h"'));
+  for (const word of ['Payload', 'Mode', 'Device']) assert.deepEqual(select(word), [uri('b.h')], word);
+});
+
 test('type selection prefers the parameter inside a declaration with multiple callbacks', () => {
   const source = 'typedef int Result; enum Mode { ON }; struct Ops { Result (*start)(enum Mode mode), (*stop)(Result code); };';
   const value = index({ 'main.c': source });

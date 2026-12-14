@@ -818,7 +818,7 @@ function render(state: ViewState) {
       }
       graph.append(tree);
     }
-    else if (state.unresolvedType) graph.append(el('div', 'empty', `Definition not found for ${state.unresolvedType.tag ?? 'typedef'} ${state.unresolvedType.name}.`));
+    else if (state.unresolvedType) graph.append(el('div', 'empty', `Definition not found for ${state.unresolvedType.tag ?? 'type'} ${state.unresolvedType.name}.`));
     else graph.append(el('div', 'empty', state.callback
       ? state.callback.targets.length ? 'Select a callback target above to explore its relations. Candidates do not prove runtime execution.' : 'No callback targets resolved at this call. Check analysis scope and notices; the pointer value may be unknown.'
       : state.candidates.length ? 'Select a symbol above to show its references.' : 'Search above or select a function or variable in C source to see its references.'));
