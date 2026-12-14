@@ -587,6 +587,7 @@ try {
   await configure({linkMaps:undefined,buildStatus:undefined});
   const search = page.getByRole('combobox', { name: 'Search symbols', exact: true });
   const searchResults = page.locator('.symbol-search-popup');
+  assert.ok(await searchResults.isHidden(), 'only the input is visible before typing');
   assert.equal(await page.getByRole('button', { name: 'Search symbols', exact: true }).count(), 0);
   const help = page.getByRole('button', { name: 'Help · 사용법', exact: true });
   for (const width of [320, 390, 520, 760, 1450]) {
@@ -618,7 +619,13 @@ try {
   assert.ok(await searchResults.isHidden() && await search.isVisible(), 'choosing a symbol closes only the list');
   await search.click();
   assert.equal(await search.inputValue(), 'count', 'reopening search refreshes the previous query');
-  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).click();
+  const functionMatch = page.getByRole('option', { name: /count.*Function.*task.c:4/ });
+  await functionMatch.waitFor();
+  await page.setViewportSize({ width: 900, height: 700 });
+  const movedInput = await search.boundingBox(), movedResults = await searchResults.boundingBox();
+  assert.ok(Math.abs(movedResults.x - movedInput.x) < 1, 'open results follow the field after the toolbar reflows');
+  await page.setViewportSize({ width: 1450, height: 700 });
+  await functionMatch.click();
   await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'function'));
   await search.fill('no_such_symbol');
   await page.getByText('No matching functions or variables.').waitFor();
@@ -661,6 +668,7 @@ try {
     'closed search ignores index events');
   await search.press('ArrowDown');
   await selectedCount.waitFor();
+  assert.equal(await search.inputValue(), 'count', 'ArrowDown reopens the results for the existing query');
   await search.press('Tab');
   assert.ok(await searchResults.isHidden(), 'tabbing away closes the list');
   await search.focus();
@@ -685,7 +693,9 @@ try {
   assert.ok(await lastMatch.evaluate(option => option.getBoundingClientRect().bottom <= option.closest('.symbol-search-popup').getBoundingClientRect().bottom),
     'keyboard navigation scrolls the last search result into the visible panel');
   await page.screenshot({ path: 'output/playwright/symbol-search-narrow.png' });
-  await search.press('Escape');
+  await lastMatch.click({ timeout: 1500 });
+  assert.deepEqual(await page.evaluate(() => window.sent.filter(m => m.type === 'openSearchSymbol').at(-1)),
+    { type: 'openSearchSymbol', requestId, id: '29' });
   await search.fill('');
   const shortGraph = await page.locator('.graph').boundingBox();
   assert.ok(shortGraph.height >= 26 && shortGraph.y + shortGraph.height <= shortFooter.y + 1, 'graph fits in the short panel');
