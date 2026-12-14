@@ -1,70 +1,77 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="384" height="672" viewBox="0 0 384 672"
-     fill="#fffbec" stroke="#603838" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-  <title>Salgu the apricot kitten</title>
+     fill="#fffbeb" stroke="#663731" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <title>Salgu the kitten with a little apricot pendant</title>
   <defs>
-    <linearGradient id="cream" x2="0" y2="1">
-      <stop stop-color="#fffcdf"/>
-      <stop offset=".8" stop-color="#fff2cf"/>
-      <stop offset="1" stop-color="#ffdaa9"/>
+    <radialGradient id="cream" cx=".5" cy=".78" r=".85">
+      <stop stop-color="#fff7d9"/>
+      <stop offset=".7" stop-color="#ffebc4"/>
+      <stop offset="1" stop-color="#ffd493"/>
+    </radialGradient>
+    <linearGradient id="ginger" x2=".35" y2="1">
+      <stop stop-color="#ffd495"/>
+      <stop offset=".55" stop-color="#ffb979"/>
+      <stop offset="1" stop-color="#ef935f"/>
     </linearGradient>
-    <linearGradient id="ginger" x2=".2" y2="1">
-      <stop stop-color="#ffcd83"/>
-      <stop offset="1" stop-color="#f69867"/>
+    <linearGradient id="pink" x2="0" y2="1">
+      <stop stop-color="#ec8173"/>
+      <stop offset="1" stop-color="#ffbbb0"/>
     </linearGradient>
-    <linearGradient id="fruit" x2=".4" y2="1">
-      <stop stop-color="#ffd14f"/>
-      <stop offset="1" stop-color="#ff6842"/>
+    <linearGradient id="fruit" x2=".6" y2="1">
+      <stop stop-color="#ffda77"/>
+      <stop offset=".65" stop-color="#ffac56"/>
+      <stop offset="1" stop-color="#f47c49"/>
     </linearGradient>
     <linearGradient id="iris" x2="0" y2="1">
-      <stop stop-color="#321f2a"/>
-      <stop offset=".65" stop-color="#4d2c31"/>
-      <stop offset="1" stop-color="#b2643e"/>
+      <stop stop-color="#47252a"/>
+      <stop offset=".6" stop-color="#5c3131"/>
+      <stop offset="1" stop-color="#884637"/>
     </linearGradient>
 
     <!-- The head turns around the bridge of the nose. -->
-    <path id="silhouette" d="M-37 -10 Q-40 -40 -32 -41 Q-26 -42 -14 -29 Q0 -33 14 -29
-      Q26 -42 32 -41 Q40 -40 37 -10 C48 12 38 31 0 31 C-38 31 -48 12 -37 -10Z"/>
-    <g id="ear" stroke="none">
-      <path fill="url(#ginger)" d="M-37 -10 Q-40 -40 -32 -41 Q-26 -42 -14 -29 Q-30 -24 -37 -10Z"/>
-      <path fill="#f98982" d="M-32 -21 Q-34 -35 -30 -34 Q-27 -34 -22 -28Z"/>
-      <path d="M-35 -13 Q-35 -21 -32 -24 L-31 -21 L-27 -23 Q-32 -19 -35 -13Z"/>
-    </g>
-    <g id="apricot" stroke-width="2.5">
-      <path fill="#89c467" d="M23 -27 Q11 -27 12 -37 Q24 -37 23 -27Z"/>
-      <path fill="#b4dc69" d="M23 -27 Q22 -37 34 -37 Q34 -26 23 -27Z"/>
-      <path fill="url(#fruit)" d="M23 -27 C36 -31 36 -12 23 -11 C10 -12 10 -31 23 -27Z"/>
-      <path d="M17 -20 Q17 -22 19 -23" fill="none" stroke="#fff9c1"/>
+    <path id="silhouette" d="M-36 -11 C-38 -22 -37 -40 -31 -41 Q-25 -42 -13 -30
+      Q0 -33 13 -30 Q25 -42 31 -41 C37 -40 38 -22 36 -11
+      C46 13 34 27 0 27 C-34 27 -46 13 -36 -11Z"/>
+    <g id="ear">
+      <path fill="url(#pink)" stroke="none" d="M-32 -17 Q-35 -28 -31 -36 Q-27 -36 -20 -25 Q-29 -24 -32 -17Z"/>
+      <path fill="url(#pink)" stroke="#954f41" stroke-width="1.2" d="M-30.5 -36 Q-25 -34.5 -20.5 -25.5 Q-26.5 -27 -27 -24 L-25 -23 Q-29 -23 -32 -17"/>
     </g>
     <g id="head">
       <use href="#silhouette" fill="url(#cream)"/>
       <use href="#ear"/>
       <use href="#ear" transform="scale(-1 1)"/>
       <g stroke="none">
-        <path fill="url(#ginger)" d="M-18 -28 Q0 -34 19 -28 Q20 -18 12 -16
-          Q8 -15 7 -21 Q3 -10 -2 -13 Q-5 -15 -5 -21 Q-16 -11 -18 -28Z"/>
-        <path d="M-37 9 Q-28 0 -16 9 Q0 -1 16 9 Q28 0 37 9 Q34 26 0 27 Q-34 26 -37 9Z"/>
-        <ellipse fill="#ffada2" cx="-25" cy="13" rx="8" ry="5"/>
-        <ellipse fill="#ffada2" cx="25" cy="13" rx="8" ry="5"/>
+        <path fill="#ffb875" d="M-17 -29 Q-14 -30 -7 -31 C-6 -12 -17 -14 -17 -29
+          M-5.5 -31 H5.5 C6 -8 -6 -8 -5.5 -31 M7 -31 Q14 -30 17 -29 C17 -14 6 -12 7 -31"/>
+        <path fill="#f1ba86" opacity=".6" d="M-38 5 Q-27 16 0 15 Q27 16 38 5 Q35 27 0 27 Q-35 27 -38 5Z"/>
+        <path d="M-38 10 Q-29 2 -16 9 Q0 -4 16 9 Q29 2 38 10 Q32 24 0 24 Q-32 24 -38 10Z"/>
+        <ellipse fill="#ffb3a5" cx="-24.5" cy="12" rx="7.5" ry="4.6"/>
+        <ellipse fill="#ffb3a5" cx="24.5" cy="12" rx="7.5" ry="4.6"/>
       </g>
-      <use href="#silhouette" fill="none" stroke-width="3.7"/>
-      <path d="M-35 7 L-45 5 M-35 13 L-44 16 M35 7 L45 5 M35 13 L44 16" stroke-width="2.6"/>
-      <use href="#apricot" x="-2" y="2"/>
+      <use href="#silhouette" fill="none"/>
+      <path d="M-34 6 L-44 4 M-34 12 L-43 15 M34 6 L44 4 M34 12 L43 15" stroke-width="1.65"/>
     </g>
-    <g id="eye">
-      <ellipse fill="url(#iris)" rx="6.7" ry="8.3" stroke="#3a2329" stroke-width="1.5"/>
-      <g fill="white" stroke="none">
-        <circle cx="-2" cy="-3.3" r="2.5"/>
-        <circle cx="2.7" cy="2" r="1.15"/>
-      </g>
+    <g id="eye" stroke="none">
+      <ellipse rx="8.1" ry="8.2" fill="url(#iris)"/>
+      <ellipse cx=".3" cy="4.6" rx="3.2" ry="2.2" fill="#af6446" opacity=".8"/>
+      <circle cx="-1.7" cy="-2.9" r="2.35" fill="#fff"/>
+      <path fill="#fff" d="M3 -.7 Q3.2 1.5 5.1 1.8 Q3.2 2 3 4.3 Q2.8 2 1 1.8 Q2.8 1.5 3 -.7Z"/>
     </g>
     <g id="eyes">
-      <use href="#eye" x="-16" y="4"/>
-      <use href="#eye" x="16" y="4"/>
+      <use href="#eye" x="-16.7" y="2.6"/>
+      <use href="#eye" x="16.7" y="2.6"/>
+      <path stroke="none" d="M-19 -4 Q-27 2 -21 9 Q-25 2 -19 -4 M19 -4 Q27 2 21 9 Q25 2 19 -4"/>
     </g>
-    <path id="happy" d="M-23 6 Q-16 -3 -10 5 M10 5 Q16 -3 23 6" stroke-width="4" fill="none"/>
-    <path id="closed" d="M-23 3 Q-17 10 -10 4 M10 4 Q17 10 23 3" stroke-width="3.8" fill="none"/>
-    <path id="mouth" d="M-7 12 Q-5 18 0 12 Q5 18 7 12 M-1.8 10 L0 11.5 L1.8 10Z" fill="none" stroke-width="2.9"/>
-    <path id="tongue" fill="#ff8f98" d="M-5 13 C-6 26 6 26 5 13Z" stroke-width="2.3"/>
+    <path id="happy" d="M-22 5 Q-16 -2.6 -10 5 M10 5 Q16 -2.6 22 5" stroke-width="3.1" fill="none"/>
+    <path id="closed" d="M-23 3 Q-17 9 -10 3 M10 3 Q17 9 23 3" stroke-width="2.8" fill="none"/>
+    <path id="nose" fill="url(#pink)" stroke-width=".95" d="M0 9.7 Q-5 6.7 0 6.9 Q5 6.7 0 9.7Z"/>
+    <g id="mouth">
+      <path d="M0 10 C-.5 14 -5.7 15 -7 11 M0 10 C.5 14 5.7 15 7 11" fill="none" stroke-width="1.65"/>
+      <use href="#nose"/>
+    </g>
+    <g id="tongue" stroke-width="1.6">
+      <path fill="url(#pink)" d="M-4.6 13 C-5.5 25 5.5 25 4.6 13Z"/>
+      <path d="M0 13 V16" stroke="#c9625f" stroke-width="1.1"/>
+    </g>
     <g id="bright">
       <use href="#head"/>
       <use href="#eyes"/>
@@ -88,37 +95,53 @@
       </g>
     </g>
     <g id="paw">
-      <path d="M-11 2 C-11 -12 11 -12 11 2 Q11 9 0 9 Q-11 9 -11 2Z"/>
-      <path d="M-4 7 Q-5 5 -4 3 M4 7 Q5 5 4 3" fill="none" stroke="#b4765b" stroke-width="2"/>
+      <path d="M-10.5 2 C-10.5 -11.5 10.5 -11.5 10.5 2 Q10.5 8 0 8 Q-10.5 8 -10.5 2Z"/>
+      <path d="M-8 5 Q0 7 8 5 Q6 7 0 7 Q-6 7 -8 5" fill="#ffdcae" stroke="none"/>
+      <path d="M-4 7 Q-5 5 -4 3 M4 7 Q5 5 4 3" fill="none" stroke="#ae7154" stroke-width="1.35"/>
     </g>
     <g id="beans">
       <ellipse rx="10" ry="11"/>
-      <g fill="#ff9390" stroke="none">
-        <ellipse cy="3.5" rx="5" ry="4"/>
-        <circle cx="-5" cy="-3" r="1.8"/>
-        <circle cy="-5" r="1.8"/>
-        <circle cx="5" cy="-3" r="1.8"/>
+      <g fill="url(#pink)" stroke="none">
+        <path d="M-5 4 Q-2 -2 1 0 Q7 3 5 6 Q4 8 0 6 Q-6 8 -5 4Z"/>
+        <ellipse cx="-5.3" cy="-3.2" rx="1.65" ry="2.2"/>
+        <ellipse cy="-5" rx="1.7" ry="2.2"/>
+        <ellipse cx="5.3" cy="-3.2" rx="1.65" ry="2.2"/>
       </g>
     </g>
+    <g id="collar" stroke-width="1.55">
+      <path fill="#f37c73" d="M-21 -18 Q0 -8 21 -18 L19 -11 Q0 0 -19 -11Z"/>
+      <path fill="url(#fruit)" stroke-width="1.25" d="M0 -4 C-5 -6 -7 .7 -3.7 3.5 C-1 6 3 5 4.5 2.4 C6.6 -1.5 3.5 -6 0 -4Z"/>
+      <path fill="#8cb558" stroke-width="1.1" d="M0 -4 Q.4 -7.5 5.8 -7.6 Q4.6 -3.4 0 -4Z"/>
+      <path stroke-width="1.2" d="M0 -4 L-1.6 -6.3"/>
+      <ellipse cx="-2.2" cy="-1.4" rx="1" ry="1.65" fill="#ffe59b" stroke="none" transform="rotate(27 -2.2 -1.4)"/>
+    </g>
     <g id="sill">
-      <use href="#paw" x="26" y="84"/>
-      <use href="#paw" x="70" y="84"/>
+      <use href="#paw" x="26.5" y="78.5"/>
+      <use href="#paw" x="69.5" y="78.5"/>
     </g>
     <!-- Tail paths start at the hip. -->
     <g id="curl">
-      <path fill="url(#ginger)" d="M55 74 C73 79 77 70 75 61 C72 48 89 48 91 61 Q96 93 57 90Z"/>
-      <path fill="none" stroke="#fff5da" stroke-width="10" d="M83 59 L84 64"/>
+      <path fill="url(#ginger)" d="M55 74 C71 78 78 70 75 60 C71 44 89 44 92 60 Q99 93 56 90Z"/>
+      <path stroke="none" fill="#f09661" d="M75 67 Q81 73 92 71 L91 75 Q81 77 73 70 M70 73 Q72 83 79 86 L75 87 Q68 84 67 74"/>
+      <path fill="#ffefc9" stroke="none" d="M78 60 C75 50 86 45 90 60 C93 68 81 71 78 60Z"/>
     </g>
     <g id="upright">
-      <path fill="url(#ginger)" d="M65 64 Q82 49 75 32 C68 18 85 13 90 28 Q100 59 74 76Z"/>
-      <path fill="none" stroke="#fff5da" stroke-width="10" d="M82 26 L84 32"/>
+      <path fill="url(#ginger)" d="M65 64 Q82 49 74 32 C66 17 83 12 90 28 Q100 59 74 76Z"/>
+      <path stroke="none" fill="#f09661" d="M77 39 Q86 43 92 40 V44 Q84 47 77 43 M76 50 Q84 54 90 54 L88 58 Q80 57 75 53"/>
+      <path fill="#ffefc9" stroke="none" d="M76 30 C71 19 82 17 87 28 C92 39 80 40 76 30Z"/>
+    </g>
+    <g id="sitting-paw">
+      <path stroke="none" d="M0 3 C-2 -7 -18 -5 -17 5 Q-17 12 -8 12 Q0 12 0 6Z"/>
+      <path fill="none" d="M-18 -5 C-17 2 -22 12 -9 12 Q0 12 0 7 V-2"/>
+      <path fill="none" stroke="#a2684e" stroke-width="1.25" d="M-12 11 Q-13 9 -12 7 M-6 11 Q-7 9 -6 7"/>
     </g>
     <g id="seat">
-      <path fill="url(#ginger)" d="M22 50 Q10 69 16 78 Q11 93 30 92 H54 Q73 93 68 78 Q74 69 62 50Z"/>
-      <path fill="url(#cream)" stroke="none" d="M25 58 Q42 51 59 58 Q64 77 52 90 H32 Q20 77 25 58Z"/>
-      <path fill="none" d="M23 74 Q23 84 29 87 M61 74 Q61 84 55 87 M42 75 V86"/>
-      <use href="#paw" transform="translate(33 86) scale(.83)"/>
-      <use href="#paw" transform="translate(51 86) scale(.83)"/>
+      <path fill="url(#ginger)" d="M22 50 Q10 69 16 78 Q14 93 30 92 H54 Q70 93 68 78 Q74 69 62 50Z"/>
+      <path stroke="none" fill="#f0945e" d="M16 67 Q20 72 27 73 L28 78 Q20 77 16 72 M68 67 Q64 72 57 73 L56 78 Q64 77 68 72"/>
+      <path fill="url(#cream)" stroke="none" d="M25 53 Q42 51 59 53 Q64 77 52 90 H32 Q20 77 25 53Z"/>
+      <use href="#sitting-paw" x="42" y="81"/>
+      <use href="#sitting-paw" transform="translate(42 81) scale(-1 1)"/>
+      <use href="#collar" transform="translate(42 70.4) scale(.95)"/>
     </g>
     <g id="sitting">
       <use href="#curl"/>
@@ -126,26 +149,36 @@
     </g>
     <g id="surprised">
       <use href="#head"/>
-      <use href="#eyes" transform="scale(1.18 1.32) translate(0 -2)"/>
-      <ellipse cy="14" rx="3.5" ry="4.7" fill="#ff9590"/>
+      <use href="#eyes" transform="scale(1.13 1.1) translate(0 -2)"/>
+      <use href="#nose" y="-4"/>
+      <ellipse cy="14" rx="3.4" ry="4.7" fill="#af4948" stroke-width="1.65"/>
+      <ellipse cy="15.4" rx="2.5" ry="2.55" fill="#ffa29c" stroke="none"/>
     </g>
     <g id="back">
       <ellipse cx="55" cy="65" rx="26" ry="19" fill="url(#ginger)"/>
-      <path stroke="none" fill="url(#cream)" d="M36 54 Q68 59 72 77 Q50 91 32 70Z"/>
-      <path d="M62 49 L61 54 M70 52 L68 57" stroke="#e17e51" stroke-width="4"/>
+      <path stroke="none" fill="url(#cream)" d="M32 59 Q47 49 59 61 Q66 68 79 66 Q71 87 44 81 Q26 75 32 59Z"/>
+      <path fill="#ed9460" stroke="none" d="M57 47 Q65 50 63 57 Q61 61 58 54 L54 47 M65 49 Q73 52 72 57 Q70 61 68 56Z"/>
     </g>
     <!-- Each leg pivots at the top, with its sock 25 units below. -->
-    <path id="leg" d="M-7 0 L-7 15 C-15 25 -1 28 5 23 Q9 20 7 0"/>
+    <g id="leg">
+      <path stroke="none" d="M-7 1 Q-2 -9 8 -2 L6 9 H-6Z"/>
+      <path d="M-7 1 Q-5 10 -8 16 C-14 26 1 27 5 23 Q9 20 8 -2"/>
+      <path fill="none" stroke="#a2684e" stroke-width="1.2" d="M-5 23 Q-6 21 -5 19 M-1 24 Q-2 22 -1 20"/>
+    </g>
     <g id="planted">
       <use href="#upright"/>
-      <path fill="#f6c790" d="M23 58 V83 C15 93 29 96 35 91 Q39 88 37 58Z"/>
-      <use href="#leg" x="57" y="68" fill="#f6c790"/>
+      <g fill="#f8d19f">
+        <path d="M20 57 L23 83 C16 94 30 96 35 91 Q39 88 37 58Z"/>
+        <path fill="none" stroke="#a2684e" stroke-width="1.2" d="M25 92 Q24 89 25 88 M29 93 Q28 90 29 89"/>
+        <use href="#leg" x="57" y="68"/>
+      </g>
       <use href="#back"/>
-      <use href="#leg" x="42" y="68"/>
+      <use href="#leg" x="41" y="68"/>
       <use href="#leg" x="72" y="68"/>
     </g>
     <g id="stand">
       <use href="#planted"/>
+      <use href="#collar" transform="translate(29 69) rotate(-10) scale(.76)"/>
       <use href="#looking-left" transform="translate(34 44) rotate(6) scale(.7)"/>
     </g>
     <g id="stride">
@@ -157,19 +190,25 @@
       <use href="#leg" transform="translate(68 67) rotate(27)"/>
     </g>
     <g id="bow">
-      <use href="#upright" transform="rotate(-12 72 64)"/>
+      <use href="#upright" transform="rotate(-18 72 64)"/>
       <use href="#leg" x="70" y="68"/>
       <path fill="url(#ginger)" d="M18 83 Q32 61 44 48 C66 22 92 51 77 73 Q71 86 48 89Z"/>
-      <use href="#leg" transform="translate(33 80) rotate(72)"/>
-      <use href="#leg" transform="translate(52 79) rotate(69)"/>
+      <path fill="#ed9460" stroke="none" d="M54 42 Q60 39 65 54 C65 60 61 55 60 52Z M62 41 Q69 41 73 51 Q71 56 68 51Z"/>
+      <path d="M31 85 C24 91 6 90 8 83 Q10 76 29 72"/>
+      <path fill="url(#cream)" d="M61 65 C51 66 43 77 32 81 C17 86 20 100 45 90 Q61 84 64 77"/>
+      <path fill="none" stroke="#a2684e" stroke-width="1.2" d="M13 87 Q12 85 14 83 M17 88 Q16 86 18 84 M28 91 Q27 89 29 87 M32 92 Q31 89 33 87"/>
     </g>
     <g id="bowl">
-      <path fill="#80cfd6" d="M13 78 Q13 94 22 93 H43 Q52 93 52 78Z"/>
+      <path fill="#93ccdc" d="M13 78 Q13 94 24 93 H41 Q52 93 52 78Z"/>
+      <path fill="none" stroke="#c6eff1" stroke-width="2.9" d="M18 83 Q18 86 20 88"/>
       <ellipse cx="32.5" cy="78" rx="19.5" ry="5.7" fill="#d8faff"/>
+      <ellipse cx="32.5" cy="78.5" rx="16.6" ry="3.3" fill="#84c4dc" stroke="none"/>
+      <path stroke="#fff" stroke-width="1.1" d="M22 78 Q24 77 28 77 M39 79 H41"/>
     </g>
     <g id="kibble">
       <use href="#bowl"/>
-      <path fill="#c87a42" d="M19 78 Q20 70 27 72 Q32 65 37 72 Q43 70 46 78 Q32 83 19 78Z"/>
+      <path fill="#c87a42" stroke-width="2" d="M18 78 Q20 71 24 73 Q27 68 31 70 Q36 66 39 72 Q45 71 47 78 Q32 82 18 78Z"/>
+      <path fill="none" stroke="#935035" stroke-width="1.25" d="M24 76 Q26 73 28 76 M31 73 Q33 71 34 73 M36 77 Q38 74 41 76"/>
     </g>
     <g id="dining">
       <use href="#curl"/>
@@ -178,35 +217,39 @@
     </g>
     <g id="wash">
       <use href="#sitting"/>
-      <use href="#asleep" transform="translate(42 41) scale(.79)"/>
+      <use href="#asleep" transform="translate(40 41) scale(.79)"/>
     </g>
     <g id="raised">
-      <path fill="url(#cream)" d="M27 82 Q16 80 19 62 Q40 54 35 74"/>
+      <path fill="url(#cream)" d="M26 83 Q16 80 18 62 Q39 54 36 75"/>
       <use href="#beans" x="27" y="60"/>
     </g>
   </defs>
 
   <!-- 0–1 · Look and blink -->
-  <use href="#bright" x="48" y="56"/>
+  <use href="#collar" x="48" y="88"/>
+  <use href="#bright" x="48" y="51"/>
   <use href="#sill"/>
   <g transform="translate(96 0)">
-    <use href="#smiling" x="48" y="56"/>
+    <use href="#collar" x="48" y="88"/>
+    <use href="#smiling" x="48" y="51"/>
     <use href="#sill"/>
   </g>
 
   <!-- 2–6 · Stand, leap, creep, sit and wide eyes -->
   <use href="#stand" x="192"/>
   <g transform="translate(288 0)">
-    <use href="#curl" transform="translate(1 -16) rotate(-18 62 66)"/>
+    <use href="#curl" transform="translate(-1 -16) rotate(-18 62 66)"/>
     <use href="#leg" transform="translate(55 63) rotate(-35)" fill="#f6c790"/>
     <use href="#back" transform="rotate(19 55 65) translate(0 -7)"/>
     <use href="#leg" transform="translate(69 65) rotate(-38)"/>
     <use href="#leg" transform="translate(29 55) rotate(48)"/>
     <use href="#leg" transform="translate(47 57) rotate(42)"/>
+    <use href="#collar" transform="translate(30 60) rotate(-13) scale(.74)"/>
     <use href="#looking-left" transform="translate(33 36) rotate(-8) scale(.66)"/>
   </g>
   <g transform="translate(0 96)">
     <use href="#bow"/>
+    <use href="#collar" transform="translate(29 81) rotate(-12) scale(.7)"/>
     <use href="#looking-left" transform="translate(33 57) rotate(6) scale(.67)"/>
   </g>
   <g transform="translate(96 96)">
@@ -214,7 +257,8 @@
     <use href="#bright" transform="translate(42 39) scale(.82)"/>
   </g>
   <g transform="translate(192 96)">
-    <use href="#surprised" x="48" y="56"/>
+    <use href="#collar" x="48" y="88"/>
+    <use href="#surprised" x="48" y="51"/>
     <use href="#sill"/>
   </g>
 
@@ -224,10 +268,12 @@
     <use href="#passing" fill="#f6c790"/>
     <use href="#back" y="2"/>
     <use href="#stride"/>
+    <use href="#collar" transform="translate(29 72) rotate(-8) scale(.72)"/>
     <use href="#looking-left" transform="translate(32 48) scale(.65)"/>
   </g>
   <g transform="translate(0 192)">
     <use href="#planted"/>
+    <use href="#collar" transform="translate(29 68) rotate(-8) scale(.72)"/>
     <use href="#looking-left" transform="translate(32 44) scale(.65)"/>
   </g>
   <g transform="translate(96 192)">
@@ -235,6 +281,7 @@
     <use href="#stride" fill="#f6c790"/>
     <use href="#back" y="2"/>
     <use href="#passing"/>
+    <use href="#collar" transform="translate(29 71) rotate(-8) scale(.72)"/>
     <use href="#looking-left" transform="translate(32 47) scale(.65)"/>
   </g>
 
@@ -263,15 +310,17 @@
     <g transform="translate(42 38) scale(.79)">
       <use href="#head"/>
       <use href="#happy" y="-5"/>
-      <ellipse cy="13" rx="8" ry="11" fill="#8d4142"/>
+      <use href="#nose" y="-9"/>
+      <ellipse cy="13" rx="7.6" ry="10.5" fill="#8d4142" stroke-width="1.7"/>
       <path d="M-6 17 Q0 12 6 17 C6 24 -6 24 -6 17Z" fill="#ffa1a2" stroke="none"/>
     </g>
   </g>
   <g transform="translate(192 288)">
     <use href="#sitting"/>
-    <g transform="translate(42 43) scale(.8)">
+    <g transform="translate(42 41) scale(.8)">
       <use href="#head"/>
-      <path fill="#46272d" d="M-23 3 H-10 Q-16 15 -23 3 M10 3 H23 Q16 15 10 3"/>
+      <path fill="url(#iris)" d="M-22 2 Q-21 12 -12 7 L-11 2 M11 2 Q12 12 21 7 L22 2" stroke-width="1.35"/>
+      <path d="M-24 2 H-9 M9 2 H24"/>
       <use href="#mouth"/>
     </g>
   </g>
@@ -283,14 +332,17 @@
   <!-- 16–19 · Curled, stretched, paw up and lick -->
   <g transform="translate(0 384)">
     <path fill="url(#ginger)" d="M18 86 C1 46 69 16 88 55 Q106 96 57 93Z"/>
+    <path fill="#ef995c" stroke="none" d="M54 38 Q61 38 64 48 C65 54 60 53 59 47Z M63 39 Q71 40 73 48 Q69 51 67 44Z"/>
     <use href="#asleep" transform="translate(33 62) rotate(-10) scale(.66)"/>
     <use href="#paw" x="24" y="84"/>
     <use href="#paw" x="42" y="84"/>
     <path fill="url(#ginger)" d="M88 63 Q84 84 61 77 C45 73 45 93 60 93 Q89 95 92 71"/>
+    <path fill="#ef995c" stroke="none" d="M68 80 Q74 79 75 88 Q74 92 71 90Z M76 79 Q80 77 83 85 Q82 88 80 87Z"/>
     <path fill="none" d="M57 84 L62 85" stroke="#fff4dd" stroke-width="10"/>
   </g>
   <g transform="translate(96 384)">
     <use href="#bow" transform="translate(3 -2) scale(.97 1.02)"/>
+    <use href="#collar" transform="translate(37 86) rotate(-16) scale(.68)"/>
     <use href="#smiling" transform="translate(35 64) rotate(-7) scale(.62)"/>
   </g>
   <g transform="translate(192 384)">
@@ -300,8 +352,8 @@
   </g>
   <g transform="translate(288 384)">
     <use href="#wash"/>
-    <use href="#raised" x="5" y="4"/>
-    <use href="#tongue" transform="translate(42 40) rotate(8) scale(.85)"/>
+    <use href="#raised" transform="translate(3 3) rotate(8 27 60)"/>
+    <use href="#tongue" transform="translate(40 40) rotate(8) scale(.85)"/>
   </g>
 
   <!-- 20–23 · Scratch, head tilt, water and lap -->
@@ -310,10 +362,11 @@
     <use href="#asleep" transform="translate(37 43) rotate(-19) scale(.75)"/>
     <path fill="url(#cream)" d="M51 79 C74 87 83 75 73 49 Q53 39 58 66"/>
     <use href="#paw" transform="translate(63 48) rotate(-53)"/>
+    <path fill="none" stroke-width="1.5" d="M73 32 Q78 34 79 40 M77 29 Q82 31 83 37"/>
   </g>
   <g transform="translate(96 480)">
     <use href="#sitting"/>
-    <use href="#bright" transform="translate(42 44) rotate(20) scale(.78)"/>
+    <use href="#bright" transform="translate(42 41) rotate(18) scale(.78)"/>
   </g>
   <g transform="translate(192 480)">
     <use href="#sitting"/>
@@ -324,7 +377,8 @@
     <use href="#sitting"/>
     <use href="#asleep" transform="translate(34 56) scale(.70)"/>
     <use href="#bowl"/>
-    <use href="#tongue" transform="translate(34 53) scale(.86 1.1)"/>
+    <use href="#tongue" transform="translate(34 49.5) scale(.86 1.24)"/>
+    <use href="#mouth" transform="translate(34 56) scale(.70)"/>
   </g>
 
   <!-- 24–27 · Tail up, tail out, belly up and on side -->
@@ -335,6 +389,7 @@
   </g>
   <g transform="translate(96 576)">
     <path fill="url(#ginger)" d="M53 75 Q70 76 79 65 C89 53 100 69 88 79 Q77 89 54 91Z"/>
+    <path d="M72 74 Q78 80 77 83" stroke="#eb9462" fill="none" stroke-width="3.5"/>
     <path d="M86 69 L82 73" stroke="#fff5da" stroke-width="10"/>
     <use href="#seat"/>
     <use href="#smiling" transform="translate(42 39) scale(.8)"/>
@@ -343,6 +398,7 @@
     <use href="#curl" transform="translate(-3 3)"/>
     <ellipse cx="58" cy="69" rx="28" ry="24" fill="url(#ginger)"/>
     <ellipse cx="56" cy="66" rx="21" ry="19" stroke="none"/>
+    <use href="#collar" transform="translate(47 67) rotate(-50) scale(.64)"/>
     <use href="#smiling" transform="translate(31 54) rotate(-50) scale(.54)"/>
     <use href="#paw" transform="translate(51 42) rotate(37) scale(.8)"/>
     <use href="#paw" transform="translate(31 78) rotate(-36) scale(.86)"/>
@@ -352,10 +408,13 @@
   <g transform="translate(288 576)">
     <ellipse cx="59" cy="70" rx="32" ry="23" fill="url(#ginger)"/>
     <circle cx="59" cy="70" r="19" stroke="none"/>
+    <use href="#collar" transform="translate(49 81) rotate(-38) scale(.62)"/>
     <use href="#asleep" transform="translate(34 64) rotate(-38) scale(.59)"/>
     <use href="#paw" x="39" y="84"/>
     <use href="#paw" transform="translate(53 67) rotate(50) scale(.88)"/>
+    <path fill="none" d="M66 51 Q71 52 73 57 M76 54 L79 58" stroke="#ef995c" stroke-width="3.5"/>
     <path fill="url(#ginger)" d="M86 61 Q98 82 70 93 C54 96 51 78 66 77 Q78 76 78 66"/>
+    <path fill="none" stroke="#ef995c" stroke-width="4" d="M76 78 Q79 80 79 84 M81 73 Q84 74 86 78"/>
     <path d="M64 85 L69 84" stroke="#fff4dd" stroke-width="10"/>
   </g>
 </svg>

@@ -162,7 +162,11 @@ try {
       assert.notEqual(motion[1].pose, motion[2].pose, 'Salgu blinks while looking at the user');
     }
     if (scene === 'top') assert.ok(motion[1].top - motion[0].top > 10, 'Salgu enters from above');
-    if (scene === 'left') assert.ok(motion[1].left - motion[0].left > 10, 'Salgu enters from the left');
+    if (scene === 'left') {
+      assert.ok(motion[1].left - motion[0].left > 10, 'Salgu enters from the left');
+      assert.ok(await cat.evaluate(node => node.getBoundingClientRect().bottom <= node.parentElement.getBoundingClientRect().bottom),
+        'the side peek keeps the lower ear and paw inside the panel');
+    }
     if (scene === 'expression') assert.notEqual(motion[1].pose, motion[2].pose, 'Salgu changes expression');
     if (scene === 'gaze' || scene === 'expression') await assertSideExit(scene);
     await setAvailable(false);

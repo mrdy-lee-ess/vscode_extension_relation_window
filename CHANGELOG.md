@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.119
+
+- Salgu now wears a small apricot pendant on a coral collar. The updated artwork appears in the Relation header, code guide and all 40 animations.
+- Fixed a clipped ear and paw when Salgu peeks in from the left.
+
 ## 0.1.118
 
 - Click **Salgu** in the Relation header to ask English questions about callers, callees, references, variable reads and writes, definitions and analysis status. Open a result to jump to its source line. Salgu uses the local index and sends no AI requests.
