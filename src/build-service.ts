@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import type { WorkspaceIndex } from './workspace';
+import { scopePattern } from './analysis-policy';
 import { BuildMetadataCache } from './build-discovery';
 import { BuildEntry, BuildFileSystem, BuildProfile, BuildIssue, buildEntryDialect, countUsableCompileCommands, fingerprintBuildInput, resolveBuildUri, splitBuildWords } from './build-context';
 
@@ -48,7 +49,10 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
     if (disposed) return;
     if (force) { cache.clear(); inputKey = ''; }
     const files = sources(), folders = vscode.workspace.workspaceFolders ?? [];
-    const scopes = folders.map(folder => { const config = vscode.workspace.getConfiguration('dynsight', folder.uri); return [folder.uri.toString(), config.get<string[]>('include', []), config.get<string[]>('exclude', [])]; });
+    const scopes = folders.map(folder => {
+      const config = vscode.workspace.getConfiguration('dynsight', folder.uri);
+      return [folder.uri.toString(), config.get<string[]>('include', []).map(scopePattern), config.get<string[]>('exclude', []).map(scopePattern)];
+    });
     const key = fingerprintBuildInput([files.sort(), scopes, selected]);
     if (key === inputKey) return;
     inputKey = key; const epoch = ++revision;

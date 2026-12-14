@@ -25,8 +25,6 @@ export async function run() {
     }
     return originalFetch(input, init);
   };
-  await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.macro',true,vscode.ConfigurationTarget.Workspace);
-  await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.include',['**'],vscode.ConfigurationTarget.Workspace);
   const api = await ext.activate();
   const waitFor = async (condition: () => boolean, message: string) => {
     const deadline = Date.now() + 5000;
@@ -87,6 +85,13 @@ export async function run() {
     assert.ok((await vscode.commands.getCommands()).includes(command), `${command} opens a specific guide language`);
   assert.ok((await vscode.commands.getCommands()).includes('dynsight.selectCopilotModel'), 'Copilot model picker command registered');
   assert.equal(ext.packageJSON.contributes.configuration.properties['dynsight.copilotModel'].included,false,'raw model setting is hidden');
+  for (const key of ['include', 'exclude']) {
+    const properties = ext.packageJSON.contributes.configuration.properties;
+    assert.ok(properties[`dynsight.${key}`] && properties[`dynsight.${key}`].included !== false);
+    const legacy = properties[`dynsight.smartAnalysis.${key}`];
+    assert.ok(!legacy || legacy.included === false, `only the shared ${key} setting is visible`);
+  }
+  assert.equal(vscode.workspace.getConfiguration('dynsight', root).get('smartAnalysis.macro'), true, 'Macro defaults to on');
   assert.equal(vscode.workspace.getConfiguration('dynsight').get('smartAnalysis.ai'), false, 'AI requests are opt-in');
   assert.equal(ext.packageJSON.contributes.configuration.properties['dynsight.smartAnalysis.provider'].included,false,'separate provider setting is hidden');
   assert.match(ext.packageJSON.contributes.configuration.properties['dynsight.smartAnalysis.ai'].markdownDescription,/command:dynsight.configureAi/,'the single AI row opens the whole picker flow');
@@ -720,12 +725,12 @@ export async function run() {
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['changed_target']);
   const macroSettings = vscode.workspace.getConfiguration('dynsight');
   const indexedBeforePolicy = [...api.workspace.index.files.keys()].sort();
-  await macroSettings.update('smartAnalysis.include', ['control.c'], vscode.ConfigurationTarget.Workspace);
+  await macroSettings.update('smartAnalysis.macro', false, vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.deepEqual([...api.workspace.index.files.keys()].sort(), indexedBeforePolicy, 'macro folder policy does not change base source scope');
-  assert.equal(api.workspace.index.files.get(macroUri.toString()).expandMacros, false);
-  assert.equal(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.expansion), false);
-  assert.equal(api.workspace.index.files.has(excludedUri.toString()), false, 'macro folder policy never restores excluded files');
+  assert.deepEqual([...api.workspace.index.files.keys()].sort(), indexedBeforePolicy, 'disabling Macro preserves the index');
+  assert.ok([...api.workspace.index.files.values()].every((file: any) => file.expandMacros === false && !file.references.some((ref: any) => ref.expansion)), 'Macro off disables expansion across the index');
+  assert.ok(api.workspace.index.files.get(document.uri.toString()).references.some((ref: any) => ref.kind === 'call'), 'basic calls remain with expansion off');
+  assert.equal(api.workspace.index.files.has(excludedUri.toString()), false, 'changing Macro never restores excluded files');
   const uncheckedMacroUri = vscode.Uri.joinPath(root, 'unchecked-macro.c');
   await vscode.workspace.fs.writeFile(uncheckedMacroUri, Buffer.from('#include "macro-review.h"\nvoid unchecked_run(void){WRAP(1);leaf();}'));
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
@@ -733,17 +738,23 @@ export async function run() {
   assert.equal(unchecked.expandMacros, false, 'new source uses the current macro policy');
   assert.equal(unchecked.references.some((ref: any) => ref.expansion), false);
   assert.ok(unchecked.references.some((ref: any) => ref.name === 'leaf' && ref.kind === 'call'));
-  await macroSettings.update('smartAnalysis.include', ['macro-review.c'], vscode.ConfigurationTarget.Workspace);
+  await macroSettings.update('include', ['macro-review.c', 'macro-review.h'], vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.equal(api.workspace.index.files.get(macroHeader.toString()).expandMacros, false);
-  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'selected source expands macros from unchecked headers');
-  await macroSettings.update('smartAnalysis.include', [], vscode.ConfigurationTarget.Workspace);
+  assert.deepEqual([...api.workspace.index.files.keys()].sort(), [macroUri.toString(), macroHeader.toString()], 'Include narrows the index while Macro is off');
+  await macroSettings.update('smartAnalysis.macro', true, vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.ok([...api.workspace.index.files.values()].every((file: any) => file.expandMacros === false && !file.references.some((ref: any) => ref.expansion)), 'empty macro scope disables expansion across the index');
-  assert.ok(api.workspace.index.files.get(document.uri.toString()).references.some((ref: any) => ref.kind === 'call'), 'basic calls remain with expansion off');
-  await macroSettings.update('smartAnalysis.include', ['**'], vscode.ConfigurationTarget.Workspace);
+  assert.equal(api.workspace.index.files.has(uncheckedMacroUri.toString()), false, 'enabling Macro respects Include');
+  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'included headers supply macro definitions');
+  await macroSettings.update('exclude', [...excludedPatterns, 'macro-review.h'], vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'all-folder policy restores expansion automatically');
+  assert.equal(api.workspace.index.files.has(macroHeader.toString()), false, 'Exclude overrides Include for the header');
+  assert.equal(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.expansion), false, 'excluded headers cannot supply macro definitions');
+  await macroSettings.update('exclude', excludedPatterns, vscode.ConfigurationTarget.Workspace);
+  await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
+  await macroSettings.update('include', [], vscode.ConfigurationTarget.Workspace);
+  await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
+  assert.ok(api.workspace.index.files.get(uncheckedMacroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'empty Include restores expansion for all indexed sources');
+  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'restoring the header restores expansion automatically');
   await vscode.workspace.fs.delete(macroHeader);
   await waitFor(() => !api.workspace.sourceFiles.has(macroHeader.toString()), 'the deleted macro header leaves the index');
   // A second watcher event can defer relations again while the first update is running.
@@ -1081,7 +1092,6 @@ export async function run() {
   const buildSourceUri=vscode.Uri.joinPath(root,'native-build-context.c'),makeUri=vscode.Uri.joinPath(root,'Makefile');
   const buildSource='typedef void(*CB)(void);void native_first(void){}void native_second(void){}\n#if MODE==1\nCB native_cb=native_first;\n#else\nCB native_cb=native_second;\n#endif\nvoid native_run(void){native_cb();}';
   await vscode.workspace.getConfiguration('dynsight').update('skipInactive',true,vscode.ConfigurationTarget.Workspace);
-  await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.include',['**'],vscode.ConfigurationTarget.Workspace);
   await vscode.workspace.fs.writeFile(buildSourceUri,Buffer.from(buildSource));
   const makeText=(mode:number)=>`MODE=${mode}\nifeq "$(MODE)" "1"\nCC=gcc\nelse\nCC=dcc\nendif\ndefine FLAGS_${mode}\n$(foreach key,MODE,-D$(key)=${mode})\nendef\nOBJS := $(addprefix objects/,native.o)\nall: $(OBJS)\n$(OBJS): CFLAGS := $(FLAGS_$(MODE))\nobjects/native.o: native-build-context.c\n\t$(CC) $(CFLAGS) -c $< -o $@\n`;
   await vscode.workspace.fs.writeFile(makeUri,Buffer.from(makeText(1)));
@@ -1205,8 +1215,11 @@ export async function run() {
   if(process.env.DYNSIGHT_AI_SETUP_TEST==='1') {
     const config=vscode.workspace.getConfiguration('dynsight');
     const currentConfig=()=>vscode.workspace.getConfiguration('dynsight');
-    await config.update('smartAnalysis.include',[],vscode.ConfigurationTarget.Workspace);
+    const originalInclude=config.inspect<string[]>('include')?.workspaceValue;
     await config.update('smartAnalysis.ai',false,vscode.ConfigurationTarget.Workspace);
+    await config.update('include',['no-such-folder/**'],vscode.ConfigurationTarget.Workspace);
+    await api.workspace.whenIdle();
+    await waitFor(()=>api.workspace.callbackIndexes.every((index:any)=>index.files.size===0),'all callback indexes are empty before enabling AI');
     async function drivePicker(done:()=>boolean,next=false,cancel=false) {
       const deadline=Date.now()+30_000;
       while(!done()&&Date.now()<deadline) {
@@ -1236,6 +1249,11 @@ export async function run() {
     await config.update('smartAnalysis.ai',true,vscode.ConfigurationTarget.Global);
     await drivePicker(()=>currentConfig().inspect<boolean>('smartAnalysis.ai')?.globalValue===false,false,true);
     assert.equal(currentConfig().inspect('smartAnalysis.ai')?.workspaceValue,undefined,'cancelling a User checkbox does not leave a hidden workspace override');
+    assert.equal(currentConfig().get('smartAnalysis.ai'),false);
+    assert.equal(api.workspace.copilotDiagnostics.requests,0,'AI setup sends no inference requests');
+    await config.update('include',originalInclude,vscode.ConfigurationTarget.Workspace);
+    await waitFor(()=>api.workspace.sourceFiles.has(savedAlpha.toString()),'restoring Include restores indexed sources');
+    await updateRelations();
     console.log('Native AI setup passed: two real pickers, default/live-catalog model choice, checkbox enable/cancel, zero inference requests');
   }
   focusListener.dispose();

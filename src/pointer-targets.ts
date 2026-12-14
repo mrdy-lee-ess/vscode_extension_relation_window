@@ -1435,7 +1435,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         depend(fn);
         const target = summaries.get(fn);
         if (!target) { opaque = true; const symbol=index.symbol(fn); returns.push(unknown('Return value unavailable: ' + (symbol?.name ?? expressionText(expr.callee)) +
-          (symbol?.definition && outsideScope.has(locationKey(symbol.location)) ? ' is outside Smart Analysis Include/Exclude' : ' has no indexed body'))); continue; }
+          (symbol?.definition && outsideScope.has(locationKey(symbol.location)) ? ' is outside the local callback analysis scope' : ' has no indexed body'))); continue; }
         // Budgeted omissions are represented by their affected regions. An
         // indexed helper's unused arguments are not opaque mutation roots.
         args.forEach((arg, n) => {

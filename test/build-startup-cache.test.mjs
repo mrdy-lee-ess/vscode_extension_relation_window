@@ -41,7 +41,7 @@ async function scenario(t, options = {}) {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-build-startup-'));
   const files = new Map([[root + '/main.c', source], [root + '/makefile', 'all: main.o\n%.o: %.c\n\tgcc -DMODE=1 -c $< -o $@\n']]);
   const saved = new Map(), instances = [];
-  const settings = new Map(options.unconfigured ? [] : [['smartAnalysis.include', ['**']]]);
+  const settings = new Map(options.unconfigured ? [] : [['smartAnalysis.macro', true]]);
   t.after(async () => { for (const item of instances) await item.close(); await rm(storage, { recursive: true, force: true }); });
   function open(overrides = {}) {
     const folder = { uri: Uri.parse(root), name: 'startup', index: 0 };
@@ -206,18 +206,18 @@ for (const state of ['missing', 'damaged']) test('selected inherited policy surv
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
 });
 
-test('selected empty inherited policy overrides unrelated default legacy evidence', async t => {
+test('selected shared scope ignores unrelated default legacy evidence', async t => {
   const s = await scenario(t, { unconfigured: true }), profile = await s.seed();
   assert.deepEqual(JSON.parse(await readFile(s.profileManifest(profile.id), 'utf8')).legacyRoots, []);
   await updateManifest(s.base, data => { data.legacyRoots = [root]; });
   const next = s.open(); await next.settle();
-  assert.equal(next.workspace.analyzeCallbacks, false);
+  assert.equal(next.workspace.analyzeCallbacks, true);
   assert.equal(next.workspace.diagnostics.index.cache.state, 'restored');
 });
 
 test('restoring selected policy does not accept an explicit user setting mismatch', async t => {
   const s = await scenario(t), profile = await s.seed(), filename = s.profileManifest(profile.id), before = await readFile(filename, 'utf8');
-  await rm(s.base); s.settings.set('smartAnalysis.include', []);
+  await rm(s.base); s.settings.set('smartAnalysis.macro', false);
   const next = s.open(); await next.settle();
   assert.match(next.workspace.status, /settings changed/);
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');

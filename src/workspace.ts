@@ -8,7 +8,7 @@ import type { EngineError } from './engine-watchdog';
 import type { RelationResult, RelationTransfer } from './analysis-worker';
 import { readFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { analysisConfiguration, resolveAnalysisPolicy, smartAnalysisScope } from './analysis-policy';
+import { analysisConfiguration, analysisScope, configured } from './analysis-policy';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { ANALYSIS_CACHE_VERSION, CacheIncompatibility, CacheSaveResult, readPublishedManifest } from './analysis-cache';
@@ -16,12 +16,10 @@ import { CallbackProgress, FileAnalysis, fileKey } from './model';
 import { RelationIndex } from './relations';
 import { checkSourceSize, sourceDecoder } from './source-encoding';
 import { runNavigation, sameNavigationQuery, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
-import { Minimatch } from 'minimatch';
 import { getHeapStatistics } from 'node:v8';
 import { BuildEpoch, BuildProfile, BuildSourceScope, sameBuildEpoch } from './build-context';
 import { CopilotWaitReason, Diagnostics, IndexDiagnostics, RebuildReason, RebuildRecord, SourceEvent, WorkerDiagnostics } from './diagnostics';
 
-const builtInExcludes = ['**/node_modules/**', '**/.git/**', '**/.vscode-test/**'];
 const sourcePattern = '**/*.{c,h,C,H}';
 const relationUpdateDelay = 60 * 60 * 1000;
 
@@ -311,9 +309,9 @@ export class WorkspaceIndex implements vscode.Disposable {
   private basicRevision=-1;
   get basicReady() { return (this.basicRevision===this.revision||this.derivedRevision===this.revision)&&!this.disposed && !this.cacheBlocked && !this.workerError && !this.indexing && !this.jobs.size && !this.timers.size && !this.deferredSources.size && !this.hasDirtySources && ![...this.failures.keys()].some(key => key !== 'derived'); }
   get copilotSnapshotReady() { return this.foreground&&this.basicReady&&!this.buildPending; }
-  private scopes = new Map<string, { include: string[]; exclude: string[]; included: Minimatch[]; excluded: Minimatch[]; macros: Minimatch[]; detailed?: string[]; smartExcluded: string[]; macro: boolean; callbacks: boolean; legacy: boolean }>();
+  private scopes = new Map<string, ReturnType<typeof analysisScope> & { callbacks: boolean; legacy: boolean }>();
   get skipInactive() { return vscode.workspace.getConfiguration('dynsight').get<boolean>('skipInactive', true); }
-  get analyzeCallbacks() { return (vscode.workspace.workspaceFolders ?? []).some(folder => { const scope = this.scope(folder); return scope.macro && (scope.detailed !== undefined ? scope.detailed.length > 0 : scope.legacy && scope.callbacks); }); }
+  get analyzeCallbacks() { return (vscode.workspace.workspaceFolders ?? []).some(folder => { const scope = this.scope(folder); return scope.macro && scope.callbacks; }); }
   private startWorker() {
     const assets = path.join(this.extensionPath, 'dist');
     if (!this.search && SearchStore.supported) {
@@ -447,10 +445,10 @@ export class WorkspaceIndex implements vscode.Disposable {
       vscode.workspace.onDidCloseTextDocument(document => this.schedule(document.uri, 'editor-close')),
       vscode.workspace.onDidChangeConfiguration(event => {
         const affects = (key: string) => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`);
-        const settings = ['skipInactive', 'include', 'exclude', 'macroExpansionFolders', 'detailedAnalysisFolders', 'smartAnalysis.include', 'smartAnalysis.exclude', 'smartAnalysis.macro'].filter(affects);
+        const settings = ['skipInactive', 'include', 'exclude'].filter(affects);
         if (settings.length) { this.sourceChanged.fire('configuration'); void this.reconcile(); }
         else if (event.affectsConfiguration('files.encoding')) { this.sourceChanged.fire('configuration'); void this.reconcile(false); }
-        else if (affects('analyzeCallbacks')) {
+        else if (affects('smartAnalysis.macro') || affects('analyzeCallbacks')) {
           this.analysisPaused = false;
           this.sourceChanged.fire('configuration'); void this.reconcile(false);
         }
@@ -516,15 +514,17 @@ export class WorkspaceIndex implements vscode.Disposable {
   }
   get analysisKey() {
     return createHash('sha256').update(JSON.stringify({ analysisVersion: ANALYSIS_CACHE_VERSION, schema: 2, build:this.selectedBuild?.fingerprint, remote: vscode.env.remoteName ?? '', skip: this.skipInactive, callbacks: this.analyzeCallbacks,
-      folders: (vscode.workspace.workspaceFolders ?? []).map(folder => { const scope = this.scope(folder); return [folder.uri.toString(), scope.include, scope.exclude, scope.macros.map(m => m.pattern), scope.detailed, scope.legacy, scope.smartExcluded, scope.macro, scope.callbacks]; }) })).digest('hex');
+      folders: (vscode.workspace.workspaceFolders ?? []).map(folder => {
+        const scope = this.scope(folder);
+        // Preserve the cache key of workspaces that already analyzed every indexed file.
+        return [folder.uri.toString(), scope.include, scope.exclude, ['**'], scope.legacy ? undefined : ['**'], scope.legacy, [], scope.macro, scope.callbacks];
+      }) })).digest('hex');
   }
   private options(uri: vscode.Uri) {
     const folder = vscode.workspace.getWorkspaceFolder(uri)!;
     const scope = this.scope(folder);
-    const policy = resolveAnalysisPolicy(vscode.workspace.asRelativePath(uri, false), scope.detailed, scope.legacy ?
-      { macroFolders: scope.macros.map(matcher => matcher.pattern), analyzeCallbacks: scope.callbacks } : undefined, process.platform === 'win32', scope.smartExcluded, scope.macro);
     const encoding = vscode.workspace.getConfiguration('files', uri).get<string>('encoding') ?? 'utf8';
-    return { skip: this.skipInactive, ...policy, encoding };
+    return { skip: this.skipInactive, expandMacros: scope.macro, propagateCallbacks: scope.macro && scope.callbacks, encoding };
   }
   private async readSource(uri: vscode.Uri, encoding: string) {
     // Providers return the entire buffer. Check before requesting it, then
@@ -721,13 +721,13 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.indexing = true;
     const reconciling = (async () => {
       try {
-        for (const key of this.rawVersions.keys()) if (!this.eligible(vscode.Uri.parse(key))) this.remove(vscode.Uri.parse(key));
+        for (const key of this.reservedFiles) if (!this.eligible(vscode.Uri.parse(key))) this.remove(vscode.Uri.parse(key));
         if (this.storagePath) await this.initCache();
         const { uris } = rediscover || this.failures.size ? await this.discover() : { uris: [...this.sourceIndex.files.keys()].map(uri => vscode.Uri.parse(uri)) };
         if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         if (this.disposed || epoch !== this.epoch) return;
         const active = new Set(uris.map(uri => uri.toString()));
-        for (const key of this.rawVersions.keys()) if (!active.has(key)) this.remove(vscode.Uri.parse(key));
+        for (const key of this.reservedFiles) if (!active.has(key)) this.remove(vscode.Uri.parse(key));
         for (const key of this.failures.keys()) if (key !== 'derived' && key !== 'worker' && !active.has(key)) this.failures.delete(key);
         this.advanceRevision();
         for (const uri of uris) { if (this.disposed || epoch !== this.epoch) return; this.deleted.delete(uri.toString()); await this.enqueue(uri); }
@@ -744,22 +744,16 @@ export class WorkspaceIndex implements vscode.Disposable {
     let value = this.scopes.get(key);
     if (!value) {
       const config = analysisConfiguration(vscode.workspace.getConfiguration('dynsight', folder.uri), vscode.workspace.getConfiguration('cRelation', folder.uri));
-      const include = config.get<string[]>('include', []), exclude = [...builtInExcludes, ...config.get<string[]>('exclude', [])];
-      const match = (pattern: string) => new Minimatch(pattern, { dot: true, nonegate: true, nocomment: true, noext: true, nocase: process.platform === 'win32' });
-      const explicit = (key: string) => { const entry = config.inspect?.(key); return !!entry && [entry.globalValue, entry.workspaceValue, entry.workspaceFolderValue].some(value => value !== undefined); };
-      const smart = smartAnalysisScope(config), detailed = smart.include;
-      const legacy = this.legacyRoots.has(key) || explicit('macroExpansionFolders') || explicit('analyzeCallbacks');
-      value = { detailed, smartExcluded: smart.exclude, macro: config.get<boolean>('smartAnalysis.macro', true), callbacks: config.get<boolean>('analyzeCallbacks', true), legacy, include, exclude, included: include.map(match), excluded: exclude.map(match), macros: config.get<string[]>('macroExpansionFolders', ['**']).map(match) };
+      const callbacks = configured<boolean>(config, 'analyzeCallbacks');
+      const legacy = this.legacyRoots.has(key) || callbacks !== undefined;
+      value = { ...analysisScope(config), legacy, callbacks: configured<boolean>(config, 'smartAnalysis.macro') !== undefined || callbacks !== false };
       this.scopes.set(key, value);
     }
     return value;
   }
-  private eligible(uri: vscode.Uri) {
+  eligible(uri: vscode.Uri) {
     const folder = vscode.workspace.getWorkspaceFolder(uri);
-    if (!/\.[ch]$/i.test(uri.path) || !folder) return false;
-    const scope = this.scope(folder), relative = vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
-    return (!scope.included.length || scope.included.some(matcher => matcher.match(relative))) &&
-      !scope.excluded.some(matcher => matcher.match(relative));
+    return !!folder && /\.[ch]$/i.test(uri.path) && this.scope(folder).matches(vscode.workspace.asRelativePath(uri, false));
   }
   private remove(uri: vscode.Uri) {
     this.cancelActiveAnalysis();

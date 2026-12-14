@@ -12,13 +12,14 @@ function buildService(files: Record<string, string>, folders = ['file:///p']) {
   const disposable = { dispose() {} }, emitter = { event: () => disposable, fire() {} };
   const uri = (value: string) => ({ toString: () => value, path: new URL(value).pathname });
   let applied: any;
+  const exclude = ['**/build/**'];
   const previews: string[] = [], picks: any[][] = [], reads: string[] = [];
   const workspace = { ready: Promise.resolve(), sourceFiles: new Map([['file:///p/App/a.c', { uri: 'file:///p/App/a.c' }]]), changed: emitter,
     get buildSourceUris() { return [...this.sourceFiles.keys()]; },
     buildPending:false,setBuildProfile: async (profile: unknown) => { if(profile)assert.equal(workspace.buildPending,true,'AI stays pending while a selected configuration is refreshed');workspace.buildPending=false;applied = profile; } };
   const vscode = { FileType: { File: 1, Directory: 2, SymbolicLink: 64 }, Uri: { parse: uri },
     workspace: { workspaceFolders: folders.map((name, index) => ({ uri: uri(name), name, index })),
-      getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
+      getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === 'exclude' ? exclude : fallback }),
       onDidChangeConfiguration: () => disposable, onDidChangeWorkspaceFolders: () => disposable,
       createFileSystemWatcher: () => ({ ...disposable, onDidCreate: () => disposable, onDidChange: () => disposable, onDidDelete: () => disposable }),
       fs: {
@@ -36,7 +37,7 @@ function buildService(files: Record<string, string>, folders = ['file:///p']) {
   runInNewContext(bundle, { module, exports: module.exports, Buffer, URL, process, performance, __dirname: process.cwd() + '/src', setTimeout, clearTimeout, require: Object.assign((name: string) => name === 'vscode' ? vscode : require(name), { resolve: require.resolve }) });
   const context = { subscriptions: [], workspaceState: { get: (key: string) => saved.get(key), update: async (key: string, value: unknown) => saved.set(key, value) } };
   const service = module.exports.registerBuildConfigurations(context, workspace);
-  return { service, commands, saved, vscode, previews, picks, reads, get applied() { return applied; }, get label() { return (workspace as any).buildStatus.label as string; } };
+  return { service, commands, saved, vscode, previews, picks, reads, exclude, get applied() { return applied; }, get label() { return (workspace as any).buildStatus.label as string; } };
 }
 
 for (const kind of ['make', 'compilation-database']) test(`${kind}: discovery stays read-only and selection applies only a proven entry`, async () => {
@@ -50,6 +51,10 @@ for (const kind of ['make', 'compilation-database']) test(`${kind}: discovery st
     assert.equal((h.applied as any).units[0].sourceUri, 'file:///p/App/a.c');
     assert.equal((h.applied as any).entry.dialect,kind);
     assert.equal((h.applied as any).units[0].macroActions[0].replacement, '1');
+    const fingerprint = (h.applied as any).fingerprint;
+    h.exclude[0] = 'build';
+    await service.refresh(true);
+    assert.equal((h.applied as any).fingerprint, fingerprint, 'shortening a folder rule preserves the build cache');
     assert.equal(saved.size, 1);
     const reads = h.reads.length; await service.refresh(); assert.equal(h.reads.length, reads);
     const previousPreviews=previews.length;vscode.workspace.workspaceFolders=[];

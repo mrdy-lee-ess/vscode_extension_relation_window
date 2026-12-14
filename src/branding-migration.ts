@@ -28,7 +28,7 @@ export async function migrateSettings(properties: Record<string, { scope?: strin
   };
   for (const [fullKey, schema] of Object.entries(properties)) {
     // Hidden legacy analysis keys are read in place; VS Code rejects writes to
-    // excluded configuration properties. New Smart Analysis keys replace them.
+    // excluded configuration properties.
     if (schema.included === false) continue;
     const key = fullKey.slice('dynsight.'.length);
     await move(key, vscode.ConfigurationTarget.Global, 'globalValue');

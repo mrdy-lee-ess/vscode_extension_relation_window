@@ -138,7 +138,7 @@ function renderCopilot(ai: Diagnostics['copilot']) {
   if (ai.excluded) copilotProgress.append(el('span', 'muted', `Excluded by path: ${ai.excluded}`));
   if (total) copilotProgress.append(el('span', 'muted', `Candidates: ${ai.candidates} · No candidate in supplied context: ${ai.notFound} · Context limited: ${ai.contextLimited}`));
   copilotProgress.title = 'Coverage of detected callback sites in the current saved index. Failed sites remain pending. Processing every site does not prove every runtime target was found.';
-  if (ready && !total && ai.excluded) copilotProgress.title = 'Callback sites exist outside the AI scope. Check Smart Analysis Include and Exclude. No AI requests were sent.';
+  if (ready && !total && ai.excluded) copilotProgress.title = 'Callback sites exist outside the AI scope. Check Include and Exclude. No AI requests were sent.';
   if (ai.state === 'analyzing' || ai.automatic) stop();
 }
 const divider = el('div', 'divider'); divider.tabIndex = 0;

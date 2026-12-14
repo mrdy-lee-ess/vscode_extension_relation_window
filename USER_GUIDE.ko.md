@@ -55,42 +55,49 @@
 
 1. **Include** (`dynsight.include`)에서 **Select folders…** 링크를 누릅니다.
 2. **Add folders…** 항목에서 `App`과 `Drivers`를 선택합니다.
-3. 검토 목록에 `App/**`, `Drivers/**`가 있는지 확인합니다. `/**`는 그 폴더 아래 전체라는 뜻입니다.
+3. 검토 목록에 `./App`, `./Drivers`가 있는지 확인합니다. 폴더 선택기와 탐색기는 선택한 폴더의 정확한 경로를 자동으로 입력합니다.
 4. 기존에 `**`처럼 전체를 선택하는 규칙이 있다면 제거해야 범위가 좁아집니다.
 5. **Apply**를 누릅니다.
-6. **Exclude**도 확인하세요. **Include에 있어도 Exclude에 걸리면 분석하지 않습니다.** 필요한 공통 헤더와 라이브러리는 일반 분석 범위에 포함해야 합니다.
+6. **Exclude**도 확인하세요. **Include에 있어도 Exclude에 걸리면 분석하지 않습니다.** 필요한 공통 헤더와 라이브러리는 분석 범위에 포함해야 합니다.
 
 **더 쉬운 방법:** 탐색기에서 폴더를 선택 → 우클릭 → **Dynsight → Add to Analysis Include** 또는 **Exclude from Analysis** → 목록 확인 → **Apply**.
 
 | 패턴 | 뜻 |
 | --- | --- |
-| `App/**` | 열린 폴더 바로 아래 App의 모든 하위 파일 |
-| `Drivers/**` | Drivers의 모든 하위 파일 |
-| `**/generated/**` | 어느 깊이에 있든 generated 폴더 아래 파일 |
-| `**/build/**` | 모든 build 폴더 아래 파일 |
+| `App` | 모든 깊이의 App 폴더와 그 아래 파일 |
+| `./App` | 최상위 App 폴더와 그 아래 파일 |
+| `./App/control` | 최상위 App 바로 아래의 control 폴더와 그 아래 파일 |
+| `mock*/` | 어느 깊이에서든 이름이 mock으로 시작하는 폴더와 그 아래 파일 |
+| `Tools/Polyspace/` | 어느 깊이에서든 Tools 바로 아래의 Polyspace 폴더와 그 아래 파일 |
+
+Include와 Exclude에 폴더명만 입력하면 같은 이름의 폴더를 모두 찾습니다. 폴더 패턴은 끝에 `/`를 붙이세요. `mock*`은 기존처럼 파일 이름을 찾는 glob입니다. 저장해 둔 `**/App/**`, `App/**` 등의 glob은 그대로 사용할 수 있습니다.
 
 경로는 **열린 워크스페이스 폴더 기준**이며 Windows에서도 `/`를 씁니다. WSL에서는 실제 경로의 대소문자를 맞추세요. 폴더 패턴 안에 다른 파일이 있어도 기본 소스 분석은 C/H 파일을 대상으로 합니다.
 
-> **Exclude 기본값 주의:** 기본적으로 test/mock, `third*`, build/coverage, Polyspace 및 일부 도구 출력 폴더를 제외합니다. 직접 저장한 Exclude 목록은 기본 목록을 **대체**합니다. 기존 기본값을 유지하며 추가하려면 폴더 선택기의 검토 목록에서 추가하세요. `[]`로 저장하면 변경 가능한 기본 제외를 해제합니다. `.git`, `node_modules`, `.vscode-test`는 항상 제외합니다.
+직접 저장한 **Exclude** 목록은 다음 기본 규칙 23개를 **대체**합니다. 기존 기본값을 유지하며 추가하려면 폴더 선택기의 검토 목록에서 추가하세요. `[]`로 저장하면 변경 가능한 기본 제외를 해제합니다. `.git`, `node_modules`, `.vscode-test`는 항상 제외합니다.
+
+| 용도 | 기본 Exclude 규칙 |
+| --- | --- |
+| 테스트·모의 코드 | `unit_test*/`, `unit-test*/`, `unittest*/`, `test`, `tests`, `mock*/` |
+| 테스트 프레임워크 | `[Uu]nity/`, `[Cc][Mm]ock*/`, `[Cc]pp[Uu][Tt]est/` |
+| 외부 코드 | `third*/` |
+| 빌드·측정 산출물 | `build`, `CMakeFiles`, `cmake-build-*/`, `coverage` |
+| Polyspace | `[Pp]oly[Ss]pace*/`, `POLYSPACE*/` |
+| 컴파일·목록 출력 | `[Oo]bj/`, `[Oo]bjects/`, `[Ll]istings/` |
+| IAR 탐색·정적 분석 정보 | `BrowseInfo`, `C-STAT` |
+| EWARM 하위의 IAR 출력 | `EWARM/**/List/`, `EWARM/**/Exe/` |
 
 ### B. 매크로와 콜백을 더 자세히 분석하기
 
 1. 먼저 기본 함수 관계가 보이는지 확인합니다.
-2. **Smart Analysis: Include**의 **Select folders…** 링크에서 `App/control`처럼 필요한 작은 폴더를 선택하고 저장합니다.
+2. 위에서 설정한 **Include / Exclude**를 확인합니다. 색인, 파일 변경 감시, 매크로·콜백 분석과 AI에 같은 범위를 사용합니다.
 3. **Smart Analysis: Macro**는 체크된 상태로 둡니다. 매크로 확장과 로컬 함수 포인터·콜백 추론을 함께 켭니다.
 4. 로컬 분석만 필요하면 **Smart Analysis: AI**는 끈 상태로 둡니다.
 5. 기본 탐색이 준비된 뒤 상세 분석 결과가 추가되는지 확인합니다.
 
-**두 Include의 차이는 꼭 확인하세요.**
+**Include**를 비우면 제외 규칙과 경로 목록 관리 예산을 적용한 전체 C/H 파일이 대상입니다. 큰 프로젝트에서는 필요한 폴더와 공통 헤더부터 선택하세요. 기본 탐색만 필요하면 **Macro**와 **AI**를 모두 끄세요.
 
-| 항목 | 무엇을 정하나요? | 빈 목록 `[]`의 뜻 |
-| --- | --- | --- |
-| 일반 **Include** | 기본적으로 읽을 C/H 파일 | Exclude와 경로 목록 관리 예산을 적용한 전체 범위 |
-| **Smart Analysis: Include** | 그 안에서 추가 분석할 파일 | 새 프로젝트에서는 매크로·AI 추가 분석 안 함 |
-
-전체 색인 파일에 추가 분석을 하려면 Smart Analysis Include에 `["**"]`를 사용합니다. 큰 프로젝트는 작은 폴더부터 시작하면 분석 부담을 줄일 수 있습니다. **Smart Analysis: Exclude**가 추가 분석 범위에서 우선합니다. 이 항목에 제외해도 일반 색인에 있는 파일의 기본 탐색은 유지됩니다.
-
-기존 버전의 상세 분석·Copilot 경로는 새 Smart Analysis Include를 명시적으로 저장하기 전까지 유지됩니다. 새 Include를 저장하면 빈 목록도 새 범위로 적용됩니다. 외부 헤더의 색인된 정의는 참고하지만, 외부 함수 본문을 자동으로 모두 따라가지는 않습니다.
+이전 버전의 Smart Analysis·상세 분석·Copilot 경로는 별도 범위로 적용되지 않습니다. 통합으로 기존 AI 허용 범위가 넓어지면 소스를 전송하기 전에 확인창이 표시됩니다. **Use Include and Exclude**를 선택하면 이 작업공간에서는 이후 경로 변경도 AI에 적용됩니다. 취소하면 AI 분석이 일시 중지됩니다.
 
 ### C. 보기 편하게 화면 바꾸기
 
@@ -112,13 +119,11 @@
 
 처음에는 위의 화면 설정만 사용해도 됩니다. JSON을 쓰려면 명령 팔레트에서 **Preferences: Open Workspace Settings (JSON)** 명령을 엽니다. 기존 설정을 지우지 말고 필요한 항목만 합치세요.
 
-아래 예시는 **App과 Drivers를 기본 분석하고, App/control만 로컬 추가 분석**합니다. AI는 사용하지 않습니다.
+아래 예시는 **App과 Drivers를 색인하고 두 폴더 모두에서 매크로와 콜백을 로컬로 분석**합니다. AI는 사용하지 않습니다.
 
 ```json
 {
-  "dynsight.include": ["App/**", "Drivers/**"],
-  "dynsight.smartAnalysis.include": ["App/control/**"],
-  "dynsight.smartAnalysis.exclude": ["App/control/generated/**"],
+  "dynsight.include": ["./App", "./Drivers"],
   "dynsight.smartAnalysis.macro": true,
   "dynsight.smartAnalysis.ai": false
 }
@@ -143,10 +148,8 @@
 | **Salgu: Enabled** · `dynsight.salgu.enabled` | **켜짐** — 살구와 함께합니다. 끄면 애니메이션과 코드 안내가 모두 사라집니다. |
 | **Salgu: Automatic** · `dynsight.salgu.automatic` | **켜짐** — 창이 활성 상태이고 Relation이 보이면 3~7분 간격으로 찾아옵니다. 끄면 제목줄의 **Salgu** 버튼으로만 부를 수 있습니다. |
 | **Salgu: Code Guide** · `dynsight.salgu.codeGuide` | **켜짐** — Relation 제목줄의 **Salgu** 또는 움직이는 살구를 눌러 기준 심볼의 호출·참조, 변수 읽기·쓰기, 정의·선언 위치나 분석 상태를 영어로 확인합니다. 위치를 누르면 해당 줄이 열립니다. 로컬 분석 결과만 사용하며 AI 요청은 보내지 않습니다. |
-| **Include** · `dynsight.include` | **`[]`** — 기본적으로 읽을 C/H 범위입니다. 비우면 제외 규칙과 제한 안에서 전체를 읽습니다. |
-| **Exclude** · `dynsight.exclude` | **기본 제외 목록** — 기본 분석에서 빼는 폴더입니다. Include보다 우선합니다. 저장 목록은 기본 목록을 대체합니다. |
-| **Smart Analysis: Include** · `dynsight.smartAnalysis.include` | **`[]`** — 매크로·콜백·AI 추가 분석을 할 파일입니다. |
-| **Smart Analysis: Exclude** · `dynsight.smartAnalysis.exclude` | **`[]`** — 추가 분석만 건너뛸 경로입니다. 일반 범위에서 제외하지 않으면 기본 탐색은 됩니다. |
+| **Include** · `dynsight.include` | **`[]`** — 색인·변경 감시·Macro·AI의 공통 범위입니다. 비우면 제외 규칙과 제한 안에서 전체 C/H 파일을 읽습니다. |
+| **Exclude** · `dynsight.exclude` | **기본 제외 목록** — 공통 범위에서 뺄 경로입니다. Include보다 우선합니다. 저장 목록은 기본 목록을 대체합니다. |
 | **Smart Analysis: Macro** · `dynsight.smartAnalysis.macro` | **켜짐** — 지정 범위 안에서 로컬 매크로 확장과 콜백 전파를 수행합니다. |
 | **Smart Analysis: AI** · `dynsight.smartAnalysis.ai` | **꺼짐** — 미해결 콜백의 AI 후보를 요청합니다. Macro와 별도로 켤 수 있습니다. |
 | **Skip Inactive** · `dynsight.skipInactive` | **켜짐** — 확실히 비활성인 조건부 분기를 숨깁니다. 판단 불가능한 분기는 남깁니다. |
@@ -262,7 +265,7 @@ Relation에 포커스가 있을 때 **Backspace**를 누르면 최근 가지 확
 
 ### 먼저 로컬 결과 확인하기
 
-**Settings → Smart Analysis: Include → Select folders…**에서 호출 코드가 있는 폴더를 고르세요. 새 프로젝트에서는 이 범위가 비어 있습니다. **Smart Analysis: Macro**를 켜 두면 선택한 범위에서 매크로를 펼치고 함수 포인터와 구조체 콜백을 로컬에서 추론합니다. **AI**는 기본적으로 꺼져 있으며 로컬 추론에 필요하지 않습니다.
+**Settings → Include → Select folders…**에서 호출 코드와 필요한 헤더가 있는 폴더를 고르세요. Include를 비우면 Exclude 규칙을 통과한 모든 색인 파일이 대상입니다. **Smart Analysis: Macro**를 켜 두면 선택한 범위에서 매크로를 펼치고 함수 포인터와 구조체 콜백을 로컬에서 추론합니다. **AI**는 기본적으로 꺼져 있으며 로컬 추론에 필요하지 않습니다.
 
 **Include Function Arguments**를 켜면 위 예시의 `schedule`처럼 함수를 인자로 넘기는 위치도 표시합니다. 이 옵션을 꺼도 명시적 등록과 콜백 추론 결과는 볼 수 있습니다.
 
@@ -279,12 +282,12 @@ Relation에 포커스가 있을 때 **Backspace**를 누르면 최근 가지 확
 
 Copilot은 VS Code 모델 API를 사용하고, Claude Code·Codex는 설치된 확장에 포함된 실행 엔진을 자동으로 찾아 기존 로그인을 사용합니다. 기존 채팅창에 메시지를 입력하는 방식은 아닙니다. 제공자를 바꾸면 이전 요청이 끝난 뒤 새 요청을 시작합니다. WSL·SSH에서는 해당 환경에서 사용할 수 있는 확장이 필요합니다. 실패하면 선택한 확장의 로그인·업데이트 상태를 확인한 뒤 **Analyze Callbacks with AI**로 재개하세요. 기존 Copilot 사용 여부는 새 AI 설정을 명시적으로 저장하기 전까지 적용됩니다.
 
-1. **Smart Analysis: Include**에 분석할 폴더를 저장합니다.
+1. **Include / Exclude**에서 AI가 사용할 수 있는 파일 범위를 확인합니다. Include를 비우면 제외 규칙을 통과한 모든 색인 파일이 대상입니다.
 2. **Smart Analysis: AI**를 체크한 뒤 첫 번째 목록에서 사용할 확장을 고릅니다.
 3. 바로 이어지는 두 번째 목록에서 모델 이름 또는 **Default model**을 고릅니다. ID를 입력하지 않습니다. 선택은 두 단계를 마친 뒤 저장합니다.
 4. 색인이 준비되면 미해결 콜백을 하나씩 분석합니다. 유효한 기존 결과는 재사용합니다. 저장·재색인·모델/범위 변경도 필요한 결과의 분석을 시작합니다.
 
-> **전송 범위:** 관련 소스 일부를 선택한 AI 제공자·모델로 보내며 계정 사용량 한도가 적용됩니다. 호출 위치는 Smart Analysis 범위 안이어야 하지만 근거 코드는 다른 색인 파일에서도 수집할 수 있습니다. 로컬 분석만 쓰려면 AI를 끄세요.
+> 관련 소스 일부를 선택한 AI 제공자·모델로 보내며 계정 사용량 한도가 적용됩니다. 호출 위치와 근거 코드는 모두 색인 범위에 있어야 하며, 다른 색인 파일도 근거로 사용할 수 있습니다. 로컬 분석만 쓰려면 AI를 끄세요.
 
 **Stop analysis / Dynsight: Stop AI Analysis**는 완료 결과를 남기고 이 세션의 자동 요청을 멈춥니다. **Dynsight: Analyze Callbacks with AI**, 설정 다시 켜기, 모델/범위 변경으로 재개합니다. 요청 실패도 자동 반복하지 않고 일시 중단합니다.
 
@@ -329,7 +332,7 @@ Relation 하단의 **Build**를 누르면 현재 적용한 링커 MAP과 컴파�
 
 스크립트나 Make, 컴파일러를 실제 실행하지 않고 정적으로 읽습니다. 임의 셸 로직·생성기·컴파일러 기본 설정·최종 링크 포함 여부는 완전히 확인하지 못할 수 있습니다. `build membership unknown`은 해당 파일의 빌드 조건을 신뢰성 있게 정하지 못했다는 뜻입니다. 미리보기의 파일·줄·미해결 식을 확인하세요.
 
-빌드 선택은 일반 Include/Exclude나 Smart Analysis 범위를 넓히지 않습니다. 필요한 헤더가 밖에 있으면 범위를 직접 조정하세요. 헤더 정의가 여러 소스 문맥에 속하면 해당 소스를 선택합니다. 빌드 설정 변경은 AI 문맥과 저장한 수동 대상의 재검토를 요구할 수 있습니다.
+빌드 선택은 Include/Exclude 범위를 넓히지 않습니다. 필요한 헤더가 밖에 있으면 범위를 직접 조정하세요. 헤더 정의가 여러 소스 문맥에 속하면 해당 소스를 선택합니다. 빌드 설정 변경은 AI 문맥과 저장한 수동 대상의 재검토를 요구할 수 있습니다.
 
 ## 9. 문제 해결
 
@@ -345,10 +348,10 @@ WSL에서 분석 워커의 JS 힙 상한은 1,872MiB이고, 분석 보호 기준
 | --- | --- |
 | 아무것도 안 나옴 | C/H 폴더 열기 → **Open Relation and Context** → 색인 완료 대기 → 함수 이름 클릭 |
 | 편집기에서 다른 함수를 눌러도 트리가 그대로임 | **Pinned · Follow paused**를 눌러 **Following selection**으로 전환 |
-| 함수나 헤더가 빠짐 | 일반 Include/Exclude 확인. 기본 test·`third*` 제외도 확인 |
-| 매크로·콜백이 안 나옴 | Smart Analysis Include가 비어 있지 않은지, Macro가 켜져 있는지 확인 |
-| AI가 시작되지 않음 | 체크박스·모델·범위 확인. 중단했다면 **Analyze Callbacks with AI** 실행 |
-| 분석이 느림 | Smart Analysis를 작은 폴더로 줄이고 트리 깊이를 낮춤. 필요하면 **Stop local**로 중단 |
+| 함수나 헤더가 빠짐 | Include/Exclude 확인. 기본 `test`·`third*/` 제외도 확인 |
+| 매크로·콜백이 안 나옴 | 필요한 소스와 헤더가 색인에 있고 **Macro**가 켜져 있는지 확인 |
+| AI가 시작되지 않음 | AI 체크박스·모델·Include/Exclude와 범위 확대 안내 확인. 중단했다면 **Analyze Callbacks with AI** 실행 |
+| 분석이 느림 | Include/Exclude로 분석할 파일을 줄이고 트리 깊이를 낮춤. 필요하면 **Stop local**로 중단 |
 | Local 분석이 중단됨 | 명령 팔레트의 **Dynsight: Resume Local Analysis**로 재개. 제한 이유도 확인 |
 | 업데이트 후 Rebuild 안내 | 메시지의 이유 확인 후 필요하면 **Rebuild index**. 확장 버전 번호만으로 항상 재색인하는 것은 아님 |
 | 이전 확장과 충돌함 | 아래 설치 안내의 이전 버전 제거 절차 확인 |

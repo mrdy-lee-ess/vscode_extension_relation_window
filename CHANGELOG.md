@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.122
+
+- Use the same **Include** and **Exclude** rules for indexing, file watching, local macro and callback analysis, and AI. Dynsight asks for confirmation before expanding existing AI access.
+- Type `App` for matching folders at any depth, `./App` for the top-level folder or `mock*/` for a folder pattern. The folder picker saves exact paths. Existing globs keep their meaning.
+- A file excluded during analysis now leaves the index even if a previous edit is still being processed.
+
 ## 0.1.121
 
 - Added regression tests for symbol search when resizing the panel, reopening results with the keyboard and clicking the last result in a short panel. The extension behaves the same as 0.1.120.

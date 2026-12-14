@@ -50,19 +50,19 @@ Opening the **Dynsight** panel for the first time starts index preparation. Once
 
 1. Find **Include** (`dynsight.include`) and click **Select folders…**.
 2. Choose **Add folders…**, select your `App` and `Drivers` folders, then return to the review list.
-3. Check the list and click **Apply**. Rules such as `App/**` mean “everything under App.” Remove an existing `**` rule if you want to narrow the scope.
-4. In **Exclude**, review folders that should be skipped. **Exclude always wins.** Needed shared headers must remain inside the general analysis scope.
+3. The picker fills in the selected paths, such as `./App` and `./Drivers`. Remove an existing `**` rule if you want to narrow the scope, then click **Apply**.
+4. In **Exclude**, review folders that should be skipped. **Exclude always wins.** Keep any shared headers you need in scope.
 
 **Easiest alternative:** Select folders in Explorer, right-click → **Dynsight → Add to Analysis Include / Exclude from Analysis**, review, then **Apply**. **Esc** cancels without saving.
 
 ### Recipe B — Enable local macro and callback analysis
 
 1. First verify that ordinary function navigation works.
-2. Find **Smart Analysis: Include** and click **Select folders…**. Choose a small relevant folder, such as `App/control`, and save it.
+2. Review **Include** and **Exclude** from Recipe A. Indexing, file watching, Macro and AI use these same paths.
 3. Leave **Smart Analysis: Macro** checked. It enables local macro expansion and callback propagation together.
 4. Leave **Smart Analysis: AI** unchecked if you only want local analysis. Watch the detailed-analysis status as additional relationships appear.
 
-> **Two different Include lists:** General **Include = empty** means all C/H files subject to exclusions and discovery limits. **Smart Analysis: Include = empty** disables the extra analysis in new workspaces. To select all indexed files for Smart Analysis, use `["**"]`. Existing legacy scopes stay effective until the new Smart Analysis Include is explicitly saved.
+> An empty **Include** selects all C/H files subject to exclusions and discovery limits. For basic navigation only, turn off both **Macro** and **AI**.
 
 ### Recipe C — Make the screen easier to read
 
@@ -79,7 +79,7 @@ Explicit Combined alignment also moves Terminal and other bottom-panel views bec
 
 ### Recipe D — Enable optional AI suggestions
 
-1. Choose **Smart Analysis: Include** folders first.
+1. Review **Include** and **Exclude** before enabling AI. An empty Include makes every indexed file eligible.
 2. Check **Smart Analysis: AI**, then choose an extension in the first list.
 3. Choose a model by name, or **Default model**, in the next list. Both choices are saved together. Cancel leaves the newly enabled checkbox off.
 4. Eligible unresolved callbacks are analyzed one at a time. **Stop AI Analysis** pauses requests for this session; **Analyze Callbacks with AI** resumes them.
@@ -105,11 +105,9 @@ Names below match the English Settings screen; exact keys work in any VS Code la
 | Salgu: Enabled · `dynsight.salgu.enabled` | **On** — Turn off to hide Salgu and the code guide. |
 | Salgu: Automatic · `dynsight.salgu.automatic` | **On** — Visits every 3–7 minutes while Relation is visible and VS Code is active. Turn off to use the header button on demand. |
 | Salgu: Code Guide · `dynsight.salgu.codeGuide` | **On** — Click **Salgu** in the Relation header or click the animated cat to ask about the root symbol. Explore callers, callees, references, variable reads and writes, definitions, declarations or index status. Select a result to open its source line. The guide uses the local index and sends no AI requests. |
-| Include · `dynsight.include` | **`[]`** — Selects general C/H scope. Empty means all subject to exclusions and limits. |
-| Exclude · `dynsight.exclude` | **Built-in list** — Skips test/mock, third-party and build/tool output folders. A saved list replaces the defaults; `[]` disables the configurable defaults. |
-| Smart Analysis: Include · `dynsight.smartAnalysis.include` | **`[]`** — Chooses files for extra Macro/AI work inside the general scope. |
-| Smart Analysis: Exclude · `dynsight.smartAnalysis.exclude` | **`[]`** — Skips extra analysis in these paths while retaining basic navigation. |
-| Smart Analysis: Macro · `dynsight.smartAnalysis.macro` | **On** — Expands macros and propagates local callback targets within Smart Analysis scope. |
+| Include · `dynsight.include` | **`[]`** — Selects C/H files for indexing, file watching, Macro and AI. Empty means all subject to exclusions and limits. |
+| Exclude · `dynsight.exclude` | **Built-in list** — Overrides Include and skips test/mock, third-party and build/tool output folders. A saved list replaces the defaults. Use `[]` to disable the configurable defaults. |
+| Smart Analysis: Macro · `dynsight.smartAnalysis.macro` | **On** — Expands macros and propagates local callback targets across indexed files. |
 | Smart Analysis: AI · `dynsight.smartAnalysis.ai` | **Off** — Requests AI candidates for eligible unresolved callbacks. |
 | Skip Inactive · `dynsight.skipInactive` | **On** — Hides provably inactive branches; unknown conditions remain visible. |
 | Callee Sort · `dynsight.calleeSort` | **`name`** — Sorts Callees by name or first source location. |
@@ -121,9 +119,7 @@ For JSON users, open **Preferences: Open Workspace Settings (JSON)** and merge o
 
 ```json
 {
-  "dynsight.include": ["App/**", "Drivers/**"],
-  "dynsight.smartAnalysis.include": ["App/control/**"],
-  "dynsight.smartAnalysis.exclude": ["App/control/generated/**"],
+  "dynsight.include": ["./App", "./Drivers"],
   "dynsight.smartAnalysis.macro": true,
   "dynsight.smartAnalysis.ai": false
 }
@@ -137,10 +133,10 @@ Replace sample paths with your project's paths. Omitting **Exclude** retains its
 | --- | --- |
 | Nothing appears | Open a C/H folder, run **Open Relation and Context**, wait for indexing, click a symbol. |
 | Tree stays on another function | Click **Pinned · Follow paused** to resume **Following selection**. |
-| A function or shared header is missing | Check general Include/Exclude first. Exclude takes priority; default rules also skip test and `third*` folders. |
-| Macros/callbacks are missing | Check Smart Analysis Include and Macro. Extra analysis needs a nonempty scope. Inspect partial-result reasons in Diagnostics. |
-| AI does not start | Check its checkbox, model and nonempty scope. Run **Analyze Callbacks with AI** after a pause. |
-| Analysis is slow | Start with a smaller Smart Analysis folder and shallower tree depth. **Stop local** pauses local work; **Resume Local Analysis** resumes it. |
+| A function or shared header is missing | Check Include/Exclude first. Exclude takes priority. Default rules also skip folders matching `test` and `third*/`. |
+| Macros/callbacks are missing | Check that the sources and headers are indexed and **Macro** is on. Inspect partial-result reasons in Diagnostics. |
+| AI does not start | Check the AI checkbox, model, Include/Exclude and any request to confirm a wider scope. Run **Analyze Callbacks with AI** after a pause. |
+| Analysis is slow | Narrow Include/Exclude and reduce tree depth. **Stop local** pauses local work. **Resume Local Analysis** resumes it. |
 | Update asks for Rebuild | Read the reason. A changed analysis version can require a rebuild; the extension version alone does not. Rebuild when the prompt requires it. |
 | Need to report a problem | Use **Dynsight: Report Issue**; review the draft and attachments before submitting. |
 
@@ -232,13 +228,14 @@ all local analysis. Diagnostics shows cache state and parse/relation counters.
 
 Use the single **Smart Analysis: AI** setting. Checking it opens **1/2: choose an installed Copilot / Claude Code / Codex extension**, followed immediately by **2/2: choose its model**. Choose display names from a list; Claude Code/Codex also offer **Default model**. Only the completed pair is saved. Cancelling setup leaves a newly enabled checkbox off. Use **Choose or change AI extension and model…** in the same setting, or **Dynsight: Configure Smart Analysis AI**, to change the pair. **Only the selected provider receives requests; failures never trigger another provider.** Sign in to that extension first. No separate CLI, executable path or typed model ID is needed.
 
-Copilot uses VS Code's Language Model API. Claude Code and Codex use the installed extension's bundled engine and existing login, rather than typing into an existing chat panel. Requests still receive bounded snippets in a temporary folder with the existing validation and cancellation limits. Changing providers cancels the old request and waits for it to end before starting the new one. WSL/SSH requires a compatible extension in that environment. Fix login/update errors in the selected extension and run **Analyze Callbacks with AI** to resume. Existing Copilot settings and command IDs remain compatible.
+Copilot uses VS Code's Language Model API. Claude Code and Codex use the installed extension's bundled engine and existing login, rather than typing into an existing chat panel. Requests still receive bounded snippets in a temporary folder with the existing validation and cancellation limits. Changing providers cancels the old request and waits for it to end before starting the new one. WSL/SSH requires a compatible extension in that environment. Fix login/update errors in the selected extension and run **Analyze Callbacks with AI** to resume. Existing Copilot model settings and command IDs remain compatible.
 
-Enable **Smart Analysis: AI**, choose an extension and model in its guided picker, and explicitly
-choose **Smart Analysis: Include** paths. Invocation files must be indexed,
-included in the shared Smart Analysis scope and outside its exclusions. Empty
-Smart Analysis Include permits no requests. Paths are not copied from general
-Include. AI works independently of the **Macro** switch.
+Review **Include** and **Exclude** before enabling **Smart Analysis: AI**.
+An empty Include makes every indexed file eligible for AI analysis.
+AI works independently of the **Macro** switch.
+If you already use AI and the new shared scope would expand its access,
+Dynsight asks for confirmation before sending source from the wider scope.
+Choose **Use Include and Exclude** to apply these rules and future changes to AI in this workspace. Cancel to pause AI.
 
 When enabled, analysis starts automatically once the saved index is ready. Startup,
 saved source changes, Rebuild, and model/scope changes analyze missing eligible
@@ -256,8 +253,8 @@ can support analysis after local detailed analysis is stopped or reaches a limit
 Save modified sources first.
 
 Relevant source snippets are sent to your selected AI provider/model. Supporting code
-may come from other indexed paths, even when only the invocation file is inside
-Smart Analysis Include. Account limits and organization policies apply. Source comments
+may come from other indexed files in the same scope.
+Account limits and organization policies apply. Source comments
 and strings are analysis data. Dynsight uses bounded snippets, not chat history or
 an Agent's whole-project search. Missing context is reported as **More context
 needed**; **No target found in provided context** does not prove no target exists.
@@ -285,9 +282,7 @@ callback propagation engine. AI and user overlays never enter the Worker cache.
 
 ```json
 {
-  "dynsight.include": ["App/**", "Drivers/**"],
-  "dynsight.smartAnalysis.include": ["App/**"],
-  "dynsight.smartAnalysis.exclude": ["App/Generated/**"],
+  "dynsight.include": ["./App", "./Drivers"],
   "dynsight.smartAnalysis.macro": true,
   "dynsight.smartAnalysis.ai": true
 }
@@ -295,7 +290,17 @@ callback propagation engine. AI and user overlays never enter the Worker cache.
 
 ## Choose which files to analyze
 
-Only C/H files are analyzed. Patterns are relative to each workspace folder; use `/` even on Windows. For a folder and everything inside it, write `App/**`, not just `App`.
+Only C/H files are analyzed. Enter a folder name in Include or Exclude to match that name at any depth. Use `./` for an exact path relative to the workspace folder. The folder picker and Explorer automatically use this form for selected folders. Use `/` even on Windows.
+
+| Rule | Folders and files selected |
+| --- | --- |
+| `App` | Every App folder and its contents at any depth |
+| `./App` | The top-level App folder and its contents |
+| `./App/control` | The control folder directly under the top-level App folder and its contents |
+| `mock*/` | All folders whose names start with mock and their contents at any depth |
+| `Tools/Polyspace/` | Every Polyspace folder directly under a Tools folder at any depth, including its contents |
+
+A trailing `/` marks a folder pattern. The file glob `mock*` keeps its original meaning. Saved globs such as `**/App/**` and `App/**` still work.
 
 | Include | Exclude | Result |
 | --- | --- | --- |
@@ -308,68 +313,70 @@ Only C/H files are analyzed. Patterns are relative to each workspace folder; use
 
 In Settings, add each pattern as a separate item. To edit JSON instead, run **Preferences: Open Workspace Settings (JSON)** and merge the following entries into the existing object. Keep your other settings.
 
-Analyze only App and Drivers, but omit generated code and tests:
+To analyze the top-level App and Drivers folders, omit generated code and tests with these rules.
 
 ```json
 {
-  "dynsight.include": ["App/**", "Drivers/**"],
-  "dynsight.exclude": ["**/generated/**", "**/test/**"]
+  "dynsight.include": ["./App", "./Drivers"],
+  "dynsight.exclude": ["generated", "test"]
 }
 ```
 
-Analyze the full project except Polyspace and build output:
+To skip Tools/Polyspace and build folders at any depth, leave Include empty and set these exclusions.
 
 ```json
 {
   "dynsight.include": [],
-  "dynsight.exclude": ["**/Tools/Polyspace/**", "**/build/**"]
+  "dynsight.exclude": ["Tools/Polyspace/", "build"]
 }
 ```
 
-Other examples: `App/**/*.{c,h}` matches C/H files under App; `**/vendor/**` matches vendor folders at any depth. Paths are case-sensitive in WSL. Windows-hosted analysis ignores path casing.
+For more specific file patterns, `App/**/*.{c,h}` matches C/H files under the top-level App folder. Paths are case-sensitive in WSL. Windows-hosted analysis ignores path casing.
 
-Use **Select folders…** in the general Include/Exclude setting to avoid typing patterns. Choose **Add folders…**, select one or more folders (including nested folders), review the rules, then **Apply** to save and refresh analysis. Select a rule to remove it. **Esc** cancels without saving. **Analyze all C/H files** clears Include; adding folders to an empty Include restricts analysis to the selected paths. Existing broad globs such as `**` are preserved; remove those rules to narrow the scope. Matching folder exclusion rules appear beneath Include entries. Exclude also offers **Restore default exclusions**. Opening Settings from the picker discards staged changes and lets you edit arbitrary glob patterns directly.
+Use **Select folders…** in Include or Exclude to avoid typing patterns. Choose **Add folders…**, select one or more folders (including nested folders), review the rules, then **Apply** to save and refresh analysis. Select a rule to remove it. **Esc** cancels without saving. **Analyze all C/H files** clears Include. Adding folders to an empty Include restricts analysis to the selected paths. Existing broad globs such as `**` are preserved. Remove those rules to narrow the scope. Matching folder exclusion rules appear beneath Include entries. Exclude also offers **Restore default exclusions**. Opening Settings from the picker discards staged changes and lets you edit arbitrary glob patterns directly.
 
-Alternatively, select folders in Explorer and right-click **Dynsight → Add to Analysis Include / Exclude from Analysis**. This opens the same review before saving. Existing rules, including default exclusions, are retained when adding folders. Multi-root workspaces save each root's folder settings. These commands configure general indexing, separately from Smart Analysis Macro/AI scope.
+Alternatively, select folders in Explorer and right-click **Dynsight → Add to Analysis Include / Exclude from Analysis**. This opens the same review before saving. Existing rules, including default exclusions, are retained when adding folders. Multi-root workspaces save each root's folder settings. These commands update the scope for indexing, file watching, Macro and AI together.
 
 Selecting a workspace root for Include restores all C/H files using the normal discovery limit; selecting the root for Exclude excludes all files. Settings editing opens the selected root's folder settings when folder scope applies. Fixed exclusions are marked as always excluded and cannot be overridden by Include/Exclude settings.
 
 - `node_modules`, `.git` and `.vscode-test` are always excluded.
-- Default Exclude covers test folders (`unit_test*`, `unit-test*`, `unittest*`, `test`, `tests`, `mock*`), external code (`third*`) and build/coverage output (`build`, `CMakeFiles`, `cmake-build-*`, `coverage`) at any depth. Each uses a folder-subtree pattern such as `**/test/**`. A saved Exclude list replaces these defaults; save `[]` to disable them.
-- Firmware tool defaults also exclude `**/[Pp]oly[Ss]pace*/**`, `**/POLYSPACE*/**`, `**/[Oo]bj/**`, `**/[Oo]bjects/**`, `**/[Ll]istings/**`, `**/BrowseInfo/**`, `**/C-STAT/**`, `**/EWARM/**/List/**` and `**/EWARM/**/Exe/**`. These naming conventions are configurable; remove a rule if a project uses that name for runtime sources.
-- Test framework folders use `**/[Uu]nity/**`, `**/[Cc][Mm]ock*/**` and `**/[Cc]pp[Uu][Tt]est/**`, including frameworks outside test directories.
-- Debug/Release, generated code, MDK-ARM/EWARM project folders, SDK/HAL/BSP/RTOS and PlatformIO `.pio/libdeps` remain available unless another rule excludes them. `.pio/build` is already covered by `**/build/**`.
+- Saving your own Exclude list replaces the 23 default rules below. Save `[]` to disable these configurable exclusions.
+- Debug/Release, generated code, MDK-ARM/EWARM project folders, SDK/HAL/BSP/RTOS and PlatformIO `.pio/libdeps` remain available unless another rule excludes them. The `build` rule covers `.pio/build`.
 - `files.exclude`, `search.exclude` and `C_Cpp.files.exclude` do not configure this extension's analysis scope.
 - Definitions and references outside the scope are absent from Relation. Include shared headers and libraries if you need their relationships.
 - To restore full scope, empty Include and remove unwanted Exclude entries.
 
+| Purpose | Default Exclude rules |
+| --- | --- |
+| Tests and mocks | `unit_test*/`, `unit-test*/`, `unittest*/`, `test`, `tests`, `mock*/` |
+| Test frameworks | `[Uu]nity/`, `[Cc][Mm]ock*/`, `[Cc]pp[Uu][Tt]est/` |
+| External code | `third*/` |
+| Build and coverage output | `build`, `CMakeFiles`, `cmake-build-*/`, `coverage` |
+| Polyspace | `[Pp]oly[Ss]pace*/`, `POLYSPACE*/` |
+| Compiler output and listings | `[Oo]bj/`, `[Oo]bjects/`, `[Ll]istings/` |
+| IAR analysis data | `BrowseInfo`, `C-STAT` |
+| IAR output under EWARM | `EWARM/**/List/`, `EWARM/**/Exe/` |
+
 ## Smart Analysis
 
-Settings are ordered as **View → Include → Exclude → Smart Analysis Include /
-Exclude → Macro / AI → other options**. Only four path lists are shown.
-General Include/Exclude select the basic index. The shared Smart Analysis scope
-selects extra analysis within that index:
+Settings are ordered as **View → Include → Exclude → Smart Analysis Macro / AI → other options**.
+**Include** and **Exclude** select the files for indexing and all enabled analysis.
 
 - **Macro** expands macros and propagates local function-pointer and callback
-  targets together. It is enabled by default, but requires a nonempty scope.
+  targets together. It is enabled by default.
 - **AI** requests AI candidates for unresolved callbacks. It is off by
   default and runs independently of Macro.
 
-Use **Select folders…** or **Dynsight: Select Smart Analysis Folders**. An empty
-Include list disables both stages. `['**']` selects every indexed source.
-Smart Analysis Exclude takes priority. Cancel leaves the setting unchanged.
-Multi-root selection writes the chosen root's setting. Use forward slashes on
-all platforms. Unselected files keep basic navigation and explicit registrations;
-indexed headers still provide definitions. External function bodies are not
-pulled into local propagation automatically.
+Use **Select folders…** under Include or Exclude. An empty Include selects
+all C/H files subject to exclusions and discovery limits. Exclude takes priority.
+Include the headers and definitions you need. **Apply** saves the selection
+for the chosen workspace folder. **Esc** cancels.
 
-Saved legacy Macro Expansion Folders, Analyze Callbacks, Detailed Analysis
-Folders and Copilot paths remain effective until Smart Analysis Include is
-explicitly saved. They are hidden from the Settings UI. The old AI enable settings remain effective until Smart Analysis: AI is explicitly saved. Saving even an empty new
-Include replaces those path scopes for that root; Macro and AI switches
-remain independent. Legacy picker commands open the new shared selection.
-Changing a scope refreshes affected flow
-facts; increasing the scope may require parsing the affected files again.
+Older Smart Analysis, Macro Expansion Folders, Detailed Analysis Folders and
+Copilot path settings no longer define separate scopes. If unifying these
+paths would expand existing AI access, Dynsight asks for confirmation first.
+The old AI enable settings remain effective until you save **Smart Analysis: AI**.
+Changing the scope refreshes affected analysis and may require parsing newly included files.
 
 Local work keeps cumulative per-function bounds. Project work continues across
 accounting batches instead of spending the entire callback allowance on macros.
@@ -432,7 +439,7 @@ Hover over a function or focus it and press **Space** to check the evidence.
 - **Registration** identifies where code stores a function. **Registered candidate** identifies a possible target at an indirect call based on that registration.
 - **AI candidate** is a suggestion from the selected provider. **User confirmed** records a manual choice. Neither confirms runtime execution.
 
-To enable local inference, choose folders under **Smart Analysis: Include** and keep **Smart Analysis: Macro** on. **AI** is optional and off by default. Turn on **Include Function Arguments** to see `schedule` in this example. Registrations and inferred calls remain available with that display option off.
+To enable local inference, review **Include** and **Exclude** and keep **Smart Analysis: Macro** on. **AI** is optional and off by default. Turn on **Include Function Arguments** to see `schedule` in this example. Registrations and inferred calls remain available with that display option off.
 
 ## Settings and moving Context (v0.1.30)
 
@@ -538,15 +545,12 @@ notices apply. References and variable R/W filters retain their original meaning
 
 JSON setting: `"dynsight.includeFunctionArguments": true`.
 
-### Callback analysis and legacy settings
+### Callback analysis
 
-Use **Smart Analysis Include / Exclude** for new workspaces. Macro expansion and full
-callback propagation share this scope; **Include Function Arguments** remains a
-separate display preference. Explicit registrations and safe simple local
-candidates remain available outside detailed analysis.
-
-The deprecated `dynsight.analyzeCallbacks` switch applies only in the legacy
-compatibility path. Changing analysis modes can recreate affected flow facts.
+Use **Smart Analysis: Macro** to control macro expansion and full callback
+propagation for indexed files. **Include Function Arguments** remains a
+separate display preference. Explicit registrations and simple local
+candidates remain available when Macro is off.
 Uncertain conditions, unknown writes and omitted effects remain uncertain; turning
 analysis off does not turn a registration into proof of invocation.
 
@@ -662,8 +666,7 @@ the relevant getter, registration and table definitions when collecting a reprod
   callee effects, can fill the limit. Inspect the function/file location,
   `ordered-region` / `function-regions` / `reachable-regions` operation and
   `first omitted` storage in the notice. AI Analyze waits for local indexing and
-  can use a stable partial result. Smart Analysis Include / Exclude limit AI requests; general
-  Include/Exclude controls the local analysis scope that produced this warning.
+  can use a stable partial result. Include and Exclude control both local analysis and AI requests.
 - Object/function macros, nested argument expansion, stringizing, token pasting, variadics and literal indexed includes are supported. The popup shows the expansion chain and tinted effective code. Clicking a call still previews its original invocation in Context.
 - Local pointer initialization/assignment, pointer aliases, branches/loops, callback argument forwarding/registration/returns, static state, struct tables and arrays supply possible targets. Constant array indices stay separate; unknown indices collect possible entries.
 - Known object instances stay separate. Unknown pointer fields may merge by declaration and remain uncertain.
@@ -903,7 +906,7 @@ In **Diagnostics**, **Source parsing** covers source input and **Build preproces
 
 Dynsight reuses a header guard only along paths that already passed it. Each compile command has a budget for repeatedly exploring the same header under uncertain conditions. **Conditional include alternative limit** means some possible relationships may be missing. Direct includes and other commands can still run. Indirect call results for the affected command are marked incomplete.
 
-Run **Dynsight: Select Build Configuration**, or use **Build → Choose compiler settings…** in Relation, to choose an existing Makefile or shell/batch build entry. Discovery starts from the C/H files selected by general Include/Exclude and checks their parent directories up to the workspace root. It finds multiple module `.mk` files and follows actual include and script calls. A nearby `.mk` alone is not treated as proof that its options apply. Use **Choose build entry file…** when a nested entry was not discovered.
+Run **Dynsight: Select Build Configuration**, or use **Build → Choose compiler settings…** in Relation, to choose an existing Makefile or shell/batch build entry. Discovery starts from the C/H files selected by Include/Exclude and checks their parent directories up to the workspace root. It finds multiple module `.mk` files and follows actual include and script calls. A nearby `.mk` alone is not treated as proof that its options apply. Use **Choose build entry file…** when a nested entry was not discovered.
 
 The selected configuration is remembered for this workspace. A read-only preview shows each compile command, working directory, source locations and unresolved reasons. Required script arguments can be entered when selecting that script. Existing compiler commands are inspected without executing scripts, Make, or the compiler; no compilation database is required.
 
@@ -919,7 +922,7 @@ If the saved analysis cache predates version 32, run **Dynsight: Rebuild Index**
 
 Local specs files can override explicit options. Dynsight skips a command if a matching specs file exists in the command's working directory or if it cannot check for one. It also skips commands that combine `nano.specs` with `-isystem` because the header search order is uncertain.
 
-Supported static GCC Define/Include options affect preprocessing, macro expansion and callback candidates. Settings changes do not widen general or Smart Analysis scope. A required header outside the general scope is reported rather than indexed silently. Files whose build membership is unknown remain available through basic navigation. Header functions and static storage are distinguished by the source file that includes them; select that source context when prompted. Opening a contextual definition from Relation preserves its context.
+Supported static GCC Define/Include options affect preprocessing, macro expansion and callback candidates. Build settings leave the Include/Exclude scope unchanged. Dynsight reports required headers outside that scope. Files whose build membership is unknown remain available through basic navigation. Header functions and static storage are distinguished by the source file that includes them. Select that source context when prompted. Opening a contextual definition from Relation preserves its context.
 
 Build-file changes refresh the affected configuration. Ordinary C edits reuse cached build metadata. **Dynsight: Refresh Build Configuration** forces a fresh configuration check. **Use basic source analysis** in the selection list clears the chosen build. With **Skip Inactive** disabled, all preprocessing branches remain visible and build conditions do not prune them.
 

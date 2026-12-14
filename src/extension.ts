@@ -5,7 +5,6 @@ import { resolveEngineRuntime } from './engine-runtime';
 import { WorkspaceIndex } from './workspace';
 import { RelationView } from './view';
 import { registerUpdates } from './update-service';
-import { selectMacroExpansionFolders, selectDetailedAnalysisFolders } from './macro-folders';
 import { registerIssueReporting } from './issue-report-service';
 import { migrateSettings, prepareUpgrade } from './branding-migration';
 import { registerCopilotCallbacks } from './copilot-service';
@@ -66,10 +65,6 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('dynsight.reindex', () => workspace.reindex()),
     vscode.commands.registerCommand('dynsight.stopLocalAnalysis', () => workspace.stopAnalysis()),
     vscode.commands.registerCommand('dynsight.resumeLocalAnalysis', () => workspace.resumeAnalysis()),
-    vscode.commands.registerCommand('dynsight.selectSmartAnalysisFolders', () => selectDetailedAnalysisFolders()),
-    vscode.commands.registerCommand('dynsight.selectDetailedAnalysisFolders', () => selectDetailedAnalysisFolders()),
-    vscode.commands.registerCommand('dynsight.selectMacroExpansionFolders', () => selectMacroExpansionFolders().catch(error =>
-      vscode.window.showErrorMessage(`Could not save macro expansion folders: ${String(error)}`))),
     vscode.commands.registerCommand('dynsight.openSettings', () => vscode.commands.executeCommand(
       vscode.workspace.workspaceFolders?.length ? 'workbench.action.openWorkspaceSettings' : 'workbench.action.openSettings',
       { query: '@ext:dylee.dynsight', jsonEditor: false })),
@@ -85,8 +80,7 @@ export async function activate(context: vscode.ExtensionContext) {
     { dispose: () => { clearTimeout(timer); clearTimeout(progressTimer); } });
   void workspace.ready.then(() => view.track(vscode.window.activeTextEditor));
   // Preserve existing custom keybindings without exposing old command labels.
-  for (const { command } of [...context.extension.packageJSON.contributes.commands as { command: string }[],
-    { command: 'dynsight.selectDetailedAnalysisFolders' }, { command: 'dynsight.selectMacroExpansionFolders' }])
+  for (const { command } of context.extension.packageJSON.contributes.commands as { command: string }[])
     context.subscriptions.push(vscode.commands.registerCommand(command.replace(/^dynsight\./, 'cRelation.'),
       (...args: unknown[]) => vscode.commands.executeCommand(command, ...args)));
   return { workspace, view };

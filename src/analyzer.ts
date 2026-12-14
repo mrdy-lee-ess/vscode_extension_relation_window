@@ -631,7 +631,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         if(ref.kind !== 'call' || !ref.access || (!ref.indirect && !ref.inference?.incomplete))return ref;
         const reasons = ref.inference?.reasons ?? [];
         const status = options.shouldCancel?.() ? 'cancelled' : memoryLimited || reasons.some(reason=>/memory/i.test(reason)) ? 'memory-limit' :
-          reasons.some(reason=>/work limit|budget/i.test(reason)) ? 'work-limit' : file.analysisPolicy?.propagateCallbacks === false || reasons.some(reason=>reason.includes('outside Smart Analysis Include/Exclude')) ? 'out-of-scope' :
+          reasons.some(reason=>/work limit|budget/i.test(reason)) ? 'work-limit' : file.analysisPolicy?.propagateCallbacks === false || reasons.some(reason=>reason.includes('outside the local callback analysis scope')) ? 'out-of-scope' :
           reasons.some(reason=>reason.includes('has no indexed body')) ? 'missing-definition' : 'unresolved';
         return { ...ref, analysis: { status, reasons: reasons.length ? reasons : [status === 'out-of-scope' ? 'Detailed analysis is disabled for this file.' : 'Callback target is not fully resolved.'] } };
       });

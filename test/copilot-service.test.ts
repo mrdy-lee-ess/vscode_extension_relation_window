@@ -10,6 +10,7 @@ import { RelationIndex } from '../src/relations';
 import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 import { createAnalyzer } from '../src/analyzer';
 import { callbackContexts } from '../src/copilot-context';
+import { analysisScope } from '../src/analysis-policy';
 const require = createRequire(path.resolve('package.json'));
 const bundle = buildSync({ entryPoints: ['src/copilot-service.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode','./cli-callback-provider','./ai-extensions'] }).outputFiles[0].text;
 class Emitter {
@@ -55,16 +56,19 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
   const vscode={lm:{selectChatModels:async(selector:{id?:string})=>{queries.push(selector);if(selector.id)await waitHeld(selector.id,'discovery');return available;}},
     commands:{registerCommand:(id:string,command:any)=>{commands.set(id,command);return{dispose(){}};},executeCommand:async(id:string)=>{executedCommands.push(id);if(id==='dynsight.explorer.focus')workspace.foreground=true;}},
     Uri: { parse: uri },
-    workspace:{isTrusted:true,workspaceFolders:folders,getConfiguration:(_section:string,resource?:ReturnType<typeof uri>)=>({get:(key:string,fallback:unknown)=>(folderConfigs.get(resource?.toString() ?? '')?.get(key) ?? config.get(key))??(key==='detailedAnalysisFolders'?[]:fallback),
+    workspace:{isTrusted:true,workspaceFolders:folders,getConfiguration:(_section:string,resource?:ReturnType<typeof uri>)=>({get:<T>(key:string,fallback:T)=>(folderConfigs.get(resource?.toString() ?? '')?.get(key) ?? config.get(key) ?? (key==='detailedAnalysisFolders'?[]:fallback)) as T,
       inspect:(key:string)=>({workspaceValue:config.get(key),workspaceFolderValue:folderConfigs.get(resource?.toString() ?? '')?.get(key)}),
       update:async(key:string,value:unknown,target?:number)=>{if(heldSetting?.key===key){const waiting=heldSetting;heldSetting=undefined;waiting.started();await waiting.promise;}if(target===3&&resource){const values=folderConfigs.get(resource.toString())??new Map();values.set(key,value);folderConfigs.set(resource.toString(),values);settings.fire({affectsConfiguration:(name:string,scope?:ReturnType<typeof uri>)=>name===`dynsight.${key}`&&(!scope||scope.toString()===resource.toString())});}else await update(key,value);}}),onDidChangeConfiguration:settings.event,
       getWorkspaceFolder:(value:ReturnType<typeof uri>)=>[...folders].reverse().find(folder=>value.toString().startsWith(folder.uri.toString())),
       asRelativePath:(value:ReturnType<typeof uri>)=>{const folder=[...folders].reverse().find(folder=>value.toString().startsWith(folder.uri.toString()));return decodeURIComponent(value.toString().slice(folder?.uri.toString().length ?? 0));}},
-    ConfigurationTarget:{Workspace:2,WorkspaceFolder:3},window:{showQuickPick:async(items:any[],options:any)=>{pickCount++;pickerCalls.push({title:options.title,labels:items.map(item=>item.label)});const target=picks?.length?picks.shift():pick;if(target===undefined)return undefined;await waitHeld(target,'picker');return items.find(item=>(item.value.id??item.value)===target) ?? items[0];},showErrorMessage:async(value:string)=>{messages.push(value);},showInformationMessage:async(value:string)=>{messages.push(value);}},
+    ConfigurationTarget:{Workspace:2,WorkspaceFolder:3},window:{showWarningMessage:async(message:string,_options:unknown,_action:string):Promise<string|undefined>=>{messages.push(message);return undefined;},showQuickPick:async(items:any[],options:any)=>{pickCount++;pickerCalls.push({title:options.title,labels:items.map(item=>item.label)});const target=picks?.length?picks.shift():pick;if(target===undefined)return undefined;await waitHeld(target,'picker');return items.find(item=>(item.value.id??item.value)===target) ?? items[0];},showErrorMessage:async(value:string)=>{messages.push(value);},showInformationMessage:async(value:string)=>{messages.push(value);}},
     LanguageModelChatMessage:{User:(value:string)=>value},CancellationTokenSource:class{token={cancelled:false};cancel(){this.token.cancelled=true;}dispose(){}}
   };
   const context={storageUri:{fsPath:storage},subscriptions:[]as{dispose():void}[],workspaceState:{get:(key:string)=>state.get(key),update:async(key:string,value:unknown)=>{stateWrites.push({key,value});state.set(key,value);}},languageModelAccessInformation:{canSendRequest:(model:{id:string})=>permissions.get(model.id)}};
-  const workspace={index:new RelationIndex(),navigate:async (index:RelationIndex,query:NavigationQuery)=>({value:runNavigation(index,query)}),ready:Promise.resolve(),stable:true,generation:1,analysisKey:'key',hasDirtySources:false,
+  const workspace={index:new RelationIndex(),eligible:(value:ReturnType<typeof uri>)=>{
+    const folder=vscode.workspace.getWorkspaceFolder(value);
+    return !!folder&&analysisScope(vscode.workspace.getConfiguration('dynsight',folder.uri)).matches(vscode.workspace.asRelativePath(value));
+  },navigate:async (index:RelationIndex,query:NavigationQuery)=>({value:runNavigation(index,query)}),ready:Promise.resolve(),stable:true,generation:1,analysisKey:'key',hasDirtySources:false,
     copilotWaitReason:undefined as string|undefined,foreground:true,waitForForeground:async()=>workspace.foreground,
     sourceChanged:new Emitter(),settled:new Emitter(),changed:new Emitter(),diagnosticsChanged:new Emitter(),whenIdle:async()=>{},copilotDiagnostics:undefined as any};
   workspace.index.update(file);
@@ -107,7 +111,7 @@ test('an explicit AI analysis command reveals the hidden Dynsight panel before s
   assert.equal(h.workspace.copilotDiagnostics.state,'ready');
 });
 test('enabling the single AI checkbox immediately guides provider then model before any source request',async t=>{
-  const h=await harness();t.after(h.dispose);h.workspace.stable=false;h.config.set('smartAnalysis.include',[]);h.picks(['codex','codex-balanced']);
+  const h=await harness();t.after(h.dispose);h.workspace.stable=false;h.config.set('include',[]);h.picks(['codex','codex-balanced']);
   await h.start().ready;await h.update('smartAnalysis.ai',true);
   await until(()=>!!h.state.get('smartAiSelection-v1'));
   assert.match(h.pickerCalls[0].title,/1\/2/);assert.match(h.pickerCalls[1].title,/2\/2/);
@@ -316,14 +320,64 @@ for(const partial of [false,true])test(`selected ${partial?'partial':'empty'} Bu
   assert.equal(h.calls.length,calls+1,'changing Build settings revalidates the basic-context result');
   assert.ok(basic.files.get('file:///example.c')!.references.some(ref=>ref.callKind==='ai-candidate'));
 });
-test('Smart Analysis shares include/exclude while Copilot runs independently of Macro',async t=>{
+test('AI uses general Include and Exclude independently of Macro, including empty Include',async t=>{
   const h=await harness();t.after(h.dispose);
-  h.config.set('smartAnalysis.copilot',true);h.config.set('copilotModel','model-a');
-  h.config.set('smartAnalysis.include',['**']);h.config.set('smartAnalysis.exclude',['**']);h.config.set('smartAnalysis.macro',false);
-  h.config.set('copilotInclude',[]);h.config.set('detailedAnalysisFolders',[]);
+  h.config.set('smartAnalysis.ai',true);h.config.set('copilotModel','model-a');
+  h.config.set('include',['example.c']);h.config.set('exclude',['example.c']);h.config.set('smartAnalysis.macro',false);
+  h.config.set('smartAnalysis.include',['**']);h.config.set('copilotInclude',[]);h.config.set('detailedAnalysisFolders',[]);
   const api=h.start();await api.ready;assert.equal(h.calls.length,0);
-  await h.update('smartAnalysis.exclude',[]);await until(()=>h.calls.length===1&&h.workspace.copilotDiagnostics.state==='ready');
-  await h.update('smartAnalysis.include',[]);await settle();assert.equal(h.workspace.copilotDiagnostics.excluded,1);
+  await assert.rejects(api.actions.analyze(firstSite(h),true));
+  await h.update('exclude',[]);await until(()=>h.calls.length===1&&h.workspace.copilotDiagnostics.state==='ready');
+  await h.update('include',['Other/**']);await settle();assert.equal(h.workspace.copilotDiagnostics.total,0);
+  await h.update('include',[]);await until(()=>h.workspace.copilotDiagnostics.completed===1);
+  assert.equal(h.messages.length,0);
+});
+test('expanding previously restricted AI requires approval, including manual rechecks, and remembers it per workspace',async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.config.set('smartAnalysis.ai',true);h.state.set('smartAiSelection-v1',{provider:'copilot',modelId:'model-a',modelLabel:'Model A'});
+  h.config.set('include',['**']);h.config.set('smartAnalysis.include',['**']);h.config.set('smartAnalysis.exclude',['example.c']);
+  const api=h.start();await api.ready;
+  assert.equal(h.calls.length,0);assert.match(h.messages[0],/Include.*Exclude/);
+  h.workspace.settled.fire();await settle();assert.equal(h.messages.length,1);
+  await assert.rejects(api.actions.analyze(firstSite(h),true));assert.equal(h.calls.length,0);
+  h.vscode.window.showWarningMessage=async(_message,_options,action)=>action;
+  await h.commands.get('dynsight.analyzeCallbacksWithAI')!();
+  assert.deepEqual(h.calls,['model-a']);
+  assert.deepEqual(h.config.get('smartAnalysis.exclude'),['example.c']);
+  h.stop();h.vscode.window.showWarningMessage=async()=>assert.fail('approval should survive reload');
+  await h.start().ready;assert.equal(h.workspace.copilotDiagnostics.completed,1);
+});
+test('cancelling the scope confirmation during a source change keeps AI paused',async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.config.set('smartAnalysis.ai',true);h.config.set('smartAnalysis.include',[]);
+  let prompts=0;
+  h.vscode.window.showWarningMessage=async()=>{
+    if (++prompts===1) h.workspace.sourceChanged.fire('editor-save');
+    return undefined;
+  };
+  await h.start().ready;
+  h.workspace.settled.fire();await settle();
+  assert.equal(prompts,1);assert.equal(h.calls.length,0);
+  assert.equal(h.workspace.copilotDiagnostics.state,'stopped');
+});
+test('existing AI with no previous paths cannot start automatic CLI requests until confirmed',async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.config.set('smartAnalysis.ai',true);h.config.set('smartAnalysis.provider','codex');
+  h.config.delete('copilotInclude');h.config.delete('detailedAnalysisFolders');
+  await h.start().ready;
+  assert.equal(h.calls.length,0);assert.equal(h.messages.length,1);
+});
+test('old settings are checked per root and excluded files cannot supply AI evidence',async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.config.set('smartAnalysis.ai',true);h.config.set('copilotModel','model-a');
+  const folder=h.vscode.Uri.parse('file:///private/');h.folders.push({uri:folder});
+  h.folderConfigs.set(folder.toString(),new Map<string,unknown>([['smartAnalysis.include',[]],['exclude',['**']]]));
+  h.addFile('file:///private/targets.c','struct Ops{void(*cb_complete)(void);};void private_target(void){}struct Ops config={.cb_complete=private_target};');
+  await h.start().ready;
+  assert.equal(h.messages.length,0);assert.equal(h.calls.length,1);assert.doesNotMatch(h.prompts[0],/private_target/);
+  await h.vscode.workspace.getConfiguration('dynsight',folder).update('exclude',[],3);
+  await until(()=>h.messages.length===1);
+  assert.equal(h.calls.length,1);
 });
 test('enabling Copilot automatically processes all sites and startup, save and rebuild reuse valid cache',async t=>{
   const h=await harness(false,undefined,8);t.after(h.dispose);const api=h.start();await api.ready;
@@ -360,12 +414,12 @@ test('AI still analyzes a member callback when legacy local propagation is disab
   assert.equal(h.workspace.copilotDiagnostics.total,1);
   assert.ok(h.prompts[0].includes('priv_non_safety_callbacks->cb_preprocess'));
 });
-test('empty AI include reports excluded callback sites rather than claiming none exist',async t=>{
+test('empty legacy Copilot Include requires approval before using the whole index',async t=>{
   const h=await harness();t.after(h.dispose);
   h.config.set('copilotCallbacks',true);h.config.set('copilotModel','model-a');h.config.set('copilotInclude',[]);
   await h.start().ready;
   assert.equal(h.calls.length,0);
-  assert.equal(h.workspace.copilotDiagnostics.excluded,1);
+  assert.equal(h.messages.length,1);
   assert.equal(h.pickCount(),0);
 });
 test('automatic analysis handles new saved callbacks and an individual recheck does not inflate progress',async t=>{
@@ -383,13 +437,12 @@ test('an unavailable configured model pauses automation without fallback or repe
   await h.update('copilotModel','model-a');await until(()=>h.calls.length===1&&h.workspace.copilotDiagnostics.state==='ready');
   assert.deepEqual(h.calls,['model-a']);
 });
-test('automatic analysis waits for saved sources and honors empty or excluded scope',async t=>{
+test('automatic analysis waits for saved sources and respects the shared file scope',async t=>{
   const h=await harness();t.after(h.dispose);h.config.set('copilotCallbacks',true);h.config.set('copilotModel','model-a');h.workspace.hasDirtySources=true;
   await h.start().ready;assert.equal(h.calls.length,0);
-  await h.update('copilotInclude',[]);h.workspace.hasDirtySources=false;h.workspace.settled.fire();await settle();assert.equal(h.calls.length,0);
-  await h.updateMany({copilotInclude:['**'],copilotExclude:['**']});await settle();assert.equal(h.calls.length,0);
-  await h.updateMany({copilotExclude:[],detailedAnalysisFolders:[]});await settle();assert.equal(h.calls.length,0);
-  await h.update('detailedAnalysisFolders',['**']);await until(()=>h.calls.length===1&&h.workspace.copilotDiagnostics.state==='ready');
+  await h.update('include',['Other/**']);h.workspace.hasDirtySources=false;h.workspace.settled.fire();await settle();assert.equal(h.calls.length,0);
+  await h.updateMany({include:['**'],exclude:['**']});await settle();assert.equal(h.calls.length,0);
+  await h.update('exclude',[]);await until(()=>h.calls.length===1&&h.workspace.copilotDiagnostics.state==='ready');
 });
 test('Stop keeps automatic analysis paused across index notifications until explicitly resumed',async t=>{
   const h=await harness(false,undefined,8);t.after(h.dispose);h.config.set('copilotCallbacks',true);h.config.set('copilotModel','model-a');
@@ -446,7 +499,7 @@ test('explicit per-call action sends one request; recheck bypasses only its cach
 test('disabled or excluded Copilot never changes settings to send requests',async t=>{
   const h=await harness();t.after(h.dispose);const api=await h.startPaused();
   await assert.rejects(api.actions.analyze(firstSite(h),true));assert.equal(h.calls.length,0);assert.equal(h.config.get('copilotCallbacks'),false);
-  await h.update('copilotCallbacks',true);await h.update('copilotExclude',['**']);
+  await h.update('copilotCallbacks',true);await h.update('exclude',['**']);
   await assert.rejects(api.actions.analyze(firstSite(h),true));assert.equal(h.calls.length,0);
 });
 test('saved basic snapshot allows manual investigation after local detail stop',async t=>{
@@ -454,10 +507,11 @@ test('saved basic snapshot allows manual investigation after local detail stop',
   h.workspace.stable=false;Object.assign(h.workspace,{copilotSnapshotReady:true,copilotWaitReason:'analysis-paused'});
   const api=await h.startPaused();await api.actions.analyze(firstSite(h),true);assert.equal(h.calls.length,1);
 });
-test('an absent unified setting preserves legacy AI scope while an explicit empty list disables it',async t=>{
-  const h=await harness();t.after(h.dispose);h.config.delete('detailedAnalysisFolders');h.config.set('copilotCallbacks',true);h.config.set('copilotModel','model-a');
-  const api=await h.startPaused();await api.actions.analyze(firstSite(h),true);assert.equal(h.calls.length,1);
-  await h.update('detailedAnalysisFolders',[]);await assert.rejects(api.actions.analyze(firstSite(h),true));assert.equal(h.calls.length,1);
+test('a previous empty Smart Include overrides permissive legacy paths when checking old AI permission',async t=>{
+  const h=await harness();t.after(h.dispose);h.config.set('smartAnalysis.include',[]);h.config.set('smartAnalysis.ai',true);h.config.set('copilotModel','model-a');
+  const api=await h.startPaused();
+  await assert.rejects(api.actions.analyze(firstSite(h),true));
+  assert.equal(h.messages.length,1);assert.equal(h.calls.length,0);
 });
 for(const phase of ['countTokens','sendRequest','stream'])test(`Stop cancels a held ${phase} without a late result`,async t=>{
   const h=await harness();t.after(h.dispose);h.config.set('copilotCallbacks',true);h.config.set('copilotModel','model-a');

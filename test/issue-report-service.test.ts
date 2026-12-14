@@ -5,7 +5,6 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
 import * as reporting from '../src/issue-report';
-import * as analysisPolicy from '../src/analysis-policy';
 
 // Exercise the real adapter; only native VS Code UI/clipboard/browser APIs are substituted.
 const code = transformSync(readFileSync('src/issue-report-service.ts', 'utf8'), { loader: 'ts', format: 'cjs' }).code;
@@ -31,7 +30,7 @@ function fixture() {
   const module = { exports: {} as any };
   const require = createRequire(process.cwd() + '/package.json');
   runInNewContext(code, { module, exports: module.exports, process, Buffer, setInterval: () => ({ unref() {} }), clearInterval() {},
-    require: (name: string) => name === 'vscode' ? vscode : name === './issue-report' ? reporting : name === './diagnostic-history' ? history : name === './analysis-policy' ? analysisPolicy : require(name) });
+    require: (name: string) => name === 'vscode' ? vscode : name === './issue-report' ? reporting : name === './diagnostic-history' ? history : require(name) });
   const emitter = { event: () => ({ dispose() {} }) };
   const sample = { at: Date.now(), heapUsed: 100, heapLimit: 1000, external: 0 };
   module.exports.registerIssueReporting({ subscriptions: [], extension: { packageJSON: { version: '0.1.40' } } }, {
@@ -56,6 +55,21 @@ test('preview needs no Worker, browser or clipboard; repeated requests reuse pen
   f.choose(); await settled();
   await f.run();
   assert.equal(f.calls.filter(c => c === 'draft').length, 2, 'dismissal permits a fresh snapshot');
+});
+test('reports the common path selection for Macro, including empty Include and disabled Macro', async () => {
+  const f = fixture();
+  const settings = [{ include: [] }, { include: ['PRIVATE/**'] }, { include: ['Other/**'], 'smartAnalysis.macro': false }];
+  Object.assign(f.vscode.workspace, {
+    workspaceFolders: settings.map((_, index) => ({ uri: { fsPath: '/project', index } })),
+    getConfiguration: (_section: string, uri: { index: number }) => ({
+      get: (key: string, fallback: unknown) => (settings[uri.index] as Record<string, unknown>)[key] ?? fallback
+    })
+  });
+  await f.run();
+  const { scope } = JSON.parse(f.document.text.split('```json')[1].split('```')[0]);
+  assert.deepEqual(scope.macroFolderModes, { all: 1, selected: 1, none: 1 });
+  assert.equal(scope.macroPatternCount, 1);
+  assert.doesNotMatch(f.document.text, /PRIVATE/);
 });
 test('sharing copies the reviewed document before opening a fixed generic URL', async () => {
   const f = fixture(); await f.run();

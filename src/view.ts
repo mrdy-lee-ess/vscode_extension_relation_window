@@ -80,7 +80,7 @@ export class RelationView implements vscode.Disposable {
     this.readPreferences();
     this.preferences = vscode.workspace.onDidChangeConfiguration(event => {
       if (['enabled', 'automatic', 'codeGuide'].some(key => event.affectsConfiguration(`dynsight.salgu.${key}`))) this.publishMascotAvailability();
-      const analysisChanged = ['analyzeCallbacks', 'detailedAnalysisFolders', 'smartAnalysis.macro', 'smartAnalysis.include', 'smartAnalysis.exclude'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`));
+      const analysisChanged = ['include', 'exclude', 'analyzeCallbacks', 'smartAnalysis.macro'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`));
       const graphOptionsChanged = event.affectsConfiguration('dynsight.calleeSort') || event.affectsConfiguration('dynsight.includeFunctionArguments');
       if (graphOptionsChanged || event.affectsConfiguration('dynsight.contextLayout') || analysisChanged) {
         if (graphOptionsChanged) this.slotRecallRequest++;
