@@ -10,6 +10,16 @@ export async function run() {
   await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.include', detailed ? ['**'] : [], vscode.ConfigurationTarget.Global);
   const start = Date.now();
   const api = await vscode.extensions.getExtension('dylee.dynsight')!.activate();
+  const selectAndWaitForRoot = async (editor: vscode.TextEditor, offset: number, name: string) => {
+    // Native dialogs can take focus while the workspace is being indexed.
+    api.view.setWindowFocused(true);
+    // Let the native selection event drive tracking so a second request cannot race it.
+    const position = editor.document.positionAt(offset);
+    editor.selection = new vscode.Selection(position, position);
+    const deadline = Date.now() + 5000;
+    while (api.view.state.graph?.root.name !== name && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(api.view.state.graph?.root.name, name);
+  };
   // Capture the initial ready message before revealing the panel.
   const handleMessage = api.view.handleMessage;
   let webviewReady = false;
@@ -46,9 +56,7 @@ export async function run() {
   const editor = await vscode.window.showTextDocument(document);
   const offset = document.getText().indexOf('prvUnlockQueue');
   assert.ok(offset >= 0);
-  editor.selection = new vscode.Selection(document.positionAt(offset + 2), document.positionAt(offset + 2));
-  await api.view.track(editor);
-  assert.equal(api.view.state.graph?.root.name, 'prvUnlockQueue');
+  await selectAndWaitForRoot(editor, offset + 2, 'prvUnlockQueue');
   assert.ok(api.view.state.graph.root.children.length, 'queue function has incoming references');
   assert.ok(api.view.state.context.tokens.flat().some((token: any) => token.kind === 'function' && token.text === 'prvUnlockQueue'));
   const result = { passed: true, mode: detailed?'full':'basic', complete: api.workspace.status==='Index ready', status: api.workspace.status, files: expected.length, elapsedMs, openedDuringIndex: opened.length, expandedCallSites, inferredCallSites, functionArgumentSites, callbackNotices, root: api.view.state.graph.root.name, relations: api.view.state.graph.root.children.length };
@@ -68,23 +76,20 @@ export async function run() {
   const memberQueryMs = Date.now() - memberStarted;
   assert.ok(memberWrites.length > 0, 'queue member writes resolve through typedefs and pointer declarations');
   assert.ok(memberWrites.every((group: any) => group.sites.every((site: any) => site.member && ['write', 'readwrite'].includes(site.access))));
-  editor.selection = new vscode.Selection(document.positionAt(member.location.start), document.positionAt(member.location.start));
-  await api.view.track(editor);
-  assert.equal(api.view.state.graph.root.name, 'QueueDefinition.uxMessagesWaiting');
+  await selectAndWaitForRoot(editor, member.location.start, 'QueueDefinition.uxMessagesWaiting');
   const tasks = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(vscode.workspace.workspaceFolders![0].uri, 'tasks.c'));
   const tasksEditor = await vscode.window.showTextDocument(tasks);
-  const variableOffset = tasks.getText().indexOf('uxCurrentNumberOfTasks');
-  tasksEditor.selection = new vscode.Selection(tasks.positionAt(variableOffset), tasks.positionAt(variableOffset));
-  await api.view.track(tasksEditor);
-  assert.equal(api.view.state.graph.root.name, 'uxCurrentNumberOfTasks');
+  const variableName = 'uxCurrentNumberOfTasks';
+  await selectAndWaitForRoot(tasksEditor, tasks.getText().indexOf(variableName), variableName);
   assert.equal(api.view.state.graph.root.kind, 'variable');
   const accessKinds = new Set(api.view.state.graph.root.children.flatMap((node: any) => node.sites.map((site: any) => site.access)));
   for (const kind of ['read', 'write', 'readwrite']) assert.ok(accessKinds.has(kind), `FreeRTOS variable has ${kind} sites`);
   await api.view.handleMessage({ type: 'access', value: 'read' });
   assert.ok(api.view.state.graph.root.children.some((node: any) => node.name === 'uxTaskGetNumberOfTasks'));
   await api.view.handleMessage({ type: 'access', value: 'write' });
+  assert.equal(api.view.state.graph.root.name, variableName);
+  assert.ok(api.view.state.graph.root.children.length, 'write filter retains variable writes');
   assert.equal(api.view.state.graph.root.children.some((node: any) => node.name === 'uxTaskGetNumberOfTasks'), false);
-  const variableName = api.view.state.graph.root.name;
   // Initial webview ready legitimately refreshes the graph. Wait for that handshake
   // before measuring whether subsequent same-symbol cursor movement rebuilds it.
   try {
