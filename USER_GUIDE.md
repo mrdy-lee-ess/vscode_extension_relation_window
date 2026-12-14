@@ -575,6 +575,8 @@ Address passing does not prove that a callee writes the variable. These R/W list
 
 ## Struct and union members
 
+In a field declaration such as `struct Motor motor;`, select `Motor` to make the struct the Relation root and preview its definition in Context. Dynsight does not list uses of the type itself. Select `motor` to see reads and writes to the field.
+
 From v0.1.26, click the field token in `m->state` or `m.state`, or its declaration. Relation uses the declared receiver type and shows a compact qualified name such as **Motor.state** with the existing blue `v` icon. The popup labels it **Member of Motor**. A different type's **Sensor.state** and a global variable named **state** stay separate.
 
 ```c

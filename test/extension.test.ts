@@ -551,16 +551,31 @@ export async function run() {
   assert.ok(vscode.window.tabGroups.all.flatMap(group => group.tabs).some(tab => tab.label === 'Settings'), 'Settings opens the native settings editor');
   assert.equal(api.view.state.graph?.root.symbolId, rootBeforeHelp, 'Settings preserves Relation root');
   const memberUri = vscode.Uri.joinPath(root, 'members.c');
-  const memberSource = 'typedef struct { int state; } Motor;\ntypedef struct { int state; } Sensor;\nvoid motor_run(Motor *m){m->state=1;}\nvoid sensor_run(Sensor *s){s->state++;}\nvoid entry(Motor *m){motor_run(m);}\n';
+  const memberSource = 'typedef struct { int state; } Motor;\ntypedef struct { int state; } Sensor;\nvoid motor_run(Motor *m){m->state=1;}\nvoid sensor_run(Sensor *s){s->state++;}\nvoid entry(Motor *m){motor_run(m);}\n' +
+    'struct PackedLimits { int max; };\nstruct __attribute__((packed)) PackedCommand {\n  struct PackedLimits limits;\n};\n' +
+    'int read_limits(struct PackedCommand *cmd){return cmd->limits.max;}\n';
   await vscode.workspace.fs.writeFile(memberUri, Buffer.from(memberSource));
   await new Promise(resolve => setTimeout(resolve, 500));
   await api.workspace.whenIdle();
   const memberDocument = await vscode.workspace.openTextDocument(memberUri);
   const memberEditor = await vscode.window.showTextDocument(memberDocument);
-  const memberPosition = memberDocument.positionAt(memberSource.indexOf('m->state') + 3);
-  memberEditor.selection = new vscode.Selection(memberPosition, memberPosition);
   if (api.view.state.locked) await api.view.handleMessage({ type: 'lock' });
   await api.view.handleMessage({ type: 'access', value: 'all' });
+  await api.view.handleMessage({ type: 'mode', value: 'both' });
+  await api.view.handleMessage({ type: 'depth', value: 1 });
+  const outerPosition = memberDocument.positionAt(memberSource.indexOf('PackedCommand'));
+  memberEditor.selection = new vscode.Selection(outerPosition, outerPosition);
+  await waitForRoot('PackedCommand');
+  const tagOffset = memberSource.lastIndexOf('PackedLimits');
+  memberEditor.selection = new vscode.Selection(memberDocument.positionAt(tagOffset), memberDocument.positionAt(tagOffset + 'PackedLimits'.length));
+  await waitForRoot('PackedLimits');
+  assert.equal(api.view.state.context.location.start, memberSource.indexOf('PackedLimits'), 'the selected tag previews its definition');
+  const fieldPosition = memberDocument.positionAt(memberSource.indexOf('limits;'));
+  memberEditor.selection = new vscode.Selection(fieldPosition, fieldPosition);
+  await waitForRoot('PackedCommand.limits');
+  assert.equal(api.view.state.graph.root.children[0].name, 'read_limits');
+  const memberPosition = memberDocument.positionAt(memberSource.indexOf('m->state') + 3);
+  memberEditor.selection = new vscode.Selection(memberPosition, memberPosition);
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   await api.view.handleMessage({ type: 'depth', value: 2 });
   await new Promise(resolve => setTimeout(resolve, 300));

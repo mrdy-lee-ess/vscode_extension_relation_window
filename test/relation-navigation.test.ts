@@ -423,6 +423,58 @@ test('symbol search adjusts the first line when VS Code decodes a source BOM', a
   } finally { h.view.dispose(); }
 });
 
+test('a missing struct tag clears stale previews and retries when the included header arrives', async () => {
+  const h = await harness();
+  try {
+    const text = '#include "types.h"\nstruct Command { struct Safety control; };';
+    h.index.update(analyzer.analyze(uri, text));
+    await h.root('Command');
+    const offset = text.indexOf('Safety');
+    const editor = { document: { uri: { path: '/navigation.c', toString: () => uri },
+      getWordRangeAtPosition: () => ({ start: offset }), offsetAt: (position: number) => position },
+      selection: { isEmpty: false, start: offset, active: offset + 6 } };
+    await h.view.handleMessage({ type: 'lock' });
+    await h.view.track(editor);
+    assert.equal(h.view.state.graph.root.name, 'Command');
+    await h.view.handleMessage({ type: 'lock' });
+    assert.equal(h.view.state.unresolvedStruct, 'Safety');
+    assert.equal(h.view.state.graph, undefined);
+    assert.equal(h.view.state.context, undefined);
+    h.index.update(analyzer.analyze('file:///types.h', 'struct Safety { int state; };'));
+    h.workspace.changed.fire();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.view.state.graph?.root.name, 'Safety');
+    assert.equal(h.view.state.context.location.uri, 'file:///types.h');
+    assert.equal(h.view.state.unresolvedStruct, undefined);
+    h.index.remove('file:///types.h');
+    h.workspace.changed.fire();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.view.state.unresolvedStruct, 'Safety');
+  } finally { h.view.dispose(); }
+});
+
+test('selecting an ambiguous struct tag offers only visible definitions', async () => {
+  const h = await harness();
+  try {
+    const text = '#include "a.h"\n#include "b.h"\nstruct Command { struct Safety control; };';
+    h.index.update(analyzer.analyze(uri, text));
+    for (const name of ['a', 'other']) h.index.update(analyzer.analyze('file:///' + name + '.h', 'struct Safety { int state; };'));
+    const offset = text.indexOf('Safety');
+    await h.view.track({ document: { uri: { path: '/navigation.c', toString: () => uri },
+      getWordRangeAtPosition: () => ({ start: offset }), offsetAt: () => offset }, selection: { isEmpty: true, active: offset } });
+    assert.equal(h.view.state.context.location.uri, 'file:///a.h');
+    h.index.update(analyzer.analyze('file:///b.h', 'struct Safety { int state; };'));
+    h.workspace.changed.fire();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.deepEqual(h.view.state.candidates.map((s: any) => s.location.uri), ['file:///a.h', 'file:///b.h']);
+    assert.equal(h.view.state.graph, undefined);
+    await h.view.handleMessage({ type: 'choose', id: h.view.state.candidates[1].id });
+    h.workspace.changed.fire();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.view.state.context.location.uri, 'file:///b.h');
+  } finally { h.view.dispose(); }
+});
+
 test('a late engine selection cannot replace the latest cursor result', async () => {
   const h = await harness(), calls: number[] = [];
   const old = source.indexOf('B(void)'), latest = source.indexOf('D(void)');

@@ -15,11 +15,17 @@ interface Lookup {
 export class MemberResolver {
   constructor(private lookup: Lookup) {}
 
-  private namedTypes(type: CType, declaration: TypeContext, unitUri: string): SymbolRecord[] {
+  structDefinitions(declaration: SymbolRecord) {
+    return this.namedTypes(declaration.type!, declaration, locationKey(declaration.location), true)
+      .filter(symbol => symbol.definition);
+  }
+
+  private namedTypes(type: CType, declaration: TypeContext, unitUri: string, namedTagOnly = false): SymbolRecord[] {
     const at = declaration.location;
     const root = type.tag ? unitUri : locationKey(at);
     const all = this.lookup.symbols(type.name, locationKey(at), root)
-      .filter(s => s.kind === 'type' && s.aggregate === type.tag && !s.memberOf);
+      .filter(s => s.kind === 'type' && s.aggregate === type.tag && !s.memberOf &&
+        (!namedTagOnly || !s.id.endsWith(':aggregate')));
     if (!all.length) return all;
     const scoped = all.filter(s => locationKey(s.location) === locationKey(at) && s.scope && s.scope.start <= at.start && s.scope.end > at.start);
     const locals = scoped.filter(s => s.location.start <= at.start);

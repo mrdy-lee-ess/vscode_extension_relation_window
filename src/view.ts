@@ -276,8 +276,9 @@ export class RelationView implements vscode.Disposable {
     if (!reply || maps !== this.linkMaps?.status || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
       this.workspace.indexFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
       editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
-    this.pendingTrack = false;
-    const { callback: foundCallback, callbackText, candidates } = reply.value;
+    const { callback: foundCallback, callbackText, candidates, structTag } = reply.value;
+    // Included headers can arrive or disappear while the tag is still selected.
+    this.pendingTrack = !!structTag;
     const callback = this.state.analyzeCallbacks || foundCallback?.targets.length ? foundCallback : undefined;
     if (callback && callbackText !== undefined) {
       if (this.callbackFocus?.uri === uri && this.callbackFocus.offset === offset && this.state.callback) return false;
@@ -287,7 +288,13 @@ export class RelationView implements vscode.Disposable {
       this.state.buildMatch = undefined;
       this.state.graph = undefined; this.state.candidates = []; await this.refresh(true, callback); return true;
     }
-    if (!candidates.length) { this.pendingTrack = true; return false; }
+    if (!candidates.length) {
+      this.pendingTrack = true;
+      if (!structTag) return false;
+      this.state.unresolvedStruct = structTag;
+      await this.showCandidates([]);
+      return true;
+    }
     if (match?.symbol) {
       await this.setRoot(match.symbol, match.message); return true;
     }
@@ -322,6 +329,7 @@ export class RelationView implements vscode.Disposable {
     const index = this.index, version = index.version, files = [...index.files.values()];
     const current = () => request === this.refreshRequest && !this.disposed && this.workspace.foreground && this.index === index && index.version === version;
     this.state.diagnostics = this.workspace.diagnostics;
+    if (this.root || this.callbackFocus || this.state.candidates.length) this.state.unresolvedStruct = undefined;
     this.state.skipInactive = this.workspace.skipInactive;
     this.state.status = this.workspace.status;
     const activeUri=this.lastEditor?.document.uri.toString();
@@ -807,8 +815,10 @@ export class RelationView implements vscode.Disposable {
         if (!reply || this.disposed || !this.workspace.foreground || this.state.locked || this.selectionRequest !== request ||
             this.state.candidates !== choices || this.index !== index || index.version !== version) break;
         const current = reply.value;
-        if (current && current.name === selected.name && current.kind === selected.kind && current.definition === selected.definition) await this.setRoot(current);
-        else { this.state.candidates = choices.filter(s => s !== selected); await this.refresh(); }
+        if (current && current.name === selected.name && current.kind === selected.kind && current.definition === selected.definition) {
+          this.pendingTrack = false;
+          await this.setRoot(current);
+        } else { this.state.candidates = choices.filter(s => s !== selected); await this.refresh(); }
       } break;
       case 'mode': if (m.value === 'references' || m.value === 'callers' || m.value === 'callees' || m.value === 'both') { this.slotRecallRequest++; this.clearHistory(); this.state.mode = m.value; this.expanded = {}; await this.refresh(); } break;
       case 'access': if (m.value === 'all' || m.value === 'read' || m.value === 'write' || m.value === 'readwrite' || m.value === 'address') {

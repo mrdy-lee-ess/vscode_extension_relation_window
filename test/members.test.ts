@@ -15,6 +15,36 @@ function index(files: Record<string, string>) {
 }
 const at = (value: RelationIndex, source: string, text: string, file = 'main.c') => value.resolveAt(uri(file), source.indexOf(text) + text.lastIndexOf('state'));
 
+test('struct tag selection distinguishes the type from fields, comments and ordinary identifiers', () => {
+  const source = '#include "api.h"\nstruct Safety; int Safety; struct Command { struct /* Safety */ Safety *control, backup; };';
+  const value = index({ 'main.c': source, 'api.h': '#include "types.h"', 'types.h': 'struct Safety { int state; };',
+    'unused.h': 'struct Safety { int other; };' });
+  const select = (word: string) => value.resolveAt(uri('main.c'), source.indexOf(word));
+  assert.deepEqual(select('Safety *control').map(s => s.location.uri), [uri('types.h')]);
+  assert.equal(select('afety *control')[0]?.kind, 'type');
+  assert.deepEqual(select('Safety */'), []);
+  assert.deepEqual(select('struct /*'), []);
+  assert.equal(select('control')[0]?.containerName, 'Command');
+  assert.equal(select('backup')[0]?.containerName, 'Command');
+  assert.equal(select('Safety; struct')[0]?.kind, 'variable');
+  assert.deepEqual(value.relations(select('Safety *control')[0].id, 'references'), []);
+});
+
+test('struct tag selection respects local shadowing and ignores anonymous typedef names', () => {
+  const source = 'struct T { int a; }; typedef struct { int b; } Alias; void run(void){ struct T { int c; }; struct T *local; struct Alias *unknown; }';
+  const value = index({ 'main.c': source });
+  assert.deepEqual(value.resolveAt(uri('main.c'), source.indexOf('T *local')).map(s => s.location.start), [source.indexOf('T { int c')]);
+  assert.deepEqual(value.resolveAt(uri('main.c'), source.indexOf('Alias *unknown')), []);
+});
+
+test('an anonymous typedef cannot hide the included struct tag, even with a tag attribute', () => {
+  const source = '#include "types.h"\ntypedef struct { int b; } Safety; struct C { struct __attribute__((aligned(4))) Safety control; struct Safety backup; };';
+  const value = index({ 'main.c': source, 'types.h': 'struct Safety { int a; };' });
+  for (const name of ['Safety backup', 'Safety control']) {
+    assert.deepEqual(value.resolveAt(uri('main.c'), source.indexOf(name)).map(s => s.location.uri), [uri('types.h')]);
+  }
+});
+
 test('members separate identical field names from each other and global variables', () => {
   const source = 'struct Motor { int state; }; struct Sensor { int state; }; int state; void run(struct Motor *m, struct Sensor *s){m->state=1;s->state++;state=3;}';
   const value = index({ 'main.c': source });

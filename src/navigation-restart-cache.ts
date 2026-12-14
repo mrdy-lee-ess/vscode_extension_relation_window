@@ -23,7 +23,8 @@ export interface NavigationSnapshot {
 // remains independently verifiable and readable by older extension versions.
 const maximum = 64 * 1024 * 1024;
 function filename(directory: string, uri: string) {
-  return path.join(directory, 'navigation-2-' + createHash('sha256').update(uri).digest('hex'));
+  // v2 page ranges omitted struct tags. Repack the saved analysis without reparsing C sources.
+  return path.join(directory, 'navigation-3-' + createHash('sha256').update(uri).digest('hex'));
 }
 function readBounded(filename: string) {
   const fd = openSync(filename, 'r');

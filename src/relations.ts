@@ -2,7 +2,8 @@ import { AccessFilter, CallbackTargets, CalleeSort, FileAnalysis, GraphData, Gra
 import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
 import { includeSuffix } from './include-path';
-import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys } from './navigation-pages';
+import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys, selectionStart } from './navigation-pages';
+import { locationIn, tokenizeC } from './c-tokens';
 import { BindingSymbols } from './binding-symbols';
 import { hasWorkerSymbolPages } from './worker-references';
 
@@ -621,15 +622,40 @@ export class RelationIndex {
   fileAt(uri: string, context?: string) { return this.files.get(context ?? uri) ?? [...this.files.values()].find(file => file.uri === uri && (!context || file.context?.unitId === context)); }
   contextsAt(uri: string) { return [...this.files.values()].filter(file => file.uri === uri); }
   resolveAt(uri: string, offset: number): SymbolRecord[] {
-    if (!this.files.has(uri)) return this.contextsAt(uri).flatMap(file => this.resolveAt(fileKey(file), offset));
+    return this.selectionAt(uri, offset).candidates;
+  }
+  selectionAt(uri: string, offset: number): { candidates: SymbolRecord[]; structTag?: string } {
     const file = this.files.get(uri);
-    if (!file) return [];
+    if (!file) {
+      const choices = this.contextsAt(uri).map(context => this.selectionAt(fileKey(context), offset));
+      if (choices.length === 1) return choices[0];
+      const candidates = choices.flatMap(choice => choice.candidates);
+      return candidates.length ? { candidates } : choices.find(choice => choice.structTag) ?? { candidates };
+    }
     const contains = (s: { location: { start: number; end: number } }) => s.location.start <= offset && offset < s.location.end;
-    const symbol = (this.pages?.candidates(file, 'symbols', offset) ?? file.symbols).find(contains);
-    if (symbol?.definition) return [symbol];
+    const symbols = this.pages?.candidates(file, 'symbols', offset) ?? file.symbols;
+    const symbol = symbols.find(contains);
+    if (symbol?.definition) return { candidates: [symbol] };
     const references = this.pages?.candidates(file, 'references', offset) ?? file.references;
     const ref = references.find(ref => !ref.indirect && !['inferred', 'ai-candidate', 'user-confirmed', 'registered'].includes(ref.callKind ?? '') && contains(ref));
-    return ref ? this.resolve(ref) : symbol ? [symbol] : [];
+    if (ref) return { candidates: this.resolve(ref) };
+    if (symbol) return { candidates: [symbol] };
+    // Reuse cached declarations. Only read the source for a possible tag, never for ordinary symbol hits.
+    const declaration = symbols.find(s => offset < s.location.start && selectionStart(s) <= offset);
+    if (declaration?.type) {
+      const start = declaration.extent.start, prefix = file.text.slice(start, declaration.location.start);
+      // Skip attribute arguments and comments, even if they repeat the tag name.
+      let depth = 0;
+      for (const token of tokenizeC(prefix, locationIn(prefix, file.uri))) {
+        if (token.text === '(') depth++;
+        if (token.text === ')') depth--;
+        if (depth || token.text !== declaration.type.name) continue;
+        if (token.location.start <= offset - start && offset - start < token.location.end)
+          return { candidates: this.memberResolver.structDefinitions(declaration), structTag: token.text };
+        break;
+      }
+    }
+    return { candidates: [] };
   }
   callbackAt(uri: string, offset: number): CallbackTargets | undefined {
     if (!this.files.has(uri)) {

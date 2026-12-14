@@ -133,6 +133,27 @@ test('portable relation revisions publish the existing source without reading th
   assert.equal(observed.files.get(uri)!.text, text, 'the query reader can still read the reused source block');
 });
 
+test('portable selection resolves the struct tag before the first member on the second symbol page', options, async t => {
+  const store = SearchStore.temporary('portable'), host = new RelationIndex('paged', store);
+  const reader = new SearchStore(store.filename, undefined, true), observed = new RelationIndex('paged', reader, host.navigationView!.id);
+  t.after(() => { reader.close(); host.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const uri = 'file:///command.h', visible = parser.analyze('file:///visible.h', 'struct Safety { int state; };');
+  const padding = Array.from({ length: 127 }, (_, i) => `int generated_variable_for_page_${i};\n`).join('');
+  const text = '#include "visible.h"\n' + padding + 'struct __attribute__((packed)) Command { struct Safety control; };';
+  const file = parser.analyze(uri, text);
+  assert.equal(file.symbols[128].name, 'control');
+  host.update(parser.analyze('file:///unrelated.h', 'struct Safety { int other; };'));
+  host.update(visible);
+  host.update(file);
+  observed.observeNavigation(host.navigationView!.version);
+  for (const index of [host, observed]) {
+    const select = (word: string) => runNavigation(index, { kind: 'selection', uri, key: uri, offset: text.indexOf(word) }).candidates.map(s => s.id);
+    assert.deepEqual(select('control'), [file.symbols[128].id]);
+    assert.deepEqual(select('Safety'), [visible.symbols[0].id]);
+  }
+});
+
 test('source text paging preserves full references for a large navigation table', options, async t => {
   const store = SearchStore.temporary(), index = new RelationIndex('paged', store);
   t.after(() => { index.dispose(); store.cleanup(); });

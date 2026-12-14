@@ -11,7 +11,7 @@ export type NavigationQuery =
   | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] };
 
 interface NavigationResults {
-  selection: { candidates: SymbolRecord[]; callback?: CallbackTargets; callbackText?: string };
+  selection: { candidates: SymbolRecord[]; structTag?: string; callback?: CallbackTargets; callbackText?: string };
   symbol: SymbolRecord | undefined;
   graph: { symbol?: SymbolRecord; graph?: GraphData };
   functions: SymbolRecord[];
@@ -36,9 +36,9 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
   switch (query.kind) {
     case 'selection': {
       const callback = index.callbackAt(query.key, query.offset);
-      const candidates = index.resolveAt(query.key, query.offset);
-      return callback ? { callback, candidates,
-        callbackText: index.fileAt(query.uri, callback.location.context)?.text.slice(callback.location.start, callback.location.end) } : { candidates };
+      const selection = index.selectionAt(query.key, query.offset);
+      return callback ? { callback, ...selection,
+        callbackText: index.fileAt(query.uri, callback.location.context)?.text.slice(callback.location.start, callback.location.end) } : selection;
     }
     case 'symbol': return index.symbol(query.id);
     case 'functions': return index.findFunctions(query.text, query.limit);

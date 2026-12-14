@@ -8,6 +8,10 @@ import { FileAnalysis, ReferenceRecord, SymbolRecord, inheritedMacroSummary } fr
 import { createScratchDirectory } from './scratch-directory';
 
 type Row = SymbolRecord | ReferenceRecord;
+// A struct tag precedes its declarator and can fall before the first name on a page.
+export function selectionStart(row: Row) {
+  return 'extent' in row && row.type?.tag === 'struct' && !row.type.id ? row.extent.start : row.location.start;
+}
 export type Stored<T> = T | number;
 export const navigationFields = ['symbols', 'references', 'functionArguments', 'callbackRegistrations'] as const;
 type Field = typeof navigationFields[number];
@@ -160,8 +164,8 @@ export function encodeNavigation(file: FileAnalysis, store?: SearchStore, symbol
       for (let i = 0; i < rows.length; i += pageSize) {
         const chunk = rows.slice(i, i + pageSize), bytes = encode(chunk);
         let start = Infinity, end = -Infinity;
-        for (const { location } of chunk) {
-          start = Math.min(start, location.start); end = Math.max(end, location.end);
+        for (const row of chunk) {
+          start = Math.min(start, selectionStart(row)); end = Math.max(end, row.location.end);
         }
         const data = deflateRawSync(bytes, { level: 1 });
         if (field === 'symbols') checksum?.update(data);
@@ -326,7 +330,7 @@ export class NavigationPages {
     const rows: Row[] = [];
     for (const page of table.pages) {
       if (offset < page.start || offset >= page.end) continue;
-      for (const row of this.read(page)) if (row.location.start <= offset && offset < row.location.end) rows.push(row);
+      for (const row of this.read(page)) if (selectionStart(row) <= offset && offset < row.location.end) rows.push(row);
     }
     return rows as FileAnalysis[K];
   }

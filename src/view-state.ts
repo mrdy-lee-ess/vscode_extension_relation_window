@@ -18,6 +18,7 @@ export type ContextLayout = 'combined' | 'combined-full-width' | 'combined-keep-
 export interface ViewState {
   slots: SlotSummary[]; canGoBack: boolean; selectedNodeKey?: string;
   graph?: GraphData; context?: Preview; candidates: SymbolRecord[];
+  unresolvedStruct?: string;
   callback?: CallbackTargets;
   callbackDiagnostics?: CallbackDiagnostic[];
   buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number;selected?:boolean};
