@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.121
+
+- Added regression tests for symbol search when resizing the panel, reopening results with the keyboard and clicking the last result in a short panel. The extension behaves the same as 0.1.120.
+
 ## 0.1.120
 
 - Select a typedef, union or enum name in a C declaration to center Relation on that type and preview its definition in Context. Selecting a field still shows its reads and writes.
