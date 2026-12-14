@@ -35,6 +35,8 @@ export async function run() {
   };
   // A native selection event can supersede the explicit track request before the engine responds.
   const waitForRoot = (name: string) => waitFor(() => api.view.state.graph?.root.name === name, `the selection displays ${name}`);
+  const waitForCallback = (uri: vscode.Uri) => waitFor(() =>
+    !!api.view.state.callback && api.view.state.context?.location.uri === uri.toString(), 'the selected callback and its source are displayed');
   // Native dialogs can take OS focus on a headless runner. The test drives focus explicitly.
   let focused = true;
   const focusListener = vscode.window.onDidChangeWindowState(() => api.view.setWindowFocused(focused));
@@ -379,7 +381,7 @@ export async function run() {
   await api.view.handleMessage(contextClick);
   assert.equal(vscode.window.activeTextEditor?.document.uri.toString(), document.uri.toString());
   assert.ok(vscode.window.activeTextEditor?.selection.active.isEqual(contextPosition), 'Context click moves the main editor to the clicked token');
-  assert.equal(api.view.state.graph?.root.name, 'control_task', 'Context click changes the unlocked Relation root');
+  await waitForRoot('control_task');
   await api.view.handleMessage({ type: 'lock' });
   await api.view.handleMessage({ ...contextClick, line: switchedPosition.line, column: switchedPosition.character,
     text: document.lineAt(switchedPosition.line).text });
@@ -392,14 +394,14 @@ export async function run() {
   const callPosition = document.positionAt(document.getText().indexOf('check_fault(10)'));
   await api.view.handleMessage({ ...contextClick, line: callPosition.line, column: callPosition.character,
     text: document.lineAt(callPosition.line).text });
-  assert.equal(api.view.state.graph?.root.name, 'check_fault');
+  await waitForRoot('check_fault');
   const faultDocument = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'fault.c'));
   const countPosition = faultDocument.positionAt(faultDocument.getText().indexOf('fault_count'));
   await api.view.handleMessage({ type: 'navigateContext', uri: faultDocument.uri.toString(), line: countPosition.line,
     column: countPosition.character, text: faultDocument.lineAt(countPosition.line).text });
   assert.equal(vscode.window.activeTextEditor?.document.uri.toString(), faultDocument.uri.toString(), 'Context can navigate into a different file');
   assert.ok(vscode.window.activeTextEditor?.selection.active.isEqual(countPosition));
-  assert.equal(api.view.state.graph?.root.name, 'fault_count', 'Context variable click switches to variable relations');
+  await waitForRoot('fault_count');
   for (const [requestId, name, query] of [[1, 'background_task', 'BACKGROUND'], [2, 'fault_count', 'FAULT_COU']] as const) {
     await api.view.handleMessage({ type: 'searchSymbols', requestId, query });
     const match = api.view.symbolSearch?.matches.find(({ symbol }: { symbol: { name: string } }) => symbol.name === name)?.symbol;
@@ -407,7 +409,7 @@ export async function run() {
     await api.view.handleMessage({ type: 'openSearchSymbol', requestId, id: match.id });
     assert.equal(vscode.window.activeTextEditor?.document.uri.toString(), requestId === 1 ? document.uri.toString() : faultDocument.uri.toString());
     assert.equal(vscode.window.activeTextEditor?.document.getText(vscode.window.activeTextEditor.selection), name);
-    assert.equal(api.view.state.graph?.root.name, name);
+    await waitForRoot(name);
   }
   const excludedDocument = await vscode.workspace.openTextDocument(excludedUri);
   if (process.platform === 'win32') {
@@ -756,6 +758,7 @@ export async function run() {
   const callbackPosition = pointerDocument.positionAt(pointerSource.indexOf('review_ops.run()') + 'review_ops.'.length);
   pointerEditor.selection = new vscode.Selection(callbackPosition, callbackPosition);
   await api.view.track(pointerEditor, true);
+  await waitForCallback(pointerUri);
   assert.deepEqual(api.view.state.callback?.targets.map((s: any) => s.name), ['pointer_target'],
     'selecting a callback member exposes its inferred target');
   for (const enabled of [false, true]) {
@@ -820,6 +823,7 @@ export async function run() {
   const shortCircuitPosition=shortCircuitDocument.positionAt(shortCircuitSource.indexOf('cb();'));
   shortCircuitEditor.selection=new vscode.Selection(shortCircuitPosition,shortCircuitPosition);
   await api.view.track(shortCircuitEditor,true);
+  await waitForCallback(shortCircuitUri);
   assert.deepEqual(api.view.state.callback?.targets.map((symbol:any)=>symbol.name).sort(),['short_circuit_first','short_circuit_second'],'packaged callback selection preserves both short-circuit paths');
   await vscode.workspace.fs.delete(shortCircuitUri);
   await new Promise(resolve=>setTimeout(resolve,500));await updateRelations();
@@ -835,6 +839,7 @@ export async function run() {
   const registeredPosition = registeredDocument.positionAt(registeredSource.indexOf('ccc->cb_preprocess') + 5);
   registeredEditor.selection = new vscode.Selection(registeredPosition, registeredPosition);
   await api.view.track(registeredEditor, true);
+  await waitForCallback(registeredUri);
   assert.equal(api.view.state.analyzeCallbacks, false);
   assert.deepEqual(api.view.state.callback?.targets.map((symbol: any) => symbol.name), ['registered_target'], 'static OFF exposes explicit registrations at the actual call site');
   await api.view.handleMessage({ type: 'choose', id: api.view.state.callback.targets[0].id });
@@ -943,7 +948,7 @@ export async function run() {
   await api.view.handleMessage({ type: 'navigateContext', uri: layoutUri.toString(), line: 0,
     column: layoutSource.indexOf('layout_a(void)'), text: layoutSource });
   assert.equal(vscode.window.activeTextEditor!.selection.active.character, layoutSource.indexOf('layout_a(void)'));
-  assert.equal(api.view.state.graph.root.name, 'layout_a', 'separate Context navigation follows the selected symbol');
+  await waitForRoot('layout_a');
   await vscode.workspace.getConfiguration('dynsight').update('contextLayout', 'combined', vscode.ConfigurationTarget.Workspace);
   await vscode.workspace.getConfiguration('dynsight').update('callGraphDirection', 'callers-left', vscode.ConfigurationTarget.Workspace);
   assert.equal(api.view.state.callGraphDirection, 'callers-left');
@@ -1084,6 +1089,7 @@ export async function run() {
   const buildDocument=await vscode.workspace.openTextDocument(buildSourceUri),buildEditor=await vscode.window.showTextDocument(buildDocument);
   const buildPosition=buildDocument.positionAt(buildSource.lastIndexOf('native_cb();')+2);
   buildEditor.selection=new vscode.Selection(buildPosition,buildPosition);api.view.state.locked=false;await api.view.track(buildEditor,true);
+  await waitForCallback(buildSourceUri);
   assert.deepEqual(api.view.state.callback.targets.map((target:any)=>target.name),['native_first']);
   assert.equal(api.view.state.context.location.uri,buildSourceUri.toString(),'Context uses the original source URI');
   const sourceParses=api.workspace.diagnostics.index.sourceParses;
@@ -1164,6 +1170,12 @@ export async function run() {
   await api.workspace.whenIdle();
   assert.equal(api.workspace.diagnostics.index.relationPasses, savedBefore.relationPasses);
   const savedProgress: any[] = [], savedWorker = api.workspace.worker;
+  // relationPasses counts attempts. A late file notification can invalidate an in-flight attempt.
+  const interrupted = new Set<number>();
+  const saveEvents = api.workspace.sourceChanged.event((kind: string) => {
+    const index = api.workspace.diagnostics.index;
+    if (kind === 'file-change' && index.callbackAnalysis.running) interrupted.add(index.relationPasses);
+  });
   const collectSavedProgress = (message: any) => { if (message.type === 'callback-progress') savedProgress.push(message.progress); };
   savedWorker.on('message', collectSavedProgress);
   try {
@@ -1172,9 +1184,12 @@ export async function run() {
     assert.ok(api.workspace.diagnostics.index.deferredUpdate);
     await api.view.handleMessage({ type: 'localResume' }); await api.workspace.whenIdle();
   }
-  finally { savedWorker.off('message', collectSavedProgress); }
-  assert.equal(api.workspace.diagnostics.index.sourceParses, savedBefore.sourceParses + 1);
-  assert.equal(api.workspace.diagnostics.index.relationPasses, savedBefore.relationPasses + 1);
+  finally { saveEvents.dispose(); savedWorker.off('message', collectSavedProgress); }
+  const savedAfter = api.workspace.diagnostics.index;
+  assert.equal(savedAfter.sourceParses, savedBefore.sourceParses + 1);
+  assert.equal(savedAfter.detailedCurrent, true, 'the saved revision has current relations');
+  interrupted.delete(savedAfter.relationPasses);
+  assert.equal(savedAfter.relationPasses, savedBefore.relationPasses + 1 + interrupted.size);
   assert.equal(api.workspace.sourceFiles.get(savedBeta.toString()), untouchedBeta, 'save retains the unrelated shared-header consumer');
   assert.ok(savedProgress.length && savedProgress.every(progress => progress.functionsTotal <= 2), 'native save analyzes only the changed file and its header context');
   assert.equal(savedProgress.some(progress => /saved_beta|save_beta_target/.test(progress.symbol ?? '')), false);
