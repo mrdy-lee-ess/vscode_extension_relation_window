@@ -424,9 +424,15 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('[data-node-name="check_fault"]').waitFor({ timeout: 3000 });
   await configure({ graph: fixture.grouped.initial, mode: 'callers' });
+  const connector = node => node.evaluate(card => {
+    const tip = getComputedStyle(card, '::before'), line = getComputedStyle(card.parentElement, '::after');
+    return { direction: tip.content === 'none' ? 0 : new DOMMatrix(tip.transform).a,
+      style: line.borderTopStyle, color: line.borderTopColor, width: parseFloat(line.borderTopWidth) };
+  });
   const groupedCaller = page.locator('[data-node-name="apply"] .node-title');
   const groupedDetails = page.getByRole('dialog', { name: 'Symbol details' });
   assert.equal(await groupedCaller.count(), 1);
+  assert.equal((await connector(page.locator('[data-node-name="apply"]'))).direction, -1, 'caller points toward its parent');
   assert.match(await groupedCaller.textContent(), /×2/);
   await groupedCaller.click();
   await page.waitForFunction(() => window.pendingBridge === 0);
@@ -501,54 +507,46 @@ try {
   await page.setViewportSize({width:1450,height:700});
   await configure({linkMaps:undefined,buildStatus:undefined});
   const search = page.getByRole('combobox', { name: 'Search symbols', exact: true });
-  const searchToggle = page.getByRole('button', { name: 'Search symbols', exact: true });
+  const searchResults = page.locator('.symbol-search-popup');
+  assert.equal(await page.getByRole('button', { name: 'Search symbols', exact: true }).count(), 0);
   const help = page.getByRole('button', { name: 'Help · 사용법', exact: true });
   for (const width of [320, 390, 520, 760, 1450]) {
     await page.setViewportSize({ width, height: 700 });
-    const [actual, legacy] = await page.locator('.toolbar').evaluate(toolbar => {
-      const current = toolbar.getBoundingClientRect().height;
-      const help = toolbar.querySelector('.user-guide');
-      const control = help.closest('.toolbar-help') ?? help;
-      const oldHelp = help.cloneNode(); oldHelp.textContent = 'Help · 사용법';
-      const search = toolbar.parentElement.querySelector('.symbol-search'), hidden = search.hidden;
-      search.hidden = true; control.replaceWith(oldHelp);
-      const original = toolbar.getBoundingClientRect().height;
-      oldHelp.replaceWith(control); search.hidden = hidden;
-      return [current, original];
-    });
-    assert.ok(actual <= legacy, `${width}px: toolbar grew from ${legacy}px to ${actual}px`);
-    assert.ok(await search.isHidden(), 'search is initially closed');
+    const box = await search.boundingBox();
+    assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y < 20, `${width}px: search is visible in the first row`);
     const panes = await page.locator('.panes').boundingBox();
-    await searchToggle.press('Enter');
-    const box = await search.boundingBox(), helpBox = await help.boundingBox();
-    assert.ok(box && box.y >= helpBox.y + helpBox.height && box.x <= helpBox.x + helpBox.width &&
-      box.x + box.width >= helpBox.x && box.x >= 0 && box.x + box.width <= width,
-      'search opens below Help inside the viewport');
-    assert.deepEqual(await page.locator('.panes').boundingBox(), panes, 'opening search does not move or shrink the panes');
-    assert.equal(await search.evaluate(input => input === document.activeElement), true);
+    await search.fill('count');
+    await page.getByRole('option', { name: /counter.*Variable/ }).waitFor();
+    const list = await searchResults.boundingBox();
+    assert.ok(list.y >= box.y + box.height && list.x >= 0 && list.x + list.width <= width);
+    assert.deepEqual(await page.locator('.panes').boundingBox(), panes, 'results do not resize the panes');
     await search.press('Escape');
-    assert.ok(await search.isHidden());
-    assert.equal(await searchToggle.evaluate(button => button === document.activeElement), true);
+    assert.ok(await searchResults.isHidden() && await search.isVisible());
+    assert.equal(await search.evaluate(input => input === document.activeElement), true);
+    await search.fill('');
   }
-  await searchToggle.click();
+  await page.locator('[data-node-name="control_task"]').hover();
+  await groupedDetails.waitFor({ state: 'visible', timeout: 1500 });
   await search.fill('count');
   await page.getByRole('option', { name: /counter.*Variable definition.*state.c:7/ }).waitFor();
+  assert.ok(await groupedDetails.isHidden(), 'search dismisses graph hints');
+  await page.mouse.move(0, 0);
   assert.ok(await page.getByRole('option', { name: /count.*Function declaration.*task.c:4/ }).isVisible());
+  await page.screenshot({ path: 'output/playwright/symbol-search.png' });
   await search.press('ArrowDown');
   await search.press('Enter');
   await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'variable'));
-  assert.ok(await search.isHidden(), 'choosing a symbol closes the overlay');
-  await searchToggle.click();
+  assert.ok(await searchResults.isHidden() && await search.isVisible(), 'choosing a symbol closes only the list');
+  await search.click();
   assert.equal(await search.inputValue(), 'count', 'reopening search refreshes the previous query');
   await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).click();
   await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'function'));
-  await searchToggle.click();
   await search.fill('no_such_symbol');
   await page.getByText('No matching functions or variables.').waitFor();
-  await searchToggle.click();
-  assert.ok(await search.isHidden(), 'the trigger can close the overlay');
+  await search.press('Escape');
+  assert.ok(await searchResults.isHidden());
   searchReady = false;
-  await searchToggle.click(); await search.fill('count');
+  await search.fill('count');
   await page.getByText('No matching functions or variables.').waitFor();
   searchReady = true;
   await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
@@ -582,27 +580,47 @@ try {
   await page.waitForTimeout(200);
   assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').length), requestsBeforeClosedUpdate,
     'closed search ignores index events');
-  await searchToggle.click();
+  await search.press('ArrowDown');
+  await selectedCount.waitFor();
+  await search.press('Tab');
+  assert.ok(await searchResults.isHidden(), 'tabbing away closes the list');
+  await search.focus();
+  await selectedCount.waitFor();
   await help.click();
-  assert.ok(await search.isHidden(), 'clicking Help closes the overlay');
+  assert.ok(await searchResults.isHidden(), 'clicking Help closes the results');
   assert.ok(await page.evaluate(() => window.sent.some(m => m.type === 'help')), 'Help still opens the guide directly');
 
   await page.setViewportSize({ width: 320, height: 240 });
-  await searchToggle.click(); await search.fill('count');
+  await search.fill('count');
   await page.getByRole('option', { name: /counter.*Variable/ }).waitFor();
   const requestId = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').at(-1).requestId);
   await page.evaluate(requestId => window.dispatchEvent(new MessageEvent('message', { data: {
     type: 'symbolSearchResults', requestId, results: Array.from({ length: 30 }, (_, n) =>
       ({ id: String(n), name: `count_${n}`, kind: 'variable', definition: true, path: 'src/state.c', line: n }))
   } })), requestId);
-  const shortOverlay = await page.locator('.symbol-search').boundingBox(), shortFooter = await page.locator('footer').boundingBox();
+  const shortOverlay = await searchResults.boundingBox(), shortFooter = await page.locator('footer').boundingBox();
   assert.ok(shortOverlay.y + shortOverlay.height <= shortFooter.y, 'search results fit above the footer in a short panel');
   await search.press('ArrowUp');
   const lastMatch = page.getByRole('option', { name: /count_29 / });
   assert.equal(await lastMatch.getAttribute('aria-selected'), 'true');
   assert.ok(await lastMatch.evaluate(option => option.getBoundingClientRect().bottom <= option.closest('.symbol-search-popup').getBoundingClientRect().bottom),
     'keyboard navigation scrolls the last search result into the visible panel');
+  await page.screenshot({ path: 'output/playwright/symbol-search-narrow.png' });
   await search.press('Escape');
+  await search.fill('');
+  const shortGraph = await page.locator('.graph').boundingBox();
+  assert.ok(shortGraph.height >= 26 && shortGraph.y + shortGraph.height <= shortFooter.y + 1, 'graph fits in the short panel');
+  const narrowNode = page.locator('[data-node-name="control_task"] .node-title');
+  await narrowNode.press('Space');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(await groupedDetails.isVisible(), 'focus scrolling leaves the details open');
+  const detailBox = await groupedDetails.boundingBox(), anchorBox = await narrowNode.boundingBox();
+  assert.ok(detailBox.x >= 0 && detailBox.x + detailBox.width <= 320 && detailBox.y >= 0 && detailBox.y + detailBox.height <= 240);
+  assert.ok(detailBox.y + detailBox.height < anchorBox.y || detailBox.y > anchorBox.y + anchorBox.height, 'the bubble leaves the selected symbol visible');
+  await page.screenshot({ path: 'output/playwright/narrow-details.png' });
+  await page.locator('.graph').evaluate(graph => { graph.scrollTop = 0; });
+  await groupedDetails.waitFor({ state: 'hidden', timeout: 1500 });
+  await page.keyboard.press('Escape');
   await page.setViewportSize({ width: 1450, height: 700 });
   const savedSymbols = page.getByRole('group', { name: 'Saved symbols', exact: true });
   assert.equal(await savedSymbols.locator('.slot-recall').count(), 5);
@@ -782,6 +800,8 @@ try {
   await page.keyboard.press('Escape');
   await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } })), state);
   const caller = page.locator('[data-node-name="control_task"]');
+  assert.equal((await connector(caller)).direction, -1, 'calls in References point to the referenced function');
+  assert.equal((await connector(page.locator('[data-node-name="fault_handlers"]'))).direction, 0, 'plain references have no call arrow');
   for (const delay of [0, 150, 300]) {
     const openCount = await page.evaluate(() => window.sent.filter(m => m.type === 'open').length);
     await caller.locator('.node-title').dblclick({ delay });
@@ -806,6 +826,8 @@ try {
   assert.equal(new Set(popupColors).size, 3, 'popup distinguishes symbol, location and reference kind');
 
   assert.equal(await popup.locator('.site').count(), 2);
+  assert.ok((await connector(caller)).width > (await connector(page.locator('[data-node-name="optional_task"]'))).width,
+    'hover highlights the current branch');
   assert.ok((await caller.boundingBox()).height <= 26, 'hover does not resize graph');
   await mkdir('output/playwright', { recursive: true });
   await page.screenshot({ path: 'output/playwright/relation-hover.png', fullPage: true });
@@ -885,6 +907,12 @@ try {
     'background menu does not offer an unrelated pin');
   await page.keyboard.press('Escape');
   const previousGraph = state.graph;
+  const pinnedTitle = page.locator('.graph > .branch > .node > .node-title');
+  await pinnedTitle.press('Space');
+  await configure({ graph: previousGraph === fixture.graph ? fixture.expandedGraph : fixture.graph });
+  const pinnedBox = await pinnedTitle.boundingBox();
+  assert.ok((await popup.boundingBox()).x > pinnedBox.x + pinnedBox.width, 'restored details clear the pin marker');
+  await page.keyboard.press('Escape');
   await configure({ graph: fixture.calleeGraph });
   assert.equal(await page.locator('.pin-marker').locator('xpath=ancestor::article').getAttribute('data-node-name'), fixture.calleeGraph.root.name,
     'pin marker follows the replacement root');
@@ -962,6 +990,7 @@ try {
   await relationSelector.selectOption('callees');
   await page.locator('[data-root-name="outgoing"]').waitFor();
   const callee = page.locator('[data-node-name="check_fault"] .node-title');
+  assert.equal((await connector(callee.locator('..'))).style, 'solid');
   await callee.click();
   assert.equal(await popup.isVisible(), true, 'repeated outgoing calls show locations on click');
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('check_fault(1);'));
@@ -970,16 +999,32 @@ try {
   for (const [name, warning] of [['CHECK', 'Macro invocation'], ['handler', 'Indirect call'], ['ops->run', 'Indirect call'], ['missing', 'Unresolved call']]) {
     const title = page.locator(`[data-node-name="${name}"] .node-title`);
     await title.focus(); await title.press('Space');
+    assert.equal((await connector(title.locator('..'))).style, 'dashed', warning);
     assert.ok((await popup.textContent()).includes(warning));
     assert.equal(await popup.locator('.node-actions').count(), 0, 'unresolved targets have no misleading expansion controls');
     assert.ok((await title.boundingBox()).height <= 26);
     await page.keyboard.press('Escape');
   }
   await page.screenshot({ path: 'output/playwright/callees.png', fullPage: true });
+  await configure({ mode: 'references', graph: fixture.evaluationGraph });
+  assert.equal((await connector(page.locator('[data-node-name="actual"]'))).direction, -1);
+  const unevaluated = page.locator('[data-node-name="unevaluated"]');
+  assert.equal((await connector(unevaluated)).direction, 0, 'sizeof only references the function');
+  await unevaluated.locator('.node-title').press('Space');
+  assert.equal(await popup.locator('.site-kind').textContent(), 'Reference');
+  await page.keyboard.press('Escape');
+  await configure({ graph: fixture.macroReferences });
+  const macroCaller = page.locator('[data-node-name="outgoing"]');
+  assert.equal((await connector(macroCaller)).style, 'dashed', 'unexpanded macros use the same line in References and Callees');
+  await macroCaller.locator('.node-title').press('Space');
+  assert.match(await popup.textContent(), /Macro invocation/);
+  await page.keyboard.press('Escape');
+  state.mode = 'callees';
   state.graph = fixture.macroGraph;
   preview(state.graph.root.symbolId);
   await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } })), state);
   const macroTarget = page.locator('[data-node-name="macro_target"] .node-title');
+  assert.equal((await connector(macroTarget.locator('..'))).style, 'solid', 'expanded macro calls a known function');
   await macroTarget.click();
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('WRAP(7)'));
   await macroTarget.focus(); await macroTarget.press('Space');
@@ -993,6 +1038,9 @@ try {
   state.graph = fixture.pointerGraph;
   await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } })), state);
   const pointerTarget = page.locator('[data-node-name="callback_target"] .node-title');
+  const pointerLink = await connector(pointerTarget.locator('..'));
+  assert.equal(pointerLink.style, 'dashed', 'an inferred target is not a direct call');
+  assert.equal(pointerLink.direction, 1);
   await pointerTarget.click();
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('callbacks.run()'));
   assert.ok((await pointerTarget.boundingBox()).height <= 26);
@@ -1012,6 +1060,7 @@ try {
   await configure({ graph: aiGraph });
   assert.equal(await page.locator('.node-title[aria-label*="Indirect call"]').count(), 0, 'AI candidates replace the original indirect entry');
   assert.ok((await pointerTarget.textContent()).includes('AI candidate'));
+  assert.equal((await connector(pointerTarget.locator('..'))).style, 'dashed');
   assert.equal(await pointerTarget.getAttribute('data-preview'), aiTarget.symbolId, 'AI title opens the candidate definition');
   await pointerTarget.click();
   assert.match(await page.locator('.code-line.highlight').textContent(), /void callback_target/);
@@ -1030,6 +1079,7 @@ try {
   aiTarget.callKind = 'registered'; aiTarget.sites.forEach(site => site.callKind = 'registered');
   await configure({ graph: aiGraph });
   assert.ok((await pointerTarget.textContent()).includes('Registered candidate'));
+  assert.equal((await connector(pointerTarget.locator('..'))).style, 'dashed');
   await pointerTarget.focus(); await pointerTarget.press('Space');
   assert.ok((await popup.textContent()).includes('Registered candidate · callbacks.run'));
   assert.ok((await popup.textContent()).includes('This is not proof of invocation.'));
@@ -1039,8 +1089,9 @@ try {
   const registrationTarget = page.locator('[data-node-name="registration_target"] .node-title');
   assert.ok((await registrationTarget.textContent()).includes('Registration'));
   assert.ok(!(await registrationTarget.textContent()).includes('Registered candidate'));
-  assert.equal(await page.locator('.branch.function-registration').count(), 1);
-  assert.equal(await page.locator('.branch.function-registration').evaluate(node => getComputedStyle(node, '::after').borderTopStyle), 'dotted');
+  const registrationLink = await connector(page.locator('[data-node-name="registration_target"]'));
+  assert.equal(registrationLink.style, 'dotted');
+  assert.equal(registrationLink.direction, 0);
   await registrationTarget.click();
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('fp)(void)=registration_target'));
   await registrationTarget.focus(); await registrationTarget.press('Space');
@@ -1094,14 +1145,26 @@ try {
   state.graph = fixture.argumentBothGraph; state.mode = 'both';
   await configure({ callGraphDirection: 'callers-left' });
   const argumentOrigin = page.locator('[data-node-name="arg_origin"]');
+  assert.equal((await connector(argumentOrigin)).direction, 0, 'a function passed as an argument is not a call');
   assert.equal(await argumentOrigin.locator('..').evaluate(node => getComputedStyle(node, '::after').borderTopStyle), 'dotted');
-  assert.equal(await page.locator('[data-node-name="arg_mixed"]').locator('..').evaluate(node => node.classList.contains('function-argument')), false, 'mixed sites keep a solid connector');
+  const stored = await connector(page.locator('[data-node-name="arg_store"]'));
+  assert.equal(stored.style, 'dotted', 'registration and argument passing together still do not call the function');
+  assert.equal(stored.direction, 0);
+  const mixedLink = await connector(page.locator('[data-node-name="arg_mixed"]'));
+  assert.equal(mixedLink.style, 'solid', 'a call plus an argument keeps the call connector');
+  assert.equal(mixedLink.direction, 1);
+  const dispatch = page.locator('[data-node-name="arg_dispatch"]');
+  const dispatchLink = await connector(dispatch);
+  assert.equal(dispatchLink.style, 'dashed');
+  assert.equal(dispatchLink.direction, 1);
+  assert.notEqual(dispatchLink.color, mixedLink.color);
   await argumentOrigin.locator('.node-title').click();
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('arg_svc(arg_target)'));
   await page.locator('body').evaluate(node => node.classList.add('vscode-light'));
   assert.equal(await argumentOrigin.locator('..').evaluate(node => getComputedStyle(node, '::after').borderTopColor), 'rgb(38, 127, 153)');
   await configure({ callGraphDirection: 'callees-left' });
   assert.equal(await argumentOrigin.locator('..').evaluate(node => getComputedStyle(node, '::after').borderTopStyle), 'dotted');
+  assert.equal((await connector(dispatch)).direction, -1);
   await page.screenshot({ path: 'output/playwright/function-arguments-light-reversed.png', fullPage: true });
   await page.locator('body').evaluate(node => node.classList.remove('vscode-light'));
   await configure({ callGraphDirection: 'callers-left' });
@@ -1173,6 +1236,10 @@ try {
   assert.ok(incomingBox.x + incomingBox.width < centerBox.x, 'callers are left of the selected root');
   assert.ok(outgoingBox.x > centerBox.x + centerBox.width, 'callees are right of the selected root');
   assert.equal(await page.locator('[data-node-name="pivot"]').count(), 1, 'one shared center root');
+  const incomingLink = await connector(page.locator('.incoming [data-node-name=entry]'));
+  const outgoingLink = await connector(page.locator('.outgoing [data-node-name=alpha]'));
+  assert.notEqual(incomingLink.color, outgoingLink.color);
+  assert.ok([incomingLink, outgoingLink].every(link => link.width >= 2 && link.direction === 1), 'both sides point from caller to callee');
   await page.locator('.incoming [data-node-name="entry"] .node-title').click();
   await page.locator('.incoming [data-node-name="launch"]').waitFor();
   const deeperCaller = await page.locator('.incoming [data-node-name="launch"]').boundingBox();
@@ -1194,6 +1261,11 @@ try {
   const nestedCaller = await page.locator('.incoming [data-node-name=launch]').boundingBox();
   assert.ok(nestedCallee.x + nestedCallee.width < reversedCallee.x, 'nested callees expand left');
   assert.ok(nestedCaller.x > reversedCaller.x + reversedCaller.width, 'nested callers expand right');
+  for (const [name, original] of [['launch', incomingLink], ['nav_leaf', outgoingLink]]) {
+    const link = await connector(page.locator(`[data-node-name="${name}"]`));
+    assert.equal(link.direction, -1, 'nested call arrows follow the reversed layout');
+    assert.equal(link.color, original.color, 'call colors keep their meaning after reversal');
+  }
   assert.equal(JSON.stringify(state.graph), expandedData, 'orientation preserves expanded graph data');
   assert.equal(await graphArea.evaluate(node => node.scrollLeft), 0);
   assert.ok(Math.abs((await page.locator('.dual-root').boundingBox()).x - graphBox.x - 12) < 2, 'reversed graph is left aligned');
@@ -1235,6 +1307,51 @@ try {
     assert.equal(await divider.isVisible(), true);
   }
   await configure({ contextLayout: 'combined' });
+  assert.equal(await graphArea.evaluate(g => g.scrollTop), 0, 'short graphs keep their top alignment');
+  const many = (node, prefix) => Array.from({ length: 40 }, (_, n) => ({
+    ...node, key: prefix + n, symbolId: prefix + n, name: prefix + n
+  }));
+  const callers = many(fixture.navigation.both.callers[0], 'task_');
+  const callees = many(fixture.navigation.both.root.children[0], 'handler_');
+  const checkRootHeight = async () => {
+    const offset = await graphArea.evaluate(g => {
+      const root = g.querySelector(':scope > .branch > .node').getBoundingClientRect();
+      return root.top + root.height / 2 - g.getBoundingClientRect().top - g.clientHeight / 2;
+    });
+    assert.ok(Math.abs(offset) <= 1, `root is ${offset}px from the vertical center`);
+    assert.equal(await graphArea.evaluate(g => g.scrollLeft), 0);
+  };
+  preview(fixture.graph.root.symbolId);
+  await configure({ mode: 'callers', graph: { root: { ...fixture.graph.root, children: callers.slice(0, 1) } } });
+  await configure({ graph: { root: { ...fixture.graph.root, children: callers.slice(0, 20) } } });
+  await checkRootHeight();
+  await configure({ graph: { root: { ...fixture.graph.root, children: callers } } });
+  await checkRootHeight();
+  await graphArea.evaluate(g => { g.scrollTop = 45; });
+  await configure({ graph: { root: { ...state.graph.root, children: callers.slice(0, -1) } } });
+  assert.equal(await graphArea.evaluate(g => g.scrollTop), 45, 'same-root redraw keeps the manual scroll');
+  await page.setViewportSize({ width: 1450, height: 390 });
+  await configure({ mode: 'callees', graph: { root: { ...fixture.navigation.both.root, children: callees } } });
+  await checkRootHeight();
+  await configure({ mode: 'both', graph: { root: { ...fixture.graph.root, children: callees }, callers: callers.slice(0, 5) } });
+  await checkRootHeight();
+  await page.screenshot({ path: 'output/playwright/centered-root.png' });
+  await configure({ callGraphDirection: 'callees-left' });
+  await checkRootHeight();
+  await page.setViewportSize({ width: 760, height: 390 });
+  const wideSide = [{ ...callers[0], children: [{ ...callers[1], name: 'Application_MainTaskWrapper',
+    children: [{ ...callers[2], name: 'Application_Scheduling_Startup' }] }] }, ...callers.slice(3)];
+  for (const side of [wideSide.slice(0, 1), wideSide]) {
+    await configure({ callGraphDirection: 'callers-left', graph: { ...fixture.navigation.both, callers: side } });
+    const viewport = await graphArea.boundingBox();
+    const rootBox = await page.locator('.dual-root > .node').boundingBox();
+    assert.ok(rootBox.x >= viewport.x && rootBox.x + rootBox.width <= viewport.x + viewport.width + 1,
+      'a deep branch must not push the search result off screen');
+    if (side.length === 1) assert.equal(await graphArea.evaluate(g => g.scrollTop), 0);
+    else assert.ok(Math.abs(rootBox.y + rootBox.height / 2 - viewport.y - viewport.height / 2) <= 1);
+  }
+  await page.setViewportSize({ width: 1450, height: 700 });
+  await configure({ callGraphDirection: 'callers-left' });
   state.graph = fixture.graph; state.mode = 'references';
   await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } })), state);
   const prefix = '/* 한글 😀 */ ';

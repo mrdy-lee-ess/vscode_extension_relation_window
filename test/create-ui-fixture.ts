@@ -18,6 +18,9 @@ async function main() {
   index.update(analyzer.analyze('file:///demo/outgoing.c', '#define CHECK() check_fault(0)\nvoid outgoing(void (*handler)(void), struct Ops *ops){\ncheck_fault(1);\ncheck_fault(2);\nCHECK();\nhandler();\nops->run();\nmissing();\n}'));
   const outgoing = index.symbols().find(s => s.name === 'outgoing')!;
   const calleeGraph = index.graph(outgoing.id, 'callees', 2);
+  const macroReferences = index.graph(index.symbolsNamed('CHECK')[0].id, 'references', 1);
+  index.update(analyzer.analyze('file:///demo/evaluation.c', 'int compute(void){return 1;} void actual(void){compute();} void unevaluated(void){(void)sizeof(compute());}'));
+  const evaluationGraph = index.graph(index.symbolsNamed('compute')[0].id, 'references', 1);
   index.update(analyzer.analyze('file:///demo/members.c', 'typedef struct { int state; } Motor;\ntypedef struct { int state; } Sensor;\nvoid motor_run(Motor *m){m->state=1;}\nvoid sensor_run(Sensor *s){s->state++;}\nvoid start(Motor *m){motor_run(m);}\n'));
   const motorField = index.symbols().find(s => s.containerName === 'Motor' && s.name === 'state')!;
   const memberGraph = index.graph(motorField.id, 'callees', 2);
@@ -47,7 +50,7 @@ async function main() {
   const pivot = index.symbols().find(s => s.name === 'pivot')!;
   const navigation = { both: index.graph(pivot.id, 'both', 1), bothExpanded: index.graph(pivot.id, 'both', 2),
     name: index.graph(pivot.id, 'callees', 1), source: index.graph(pivot.id, 'callees', 1, {}, 'all', 'source') };
-  analyzer.derive([analyzer.analyze('file:///demo/arguments.c', 'typedef void (*CB)(void);\nvoid arg_leaf(void){}\nvoid arg_target(void){arg_leaf();}\nvoid arg_svc(CB cb);\nvoid arg_origin(void){arg_svc(arg_target);}\nvoid arg_mixed(void){arg_svc(arg_target);arg_target();}\n')]).forEach(file => index.update(file));
+  analyzer.derive([analyzer.analyze('file:///demo/arguments.c', 'typedef void (*CB)(void);\nvoid arg_leaf(void){}\nvoid arg_target(void){arg_leaf();}\nvoid arg_svc(CB cb);\nvoid arg_origin(void){arg_svc(arg_target);}\nvoid arg_mixed(void){arg_svc(arg_target);arg_target();}\nvoid arg_store(void){void (*fp)(void)=arg_target;arg_svc(arg_target);}\nstruct Hooks{CB run;};struct Hooks hooks={.run=arg_target};\nvoid arg_dispatch(void){hooks.run();}\n')]).forEach(file => index.update(file));
   const argumentGraph = index.graph(index.symbols().find(s => s.name === 'arg_origin')!.id, 'callees', 2, {}, 'all', 'source', true);
   const argumentBothGraph = index.graph(index.symbols().find(s => s.name === 'arg_target')!.id, 'both', 1, {}, 'all', 'name', true);
   const limitFile = analyzer.analyze('file:///demo/limits.c', 'void target(void){}void(*data[300])(void);void update(void){'+Array.from({length:270},(_,n)=>`data[${n}]=target;`).join('\n')+'}void run(void){void(*cb)(void)=target;cb();}');
@@ -63,6 +66,6 @@ async function main() {
     { profileId: 'p', unitId: key, key, prepared: { resolvedIncludes: [] } as any }));
   const grouped = { initial, expanded, contexts: contexts.graph(init.id, 'callers', 1) };
   await mkdir('test-results', { recursive: true });
-  await writeFile('test-results/ui-fixture.json', JSON.stringify({ grouped, limitNotices, graph, expandedGraph, calleeGraph, macroGraph, pointerGraph, aiGraph, aiUnresolvedGraph, registrationGraph, callback, memberGraph, variableGraphs, navigation, argumentGraph, argumentBothGraph, files: [...index.files.values()].map(file => ({ ...file, tokens: highlightC(file.text) })) }));
+  await writeFile('test-results/ui-fixture.json', JSON.stringify({ grouped, limitNotices, graph, expandedGraph, calleeGraph, macroReferences, evaluationGraph, macroGraph, pointerGraph, aiGraph, aiUnresolvedGraph, registrationGraph, callback, memberGraph, variableGraphs, navigation, argumentGraph, argumentBothGraph, files: [...index.files.values()].map(file => ({ ...file, tokens: highlightC(file.text) })) }));
 }
 void main();

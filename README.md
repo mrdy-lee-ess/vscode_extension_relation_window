@@ -8,10 +8,10 @@ C 소스 폴더만 열어 함수의 호출·참조 관계, 변수의 읽기·쓰
 
 ## 설치와 시작
 
-1. [dyTools 릴리스](https://github.com/mrdylee/dyTools/releases)에서 `dynsight-v`로 시작하는 Dynsight 정식 릴리스를 열고 Windows용 `dynsight-<version>-windows.vsix`, macOS용 `dynsight-<version>-macos.vsix`, WSL용 `dynsight-<version>-wsl.vsix` 중 사용 환경에 맞는 파일을 받고 **Extensions: Install from VSIX…**로 설치합니다. WSL은 WSL에 연결된 VS Code 창에서 설치합니다. 세 OS용 파일, 자동 업데이트용 `dynsight-<version>.vsix`와 이전 업데이터 호환 파일은 같은 JavaScript/WASM 패키지입니다.
+1. [dyTools 릴리스](https://github.com/mrdy-lee-ess/dyTools/releases)에서 `dynsight-v`로 시작하는 Dynsight 정식 릴리스를 열고 Windows용 `dynsight-<version>-windows.vsix`, macOS용 `dynsight-<version>-macos.vsix`, WSL용 `dynsight-<version>-wsl.vsix` 중 사용 환경에 맞는 파일을 받고 **Extensions: Install from VSIX…**로 설치합니다. WSL은 WSL에 연결된 VS Code 창에서 설치합니다. 세 OS용 파일, 자동 업데이트용 `dynsight-<version>.vsix`와 이전 업데이터 호환 파일은 같은 JavaScript/WASM 패키지입니다.
 2. C 소스가 있는 폴더를 엽니다. 빌드, SDK, clangd, `compile_commands.json`은 필요하지 않습니다.
 3. **Dynsight: Open Relation and Context**를 실행합니다.
-4. 메인 편집기에서 함수나 변수 이름을 클릭합니다. 하단에 Context(왼쪽)와 Relation(오른쪽)이 표시됩니다.
+4. 상단 **Search functions or variables**에 이름을 입력하고 결과를 선택하거나 편집기에서 함수나 변수를 클릭합니다. **Relation**에서 관계를, **Context**에서 코드를 확인합니다.
 
 VS Code 데스크톱 1.95 이상이 필요합니다. 기본 분석은 로컬 WASM으로 수행합니다. 선택 기능인 **AI 콜백 분석**을 켜면 관련 소스 일부를 선택한 Copilot·Claude Code·Codex 계정으로 전송하며 계정 사용량 한도가 적용됩니다. 업데이트 확인을 켜면 GitHub에 릴리스 정보를 요청합니다. 릴리스 게시 전 검증은 Windows·macOS·Ubuntu에서 단위 테스트와 Extension Host 통합 테스트를 실행합니다. WSL 원격 연결 및 원격 자동 설치는 실환경 미검증입니다. 웹 전용 VS Code는 지원하지 않습니다.
 
@@ -44,7 +44,7 @@ AI 사용 여부·제공자·모델·허용 경로를 지정하면 저장된 색
 User confirmed에서도 AI로 재확인할 수 있습니다. 다른 후보는 비교해서 보여주고
 **Use this target**을 누를 때만 교체합니다. 사용자 선택은 AI 캐시와 별도로 저장하며
 재시작·재색인·모델 변경으로 덮어쓰지 않습니다. 코드가 바뀌어 동일성을 확인할 수 없으면
-재확인이 필요합니다. AI 후보와 사용자 확인 모두 실행을 증명한 정적 호출과 구분합니다.
+재확인이 필요합니다. AI 제안이나 사용자 지정만으로 해당 함수가 실행됐다고 판단할 수 없습니다.
 
 활성화·시작·파일 저장·재색인과 모델/범위 변경은 설정된 범위의 누락된 결과를 자동으로
 분석합니다. **Stop analysis**는 완료 결과를 유지하고 이 세션의 자동 요청을 멈춥니다.
@@ -80,7 +80,7 @@ Smart Analysis Include는 일반 Include에서 자동 복사되지 않으며 빈
 GitHub를 방문하지 않아도 Dynsight 상단의 두 버튼으로 사용할 수 있습니다.
 
 - **Settings**: 정렬·Context 레이아웃·Callers/Callees 좌우 배치와 Include/Exclude 등 확장의 모든 설정을 엽니다. 폴더를 열지 않은 경우 사용자 설정을 엽니다. 다중 폴더 워크스페이스에서는 설정 화면의 폴더 탭에서 개별 분석 범위를 지정할 수 있습니다.
-- **Help · 사용법**: VSIX에 포함된 [한국어 설명서](USER_GUIDE.ko.md) / [English User Guide](USER_GUIDE.md)를 VS Code 표시 언어에 맞춰 엽니다. 기본은 내장 Markdown 확장을 호출하지 않는 읽기 전용 텍스트입니다. 빠른 시작, Settings 단계별 사용법, 설정 기본값 표와 문제 해결을 인터넷 없이 읽을 수 있습니다. 현재 Relation은 유지됩니다.
+- **Help · 사용법**: VSIX에 포함된 [한국어 설명서](USER_GUIDE.ko.md) / [English User Guide](USER_GUIDE.md)를 VS Code 표시 언어에 맞춰 엽니다. 기본은 내장 Markdown 확장을 호출하지 않는 읽기 전용 텍스트입니다. 빠른 시작, [연결선과 스마트 추론](#연결선과-스마트-추론), 설정 방법과 문제 해결을 인터넷 없이 읽을 수 있습니다. 현재 Relation은 유지됩니다.
 
 명령 팔레트에서도 **Dynsight: Open Settings**, **Dynsight: Open User Guide**를 실행할 수 있습니다. 언어를 직접 고르려면 **Dynsight: 사용 설명서 열기 (한국어)** 또는 **Dynsight: Open User Guide (English)**를 실행하세요. Settings 맨 위의 Context Layout 설명에도 두 언어 사용법 링크가 있습니다.
 
@@ -188,7 +188,7 @@ Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를
 - 수동 검사: 명령 팔레트 → **Dynsight: Check for Updates**.
 - 새 릴리스가 게시돼도 즉시 알림이 오는 방식은 아닙니다. 바로 확인하려면 수동 검사를 실행하세요. 수동 검사는 24시간 제한을 건너뛰며, 현재 버전이 최신이면 안내만 표시합니다.
 - 자동 검사 끄기: VS Code 사용자 설정의 **Dynsight → Automatic Updates** 해제 (`dynsight.automaticUpdates`).
-- 0.1.105부터 [dyTools 릴리스](https://github.com/mrdylee/dyTools/releases)의 `dynsight-v<버전>` 정식 태그를 확인합니다. 가장 높은 정식 버전을 찾으면 업데이트를 안내합니다.
+- 0.1.105부터 [dyTools 릴리스](https://github.com/mrdy-lee-ess/dyTools/releases)의 `dynsight-v<버전>` 정식 태그를 확인합니다. 가장 높은 정식 버전을 찾으면 업데이트를 안내합니다.
 - 0.1.102·0.1.103 설치는 기존 저장소의 공개 전환 릴리스가 제공되는 동안 **Dynsight: Check for Updates**로 0.1.105를 받을 수 있습니다. 이 기간을 놓친 경우 dyTools의 VSIX를 수동 설치합니다. WSL에서는 연결된 VS Code 창에서 설치합니다. 전환 후 창을 다시 열면 후속 업데이트를 dyTools에서 확인합니다.
 - 릴리스가 없으면 수동 검사에서 안내합니다. 자동 검사 중 오프라인/요청 제한은 조용히 처리하며, 수동 검사 또는 동의 후 설치 실패는 오류를 표시합니다.
 - 버전, 릴리스 파일명, 크기와 SHA-256을 확인한 뒤 설치합니다. 자동으로 코드를 보안 심사하는 기능은 아닙니다. 로컬 데스크톱 배포를 대상으로 하며 원격 환경의 자동 설치는 미검증입니다.
@@ -207,10 +207,40 @@ Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를
 
 ## 탐색
 
+상단 **Search functions or variables**에 함수명이나 변수명을 입력합니다. 같은 이름이 여럿이면 선언·정의 표시와 파일 경로, 줄 번호를 확인하세요. **↑ / ↓**로 결과를 골라 **Enter**로 엽니다. **Esc**로 목록을 닫아도 검색어는 남고, **↓**로 다시 열 수 있습니다.
+
+**Following selection**에서 새 함수를 열 때 그래프가 Relation 영역보다 길면 찾은 함수가 Relation의 세로 중앙에 보입니다. 그래프는 왼쪽에 맞추고 함수가 가려질 때만 가로로 이동합니다. 색인 중에 결과가 늘어나도 중앙을 유지하며, 직접 스크롤하거나 드래그한 뒤에는 이동한 위치를 유지합니다.
+
+**Pinned · Follow paused**에서는 검색 결과를 편집기에서 열어도 Relation은 고정한 함수에 머뭅니다.
+
+### 연결선과 스마트 추론
+
+화살표는 호출하는 쪽에서 호출되는 쪽으로 향합니다. 실선 화살표는 소스 코드에서 직접 호출을 찾았다는 뜻입니다. 실행 중 그 경로를 거쳤는지는 알 수 없습니다.
+
+아래 색상은 기본 테마 기준입니다. **Callers & Callees**에서 좌우를 바꿔도 색과 선의 뜻은 같습니다. **Relation** 제목에 마우스를 올리면 범례가 나옵니다.
+
+![handle_event의 직접 호출, 콜백 후보, 등록과 인자 전달 예시](media/relation-links.png)
+
+| 연결선 | 예시와 의미 |
+| --- | --- |
+| 파란 실선 화살표 | `poll_input`이 선택한 함수 `handle_event`를 직접 호출합니다. |
+| 녹색 실선 화살표 | `handle_event`가 `log_event`와 `update_display`를 직접 호출합니다. |
+| 주황색 파선 화살표 | `dispatch`의 `hooks.run()`이 `handle_event`를 호출할 가능성이 있습니다. 간접 호출, 미해결 호출, 펼치지 못한 매크로도 이 선을 씁니다. |
+| 청록 점선, 화살표 없음 | `hooks`에 `handle_event`를 등록하고, `schedule`에서는 `enqueue`에 `handle_event`를 인자로 넘깁니다. 두 경우 모두 호출 여부는 알 수 없습니다. |
+| 회색 실선, 화살표 없음 | **References**의 일반 참조와 선언입니다. 예를 들어 `int`를 반환하는 함수의 `sizeof(target())`는 `target`을 호출하지 않습니다. |
+
+여러 관계를 한 가지에 묶을 때 직접 호출이 하나라도 있으면 실선 화살표를 씁니다. 매크로를 펼쳐 확인한 직접 호출도 포함합니다. 직접 호출 없이 추론한 후보만 있으면 주황색 파선, 등록과 인자 전달만 있으면 청록 점선입니다. **×N**이 붙은 함수를 클릭하면 위치별로 관계를 확인할 수 있습니다.
+
+함수에 마우스를 올리거나 **Space**를 눌러 말풍선을 엽니다. **Inferred call**은 로컬 추론, **Registered candidate**는 등록을 근거로 찾은 후보, **AI candidate**는 선택한 AI의 제안입니다. **User confirmed**는 사용자가 지정한 대상을 뜻합니다. **Evidence**를 클릭하면 근거 코드를 Context에서 볼 수 있습니다.
+
+로컬 추론은 [Smart Analysis 범위 선택](#smart-analysis-범위-선택)에서 설정합니다. **AI**는 별도 선택 사항입니다. `schedule`처럼 인자로 넘긴 함수는 **Include Function Arguments**를 켜야 표시됩니다.
+
+### 관계 보기와 이동
+
 - **References**: 호출, 함수 주소 참조, 함수 선언을 함께 표시합니다. 함수 포인터 테이블은 변수 아이콘으로 표시합니다.
 - **Callers**: 직접 호출, 매크로 확장 호출과 추정 콜백 호출을 표시합니다. 그래프는 선택한 함수에서 **호출하는 쪽으로** 펼쳐집니다.
 - **Callees · Called functions**: 선택한 함수가 **호출하는 대상 쪽으로** 펼쳐집니다. 반복 호출은 노드 하나로 묶고 팝업에 실제 호출 위치를 모두 표시합니다. 자식 노드를 클릭하면 Context에서 호출 위치를 미리 보며, 선택한 단계만큼 대상 함수의 호출을 추가로 펼칩니다. Enter/더블클릭은 해당 호출 위치를 엽니다.
-- **Callers & Callees**: 기본은 선택한 함수 왼쪽에 호출자, 오른쪽에 호출 대상을 표시하며 **Settings → Call Graph Direction**에서 좌우를 바꿀 수 있습니다. 그래프 전체를 왼쪽부터 표시하고 선택 함수를 화면 가운데로 자동 이동시키지 않습니다. 배치를 바꿔도 펼친 가지·선택·Callees 정렬을 유지합니다. 전체 300개 노드 제한을 공유합니다.
+- **Callers & Callees**: 기본은 선택한 함수 왼쪽에 호출자, 오른쪽에 호출 대상을 표시하며 **Settings → Call Graph Direction**에서 좌우를 바꿀 수 있습니다. 배치를 바꿔도 펼친 가지·선택·Callees 정렬을 유지합니다. 전체 300개 노드 제한을 공유합니다.
 - **Settings → Callee Sort**: 기본 이름순과 소스의 첫 호출 위치순을 선택합니다. 반복 호출은 한 노드로 묶으며 팝업의 위치 목록은 소스순입니다. 소스순은 실제 실행 순서를 의미하지 않습니다. 선택은 프로젝트별로 저장됩니다.
 - **Relation 배경을 왼쪽 버튼으로 드래그**하면 그래프를 이동합니다. 우클릭의 **Reset graph position**으로 되돌립니다. 심볼 클릭·더블클릭과 Context 텍스트 선택은 그대로 사용할 수 있습니다.
 - 고정 중에는 **Pinned · Follow paused** 옆의 **↩ Pin** 버튼으로 고정한 심볼 위치로 돌아갈 수 있습니다. 메인 편집기와 Context가 해당 심볼을 표시하고 Relation에서도 핀이 꽂힌 루트가 보이도록 이동합니다. 고정 상태와 펼친 가지는 유지됩니다.
@@ -291,8 +321,7 @@ int priv_task_data(void *ctx) {
 
 이때 `a_func`의 Callers에 `priv_task_data`가 표시되고, `priv_task_data`의
 Callees에는 직접 호출한 `svc_call_nonblock`과 인자로 넘긴 `a_func`가 표시됩니다.
-인자 전달만 있는 가지는 **하늘색 점선 연결선**, 실제 호출과 섞인 가지는 실선으로
-표시합니다. 팝업에서 **Function argument #2 · via svc_call_nonblock**으로
+인자 전달이나 등록만 있는 가지에는 **청록 점선**을, 직접 호출도 있는 가지에는 **실선 화살표**를 표시합니다. 팝업에서 **Function argument #2 · via svc_call_nonblock**으로
 구분합니다. 한 번 클릭하면 원래 인자 위치를 Context에서 보고, Enter/더블클릭하면
 그 위치를 메인 편집기에서 엽니다. 기존 16×16 아이콘과 조건부·후보·재귀의 점선
 아이콘 테두리는 유지합니다.
@@ -358,7 +387,7 @@ void run(struct Motor *m, struct Sensor *s) {
 - **Inferred call** 팝업의 **Evidence**를 클릭하면 함수 주소·대입·인자 전달 근거를 Context에서 봅니다. Enter/더블클릭은 그 근거 위치를 편집기에서 엽니다. 노드 클릭은 실제 간접 호출 위치를 보여주며 대상 함수의 다음 호출도 펼칠 수 있습니다.
 - 추정은 실행 대상의 보증이 아닙니다. 외부 호출에 의한 변경, 미확인 값이나 한계 도달은 **Other targets may exist**와 미확정 간접 호출로 남깁니다. 임의 주소, 바이트 단위 메모리 조작, 모든 캐스트/포인터 산술과 런타임 동적 연결을 정확히 해석하지는 않습니다.
 
-예를 들어 다음 코드에서 run의 Callees에는 target이 점선 후보로 표시되고, 클릭하면 ops.run() 위치를 보여줍니다.
+다음 예제에서 `ops`에 `target`을 등록한 관계는 청록 점선입니다. 로컬 추론으로 찾은 `run`의 호출 후보 `target`은 주황색 파선 화살표로 연결됩니다. 후보를 클릭하면 `ops.run()` 위치가 보입니다.
 
     typedef void (*CB)(void);
     void target(void) {}
@@ -482,7 +511,7 @@ Tree-sitter C 구문 트리에서 심볼·위치를 수집하고 파일/지역 �
 1. **실행 중인 버전**을 Context 제목에서 확인합니다. 대규모 프로젝트의 반복 인덱스 갱신 병목은 v0.1.16에서 개선했습니다. 업데이트 후 **Reload Window**를 실행해야 새 버전이 적용됩니다. WSL에서는 확장이 해당 WSL 환경에 설치되어 있는지도 확인하세요.
 2. **Following selection** 상태인지 확인합니다. **Pinned · Follow paused**는 선택 추적을 멈추고 현재 Relation을 유지하는 상태입니다. 버튼을 누르면 추적을 재개합니다.
 3. 하단의 **분석 상태와 파일 수**를 확인합니다. 초기 분석 중에는 아직 처리하지 않은 파일의 관계가 빠질 수 있습니다. **Partial index: source metadata limit reached**가 나타나면 경로 목록의 관리 예산을 넘어 일부 파일이 빠진 것입니다.
-4. **Analysis notices**를 펼칩니다. 파일 읽기나 분석에 실패하면 경로와 원인을 확인하세요. 일부 파일이 실패해도 정상 분석된 파일은 캐시에 저장할 수 있습니다. 다음 시작 때 빠진 파일을 다시 시도합니다. 캐시 버전이 30보다 낮으면 **Dynsight: Rebuild Index**를 한 번 실행하세요. 문법 분석 알림은 파일과 줄을 확인해야 하며, **Index ready**도 모든 파일에 분석 오류가 없다는 뜻은 아닙니다.
+4. **Analysis notices**를 펼칩니다. 파일 읽기나 분석에 실패하면 경로와 원인을 확인하세요. 일부 파일이 실패해도 정상 분석된 파일은 캐시에 저장할 수 있습니다. 다음 시작 때 빠진 파일을 다시 시도합니다. 캐시 버전이 32보다 낮으면 **Dynsight: Rebuild Index**를 한 번 실행하세요. 문법 분석 알림은 파일과 줄을 확인해야 하며, **Index ready**도 모든 파일에 분석 오류가 없다는 뜻은 아닙니다.
    매크로·콜백 분석의 한도에 도달하면 **Partial index: analysis limits reached**로 표시합니다. 패널에서 매크로와 콜백 각각의 영향 파일 수를 확인할 수 있습니다. 이미 알려진 관계는 사용할 수 있지만 일부 콜백 연결이 빠질 수 있습니다.
 5. Include를 설정했다면 선택한 파일이 그 패턴에 일치하고, Exclude에는 일치하지 않는지 확인합니다. 0개로 표시되면 폴더 이름과 WSL 경로의 대소문자를 확인하세요. 같은 이름의 정의가 여럿이면 **Select definition**에서 원하는 파일의 정의를 선택합니다.
 

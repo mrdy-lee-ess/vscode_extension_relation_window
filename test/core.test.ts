@@ -250,6 +250,22 @@ test('Callees shows macro and indirect leaves without inventing function targets
   assert.ok(graph.root.children.every(n => n.children.length === 0));
   assert.equal(graph.root.children.find(n => n.name === 'handler')!.kind, 'variable');
 });
+test('References distinguishes unexpanded macro invocations from calls found by expansion', () => {
+  const raw = parse('#define CHECK() target()\nvoid target(void){} void run(void){CHECK();}');
+  const value = new RelationIndex();
+  for (const file of [raw, ...analyzer.basic([raw])]) {
+    value.update(file);
+    const macro = value.symbolsNamed('CHECK')[0];
+    const site = value.graph(macro.id, 'references', 1)!.root.children[0].sites[0];
+    assert.equal(site.kind, 'call');
+    assert.equal(site.callKind, 'macro');
+  }
+  value.update(analyzer.derive([raw])[0]);
+  const target = value.symbolsNamed('target')[0];
+  const site = value.graph(target.id, 'references', 1)!.root.children[0].sites[0];
+  assert.equal(site.kind, 'call');
+  assert.equal(site.callKind, 'expanded');
+});
 test('Callees handles depth, repeated expansion and recursive paths', () => {
   const value = index({ 'a.c': 'void c(void){} void b(void){c();} void a(void){b();a();}' });
   const a = value.symbols().find(s => s.name === 'a')!;
@@ -451,6 +467,33 @@ test('unresolved generic selection preserves possible callback writes without ex
   const [file] = analyzer.derive([parse(source)]);
   assert.deepEqual(file.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name).sort(), ['a','b']);
 });
+test('sizeof(f()) keeps the function reference without treating a type name as an expression', () => {
+  const raw = parse('typedef int Value; int target(void){return 1;} void run(void){sizeof(target()); sizeof(Value (*)());}');
+  assert.equal(raw.references.some(ref => ref.name === 'Value'), false);
+  for (const file of [raw, ...analyzer.derive([raw])]) {
+    const value = new RelationIndex(); value.update(file);
+    const target = value.symbolsNamed('target')[0], run = value.symbolsNamed('run')[0];
+    assert.deepEqual(value.relations(target.id, 'callers'), []);
+    assert.deepEqual(value.relations(run.id, 'callees'), []);
+    const references = value.relations(target.id, 'references');
+    assert.deepEqual(references.map(group => [group.name, group.sites[0].kind]), [['run', 'reference']]);
+  }
+});
+test('sizeof expressions in local initializers belong to the enclosing function regardless of parentheses', () => {
+  const raw = parse('int target(void){return 1;} void run(void){int a=sizeof(target()); int b=sizeof((target()));}');
+  for (const file of [raw, ...analyzer.derive([raw])]) {
+    const value = new RelationIndex(); value.update(file);
+    const target = value.symbolsNamed('target')[0];
+    const refs = value.relations(target.id, 'references');
+    assert.deepEqual(refs.map(group => [group.name, group.sites.map(site => site.kind)]), [['run', ['reference', 'reference']]]);
+  }
+});
+test('sizeof on a function type does not refer to a same-named function from another source', () => {
+  const value = index({ 'a.c': 'typedef int Value; int run(void){return sizeof(Value());}',
+    'b.c': 'int Value(void){return 1;}' });
+  const target = value.symbolsNamed('Value').find(symbol => symbol.kind === 'function')!;
+  assert.deepEqual(value.relations(target.id, 'references'), []);
+});
 test('Callers excludes unevaluated sizeof calls while References retains them', () => {
   const source = 'int target(void){return 1;} void unevaluated(void){(void)sizeof((target()));} void actual(void){target();}';
   const raw = parse(source);
@@ -460,6 +503,8 @@ test('Callers excludes unevaluated sizeof calls while References retains them', 
     for (const mode of ['callers', 'both'] as const)
       assert.deepEqual(value.relations(target.id, mode).map(g => g.name), ['actual']);
     assert.ok(value.relations(target.id, 'references').some(g => g.name === 'unevaluated'));
+    const nodes = value.graph(target.id, 'references', 1)!.root.children;
+    assert.deepEqual(nodes.map(node => [node.name, node.sites[0].kind]), [['actual', 'call'], ['unevaluated', 'reference']]);
   }
 });
 test('Callees updates only changed file owners and resolves target changes on demand', () => {

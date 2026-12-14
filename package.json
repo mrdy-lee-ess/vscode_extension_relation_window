@@ -2,7 +2,7 @@
   "name": "dynsight",
   "displayName": "Dynsight — C Code Explorer",
   "description": "Build-free C references, caller/callee graphs and a linked Context preview.",
-  "version": "0.1.114",
+  "version": "0.1.115",
   "publisher": "dylee",
   "author": "dylee",
   "license": "MIT",
@@ -336,7 +336,7 @@
           "type": "boolean",
           "default": true,
           "scope": "resource",
-          "description": "Expand macros and propagate local function-pointer and callback targets inside the Smart Analysis scope. Both stages run locally without a build toolchain. Turning off keeps basic navigation and explicit registrations. AI is controlled separately."
+          "description": "Expand macros and propagate local function-pointer and callback targets inside the Smart Analysis scope. Both stages run locally without a build toolchain. Look for Inferred call and Evidence in the function popup. Turning off keeps basic navigation and explicit registrations. AI is controlled separately."
         },
         "dynsight.smartAnalysis.copilot": {
           "order": 33,
@@ -361,7 +361,7 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "markdownDescription": "Check AI to choose an installed extension, then choose its model from a list. [Choose or change AI extension and model…](command:dynsight.configureAi). The complete choice is saved together; cancelling setup leaves a newly enabled checkbox off. Only the selected provider receives requests. Relevant source snippets are sent after setup when Smart Analysis Include is nonempty; account limits apply. Requests reuse provider/model-specific cache and pause after failure. [Analyze Callbacks with AI](command:dynsight.analyzeCallbacksWithAI) resumes; Stop AI Analysis pauses. AI candidates are suggestions, not proven calls."
+          "markdownDescription": "Check AI to choose an installed extension, then choose its model from a list. [Choose or change AI extension and model…](command:dynsight.configureAi). The complete choice is saved together; cancelling setup leaves a newly enabled checkbox off. Only the selected provider receives requests. Relevant source snippets are sent after setup when Smart Analysis Include is nonempty; account limits apply. Requests reuse provider/model-specific cache and pause after failure. [Analyze Callbacks with AI](command:dynsight.analyzeCallbacksWithAI) resumes; Stop AI Analysis pauses. The AI candidate badge marks a suggested target. It does not confirm execution."
         },
         "dynsight.smartAnalysis.provider": {
           "order": 34,
@@ -400,7 +400,7 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "description": "Include functions passed as arguments in Callers, Callees and Callers & Callees. Dotted connectors mean argument passing, not proof of invocation. Changes reuse the existing index."
+          "description": "Include functions passed as arguments in Callers, Callees and Callers & Callees. A dotted line marks argument passing or registration alone. A direct call on the same branch takes precedence and uses a solid arrow. Changes reuse the existing index."
         },
         "dynsight.copilotCallbacks": {
           "order": 60,

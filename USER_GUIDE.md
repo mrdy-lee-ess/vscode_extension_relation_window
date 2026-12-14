@@ -10,7 +10,8 @@
 
 | I want to… | Go to… |
 | --- | --- |
-| See my first call tree | [Quick start](#quick-start) |
+| Search for a function or variable | [Quick start](#quick-start) |
+| Tell direct calls from callback candidates and registrations | [Connection lines and Smart Analysis](#connection-lines-and-smart-analysis) |
 | Configure Settings without writing JSON | [Settings step by step](#settings-step-by-step) |
 | Understand each setting and its default | [Settings at a glance](#settings-at-a-glance) |
 | Analyze only a few folders | [Choose which files to analyze](#choose-which-files-to-analyze) |
@@ -27,7 +28,7 @@
 1. In VS Code, select **File → Open Folder…** and open the folder containing your C/H files. A compiler or build is not required.
 2. Open the Command Palette: **Ctrl+Shift+P** on Windows/Linux, **Cmd+Shift+P** on macOS.
 3. Run **Dynsight: Open Relation and Context**.
-4. Wait for indexing to finish, then click a function name in a `.c` or `.h` editor.
+4. Wait for indexing to finish. Type a name into **Search functions or variables** in the toolbar and select a result. You can also click a name in a `.c` or `.h` editor.
 5. Read the **Relation** tree and the code in **Context**. Click a tree node to preview it; double-click or press **Enter** to open its location in the main editor.
 
 Opening the **Dynsight** panel for the first time starts index preparation. Once preparation or **Rebuild Index** starts, it runs through cache saving while the VS Code window stays open, even when you switch panels or apps. You can start **Dynsight: Rebuild Index** from the Command Palette with the panel hidden. Check the VS Code status bar for progress. Automatic updates between these jobs resume when the Dynsight panel is visible in the active window.
@@ -72,7 +73,7 @@ Opening the **Dynsight** panel for the first time starts index preparation. Once
 | Move Context separately | **Context Layout → Separate**, then drag the **Dynsight Context** header |
 | Reverse incoming/outgoing branches | **Call Graph Direction → Callees left / Callers right**, in **Callers & Callees** mode |
 | Read called functions in source order | **Callee Sort → source**; this is written order, not execution order |
-| Show functions passed as callback arguments | Enable **Include Function Arguments**; a dotted connector means an argument, not a proven call |
+| Show functions passed as callback arguments | Enable **Include Function Arguments**; a dotted connector indicates argument passing or registration |
 
 Explicit Combined alignment also moves Terminal and other bottom-panel views because they share VS Code's panel alignment.
 
@@ -173,7 +174,7 @@ This guide is included with the extension and works offline. You do not need Git
 
 Download the Windows (`-windows.vsix`), macOS (`-macos.vsix`) or WSL (`-wsl.vsix`)
 file from GitHub Releases and use **Extensions: Install from VSIX…** in VS Code.
-From 0.1.103, the first time you open Dynsight after updating, the panel shows **Preparing Dynsight Engine…**. Starting with 0.1.105, it downloads the runtime for your workspace OS and CPU from the matching [Dynsight release in dyTools](https://github.com/mrdylee/dyTools/releases), verifies its checksum, and starts indexing. Subsequent sessions reuse the installed engine. If the download is interrupted, restore connectivity and run **Rebuild Index**.
+From 0.1.103, the first time you open Dynsight after updating, the panel shows **Preparing Dynsight Engine…**. Starting with 0.1.105, it downloads the runtime for your workspace OS and CPU from the matching [Dynsight release in dyTools](https://github.com/mrdy-lee-ess/dyTools/releases), verifies its checksum, and starts indexing. Subsequent sessions reuse the installed engine. If the download is interrupted, restore connectivity and run **Rebuild Index**.
 
 All platform filenames contain the same universal JavaScript/WASM package.
 Release CI runs unit and Extension Host tests on Windows, macOS and Ubuntu.
@@ -181,7 +182,7 @@ WSL remote connectivity and remote automatic installation require user-side veri
 
 1. Open a folder containing your C source files in VS Code. A build, SDK or compilation database is not required.
 2. Run **Dynsight: Open Relation and Context** from the Command Palette.
-3. Click a function or variable name in the main editor. Relation shows its relationships; Context shows the selected code.
+3. Use **Search functions or variables** or click a name in the main editor. Relation shows the relationships and Context shows the selected code.
 4. Check the file count and index status at the bottom. Relationships may be incomplete while **Indexing C sources…** is shown.
 
 Use **Settings** in the Dynsight toolbar to configure sorting, Context layout, call graph direction and Include/Exclude together for the current workspace. With no folder open, it opens user settings instead. In a multi-folder workspace, use folder settings for folder-specific Include/Exclude overrides; layout preferences apply to the whole window. **Help** opens this guide again. Both actions are also available in the Command Palette as **Dynsight: Open Settings** and **Dynsight: Open User Guide**.
@@ -275,8 +276,8 @@ Hover or focus an **AI candidate** to open its popup:
 User choices are saved separately from AI cache in local workspace extension
 storage. Rebuild, restart, model changes and disabling AI do not erase them.
 Code changes that invalidate call/target identity require review, rather than
-reattaching by line number or name. **User confirmed** records your decision; it
-is not a statically proven runtime call. These choices do not feed the local
+reattaching by line number or name. **User confirmed** records the target you chose
+for navigation. It does not establish that the function ran. These choices do not feed the local
 callback propagation engine. AI and user overlays never enter the Worker cache.
 
 ```json
@@ -383,11 +384,14 @@ popup, and keyboard Tab reaches Copy.
 
 ## Navigate Relation and Context
 
+- Type a name in **Search functions or variables**. Check the definition or declaration, file path and line number to distinguish matches. Select a result with **↑ / ↓** and open it with **Enter**. **Esc** closes the list and keeps the text. Press **↓** to reopen it.
+- With **Following selection** active, opening a new function centers it vertically in the Relation pane if the graph is taller than the pane. The view starts at the left edge and scrolls horizontally only if needed to reveal the function. As indexing adds results, the view keeps the function centered until you scroll or drag the graph.
+- With **Pinned · Follow paused** active, a search result opens in the editor while Relation keeps the pinned function.
 - **References** shows calls, address references and declarations. **Callers** includes direct, macro-expanded and inferred callback calls. The tree grows toward the code that calls or references the selected symbol.
 - Incoming functions with the same name under one parent share a row. **×N** counts call or reference locations. Click a counted function to expand it and see those locations immediately. Click a location to preview it in Context, or double-click it or press **Enter** to open it in the editor. **Escape** closes the list.
 - Grouped callers can have different implementations across files or build contexts. **Open definition** lists the individual definitions. Expanding the group includes the callers of every definition.
 - **Callees · Called functions** grows in the opposite direction: from the selected function to the functions it calls. Repeated calls share one node; the popup lists each actual call site. Click a child to preview the call site in Context and expand its outgoing calls. Enter or double-click opens that call site in the editor.
-- **Callers & Callees** shows the selected function between incoming callers and outgoing callees. The default is callers on the left and callees on the right; Settings can reverse them. The whole graph starts at the left edge, with no automatic root centering. The depth selector applies to both sides; click a branch to expand it independently. Variable selections still use the existing R/W filters. Both sides share a limit of 300 nodes including the root. The graph shows closer relationships first and gives unused space to the other side. If direct relationships exceed the limit, the footer shows how many were omitted. Select one direction or open a related function as the root to narrow the view.
+- **Callers & Callees** shows the selected function between incoming callers and outgoing callees. The default is callers on the left and callees on the right; Settings can reverse them. The depth selector applies to both sides; click a branch to expand it independently. Variable selections still use the existing R/W filters. Both sides share a limit of 300 nodes including the root. The graph shows closer relationships first and gives unused space to the other side. If direct relationships exceed the limit, the footer shows how many were omitted. Select one direction or open a related function as the root to narrow the view.
 - Selecting a declaration in symbol search opens its source location. When it has a unique definition, the graph shows that definition’s relationships. If there are several candidates, check their files and locations before choosing one.
 - **Macro-expanded call** shows a call found after token expansion. **Inferred call** shows a possible function-pointer/callback target, with a dashed candidate icon and evidence. **Macro invocation**, **Indirect call** and **Unresolved call** leaves retain unavailable expansions, unknown indirect targets or names missing from the analyzed scope. Declared functions without an indexed body have no outgoing calls to expand.
 - Variable selections keep their Read/Write filters and incoming caller tree, even when the remembered function mode is Callees. Returning to a function restores that mode.
@@ -400,6 +404,32 @@ popup, and keyboard Tab reaches Copy.
 - **→** expands a focused node, **←** collapses it, and **Shift+→** lets you choose an expansion depth. The details popup also offers **Levels…**.
 - If multiple definitions match, use **Select definition** to choose the correct file.
 - Drag the divider to resize Context and Relation.
+
+### Connection lines and Smart Analysis
+
+Arrows point from caller to callee. A solid arrow identifies a direct call in the source. It does not tell you whether execution took that path.
+
+Reversing the layout preserves the meaning of each line. Hover over the **Relation** heading for a quick key.
+
+![Direct calls, a callback candidate, registration and argument passing for handle_event](media/relation-links.png)
+
+| Line in the default themes | Example and meaning |
+| --- | --- |
+| Solid blue arrow | `poll_input` calls the selected function `handle_event` directly. |
+| Solid green arrow | `handle_event` calls `log_event` and `update_display` directly. |
+| Dashed amber arrow | `dispatch` calls `hooks.run()`, which may resolve to `handle_event`. Indirect calls, unresolved targets and unexpanded macros also use this line. |
+| Dotted cyan line without an arrow | The function is registered in `hooks`. The call `enqueue(handle_event)` in `schedule` passes it as an argument. Neither use proves invocation. |
+| Solid gray line without an arrow | **References** shows a plain reference or declaration. For a function returning `int`, `sizeof(target())` refers to `target` without calling it. |
+
+A direct call takes precedence when a branch groups several relationships. This includes direct calls found through macro expansion. Without a direct call, callback candidates use the dashed arrow. Registrations and arguments alone keep the dotted line. Click a function marked **×N** to inspect each location.
+
+Hover over a function or focus it and press **Space** to check the evidence.
+
+- **Inferred call** identifies a local function-pointer or callback candidate. Click **Evidence** to preview the assignment or argument in Context.
+- **Registration** identifies where code stores a function. **Registered candidate** identifies a possible target at an indirect call based on that registration.
+- **AI candidate** is a suggestion from the selected provider. **User confirmed** records a manual choice. Neither confirms runtime execution.
+
+To enable local inference, choose folders under **Smart Analysis: Include** and keep **Smart Analysis: Macro** on. **AI** is optional and off by default. Turn on **Include Function Arguments** to see `schedule` in this example. Registrations and inferred calls remain available with that display option off.
 
 ## Settings and moving Context (v0.1.30)
 
@@ -415,9 +445,9 @@ Click **Settings** in Relation to open all Dynsight settings in one place. Sorti
   from an explicit alignment restores Center. Separate opens **Dynsight Context**
   as an independent Explorer view; drag its header to another supported location.
   All modes share the same index, selection, syntax colors and source navigation.
-- **Call Graph Direction → Callers left / Callees right**, or **Callees left / Callers right**: applies to Callers & Callees mode. Changing sides preserves expanded branches, selection and the Callees sorting rule. The graph remains left aligned and left-side branches are visible initially; it does not center the selected function or reanalyze sources. Single-direction modes keep their existing orientation.
+- **Call Graph Direction → Callers left / Callees right**, or **Callees left / Callers right**: applies to Callers & Callees mode. Changing sides preserves expanded branches, selection and the Callees sorting rule. Changing sides requires no new analysis. Single-direction modes keep their existing orientation.
 
-Right-click inside Relation (or focus a node and press **Shift+F10**) for **Settings…** and **Reset graph position**. Reset returns the whole graph to its initial left-aligned position.
+Right-click inside Relation (or focus a node and press **Shift+F10**) for **Settings…** and **Reset graph position**. Reset restores the initial position, centering the selected function vertically in tall graphs.
 
 The five numbered slots beside **Following selection** save symbols for later.
 Point at a function or variable in Relation, right-click, and choose **Save to
@@ -486,12 +516,10 @@ Enter/double-click opens that location in the editor. Expansion follows the
 selected function normally. The API body need not be available for a literal
 function argument to be found.
 
-- **Cyan dotted connector:** all locations on that branch pass a function as an
-  argument. Existing function icons remain 16×16.
-- **Solid connector:** normal call, or a group containing both calls and function
-  arguments. The popup distinguishes every location.
-- **Dashed icon border:** retains its existing candidate, conditional or recursive
-  meaning. It is independent of the argument connector.
+A dotted line groups arguments and registrations. A direct call on the same
+branch takes precedence. See [Connection lines and Smart Analysis](#connection-lines-and-smart-analysis)
+for the full key. A dashed icon border independently marks candidate, conditional
+or recursive status.
 
 Passing a function does not prove that the receiver invokes it, registers it,
 queues it or runs it asynchronously. An executor found by pointer analysis keeps
@@ -652,7 +680,7 @@ the relevant getter, registration and table definitions when collecting a reprod
 - **Inferred call** is always a static candidate, not proof of runtime execution. Its **Evidence** buttons preview function addresses, assignments and argument-passing locations. Enter/double-click opens an evidence location in the main editor. Selecting the node previews the actual indirect call and can expand the target's own calls.
 - Unknown values, opaque mutations and analysis limits retain an **Indirect call** leaf and **Other targets may exist** details. Arbitrary addresses, byte-level memory operations, every cast/pointer arithmetic case and runtime dynamic linking are not fully resolved.
 
-Example: run's Callees includes target as a dashed candidate. Clicking target previews ops.run().
+In the example below, a dotted line links the registration in `ops` to `target`. In Callees for `run`, local inference links `target` with a dashed amber arrow. Click the candidate to preview `ops.run()`.
 
 ```c
 typedef void (*CB)(void);
@@ -878,7 +906,7 @@ In WSL the pinned Linux engine limits the analysis worker’s JavaScript heap to
 
 On large projects, **Callback target limit** means that copying wide sets of possible targets across variables exhausted the graph's shared storage for extra candidates. Each value still has room for 64 candidates. Direct function arguments remain available. Inferred calls may omit targets and are marked as uncertain.
 
-If the saved analysis cache predates version 30, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
+If the saved analysis cache predates version 32, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
 
 **No usable C commands** means the chosen build provides no usable C command in the current scope. Dynsight suggests a compilation database discovered in the same workspace folder and waits for you to select it. Other JSON files do not enter the C/H index. When the only unknown options are GCC `nano.specs` or `nosys.specs`, Dynsight uses the explicit defines and include paths and marks the command as partial because driver defaults are unknown.
 

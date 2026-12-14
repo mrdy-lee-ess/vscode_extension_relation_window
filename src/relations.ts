@@ -759,8 +759,14 @@ export class RelationIndex {
       const headerStatic = candidates.some(s => s.storage === 'static' && s.location.uri !== ref.location.uri);
       const linkage=this.linkageUncertain(ref.location,match);
       const site=linkage?{...ref,inference:{expression:ref.inference?.expression??ref.name,evidence:ref.inference?.evidence??[],incomplete:true,reasons:[...new Set([...(ref.inference?.reasons??[]),'Build link membership is not verified across translation units'])]}}:ref;
-      group.sites.push({ ...site, access: variable ? ref.access : undefined,
-          ambiguous: linkage || ref.callKind === 'inferred' || !!ref.argument?.inferred || !!ref.inference?.incomplete || !!ref.macroUncertain || (!!ref.argument && ref.conditions.length > 0) || candidates.length > 1 || conditional || headerStatic, candidates: candidates.map(s => s.id) });
+      const relation = { ...site, access: variable ? ref.access : undefined,
+        ambiguous: linkage || ref.callKind === 'inferred' || !!ref.argument?.inferred || !!ref.inference?.incomplete || !!ref.macroUncertain || (!!ref.argument && ref.conditions.length > 0) || candidates.length > 1 || conditional || headerStatic, candidates: candidates.map(s => s.id) };
+      if (mode === 'references' && ref.kind === 'call') {
+        // Only the original access distinguishes an unevaluated call expression from a call.
+        if (!ref.access) relation.kind = 'reference';
+        else if (target.kind === 'macro') relation.callKind = 'macro';
+      }
+      group.sites.push(relation);
       groups.set(key, group);
     }
     return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name));

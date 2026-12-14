@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.115
+
+- Type a function or variable name directly in the Relation toolbar. When a graph is taller than the pane, the selected function stays vertically centered as results arrive until you move the graph.
+- Distinguish direct calls, callback candidates, unexpanded macros, registrations, arguments and plain references by arrow direction and line style. Inspect the evidence in the details popup and the updated Korean and English guides.
+- Keep unevaluated function expressions such as `sizeof(f())` in References without counting them as calls. The analysis cache version is now 32. Run **Dynsight: Rebuild Index** once when prompted.
+- Recover a blank Relation panel when reopening it or returning from another tab.
+
 ## 0.1.114
 
 - Group same-name callers under each parent in Relation. The ×N badge counts call and reference locations across files and build contexts.

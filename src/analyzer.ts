@@ -452,7 +452,19 @@ export async function createAnalyzer(runtime: string, grammar: string) {
             access: 'read', conditions: conditions.get(node.id) ?? [] });
         }
       }
-      if (!['identifier', 'field_identifier'].includes(nodeType) || declarationNames.has(node.id)) continue;
+      // Tree-sitter can parse sizeof(f()) as a function type. Keep f as an unevaluated reference
+      // unless the name actually denotes a visible typedef.
+      const sizeofCall = nodeType === 'type_identifier';
+      if (sizeofCall) {
+        const type = parentOf(node);
+        if (type?.type !== 'type_descriptor' || parentOf(type)?.type !== 'sizeof_expression') continue;
+        const decl = type.childForFieldName('declarator');
+        if (decl?.type !== 'abstract_function_declarator' || decl.childForFieldName('declarator') ||
+            !decl.childForFieldName('parameters')?.namedChildren.every(child => child.type === 'comment')) continue;
+        const offset = startOf(node);
+        if (typedefs.get(node.text)?.some(({ symbol }) => symbol.location.start < offset &&
+            (!symbol.scope || (symbol.scope.start <= offset && offset < symbol.scope.end)))) continue;
+      } else if (!['identifier', 'field_identifier'].includes(nodeType) || declarationNames.has(node.id)) continue;
       const fn = ancestor(node, 'function_definition');
       const body = fn?.childForFieldName('body');
       const initializer = ancestor(node, 'init_declarator');
@@ -484,7 +496,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       file.references.push({ id: `${uri}@${startOf(node)}`, name: node.text, kind: call ? 'call' : 'reference',
         flowKey: call && fn ? `${functionOwners.get(fn.id)}:call:${call.startIndex}:${call.endIndex}` : undefined,
         access: access(node), functionId: fn ? functionOwners.get(fn.id) : undefined,
-        location: location(node), ownerId: call && fn ? functionOwners.get(fn.id) : inInitializer && initializerOwners.has(initializer!.id)
+        location: location(node), ownerId: (call || sizeofCall) && fn ? functionOwners.get(fn.id) : inInitializer && initializerOwners.has(initializer!.id)
           ? initializerOwners.get(initializer!.id) : fn ? functionOwners.get(fn.id) : undefined,
         conditions: conditions.get(node.id) ?? [] });
     }

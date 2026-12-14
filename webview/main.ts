@@ -46,6 +46,10 @@ graph.addEventListener('dblclick', event => {
 const graphHeader = el('div', 'pane-heading');
 const candidates = el('div', 'candidates');
 const footer = el('footer');
+const shortcuts = el('span', 'footer-shortcuts muted');
+for (const [key, action] of [['Backspace', 'Undo'], ['Space', 'Details'], ['→', 'Expand'], ['←', 'Collapse'], ['Shift+→', 'Levels'], ['Enter', 'Open source']]) {
+  shortcuts.append(el('kbd', '', key), ` ${action} `);
+}
 const buildPanel = el('dialog', 'build-panel');
 buildPanel.setAttribute('aria-label', 'Build configuration');
 const buildHeading = el('div', 'diagnostics-heading');
@@ -154,12 +158,21 @@ let rootKey: string | undefined;
 let canGoBack = false;
 let currentDirection: ViewState['callGraphDirection'] | undefined;
 let panX = 0, panY = 0;
+let initialScroll: { left: number; top: number } | undefined;
 function positionGraph() {
   const canvas = graph.firstElementChild as HTMLElement | null;
   if (canvas) canvas.style.transform = `translate(${panX}px, ${panY}px)`;
 }
+function graphRootTitle() {
+  return graph.querySelector<HTMLButtonElement>(':scope > .branch > .node > .node-title');
+}
 function resetGraphPosition() {
   panX = panY = 0; positionGraph(); graph.scrollLeft = graph.scrollTop = 0;
+  const root = graphRootTitle();
+  initialScroll = undefined;
+  if (root?.dataset.kind !== 'function') return;
+  root.parentElement!.scrollIntoView({ block: 'center', inline: 'nearest' });
+  initialScroll = { left: graph.scrollLeft, top: graph.scrollTop };
 }
 const icons: Record<Kind, string> = { function: 'ƒ', variable: 'v', type: 'T', macro: '#', unknown: '?' };
 const kindNames: Record<Kind, string> = { function: 'Function', variable: 'Variable', type: 'Type', macro: 'Macro', unknown: 'Unknown' };
@@ -174,7 +187,7 @@ function kindLabel(node: GraphNode) {
   return node.kind === 'function' && node.definition !== undefined
     ? `Function ${node.definition ? 'definition' : 'declaration'}` : kindNames[node.kind];
 }
-function icon(node: GraphNode) {
+function icon(node: Pick<GraphNode, 'kind' | 'definition'>) {
   const i = el('span', 'symbol-icon', icons[node.kind]); i.dataset.kind = node.kind; i.setAttribute('aria-hidden', 'true');
   if (node.kind === 'function' && node.definition !== undefined) {
     i.dataset.form = node.definition ? 'definition' : 'declaration';
@@ -186,6 +199,7 @@ const popup = el('div', 'node-details'); popup.hidden = true;
 popup.setAttribute('role', 'dialog'); popup.setAttribute('aria-label', 'Symbol details'); popup.id = 'symbol-details';
 app.append(popup);
 let popupAnchor: HTMLButtonElement | undefined;
+let popupScrollLeft = 0, popupScrollTop = 0;
 let popupKey: string | undefined;
 let clickedDetails = false;
 let closeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -205,7 +219,7 @@ function scheduleClose() {
 }
 function scheduleHover(node: GraphNode, anchor: HTMLButtonElement) {
   clearTimeout(hoverTimer); clearTimeout(closeTimer);
-  if (clickedDetails || graph.classList.contains('panning') || !options.hidden) return;
+  if (clickedDetails || !searchPopup.hidden || graph.classList.contains('panning') || !options.hidden) return;
   if (popupKey === node.key && !popup.hidden) return;
   hideDetails();
   hoverTimer = setTimeout(() => {
@@ -325,7 +339,10 @@ document.addEventListener('keydown', event => {
 document.addEventListener('pointerdown', event => {
   if (!popup.contains(event.target as Node) && !popupAnchor?.contains(event.target as Node)) hideDetails();
 });
-graph.addEventListener('scroll', () => hideDetails());
+graph.addEventListener('scroll', () => {
+  // Focusing an off-screen node queues a scroll event before its details are opened.
+  if (popup.hidden || graph.scrollLeft !== popupScrollLeft || graph.scrollTop !== popupScrollTop) hideDetails();
+});
 window.addEventListener('resize', () => hideDetails());
 window.addEventListener('blur', () => hideDetails());
 function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false) {
@@ -358,7 +375,7 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
   if (node.sites.some(site => site.callKind === 'ai-candidate')) popup.append(el('div', 'condition detail-warning', 'AI candidate: source evidence suggests a possible callback target. This is not proof of invocation.'));
   if (node.sites.some(site => site.callKind === 'registered' && site.kind === 'reference')) popup.append(el('div', 'condition', 'Registration: this function is explicitly assigned here. This is not proof of invocation.'));
   if (node.sites.some(site => site.callKind === 'registered' && site.kind === 'call')) popup.append(el('div', 'condition detail-warning', 'Registered candidate: an explicit registration and local alias suggest this callback target. This is not proof of invocation.'));
-  if (node.callKind === 'macro') popup.append(el('div', 'condition detail-warning', 'Macro invocation: expansion is unavailable, incomplete, or leaves this recursive call.'));
+  if (node.callKind === 'macro' || node.sites.some(site => site.callKind === 'macro')) popup.append(el('div', 'condition detail-warning', 'Macro invocation: expansion is unavailable, incomplete, or leaves this recursive call.'));
   if (node.sites.some(site => site.macroUncertain)) popup.append(el('div', 'condition detail-warning', 'The macro may be undefined, or its definition lookup is incomplete.'));
   const showDefinitions = (definitions: NonNullable<GraphNode['definitionCandidates']>) => {
     popup.append(el('strong', 'detail-label', callers ? 'Open definition' : `${definitions.length} macro definition candidates`));
@@ -374,7 +391,10 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
   if (node.callKind === 'indirect') popup.append(el('div', 'condition detail-warning', 'Indirect call: the runtime function target has not been resolved.'));
   if (node.callKind === 'unresolved') popup.append(el('div', 'condition detail-warning', 'Unresolved call: no matching function or macro was found in the analyzed scope.'));
   if (!callers && node.conditions.length) popup.append(condition(node.conditions.join(' · ')));
-  if (node.sites.length) popup.append(el('strong', 'detail-label', `${node.sites.length} ${node.sites[0].access ? 'variable use' : 'call/reference'} locations`));
+  if (node.sites.length) {
+    const label = node.sites[0].access ? 'Variable uses' : node.sites.every(site => site.kind === 'call') ? 'Call sites' : 'References';
+    popup.append(el('strong', 'detail-label', `${label} (${node.sites.length})`));
+  }
   if (node.sites.some(site => site.access === 'address')) popup.append(el('div', 'condition', 'This location uses the address. Writes inside the receiving function are not tracked.'));
   for (const site of node.sites) {
     if(site.kind==='call'&&(site.callKind==='ai-candidate'||site.callKind==='user-confirmed'||site.indirect||site.inference?.incomplete))popup.append(createCallbackActions(site,send,()=>hideDetails()));
@@ -420,17 +440,44 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
       button('Levels…', () => send('expandSpecial', { key: node.key }), 'Levels to expand from this node (Shift+→)'));
     popup.append(actions);
   }
+  popupScrollLeft = graph.scrollLeft; popupScrollTop = graph.scrollTop;
   popup.hidden = false; popup.scrollTop = 0;
-  const rect = anchor.getBoundingClientRect(), width = popup.offsetWidth, height = popup.offsetHeight;
-  let left = rect.right + 6;
-  if (left + width > innerWidth - 8) left = rect.left - width - 6;
-  popup.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, left))}px`;
-  popup.style.top = `${Math.max(8, Math.min(innerHeight - height - 8, rect.top))}px`;
+  const rect = anchor.getBoundingClientRect(), width = popup.offsetWidth;
+  const right = rect.right + 10, left = rect.left - 10;
+  popup.style.maxHeight = ''; popup.style.bottom = '';
+  if (right + width <= innerWidth - 8 || left - width >= 8) {
+    const after = right + width <= innerWidth - 8;
+    const top = Math.max(8, Math.min(innerHeight - popup.offsetHeight - 8, rect.top - 6));
+    popup.dataset.side = after ? 'right' : 'left';
+    popup.style.left = `${after ? right : left - width}px`;
+    popup.style.top = `${top}px`;
+    popup.style.maxHeight = `${innerHeight - top - 8}px`;
+    popup.style.setProperty('--tip-x', `${after ? right : left}px`);
+    popup.style.setProperty('--tip-y', `${rect.top + rect.height / 2}px`);
+  } else {
+    const above = rect.top > innerHeight - rect.bottom;
+    const center = rect.left + rect.width / 2;
+    const edge = above ? rect.top - 10 : rect.bottom + 10;
+    popup.dataset.side = above ? 'above' : 'below';
+    popup.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, center - width / 2))}px`;
+    popup.style.top = above ? 'auto' : `${edge}px`;
+    if (above) popup.style.bottom = `${innerHeight - edge}px`;
+    popup.style.maxHeight = `${(above ? edge : innerHeight - edge) - 8}px`;
+    popup.style.setProperty('--tip-x', `${Math.max(22, Math.min(innerWidth - 22, center))}px`);
+    popup.style.setProperty('--tip-y', `${edge}px`);
+  }
 }
 function drawNode(node: GraphNode): HTMLElement {
   const branch = el('div', 'branch');
-  if (node.sites.length && node.sites.every(site => site.argument)) branch.classList.add('function-argument');
-  if (node.sites.length && node.sites.every(site => site.callKind === 'registered' && site.kind === 'reference')) branch.classList.add('function-registration');
+  const calls = node.sites.filter(site => site.kind === 'call' && !site.argument && !site.access);
+  if (calls.length) {
+    branch.classList.add('call-link');
+    const direct = calls.some(site => !site.indirect && (!site.callKind || site.callKind === 'direct' || site.callKind === 'expanded'));
+    if (!direct || node.callKind === 'indirect' || node.callKind === 'unresolved' || node.callKind === 'macro')
+      branch.classList.add('candidate-link');
+  } else if (node.sites.length && node.sites.every(site => site.argument || (site.callKind === 'registered' && site.kind === 'reference'))) {
+    branch.classList.add('function-value');
+  }
   const card = el('article', 'node'); card.dataset.nodeName = node.name;
   const openId = nodePreviewId(node);
   const showSites = node.kind === 'function' && node.sites.length > 1 && !node.sites[0].access;
@@ -478,10 +525,12 @@ function drawNode(node: GraphNode): HTMLElement {
   return branch;
 }
 // Keep native selects mounted while background index/preview messages arrive.
-const brand = el('strong', 'brand', `Dynsight v${__EXTENSION_VERSION__}`);
-const mode = el('select');
+const brand = el('strong', 'brand', 'Dynsight');
+brand.append(el('span', 'muted', ` v${__EXTENSION_VERSION__}`));
+const mode = el('select'); mode.title = 'Choose which relationships to show';
 const depth = el('select'); depth.setAttribute('aria-label', 'Depth');
 for (let n = 1; n <= 8; n++) { const option = el('option', '', `${n} ${n === 1 ? 'level' : 'levels'}`); option.value = String(n); depth.append(option); }
+depth.title = 'Number of levels to expand from each symbol';
 depth.onchange = () => send('depth', { value: Number(depth.value) });
 const lock = button('', () => send('lock'));
 let currentSlots: SlotSummary[] = [];
@@ -503,7 +552,7 @@ const slotControls = Array.from({ length: 5 }, (_, slot) => {
 });
 function revealRoot() {
   hideDetails(); finishDrag(); resetGraphPosition();
-  graph.querySelector<HTMLElement>(':scope > .branch > .node > .node-title')?.scrollIntoView({ block: 'center', inline: 'center' });
+  graphRootTitle()?.scrollIntoView({ block: 'center', inline: 'center' });
 }
 const goToPin = button('↩ Pin', () => {
   if (!rootKey) return;
@@ -514,14 +563,12 @@ goToPin.setAttribute('aria-label', 'Go to pinned symbol'); goToPin.hidden = true
 const skipLabel = el('label', 'skip'); const skip = el('input'); skip.type = 'checkbox';
 skipLabel.title = 'Skip branches disabled by literal #if/#elif 0 or 1. Macro conditions (#ifdef, #ifndef, defined) are kept; #define and #undef are not evaluated.';
 skip.onchange = () => send('skip', { value: skip.checked }); skipLabel.append(skip, document.createTextNode('Skip inactive branches'));
-const userGuide = button('Help', () => send('help'), '한국어 / English · Quick start, settings and troubleshooting · 오프라인 사용 설명서');
+const userGuide = button('Help', () => send('help'), '한국어 · 검색, 연결선과 스마트 추론, 설정, 문제 해결\nEnglish · Search, connection lines, Smart Analysis, settings and troubleshooting');
 userGuide.setAttribute('aria-label', 'Help · 사용법');
 userGuide.classList.add('user-guide');
-const toolbarHelp = el('div', 'toolbar-help');
 const symbolSearch = el('div', 'symbol-search');
-symbolSearch.id = 'symbol-search'; symbolSearch.hidden = true;
 const symbolInput = el('input');
-symbolInput.placeholder = 'Search functions and variables…';
+symbolInput.placeholder = 'Search functions or variables';
 symbolInput.maxLength = 256;
 symbolInput.autocomplete = 'off'; symbolInput.spellcheck = false;
 symbolInput.setAttribute('role', 'combobox');
@@ -533,33 +580,15 @@ const searchStatus = el('div', 'symbol-search-status'); searchStatus.setAttribut
 const searchOptions = el('div'); searchOptions.id = 'symbol-search-results';
 searchOptions.setAttribute('role', 'listbox'); searchOptions.setAttribute('aria-label', 'Matching symbols');
 symbolInput.setAttribute('aria-controls', searchOptions.id);
-const searchToggle = button('', () => {
-  if (!symbolSearch.hidden) { hideSymbolSearch(true); return; }
-  positionSymbolSearch();
-  symbolSearch.hidden = false; searchToggle.setAttribute('aria-expanded', 'true'); symbolInput.focus(); symbolInput.select();
-}, 'Search symbols');
-searchToggle.className = 'symbol-search-toggle';
-searchToggle.setAttribute('aria-label', 'Search symbols');
-searchToggle.setAttribute('aria-controls', symbolSearch.id); searchToggle.setAttribute('aria-expanded', 'false');
-const searchIcon = el('span', 'symbol-search-icon'); searchIcon.setAttribute('aria-hidden', 'true'); searchToggle.append(searchIcon);
-toolbarHelp.append(userGuide, searchToggle);
 searchPopup.append(searchStatus, searchOptions); symbolSearch.append(symbolInput, searchPopup);
 let searchRequest = 0, activeMatch = 0;
 let searchTimer: ReturnType<typeof setTimeout>;
 let symbolSearchActive = true;
 let preferredSymbol: string | undefined;
-function positionSymbolSearch() {
-  symbolSearch.style.setProperty('--symbol-search-left', `${toolbarHelp.offsetLeft}px`);
-}
 function clearSymbolMatches() {
   clearTimeout(searchTimer); searchRequest++;
   searchOptions.replaceChildren(); searchPopup.hidden = true;
   symbolInput.setAttribute('aria-expanded', 'false'); symbolInput.removeAttribute('aria-activedescendant');
-}
-function hideSymbolSearch(returnFocus = false) {
-  if (symbolSearch.hidden) return;
-  symbolSearch.hidden = true; searchToggle.setAttribute('aria-expanded', 'false'); clearSymbolMatches();
-  if (returnFocus) searchToggle.focus();
 }
 function requestSymbols(preserveSelection = false) {
   const selected = searchOptions.children[activeMatch] as HTMLButtonElement | undefined;
@@ -567,6 +596,7 @@ function requestSymbols(preserveSelection = false) {
   clearSymbolMatches();
   const query = symbolInput.value.trim(), requestId = searchRequest;
   if (!query) return;
+  hideDetails();
   searchPopup.hidden = false;
   searchStatus.textContent = symbolSearchActive ? 'Searching symbols…' : 'Search resumes when Dynsight is active.';
   if (!symbolSearchActive) return;
@@ -583,13 +613,14 @@ function showSymbolMatches(requestId: number, results: SymbolSearchResult[], una
   searchStatus.textContent = unavailable ? 'Symbol search is temporarily unavailable.' : results.length ? '' : 'No matching functions or variables.';
   searchOptions.replaceChildren(...results.map((result, index) => {
     const option = button('', () => {
-      hideSymbolSearch(true);
+      clearSymbolMatches();
       send('openSearchSymbol', { requestId, id: result.id });
     }, `${result.name} · ${result.path}:${result.line + 1}`);
+    option.onmousedown = event => event.preventDefault();
     option.className = 'symbol-search-option'; option.id = `symbol-match-${index}`; option.tabIndex = -1;
     option.dataset.symbolId = result.id;
     option.setAttribute('role', 'option'); option.setAttribute('aria-selected', 'false');
-    option.append(el('span', 'symbol-name', result.name), el('span', 'muted', `${kindNames[result.kind]} ${result.definition ? 'definition' : 'declaration'}`),
+    option.append(icon(result), el('span', 'symbol-name', result.name), el('span', 'symbol-form muted', `${kindNames[result.kind]} ${result.definition ? 'definition' : 'declaration'}`),
       el('span', 'symbol-search-path muted', `${result.path}:${result.line + 1}`));
     return option;
   }));
@@ -602,21 +633,20 @@ function showSymbolMatches(requestId: number, results: SymbolSearchResult[], una
   }
 }
 symbolInput.oninput = symbolInput.onfocus = () => requestSymbols();
-app.addEventListener('focusout', event => {
-  const next = event.relatedTarget as Node | null;
-  if (next !== searchToggle && !symbolSearch.contains(next)) hideSymbolSearch();
+symbolInput.onclick = () => { if (searchPopup.hidden) requestSymbols(); };
+symbolSearch.addEventListener('focusout', event => {
+  if (!symbolSearch.contains(event.relatedTarget as Node | null)) clearSymbolMatches();
 });
 document.addEventListener('pointerdown', event => {
-  const target = event.target as Node;
-  if (!searchToggle.contains(target) && !symbolSearch.contains(target)) hideSymbolSearch();
+  if (!searchPopup.hidden && !symbolSearch.contains(event.target as Node)) clearSymbolMatches();
 });
-app.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || event.isComposing || symbolSearch.hidden) return;
-  event.preventDefault(); event.stopPropagation(); hideSymbolSearch(true);
-});
-window.addEventListener('resize', () => { if (!symbolSearch.hidden) positionSymbolSearch(); });
 symbolInput.onkeydown = event => {
-  if (event.isComposing || searchPopup.hidden) return;
+  if (event.isComposing) return;
+  if (searchPopup.hidden) {
+    if (event.key === 'ArrowDown' && symbolInput.value.trim()) { event.preventDefault(); requestSymbols(); }
+    return;
+  }
+  if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); clearSymbolMatches(); return; }
   const count = searchOptions.children.length;
   if (count && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
     event.preventDefault();
@@ -627,10 +657,12 @@ symbolInput.onkeydown = event => {
     event.preventDefault(); (searchOptions.children[activeMatch] as HTMLButtonElement).click();
   }
 };
-toolbar.append(brand, mode, depth, lock, symbolSlots, goToPin, skipLabel, button('Rebuild index', () => send('refresh')),
-  button('Settings', () => send('settings'), 'Configure layout, sorting, call graph direction and analysis scope'),
-  toolbarHelp);
-panes.prepend(symbolSearch);
+const toolbarActions = el('div', 'toolbar-actions');
+toolbarActions.append(button('Rebuild index', () => send('refresh')),
+  button('Settings', () => send('settings'), 'Configure layout, sorting, call graph direction and analysis scope'), userGuide);
+const controls = el('div', 'toolbar-controls');
+controls.append(mode, depth, lock, symbolSlots, goToPin, skipLabel, toolbarActions);
+toolbar.append(brand, symbolSearch, controls);
 let variableMode: boolean | undefined;
 let candidateSignature: string | undefined;
 function renderContext(preview: ViewState['context']) {
@@ -667,7 +699,7 @@ function render(state: ViewState) {
   currentSlots = state.slots ?? [];
   slotControls.forEach(({ recall, protect }, slot) => {
     const saved = currentSlots[slot];
-    recall.title = saved?.name ?? `Empty slot ${slot + 1}`; recall.disabled = !saved?.name;
+    recall.title = saved?.name ?? `Right-click a function or variable to save it to slot ${slot + 1}`; recall.disabled = !saved?.name;
     recall.setAttribute('aria-label', `Slot ${slot + 1}: ${saved?.name ?? 'empty'}`);
     protect.hidden = !saved?.name; protect.textContent = saved?.locked ? '🔒' : '🔓';
     protect.setAttribute('aria-label', `${saved?.locked ? 'Unlock' : 'Lock'} slot ${slot + 1}`);
@@ -731,7 +763,18 @@ function render(state: ViewState) {
       candidates.append(label, choice);
     }
   }
-  graphHeader.replaceChildren(el('strong', '', 'Relation'), el('span', 'muted', state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? 'Select a symbol'));
+  const direction = state.graph?.callers ? state.callGraphDirection ?? 'callers-left' : undefined;
+  graph.dataset.flow = !variable && state.mode === 'callees' ? 'outgoing' : 'incoming';
+  const name = state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? 'Select a symbol';
+  const subject = el('span', 'relation-subject', name); subject.title = name;
+  graphHeader.replaceChildren(el('strong', '', 'Relation'));
+  graphHeader.title = variable ? '' : 'Solid arrow · Direct call\nDashed arrow · Callback candidate, indirect call or unresolved target\nDotted line · Argument or registration\nPlain line · Reference or declaration';
+  if (direction) {
+    const reversed = direction === 'callees-left';
+    const callers = el('span', 'caller-key', reversed ? '← Callers' : 'Callers →');
+    const callees = el('span', 'callee-key', reversed ? 'Callees ←' : '→ Callees');
+    graphHeader.append(reversed ? callees : callers, subject, reversed ? callers : callees);
+  } else graphHeader.append(subject);
   if (state.buildMatch) {
     const match = el('span', 'build-match', state.buildMatch);
     match.title = state.buildMatch; graphHeader.append(match);
@@ -739,14 +782,18 @@ function render(state: ViewState) {
   if (state.graph) graphHeader.dataset.rootName = state.graph.root.name; else delete graphHeader.dataset.rootName;
   const nextRoot = state.graph?.root.symbolId;
   const rootChanged = nextRoot !== rootKey;
-  const direction = state.graph?.callers ? state.callGraphDirection ?? 'callers-left' : undefined;
   const directionChanged = currentDirection !== direction;
   currentDirection = direction;
   if (rootChanged) { rootKey = nextRoot; finishDrag(); }
   const next = JSON.stringify([state.graph, direction, state.callback]);
+  const key = next !== signature ? (document.activeElement as HTMLElement)?.dataset.key : undefined;
+  const restoreSites = clickedDetails && key === popupKey && !rootChanged;
+  let alignRoot = rootChanged || directionChanged;
   if (next !== signature) {
-    const key = (document.activeElement as HTMLElement)?.dataset.key;
-    const restoreSites = clickedDetails && key === popupKey && !rootChanged;
+    // More results may arrive for the same root. Stop following it once the user navigates.
+    alignRoot ||= !!initialScroll && !key && !panX && !panY &&
+      graph.scrollLeft === initialScroll.left && graph.scrollTop === initialScroll.top;
+    initialScroll = undefined;
     hideDetails(); closeOptions();
     signature = next; graph.replaceChildren();
     if (state.graph) {
@@ -769,16 +816,10 @@ function render(state: ViewState) {
     }
     else graph.append(el('div', 'empty', state.callback
       ? state.callback.targets.length ? 'Select a callback target above to explore its relations. Candidates do not prove runtime execution.' : 'No callback targets resolved at this call. Check analysis scope and notices; the pointer value may be unknown.'
-      : state.candidates.length ? 'Select a symbol above to show its references.' : 'Click a function or variable name in C source to show its references.'));
-    positionGraph();
-    if (rootChanged || directionChanged) resetGraphPosition();
-    if (key) {
-      const title = Array.from(graph.querySelectorAll<HTMLButtonElement>('.node-title')).find(b => b.dataset.key === key);
-      clickedDetails = restoreSites && !!title?.querySelector('.site-count');
-      (title ?? graph).focus({ preventScroll: true });
-    }
+      : state.candidates.length ? 'Select a symbol above to show its references.' : 'Search above or select a function or variable in C source to see its references.'));
+    if (!alignRoot) positionGraph();
   }
-  const rootTitle = graph.querySelector<HTMLButtonElement>(':scope > .branch > .node > .node-title');
+  const rootTitle = graphRootTitle();
   const marker = rootTitle?.querySelector('.pin-marker');
   if (rootTitle && state.locked) {
     if (!marker) {
@@ -810,8 +851,14 @@ function render(state: ViewState) {
     const detail = omitted ? ' · Hidden direct ' + Object.entries(omitted).map(([side, count]) => `${side} ${count}`).join(', ') : '';
     footer.append(el('span', 'warning', 'Limited to 300 nodes' + detail));
   }
-  footer.append(el('span', 'footer-shortcuts muted', 'Backspace Undo · Space Details · → Expand · ← Collapse · Shift+→ Levels · Enter Open source'));
+  footer.append(shortcuts);
   footer.append(button('Diagnostics', () => diagnostics?.open(), 'Show memory measurements for a screenshot'));
+  if (alignRoot) resetGraphPosition();
+  if (key) {
+    const title = Array.from(graph.querySelectorAll<HTMLButtonElement>('.node-title')).find(b => b.dataset.key === key);
+    clickedDetails = restoreSites && !!title?.querySelector('.site-count');
+    (title ?? graph).focus({ preventScroll: true });
+  }
 }
 window.addEventListener('message', event => {
   if (event.data?.type === 'checkPanel' && !contextOnly && toolbar.isConnected && graph.isConnected) {
@@ -820,7 +867,7 @@ window.addEventListener('message', event => {
   }
   if (event.data?.type === 'symbolSearchIndex' && !contextOnly) {
     symbolSearchActive = event.data.active === true;
-    if (!symbolSearch.hidden) requestSymbols(true);
+    if (!searchPopup.hidden) requestSymbols(true);
   }
   if (event.data?.type === 'symbolSearchResults' && !contextOnly) showSymbolMatches(event.data.requestId, event.data.results, event.data.unavailable);
   if (event.data?.type === 'mascotAvailability') mascot?.setAvailable(event.data.available === true);
