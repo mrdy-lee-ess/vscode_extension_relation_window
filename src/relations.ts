@@ -1,4 +1,4 @@
-import { AccessFilter, CallbackTargets, CalleeSort, FileAnalysis, GraphData, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
+import { AccessFilter, CallbackTargets, CalleeSort, CType, FileAnalysis, GraphData, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
 import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
 import { includeSuffix } from './include-path';
@@ -624,13 +624,33 @@ export class RelationIndex {
   resolveAt(uri: string, offset: number): SymbolRecord[] {
     return this.selectionAt(uri, offset).candidates;
   }
-  selectionAt(uri: string, offset: number): { candidates: SymbolRecord[]; structTag?: string } {
+  private typedefDefinitions(key: string, offset: number, name: string) {
+    // Typedefs share the ordinary identifier namespace with variables and parameters.
+    const names = this.symbolsNamed(name).filter(s => !s.memberOf && !s.aggregate && s.kind !== 'macro');
+    const locals = names.filter(s => s.scope && locationKey(s.location) === key && s.scope.start <= offset &&
+      offset < s.scope.end && s.location.start < offset);
+    const shadow = locals.reduce((start, s) => s.conditions.length ? start : Math.max(start, s.scope!.start), -1);
+    const selected = locals.filter(s => s.kind === 'type' && s.scope!.start >= shadow);
+    if (shadow >= 0) return selected.length ? selected : undefined;
+
+    // A header can use an alias from an earlier include in the same translation unit.
+    const globals = names.filter(s => !s.scope && s.kind === 'type' && s.definition);
+    if (globals.every(s => locationKey(s.location) === key))
+      return [...selected, ...globals.filter(s => s.location.start < offset)];
+    const visible = new Set(selected);
+    for (const root of this.translationRoots(key)) {
+      const limits = this.declarationLimits(root, key, offset);
+      for (const s of globals) if (s.location.start < (limits.get(locationKey(s.location))?.end ?? -1)) visible.add(s);
+    }
+    return [...visible];
+  }
+  selectionAt(uri: string, offset: number): { candidates: SymbolRecord[]; selectedType?: Pick<CType, 'name' | 'tag'> } {
     const file = this.files.get(uri);
     if (!file) {
       const choices = this.contextsAt(uri).map(context => this.selectionAt(fileKey(context), offset));
       if (choices.length === 1) return choices[0];
       const candidates = choices.flatMap(choice => choice.candidates);
-      return candidates.length ? { candidates } : choices.find(choice => choice.structTag) ?? { candidates };
+      return candidates.length ? { candidates } : choices.find(choice => choice.selectedType) ?? { candidates };
     }
     const contains = (s: { location: { start: number; end: number } }) => s.location.start <= offset && offset < s.location.end;
     const symbols = this.pages?.candidates(file, 'symbols', offset) ?? file.symbols;
@@ -640,8 +660,12 @@ export class RelationIndex {
     const ref = references.find(ref => !ref.indirect && !['inferred', 'ai-candidate', 'user-confirmed', 'registered'].includes(ref.callKind ?? '') && contains(ref));
     if (ref) return { candidates: this.resolve(ref) };
     if (symbol) return { candidates: [symbol] };
-    // Reuse cached declarations. Only read the source for a possible tag, never for ordinary symbol hits.
-    const declaration = symbols.find(s => offset < s.location.start && selectionStart(s) <= offset);
+    // In a comma-separated declaration a nested parameter starts closer to the click.
+    let declaration: SymbolRecord | undefined;
+    for (const s of symbols) {
+      if (offset < s.location.start && selectionStart(s) <= offset &&
+        (!declaration || s.extent.start > declaration.extent.start)) declaration = s;
+    }
     if (declaration?.type) {
       const start = declaration.extent.start, prefix = file.text.slice(start, declaration.location.start);
       // Skip attribute arguments and comments, even if they repeat the tag name.
@@ -650,8 +674,12 @@ export class RelationIndex {
         if (token.text === '(') depth++;
         if (token.text === ')') depth--;
         if (depth || token.text !== declaration.type.name) continue;
-        if (token.location.start <= offset - start && offset - start < token.location.end)
-          return { candidates: this.memberResolver.structDefinitions(declaration), structTag: token.text };
+        if (token.location.start <= offset - start && offset - start < token.location.end) {
+          const tag = declaration.type.tag;
+          const candidates = tag ? this.memberResolver.tagDefinitions(declaration)
+            : this.typedefDefinitions(uri, start + token.location.start, token.text);
+          if (candidates) return { candidates, selectedType: { name: token.text, tag } };
+        }
         break;
       }
     }

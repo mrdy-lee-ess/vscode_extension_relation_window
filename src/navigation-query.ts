@@ -12,7 +12,7 @@ export type NavigationQuery =
   | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] };
 
 interface NavigationResults {
-  selection: { candidates: SymbolRecord[]; structTag?: string; callback?: CallbackTargets; callbackText?: string };
+  selection: ReturnType<RelationIndex['selectionAt']> & { callback?: CallbackTargets; callbackText?: string };
   symbol: SymbolRecord | undefined;
   salgu: { items: { name: string; location: Location; candidate: boolean }[]; truncated: boolean };
   graph: { symbol?: SymbolRecord; graph?: GraphData };

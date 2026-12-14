@@ -555,7 +555,9 @@ export async function run() {
   const memberUri = vscode.Uri.joinPath(root, 'members.c');
   const memberSource = 'typedef struct { int state; } Motor;\ntypedef struct { int state; } Sensor;\nvoid motor_run(Motor *m){m->state=1;}\nvoid sensor_run(Sensor *s){s->state++;}\nvoid entry(Motor *m){motor_run(m);}\n' +
     'struct PackedLimits { int max; };\nstruct __attribute__((packed)) PackedCommand {\n  struct PackedLimits limits;\n};\n' +
-    'int read_limits(struct PackedCommand *cmd){return cmd->limits.max;}\n';
+    'int read_limits(struct PackedCommand *cmd){return cmd->limits.max;}\n' +
+    'union PackedBits { int raw; }; enum PackedMode { OFF, ON };\n' +
+    'struct Packet { union PackedBits bits; enum PackedMode mode; Motor motor; };\n';
   await vscode.workspace.fs.writeFile(memberUri, Buffer.from(memberSource));
   await new Promise(resolve => setTimeout(resolve, 500));
   await api.workspace.whenIdle();
@@ -572,6 +574,12 @@ export async function run() {
   memberEditor.selection = new vscode.Selection(memberDocument.positionAt(tagOffset), memberDocument.positionAt(tagOffset + 'PackedLimits'.length));
   await waitForRoot('PackedLimits');
   assert.equal(api.view.state.context.location.start, memberSource.indexOf('PackedLimits'), 'the selected tag previews its definition');
+  for (const type of ['PackedBits', 'PackedMode', 'Motor']) {
+    const position = memberDocument.positionAt(memberSource.lastIndexOf(type) + 1);
+    memberEditor.selection = new vscode.Selection(position, position);
+    await waitForRoot(type);
+    assert.equal(api.view.state.context.location.start, memberSource.indexOf(type), type + ' previews its definition');
+  }
   const fieldPosition = memberDocument.positionAt(memberSource.indexOf('limits;'));
   memberEditor.selection = new vscode.Selection(fieldPosition, fieldPosition);
   await waitForRoot('PackedCommand.limits');

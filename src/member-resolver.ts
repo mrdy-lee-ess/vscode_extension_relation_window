@@ -15,7 +15,7 @@ interface Lookup {
 export class MemberResolver {
   constructor(private lookup: Lookup) {}
 
-  structDefinitions(declaration: SymbolRecord) {
+  tagDefinitions(declaration: SymbolRecord) {
     return this.namedTypes(declaration.type!, declaration, locationKey(declaration.location), true)
       .filter(symbol => symbol.definition);
   }

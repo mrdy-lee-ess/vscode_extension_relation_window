@@ -2,10 +2,10 @@ import { Node } from 'web-tree-sitter';
 import { FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement as Statement, GlobalInitializer, Location, locationKey } from './model';
 import { literalCondition, splitStatement, SplitStatement } from './split-statements';
 import { declaredType, declarator } from './type-info';
+import { builtinTypeKeyword } from './c-tokens';
 import { genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
 
 type Locate = (node: Node) => Location;
-const builtinTypeKeyword = /^(?:void|char|short|int|long|float|double|signed|unsigned|_Bool|_Complex|_Imaginary)$/;
 function ancestor(node: Node, type: string): Node | undefined {
   for (let parent = node.parent; parent; parent = parent.parent) if (parent.type === type) return parent;
 }

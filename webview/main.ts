@@ -767,7 +767,7 @@ function render(state: ViewState) {
   }
   const direction = state.graph?.callers ? state.callGraphDirection ?? 'callers-left' : undefined;
   graph.dataset.flow = !variable && state.mode === 'callees' ? 'outgoing' : 'incoming';
-  const name = state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? state.unresolvedStruct ?? 'Select a symbol';
+  const name = state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? state.unresolvedType?.name ?? 'Select a symbol';
   const subject = el('span', 'relation-subject', name); subject.title = name;
   graphHeader.replaceChildren(el('strong', '', 'Relation'));
   graphHeader.title = variable ? '' : 'Solid arrow · Direct call\nDashed arrow · Callback candidate, indirect call or unresolved target\nDotted line · Argument or registration\nPlain line · Reference or declaration';
@@ -788,7 +788,7 @@ function render(state: ViewState) {
   const directionChanged = currentDirection !== direction;
   currentDirection = direction;
   if (rootChanged) { rootKey = nextRoot; finishDrag(); }
-  const next = JSON.stringify([state.graph, direction, state.callback, state.unresolvedStruct]);
+  const next = JSON.stringify([state.graph, direction, state.callback, state.unresolvedType]);
   salgu?.update(state, next !== signature);
   const key = next !== signature ? (document.activeElement as HTMLElement)?.dataset.key : undefined;
   const restoreSites = clickedDetails && key === popupKey && !rootChanged;
@@ -818,7 +818,7 @@ function render(state: ViewState) {
       }
       graph.append(tree);
     }
-    else if (state.unresolvedStruct) graph.append(el('div', 'empty', `Definition not found for struct ${state.unresolvedStruct}.`));
+    else if (state.unresolvedType) graph.append(el('div', 'empty', `Definition not found for ${state.unresolvedType.tag ?? 'typedef'} ${state.unresolvedType.name}.`));
     else graph.append(el('div', 'empty', state.callback
       ? state.callback.targets.length ? 'Select a callback target above to explore its relations. Candidates do not prove runtime execution.' : 'No callback targets resolved at this call. Check analysis scope and notices; the pointer value may be unknown.'
       : state.candidates.length ? 'Select a symbol above to show its references.' : 'Search above or select a function or variable in C source to see its references.'));

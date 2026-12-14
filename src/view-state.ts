@@ -1,4 +1,4 @@
-import { CallbackDiagnostic, AccessFilter, CallbackTargets, CalleeSort, GraphData, GraphNode, Location, RelationMode, SymbolRecord } from './model';
+import { CallbackDiagnostic, AccessFilter, CallbackTargets, CalleeSort, CType, GraphData, GraphNode, Location, RelationMode, SymbolRecord } from './model';
 import { SyntaxToken } from './syntax';
 import { Diagnostics } from './diagnostics';
 import type { SlotSummary } from './relation-slots';
@@ -19,7 +19,7 @@ export type ContextLayout = 'combined' | 'combined-full-width' | 'combined-keep-
 export interface ViewState {
   slots: SlotSummary[]; canGoBack: boolean; selectedNodeKey?: string;
   graph?: GraphData; context?: Preview; candidates: SymbolRecord[];
-  unresolvedStruct?: string;
+  unresolvedType?: Pick<CType, 'name' | 'tag'>;
   callback?: CallbackTargets;
   callbackDiagnostics?: CallbackDiagnostic[];
   buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number;selected?:boolean};

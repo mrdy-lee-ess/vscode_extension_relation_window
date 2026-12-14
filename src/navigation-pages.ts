@@ -6,11 +6,14 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { SearchRevision, SearchStore } from './search-store';
 import { FileAnalysis, ReferenceRecord, SymbolRecord, inheritedMacroSummary } from './model';
 import { createScratchDirectory } from './scratch-directory';
+import { builtinTypeKeyword, identifier } from './c-tokens';
 
 type Row = SymbolRecord | ReferenceRecord;
-// A struct tag precedes its declarator and can fall before the first name on a page.
+// A tag or typedef can precede the first declarator on a page.
 export function selectionStart(row: Row) {
-  return 'extent' in row && row.type?.tag === 'struct' && !row.type.id ? row.extent.start : row.location.start;
+  if ('extent' in row && row.type && !row.type.id &&
+    (row.type.tag || (identifier.test(row.type.name) && !builtinTypeKeyword.test(row.type.name)))) return row.extent.start;
+  return row.location.start;
 }
 export type Stored<T> = T | number;
 export const navigationFields = ['symbols', 'references', 'functionArguments', 'callbackRegistrations'] as const;

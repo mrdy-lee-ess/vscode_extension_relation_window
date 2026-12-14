@@ -320,9 +320,9 @@ export class RelationView implements vscode.Disposable {
     if (!reply || maps !== this.linkMaps?.status || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
       this.workspace.indexFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
       editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
-    const { callback: foundCallback, callbackText, candidates, structTag } = reply.value;
-    // Included headers can arrive or disappear while the tag is still selected.
-    this.pendingTrack = !!structTag;
+    const { callback: foundCallback, callbackText, candidates, selectedType } = reply.value;
+    // Included headers can arrive or disappear while the type name is still selected.
+    this.pendingTrack = !!selectedType;
     const callback = this.state.analyzeCallbacks || foundCallback?.targets.length ? foundCallback : undefined;
     if (callback && callbackText !== undefined) {
       if (this.callbackFocus?.uri === uri && this.callbackFocus.offset === offset && this.state.callback) return false;
@@ -334,8 +334,8 @@ export class RelationView implements vscode.Disposable {
     }
     if (!candidates.length) {
       this.pendingTrack = true;
-      if (!structTag) return false;
-      this.state.unresolvedStruct = structTag;
+      if (!selectedType) return false;
+      this.state.unresolvedType = selectedType;
       await this.showCandidates([]);
       return true;
     }
@@ -373,7 +373,7 @@ export class RelationView implements vscode.Disposable {
     const index = this.index, version = index.version, files = [...index.files.values()];
     const current = () => request === this.refreshRequest && !this.disposed && this.workspace.foreground && this.index === index && index.version === version;
     this.state.diagnostics = this.workspace.diagnostics;
-    if (this.root || this.callbackFocus || this.state.candidates.length) this.state.unresolvedStruct = undefined;
+    if (this.root || this.callbackFocus || this.state.candidates.length) this.state.unresolvedType = undefined;
     this.state.skipInactive = this.workspace.skipInactive;
     this.state.status = this.workspace.status;
     const activeUri=this.lastEditor?.document.uri.toString();

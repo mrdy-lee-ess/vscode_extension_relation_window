@@ -1180,11 +1180,11 @@ try {
   await page.screenshot({ path: 'output/playwright/callback-registration.png', fullPage: true });
   await page.keyboard.press('Escape');
   preview(fixture.pointerGraph.root.children.find(node => node.name === 'callback_target').sites[0].id);
-  for (const unresolvedStruct of ['Safety', 'Command']) {
-    await configure({ graph: undefined, unresolvedStruct });
-    assert.equal(await page.locator('.graph .empty').textContent(), 'Definition not found for struct ' + unresolvedStruct + '.');
+  for (const tag of ['struct', 'union', 'enum', undefined]) {
+    await configure({ graph: undefined, unresolvedType: { name: 'Safety', tag } });
+    assert.equal(await page.locator('.graph .empty').textContent(), 'Definition not found for ' + (tag ?? 'typedef') + ' Safety.');
   }
-  await configure({ graph: undefined, unresolvedStruct: undefined, callback: fixture.callback });
+  await configure({ graph: undefined, unresolvedType: undefined, callback: fixture.callback });
   const callbackChoice = page.getByRole('combobox', { name: 'Select callback target' });
   assert.ok((await callbackChoice.textContent()).includes('callback_target'), 'candidate options include function names');
   assert.ok((await page.locator('.candidates').textContent()).includes('Candidates'));

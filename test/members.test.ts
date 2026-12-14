@@ -30,6 +30,56 @@ test('struct tag selection distinguishes the type from fields, comments and ordi
   assert.deepEqual(value.relations(select('Safety *control')[0].id, 'references'), []);
 });
 
+test('declared types select the written tag or immediate typedef, including anonymous aliases', () => {
+  const header = 'union Data { int n; }; typedef union Data Data; enum Mode { OFF, ON }; typedef enum { OK } Status; typedef Status Result;';
+  const source = '#include "types.h"\nstruct Packet { union Data *payload; Data value; enum Mode mode; Status status; Result result; };';
+  const value = index({ 'main.c': source, 'types.h': header });
+  for (const [word, target] of [['Data *', 'Data {'], ['Data value', 'Data;'], ['Mode mode', 'Mode {'], ['Status status', 'Status;'], ['Result result', 'Result;']]) {
+    const hits = value.resolveAt(uri('main.c'), source.indexOf(word) + 1);
+    assert.deepEqual(hits.map(s => [s.location.uri, s.location.start]), [[uri('types.h'), header.indexOf(target)]], word);
+  }
+  assert.equal(value.resolveAt(uri('main.c'), source.indexOf('payload'))[0]?.containerName, 'Packet');
+  assert.deepEqual(value.resolveAt(uri('types.h'), header.indexOf('OFF')), []);
+});
+
+test('typedef clicks use the type token scope and stop at a shadowing local', () => {
+  const source = 'typedef int T; void f(void){ typedef T T; T x; } void g(int T){ int n; T * n; }';
+  const value = index({ 'main.c': source });
+  const select = (word: string) => value.resolveAt(uri('main.c'), source.indexOf(word)).map(s => s.location.start);
+  assert.deepEqual(select('T T;'), [source.indexOf('T;')]);
+  assert.deepEqual(select('T x;'), [source.indexOf('T; T x')]);
+  assert.ok(!select('T * n').includes(source.indexOf('T;')));
+});
+
+test('typedef clicks respect include order across headers and exclude unrelated aliases', () => {
+  const use = 'struct Packet { Count count; };';
+  const value = index({ 'main.c': '#include "a.h"\n#include "packet.h"\n#include "b.h"', 'packet.h': use,
+    'a.h': 'typedef int Count;', 'b.h': 'typedef long Count;', 'other.h': 'typedef char Count;' });
+  const select = () => value.resolveAt(uri('packet.h'), use.indexOf('Count')).map(s => s.location.uri);
+  assert.deepEqual(select(), [uri('a.h')]);
+  value.update(parse('#include "b.h"\n#include "packet.h"\n#include "a.h"'));
+  assert.deepEqual(select(), [uri('b.h')]);
+});
+
+test('type selection prefers the parameter inside a declaration with multiple callbacks', () => {
+  const source = 'typedef int Result; enum Mode { ON }; struct Ops { Result (*start)(enum Mode mode), (*stop)(Result code); };';
+  const value = index({ 'main.c': source });
+  for (const word of ['Result (*', 'Mode mode', 'Result code']) {
+    const hits = value.resolveAt(uri('main.c'), source.indexOf(word));
+    assert.deepEqual(hits.map(s => s.location.start), [source.indexOf(word.split(' ')[0])], word);
+  }
+});
+
+test('typedef selection excludes builtins, comments and attributes while accepting named scalar and callback types', () => {
+  const source = 'typedef unsigned short uint16_t; typedef void (*Handler)(int); int count; uint16_t size; ' +
+    'const /* Handler */ __attribute__((aligned(sizeof(Handler)))) Handler cb;';
+  const value = index({ 'main.c': source });
+  const select = (word: string) => value.selectionAt(uri('main.c'), source.indexOf(word));
+  for (const word of ['unsigned', 'void', 'int count', 'Handler */', 'Handler))', 'const']) assert.deepEqual(select(word), { candidates: [] });
+  assert.equal(select('uint16_t size').candidates[0]?.location.start, source.indexOf('uint16_t'));
+  assert.equal(select('Handler cb').candidates[0]?.location.start, source.indexOf('Handler'));
+});
+
 test('struct tag selection respects local shadowing and ignores anonymous typedef names', () => {
   const source = 'struct T { int a; }; typedef struct { int b; } Alias; void run(void){ struct T { int c; }; struct T *local; struct Alias *unknown; }';
   const value = index({ 'main.c': source });

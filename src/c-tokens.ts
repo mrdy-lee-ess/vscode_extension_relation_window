@@ -10,6 +10,7 @@ export interface CToken {
   choiceOperand?: boolean;
 }
 export const identifier = /^[A-Za-z_][A-Za-z_0-9]*$/;
+export const builtinTypeKeyword = /^(?:void|char|short|int|long|float|double|signed|unsigned|_Bool|_Complex|_Imaginary)$/;
 const cTokenPattern = /\s+|\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*|(?:u8|u|U|L)?"(?:\\[\s\S]|[^"\\])*"|(?:u|U|L)?'(?:\\[\s\S]|[^'\\])*'|[A-Za-z_][A-Za-z_0-9]*|(?:\d|\.\d)(?:[eEpP][+-]|[A-Za-z_0-9.])*|##|\.\.\.|<<=|>>=|->|\+\+|--|&&|\|\||==|!=|<=|>=|<<|>>|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|[^\s]/gy;
 
 export function cIdentifierNames(source: string): Set<string> {
