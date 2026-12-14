@@ -163,6 +163,7 @@ export function symbolNameRank(name: string, query: string, foldedQuery: string)
   return folded === foldedQuery ? 1 : start === 0 ? 2 : start > 0 ? 3 : -1;
 }
 export interface RelationSite extends ReferenceRecord { ambiguous: boolean; candidates: string[] }
+export interface GraphLinks { root: string; sources: string[]; symbols: [string, string][] }
 export interface RelationGroup {
   key: string; symbol?: SymbolRecord; name: string; kind: Kind; sites: RelationSite[]; callKind?: CallKind;
   definitionCandidates?: SymbolRecord[];
@@ -173,7 +174,7 @@ export interface GraphNode {
   callKind?: CallKind;
   direction?: 'callers' | 'callees';
   containerName?: string;
-  definitionCandidates?: Pick<SymbolRecord, 'id' | 'location' | 'conditions'>[];
+  definitionCandidates?: (Pick<SymbolRecord, 'id' | 'location' | 'conditions'> & { definition?: boolean })[];
   conditions: string[]; sites: Omit<RelationSite, 'candidates'>[]; children: GraphNode[];
   cycle: boolean; expanded: boolean; ambiguous: boolean;
 }

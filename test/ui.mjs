@@ -439,6 +439,8 @@ try {
   collect(fixture.expandedGraph.root);
   collect(fixture.grouped.expanded.root);
   collect(fixture.grouped.contexts.root);
+  collect(fixture.grouped.calleesExpanded.root);
+  collect(fixture.grouped.argument.root);
   collect(fixture.variableGraphs.all.root);
   collect(fixture.calleeGraph.root);
   collect(fixture.memberGraph.root);
@@ -477,6 +479,7 @@ try {
         node.callKind || node.direction || node.sites.some(s => s.argument || s.callKind === 'registered') || node.sites[0]?.access ? node.sites[0].id : node.symbolId ?? node.sites[0]?.id);
       if (node.name === 'control_task') state.graph = fixture.expandedGraph;
       if (node.name === 'apply' && state.graph === fixture.grouped.initial) state.graph = fixture.grouped.expanded;
+      if (node.name === 'set_level' && state.graph === fixture.grouped.callees) state.graph = fixture.grouped.calleesExpanded;
       if (node.name === 'entry') state.graph = fixture.navigation.bothExpanded;
     }
     if (message.type === 'expand') state.graph = fixture.expandedGraph;
@@ -513,9 +516,11 @@ try {
   assert.equal(await groupedCaller.count(), 1);
   assert.equal((await connector(page.locator('[data-node-name="apply"]'))).direction, -1, 'caller points toward its parent');
   assert.match(await groupedCaller.textContent(), /×2/);
+  assert.match(await groupedCaller.textContent(), /2 candidates/);
   await groupedCaller.click();
   await page.waitForFunction(() => window.pendingBridge === 0);
   assert.equal(await groupedDetails.isVisible(), true, 'click opens sites immediately and expansion preserves them');
+  assert.equal(await groupedDetails.locator('.detail-kind').textContent(), '2 caller definitions');
   assert.match(await page.locator('[data-node-name="config"] .node-title').textContent(), /×2/);
   const locations = groupedDetails.locator('.site[data-site]');
   assert.equal(await locations.count(), 2);
@@ -547,6 +552,42 @@ try {
   assert.equal(await groupedDetails.locator('.site.selected').count(), 1, 'the clicked context is highlighted');
   assert.ok(await locations.last().evaluate(n => n.classList.contains('selected')));
   await page.keyboard.press('Escape');
+  await configure({ graph: fixture.grouped.callees, mode: 'callees' });
+  const groupedCallee = page.locator('[data-node-name="set_level"] .node-title');
+  assert.equal(await groupedCallee.count(), 1);
+  assert.doesNotMatch(await groupedCallee.textContent(), /×2/, 'two candidates share one call site');
+  assert.match(await groupedCallee.getAttribute('aria-label'), /2 candidates/);
+  await groupedCallee.getByText('2 candidates', { exact: true }).click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.ok(await groupedDetails.isVisible(), 'click opens candidates immediately and expansion preserves them');
+  assert.equal(await page.locator('[data-node-name="product_write"], [data-node-name="copy_write"]').count(), 2);
+  assert.equal(await groupedDetails.locator('.detail-kind').textContent(), '2 callee definitions');
+  assert.equal(await locations.count(), 1);
+  assert.match(await page.locator('.code-line.highlight').textContent(), /set_level\(\)/);
+  assert.match(await groupedDetails.textContent(), /Open definition.*product\/driver\.c:2.*USE_PRODUCT.*copy\/driver\.c:2.*USE_COPY/);
+  await page.screenshot({ path: 'output/playwright/grouped-callees.png' });
+  await groupedDetails.getByRole('button', { name: 'copy/driver.c:2', exact: true }).click();
+  const level = fixture.grouped.callees.root.children.find(node => node.name === 'set_level');
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).id), level.definitionCandidates[1].id);
+  const getter = page.locator('[data-node-name^="get_driver_"] .node-title');
+  assert.ok(await getter.locator('.symbol-name').evaluate(n => n.scrollWidth > n.clientWidth));
+  assert.ok(await getter.evaluate(n => n.scrollWidth <= n.clientWidth), 'candidate count fits beside the truncated name');
+  await getter.getByText('2 candidates', { exact: true }).click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await groupedDetails.locator('.detail-name').textContent(), await getter.locator('.symbol-name').textContent());
+  assert.equal(await groupedDetails.locator('.detail-kind').textContent(), '2 callee declarations');
+  assert.match(await groupedDetails.textContent(), /Open declaration.*product\/driver\.c:4.*copy\/driver\.c:4/);
+  await page.screenshot({ path: 'output/playwright/grouped-declarations.png' });
+  assert.doesNotMatch(await groupedDetails.textContent(), /multiple definitions/);
+  await page.keyboard.press('Escape');
+  for (const [mode, graph] of [['callees', fixture.grouped.argument], ['both', fixture.grouped.argumentBoth]]) {
+    await configure({ graph, mode });
+    await groupedCallee.click();
+    await page.waitForFunction(() => window.pendingBridge === 0);
+    assert.equal(await groupedDetails.locator('.detail-kind').textContent(), '2 callee definitions');
+    assert.equal(await groupedDetails.locator('[data-kind="argument"]').count(), 1);
+    await page.keyboard.press('Escape');
+  }
   await page.mouse.move(10, 10);
   preview(fixture.graph.root.symbolId);
   await configure({ graph: fixture.graph, mode: 'references' });

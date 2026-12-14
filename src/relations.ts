@@ -1,4 +1,4 @@
-import { AccessFilter, CallbackTargets, CalleeSort, CType, FileAnalysis, GraphData, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
+import { AccessFilter, CallbackTargets, CalleeSort, CType, FileAnalysis, GraphData, GraphLinks, GraphNode, ReferenceRecord, RelationGroup, RelationMode, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
 import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
 import { includeSuffix } from './include-path';
@@ -13,8 +13,7 @@ type DeclarationLimits = Map<string, { end: number; conditional: boolean }>;
 const callsiteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
 const callbackTargetKey = (ref: ReferenceRecord) => `${callsiteKey(ref)}:${ref.targetId}`;
 
-// Fold only sibling callers in the display graph. Keep the first symbol as
-// the navigation anchor and retain all definitions for the next level.
+// Keep the first symbol as the navigation anchor and retain every branch.
 function groupCallers(groups: RelationGroup[], path: Set<string>) {
   const rows = new Map<string, RelationGroup>();
   return groups.filter(group => {
@@ -28,6 +27,71 @@ function groupCallers(groups: RelationGroup[], path: Set<string>) {
     return false;
   });
 }
+
+// Inferred and argument references have a separate ID per target at one site.
+function calleeSite(ref: ReferenceRecord) {
+  if (ref.argument) return JSON.stringify([callsiteKey(ref), ref.argument.callee, ref.argument.position]);
+  return ref.callKind === 'inferred' ? ref.flowKey ?? callsiteKey(ref) : ref.id;
+}
+function groupCallees(groups: RelationGroup[], path: Set<string>, acrossParents = false) {
+  const rows = new Map<string, { row: RelationGroup; sites: Map<string, RelationGroup['sites'][number]> }>();
+  return groups.filter(group => {
+    const symbol = group.symbol;
+    if (symbol?.kind !== 'function') return true;
+    // Local helpers in alternative implementations have distinct call sites.
+    const alternatives = acrossParents && (!group.callKind || group.callKind === 'direct' || group.callKind === 'expanded');
+    if (!alternatives && !group.sites.some(s => s.candidates.length > 1 || s.argument || s.callKind === 'inferred')) return true;
+    const ids = group.sites.map(calleeSite);
+    const key = JSON.stringify([path.has(symbol.id), symbol.name, symbol.definition, alternatives ? null : ids]);
+    const first = rows.get(key);
+    if (!first) { rows.set(key, { row:group, sites:new Map(group.sites.map((site,i) => [ids[i],site])) }); return true; }
+    const { row, sites } = first;
+    (row.definitionCandidates ??= [row.symbol!]).push(symbol);
+    group.sites.forEach((site,i) => {
+      const existing = sites.get(ids[i]);
+      if (!existing) { sites.set(ids[i], site); row.sites.push(site); return; }
+      if (existing.id === site.id) return;
+      existing.targetId = undefined;
+      existing.ambiguous = true;
+      if (!site.inference) return;
+      const a = existing.inference, b = site.inference;
+      existing.inference = a ? { expression:a.expression, incomplete:a.incomplete || b.incomplete,
+        reasons:[...new Set([...a.reasons,...b.reasons])],
+        evidence:[...new Map([...a.evidence,...b.evidence].map(frame => [JSON.stringify(frame),frame])).values()] } : b;
+    });
+    return false;
+  });
+}
+
+// This binding is scoped to one graph query. Raw index, reference and callback
+// lookups must still see all source definitions, even across build changes.
+function graphBindings(links: GraphLinks, index: RelationIndex) {
+  const sources = new Set(links.sources), symbols = new Map(links.symbols);
+  const cache = new Map<string, string | undefined>();
+  function linked(name: string) {
+    const uri = symbols.get(name);
+    if (!uri || !sources.has(uri)) return;
+    if (!cache.has(name)) {
+      const matches = index.symbolsNamed(name).filter(s => s.location.uri === uri && s.definition && s.kind === 'function' && s.storage === 'global');
+      cache.set(name, matches.length === 1 ? matches[0].id : undefined);
+    }
+    return cache.get(name);
+  }
+  return (ref: ReferenceRecord, candidates: SymbolRecord[], owner?: SymbolRecord) => {
+    if (!ref.location.uri.startsWith(links.root + '/') || !candidates.length || ref.kind !== 'call' || ref.argument || ref.indirect || ref.macroUncertain ||
+        (ref.callKind && ref.callKind !== 'direct' && ref.callKind !== 'expanded') ||
+        !candidates.every(s => s.kind === 'function' && s.definition && s.storage === 'global' && s.name === ref.name)) return;
+    const id = linked(ref.name);
+    const target = id && candidates.find(s => s.id === id);
+    if (!target) return;
+    if (owner?.kind === 'function' && owner.storage === 'global') {
+      const actual = linked(owner.name);
+      if (actual && actual !== owner.id) return null;
+    }
+    if (sources.has(ref.location.uri)) return target;
+  };
+}
+type GraphBinding = ReturnType<typeof graphBindings>;
 
 // Keep each file's contribution separate so edits never rebuild unrelated files.
 class FileBuckets<T extends SymbolRecord | ReferenceRecord> {
@@ -741,7 +805,7 @@ export class RelationIndex {
     }
     return { sites, targets };
   }
-  private callees(target: SymbolRecord, sort: CalleeSort, includeFunctionArguments: boolean, localOnly: boolean): RelationGroup[] {
+  private callees(target: SymbolRecord, sort: CalleeSort, includeFunctionArguments: boolean, localOnly: boolean, bind?: GraphBinding): RelationGroup[] {
     if (target.kind !== 'function') return [];
     const groups = new Map<string, RelationGroup>();
     const outgoing = this.search ? this.search.outgoing(target.id, includeFunctionArguments)
@@ -752,13 +816,16 @@ export class RelationIndex {
     const targetsCache: RelationIndex['targets'] | undefined = this.pages ? new Map() : undefined;
     for (const ref of calls) {
       if (!ref.argument && ref.kind === 'call' && (ref.callKind === 'inferred' || ref.callKind === 'registered') && ai.targets.has(callbackTargetKey(ref))) continue;
-      const candidates = this.resolve(ref, targetsCache);
+      const resolved = this.resolve(ref, targetsCache);
+      const linked = bind?.(ref, resolved, target);
+      if (linked === null) continue;
+      const candidates = linked ? [linked] : resolved;
       // Replace only this invocation's unresolved/indirect presentation. Keep raw
       // references for cursor tracing, variable uses, AI context and hint removal.
       const replaced = !ref.argument && ref.kind === 'call' && ai.sites.has(callsiteKey(ref));
       if (replaced && !candidates.length) continue;
       const candidateIds = candidates.map(s => s.id);
-      const linkage=candidates.some(symbol=>this.linkageUncertain(ref.location,symbol));
+      const linkage=!linked && candidates.some(symbol=>this.linkageUncertain(ref.location,symbol));
       const site=linkage?{...ref,inference:{expression:ref.inference?.expression??ref.name,evidence:ref.inference?.evidence??[],incomplete:true,reasons:[...new Set([...(ref.inference?.reasons??[]),'Build link membership is not verified across translation units'])]}}:ref;
       const ambiguous = linkage || ref.callKind === 'inferred' || !!ref.argument?.inferred || !!ref.inference?.incomplete || !!ref.macroUncertain || candidates.length > 1 || candidates.some(s => s.conditions.length > 0) || ref.conditions.length > 0;
       if (candidates.length > 1 && candidates.every(symbol => symbol.kind === 'macro')) {
@@ -785,18 +852,18 @@ export class RelationIndex {
   private incoming(field: 'references' | 'functionArguments' | 'callbackRegistrations', name: string) {
     return this.search ? this.search.incoming(field, name) : this[field].get(name, this.fileOrder);
   }
-  relations(id: string, mode: RelationMode, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false, localOnly = false): RelationGroup[] {
+  relations(id: string, mode: RelationMode, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false, localOnly = false, bind?: GraphBinding): RelationGroup[] {
     const target = this.symbol(id);
     if (!target) return [];
     if (!target.definition && (target.kind === 'function' || target.kind === 'variable')) {
       const candidates = this.resolve({ id: '', name: target.name, kind: 'declaration', location: target.location, conditions: target.conditions, macroIds: [] });
       if (candidates.length === 1 && candidates[0].definition && candidates[0].kind === target.kind)
-        return this.relations(candidates[0].id, mode, filter, sort, includeFunctionArguments, localOnly);
+        return this.relations(candidates[0].id, mode, filter, sort, includeFunctionArguments, localOnly, bind);
     }
-    if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments, localOnly);
-    return this.incomingRelations(target, mode, filter, includeFunctionArguments, undefined, localOnly);
+    if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments, localOnly, bind);
+    return this.incomingRelations(target, mode, filter, includeFunctionArguments, undefined, localOnly, bind);
   }
-  private incomingRelations(target: SymbolRecord, mode: RelationMode, filter: AccessFilter, includeFunctionArguments: boolean, ids?: Set<string>, localOnly = false): RelationGroup[] {
+  private incomingRelations(target: SymbolRecord, mode: RelationMode, filter: AccessFilter, includeFunctionArguments: boolean, ids?: Set<string>, localOnly = false, bind?: GraphBinding): RelationGroup[] {
     const groups = new Map<string, RelationGroup>();
     const argumentsFound = includeFunctionArguments && target.kind === 'function' && (mode === 'callers' || mode === 'both')
       ? this.incoming('functionArguments', target.name) : [];
@@ -815,16 +882,20 @@ export class RelationIndex {
         if ((mode === 'callers' || mode === 'both') && (((ref.kind !== 'call' || !ref.access) && !ref.argument && ref.callKind !== 'registered') || target.kind !== 'function')) continue;
         if (ref.location.start === target.location.start && ref.location.uri === target.location.uri) continue;
       }
-      const candidates = this.resolve(ref, targetsCache);
-      const match = candidates.find(s => ids ? ids.has(s.id) : s.id === target.id);
+      const resolved = this.resolve(ref, targetsCache);
+      const matches = (s: SymbolRecord) => ids ? ids.has(s.id) : s.id === target.id;
+      const match = resolved.find(matches);
       if (!match) continue;
       const ownerId = variable ? ref.functionId ?? ref.ownerId : ref.ownerId;
       const owner = ownerId ? this.symbol(ownerId) : undefined;
+      const linked = bind?.(ref, resolved, owner);
+      if (linked === null || (linked && !matches(linked))) continue;
+      const candidates = linked ? [linked] : resolved;
       const key = owner?.id ?? ref.id;
       const group = groups.get(key) ?? { key, symbol: owner, name: owner?.name ?? `${ref.name} (${ref.kind})`, kind: owner?.kind ?? target.kind, sites: [] };
       const conditional = candidates.some(s => s.conditions.length > 0);
       const headerStatic = candidates.some(s => s.storage === 'static' && s.location.uri !== ref.location.uri);
-      const linkage=this.linkageUncertain(ref.location,match);
+      const linkage=!linked && this.linkageUncertain(ref.location,match);
       const site=linkage?{...ref,inference:{expression:ref.inference?.expression??ref.name,evidence:ref.inference?.evidence??[],incomplete:true,reasons:[...new Set([...(ref.inference?.reasons??[]),'Build link membership is not verified across translation units'])]}}:ref;
       const relation = { ...site, access: variable ? ref.access : undefined,
         ambiguous: linkage || ref.callKind === 'inferred' || !!ref.argument?.inferred || !!ref.inference?.incomplete || !!ref.macroUncertain || (!!ref.argument && ref.conditions.length > 0) || candidates.length > 1 || conditional || headerStatic, candidates: candidates.map(s => s.id) };
@@ -838,11 +909,12 @@ export class RelationIndex {
     }
     return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name));
   }
-  graph(id: string, mode: RelationMode, depth: number, expanded: Record<string, number> = {}, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false): GraphData | undefined {
+  graph(id: string, mode: RelationMode, depth: number, expanded: Record<string, number> = {}, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false, links?: GraphLinks): GraphData | undefined {
     const rootSymbol = this.symbol(id);
     if (!rootSymbol) return undefined;
     if (rootSymbol.kind === 'variable' && (mode === 'callees' || mode === 'both')) mode = 'callers';
     const both = mode === 'both';
+    const bind = links && rootSymbol.kind === 'function' && mode !== 'references' ? graphBindings(links, this) : undefined;
     type Direction = Exclude<RelationMode, 'both'>;
     const pending: { node: GraphNode; levels: number; path: Set<string>; direction: Direction }[] = [];
     const make = (symbol: SymbolRecord | undefined, group: RelationGroup | undefined, key: string, remaining: number, path: Set<string>, direction: Direction): GraphNode => {
@@ -853,7 +925,7 @@ export class RelationIndex {
         callKind: group?.callKind,
         direction: both && key !== 'root' ? direction as 'callers' | 'callees' : undefined,
         containerName: symbol?.containerName,
-        definitionCandidates: group?.definitionCandidates?.map(({ id, location, conditions }) => ({ id, location, conditions })),
+        definitionCandidates: group?.definitionCandidates?.map(({ id, location, conditions, definition }) => ({ id, location, conditions, definition })),
         // Candidate IDs are resolver metadata; the view only needs ambiguity and actual sites.
         conditions: symbol?.conditions ?? [], sites: group?.sites.map(({ candidates, ...site }) => site) ?? [], children: [], cycle,
         expanded: false, ambiguous: group?.sites.some(s => s.ambiguous) ?? false };
@@ -876,13 +948,26 @@ export class RelationIndex {
     for (let i = 0; i < pending.length; i++) {
       const { node, direction, levels, path } = pending[i];
       const children = (side: Direction) => {
-        if (side === 'callees' || node.kind !== 'function')
+        if (node.kind !== 'function')
           return this.relations(node.symbolId!, side, node === root ? filter : 'all', sort, includeFunctionArguments);
+        if (side === 'callees') {
+          const outgoing = (id: string) => this.relations(id, side, 'all', sort, includeFunctionArguments, false, bind);
+          if (!node.definitionCandidates) return groupCallees(outgoing(node.symbolId!), path);
+          const targets = new Map<string, RelationGroup>();
+          for (const member of node.definitionCandidates) for (const group of outgoing(member.id)) {
+            const row = targets.get(group.key);
+            if (!row) targets.set(group.key, group);
+            else for (const site of group.sites) row.sites.push(site);
+          }
+          const groups = [...targets.values()];
+          if (sort === 'name') groups.sort((a,b) => a.name.localeCompare(b.name));
+          return groupCallees(groups, path, true);
+        }
         // All members share a name. Scan incoming references once, including
         // sites that resolve only to a non-first file or build context.
         const groups = node.definitionCandidates
-          ? this.incomingRelations(this.symbol(node.symbolId!)!, side, 'all', includeFunctionArguments, new Set(node.definitionCandidates.map(s => s.id)))
-          : this.relations(node.symbolId!, side, 'all', sort, includeFunctionArguments);
+          ? this.incomingRelations(this.symbol(node.symbolId!)!, side, 'all', includeFunctionArguments, new Set(node.definitionCandidates.map(s => s.id)), false, bind)
+          : this.relations(node.symbolId!, side, 'all', sort, includeFunctionArguments, false, bind);
         return groupCallers(groups, path);
       };
       const groups = children(direction);

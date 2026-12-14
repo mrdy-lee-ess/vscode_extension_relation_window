@@ -64,7 +64,16 @@ async function main() {
   contexts.update(index.files.get(init.location.uri)!);
   for (const key of ['unit1', 'unit2']) contexts.update(contextualizeFacts(index.files.get('file:///demo/product/data.c')!,
     { profileId: 'p', unitId: key, key, prepared: { resolvedIncludes: [] } as any }));
-  const grouped = { initial, expanded, contexts: contexts.graph(init.id, 'callers', 1) };
+  const getter = 'get_driver_output_stage_diagnostic_configuration_level';
+  const drivers = ['product', 'copy'].map(folder => analyzer.analyze(`file:///demo/${folder}/driver.c`,
+    `#if USE_${folder.toUpperCase()}\nvoid set_level(void){${folder}_write();}\n#endif\nint ${getter}(void);`));
+  drivers.push(analyzer.analyze('file:///demo/driver-run.c', `void driver_run(void){\n    set_level();\n    ${getter}();\n}\nvoid pass(void (*p)(void));\nvoid driver_setup(void){pass(set_level);}`));
+  analyzer.derive(drivers).forEach(file => index.update(file));
+  const driver = index.symbolsNamed('driver_run')[0], setup = index.symbolsNamed('driver_setup')[0];
+  const grouped = { initial, expanded, contexts: contexts.graph(init.id, 'callers', 1),
+    argument: index.graph(setup.id, 'callees', 1, {}, 'all', 'name', true),
+    argumentBoth: index.graph(setup.id, 'both', 1, {}, 'all', 'name', true),
+    callees: index.graph(driver.id, 'callees', 1), calleesExpanded: index.graph(driver.id, 'callees', 2) };
   await mkdir('test-results', { recursive: true });
   await writeFile('test-results/ui-fixture.json', JSON.stringify({ grouped, limitNotices, graph, expandedGraph, calleeGraph, macroReferences, evaluationGraph, macroGraph, pointerGraph, aiGraph, aiUnresolvedGraph, registrationGraph, callback, memberGraph, variableGraphs, navigation, argumentGraph, argumentBothGraph, files: [...index.files.values()].map(file => ({ ...file, tokens: highlightC(file.text) })) }));
 }

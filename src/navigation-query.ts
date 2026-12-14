@@ -1,4 +1,4 @@
-import type { AccessFilter, CallbackTargets, CalleeSort, GraphData, Location, RelationMode, SymbolRecord } from './model';
+import type { AccessFilter, CallbackTargets, CalleeSort, GraphData, GraphLinks, Location, RelationMode, SymbolRecord } from './model';
 import type { RelationIndex } from './relations';
 import type { NavigationViewVersion } from './search-store';
 
@@ -7,7 +7,7 @@ export type NavigationQuery =
   | { kind: 'symbol'; id: string }
   | { kind: 'salgu'; id: string; mode: 'callers' | 'callees' | 'references'; filter: AccessFilter; sort: CalleeSort }
   | { kind: 'graph'; root: { id: string; name: string; uri: string }; mode: RelationMode; depth: number;
-      expanded: Record<string, number>; filter: AccessFilter; sort: CalleeSort; includeFunctionArguments: boolean }
+      expanded: Record<string, number>; filter: AccessFilter; sort: CalleeSort; includeFunctionArguments: boolean; links?: GraphLinks }
   | { kind: 'functions'; text: string; limit: number }
   | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] };
 
@@ -67,7 +67,7 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
       }
       if (!symbol) return {};
       const expanded = symbol.id === root.id ? query.expanded : {};
-      return { symbol, graph: index.graph(symbol.id, query.mode, query.depth, expanded, query.filter, query.sort, query.includeFunctionArguments) };
+      return { symbol, graph: index.graph(symbol.id, query.mode, query.depth, expanded, query.filter, query.sort, query.includeFunctionArguments, query.links) };
     }
   }
 }

@@ -48,18 +48,18 @@ export class RelationView implements vscode.Disposable {
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
   private panelLayout = Promise.resolve();
   private graphSnapshot?: {
-    key: string; index: WorkspaceIndex['index']; version: number; graph?: GraphData;
+    key: string; index: WorkspaceIndex['index']; version: number; graph?: GraphData; maps?: ViewState['linkMaps'];
     options: SlotViewOptions; expanded: Record<string, number>;
   };
   private pendingGraph?: {
-    key: string; index: WorkspaceIndex['index']; version: number;
+    key: string; index: WorkspaceIndex['index']; version: number; maps?: ViewState['linkMaps'];
     reply: Promise<{ value: NavigationResult<GraphQuery> } | undefined>;
   };
   private savedSlots: (SavedSlot | null)[];
   private slotActions = Promise.resolve();
   private treeActions = Promise.resolve();
   private expansionHistory: Record<string, number>[] = [];
-  private historyContext?: { key: string; index?: WorkspaceIndex['index']; version?: number };
+  private historyContext?: { key: string; index?: WorkspaceIndex['index']; version?: number; maps?: ViewState['linkMaps'] };
   private selectionRequest = 0;
   private slotRecallRequest = 0;
   private symbolSearch?: { requestId: number; build?: string; matches: SymbolSearchMatch[] };
@@ -371,7 +371,8 @@ export class RelationView implements vscode.Disposable {
     const request = ++this.refreshRequest;
     if (this.disposed || !this.workspace.foreground) return;
     const index = this.index, version = index.version, files = [...index.files.values()];
-    const current = () => request === this.refreshRequest && !this.disposed && this.workspace.foreground && this.index === index && index.version === version;
+    const maps = this.linkMaps?.status;
+    const current = () => request === this.refreshRequest && !this.disposed && this.workspace.foreground && this.index === index && index.version === version && maps === this.linkMaps?.status;
     this.state.diagnostics = this.workspace.diagnostics;
     if (this.root || this.callbackFocus || this.state.candidates.length) this.state.unresolvedType = undefined;
     this.state.skipInactive = this.workspace.skipInactive;
@@ -383,7 +384,7 @@ export class RelationView implements vscode.Disposable {
       else if(!this.workspace.skipInactive)this.state.status+=' · All preprocessing branches shown';
     }
     this.state.buildStatus = this.workspace.buildStatus && { ...this.workspace.buildStatus, selected: !!this.workspace.buildProfile };
-    this.state.linkMaps = this.linkMaps?.status;
+    this.state.linkMaps = maps;
     this.state.fileCount = new Set(files.map(file=>file.uri)).size;
     this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
     const notices = analysisNotices(files, uri => vscode.workspace.asRelativePath(vscode.Uri.parse(uri)),
@@ -395,11 +396,11 @@ export class RelationView implements vscode.Disposable {
       const root = this.root, previous = this.graphSnapshot, options = this.slotOptions();
       const operation = this.graphQuery(root, options, { ...this.expanded });
       const key = JSON.stringify(operation);
-      if (previous?.key === key && previous.index === index && previous.version === version) this.state.graph = previous.graph;
+      if (previous?.key === key && previous.index === index && previous.version === version && previous.maps === maps) this.state.graph = previous.graph;
       else {
         let pending = this.pendingGraph;
-        if (pending?.key !== key || pending.index !== index || pending.version !== version) {
-          pending = { key, index, version, reply: this.query(index, operation) };
+        if (pending?.key !== key || pending.index !== index || pending.version !== version || pending.maps !== maps) {
+          pending = { key, index, version, maps, reply: this.queryGraph(index, operation) };
           this.pendingGraph = pending;
         }
         const reply = await pending.reply;
@@ -413,7 +414,7 @@ export class RelationView implements vscode.Disposable {
           operation.expanded = {};
         }
         this.state.graph = graph;
-        this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), index, version, graph,
+        this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), index, version, graph, maps,
           options, expanded: operation.expanded };
         if (!symbol) this.state.context = undefined;
       }
@@ -446,9 +447,10 @@ export class RelationView implements vscode.Disposable {
     if (this.state.graph) visit(this.state.graph.root);
     this.state.graph?.callers?.forEach(visit);
     const historyKey = JSON.stringify([this.root?.id, this.slotOptions()]), snapshot = this.graphSnapshot;
-    const sameContext = this.historyContext?.key === historyKey && snapshot?.index === this.historyContext.index && snapshot?.version === this.historyContext.version;
+    const sameContext = this.historyContext?.key === historyKey && snapshot?.index === this.historyContext.index &&
+      snapshot?.version === this.historyContext.version && snapshot?.maps === this.historyContext.maps;
     if (!sameContext) this.clearHistory();
-    this.historyContext = { key: historyKey, index: snapshot?.index, version: snapshot?.version };
+    this.historyContext = { key: historyKey, index: snapshot?.index, version: snapshot?.version, maps: snapshot?.maps };
     if (this.selectedNodeKey && !this.nodes.has(this.selectedNodeKey)) this.selectedNodeKey = undefined;
     if (this.selection && this.locations.has(this.selection)) this.preview(this.selection);
     else if (!sameContext || !this.state.context || !this.state.graph) {
@@ -505,6 +507,13 @@ export class RelationView implements vscode.Disposable {
   private graphQuery(root: NonNullable<RelationView['root']>, options: SlotViewOptions, expanded: Record<string, number>): GraphQuery {
     return { kind: 'graph', root: { id: root.id, name: root.name, uri: root.uri }, mode: options.mode, depth: options.depth, expanded,
       filter: options.accessFilter, sort: options.calleeSort, includeFunctionArguments: options.includeFunctionArguments };
+  }
+  private async queryGraph(index: WorkspaceIndex['index'], operation: GraphQuery) {
+    const maps = this.linkMaps?.status;
+    if (!maps?.active || operation.mode === 'references') return this.query(index, operation);
+    const links = await this.linkMaps?.graphLinks?.();
+    if (maps !== this.linkMaps?.status || this.disposed) return;
+    return this.query(index, { ...operation, links });
   }
   private effectiveLevels(key: string) {
     let levels = this.state.depth, path = '';
@@ -591,15 +600,15 @@ export class RelationView implements vscode.Disposable {
     const index = this.workspace.indexFor(savedRoot.uri), symbols = this.slotSymbols(index, new Set(slot.branches.map(branch => branch.symbol.uri).concat(slot.target.uri)));
     const version = index.version, root = matchSavedSymbol(savedRoot, symbols);
     if (!root) { void vscode.window.showWarningMessage(`Saved symbol is unavailable: ${savedRoot.name}`); return; }
-    const request = ++this.selectionRequest;
+    const request = ++this.selectionRequest, maps = this.linkMaps?.status;
     this.pendingTrack = false;
     const current = () => recall.sequence === this.slotRecallRequest && request === this.selectionRequest &&
-      !this.disposed && this.workspace.foreground &&
+      !this.disposed && this.workspace.foreground && maps === this.linkMaps?.status &&
       this.workspace.indexFor(savedRoot.uri) === index && index.version === version;
     const { mode } = slot.options;
     const expanded: Record<string, number> = {}, keys: (string | undefined)[] = [];
     let selectedNodeKey: string | undefined;
-    const build = () => this.query(index, this.graphQuery(root, slot.options, expanded));
+    const build = () => this.queryGraph(index, this.graphQuery(root, slot.options, expanded));
     const initial = await build();
     if (!initial || !current()) return;
     const { symbol } = initial.value;
@@ -641,7 +650,7 @@ export class RelationView implements vscode.Disposable {
     this.callbackFocus = undefined;
     this.root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
     this.expanded = expanded; this.selection = (selected ?? symbol).id; this.selectedNodeKey = selectedNodeKey;
-    this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, slot.options, expanded)), index, version, graph,
+    this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, slot.options, expanded)), index, version, graph, maps,
       options: { ...slot.options }, expanded: { ...expanded } };
     await this.refresh(false);
     if (!current()) return;

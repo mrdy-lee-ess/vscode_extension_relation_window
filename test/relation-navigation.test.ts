@@ -1164,6 +1164,45 @@ test('a slot recall waiting for a write cannot replace a newer cursor selection'
   } finally { release(); await Promise.allSettled([writing, recall]); h.view.dispose(); }
 });
 
+test('graph MAP changes update both directions without a cursor move, retaining non-first candidate navigation', async () => {
+  const h = await harness();
+  try {
+    const paths = ['mock','real'].map(name => 'file:///p/' + name + '.c');
+    for (const path of paths) h.index.update(analyzer.analyze(path, 'void before(void){A();} void after(void){}'));
+    h.index.update(analyzer.analyze(uri, 'void A(void){after();}'));
+    let chosen = paths[1];
+    const maps = h.view.linkMaps = { status:{active:'app.map' as string | undefined}, graphLinks:async()=>({
+      root:'file://', sources:[uri,chosen], symbols:[['A',uri],['before',chosen],['after',chosen]]
+    }) };
+    h.view.state.mode = 'both';
+    await h.root();
+    for (const name of ['before','after']) {
+      assert.equal(h.node(name).location.uri,paths[1]);
+      assert.equal(h.node(name).definitionCandidates,undefined);
+    }
+    maps.status = { active: undefined };
+    h.workspace.changed.fire();
+    await h.view.refresh();
+    for (const name of ['before','after']) {
+      const node = h.node(name);
+      assert.equal(node.definitionCandidates.length,2);
+      await h.view.handleMessage({ type:'open', id:node.definitionCandidates[1].id });
+      assert.equal(h.opened.at(-1).uri,paths[1]);
+    }
+    await h.view.handleMessage({ type:'selectNode', key:h.node('before').key });
+    assert.equal(h.view.state.context.location.uri,paths[0]);
+    maps.status = { active:'app.map' };
+    await h.view.refresh();
+    assert.equal(h.node('after').location.uri,paths[1]);
+    assert.equal(h.view.state.context.location.uri,uri);
+    await h.view.handleMessage({ type:'selectNode', key:h.node('before').key });
+    chosen = paths[0];
+    maps.status = { active:'mock.map' };
+    await h.view.refresh();
+    assert.equal(h.node('before').location.uri,paths[0]);
+    assert.equal(h.view.state.context.location.uri,uri);
+  } finally { h.view.dispose(); }
+});
 test('changing MAP evidence rechecks an open definition chooser and removes a stale match', async () => {
   const h = await harness();
   const caller = 'file:///p/task.c', text = 'void run(void){report();}', offset = text.indexOf('report');

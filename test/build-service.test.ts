@@ -89,7 +89,9 @@ async function mapHarness() {
   const folder = { uri:uri('file:///p'), name:'p' }, saved = new Map(), times = new Map<string,number>();
   const disposable = { dispose() {} }, listen = () => disposable;
   const watchers = new Map<string,(file:ReturnType<typeof uri>)=>void>();
+  let edited = (_event:{document:{uri:string}}) => {};
   const workspace = { workspaceFolders:[folder], textDocuments:[] as any[], onDidChangeWorkspaceFolders:listen,
+    onDidChangeTextDocument:(fn:typeof edited)=>{edited=fn;return disposable;},
     getWorkspaceFolder: (u:any) => u.toString().startsWith('file:///p/') ? folder : undefined,
     asRelativePath: (u:any) => u.toString().slice('file:///p/'.length),
     findFiles: async (_glob:string, exclude:unknown) => exclude === null ? [...f.texts.keys()].filter(s=>s.endsWith('.map')).map(uri) : [],
@@ -104,12 +106,109 @@ async function mapHarness() {
   runInNewContext(bundle, {module,exports:module.exports,Buffer,URL,process,setTimeout,clearTimeout,
     require:(name:string)=>name==='vscode'?vscode:require(name)});
   const context = {subscriptions:[] as any[],workspaceState:{get:(key:string)=>saved.get(key),update:async(key:string,v:any)=>saved.set(key,v)}};
-  const start = () => module.exports.registerLinkMaps(context, {ready:Promise.resolve(),changed:{fire(){}},buildSourceUris:sources});
+  let sourceChanged = () => {};
+  const index = { ready:Promise.resolve(), changed:{fire(){}}, buildSourceUris:sources, generation:1,
+    sourceChanged:{ event(fn:()=>void) { sourceChanged=fn; return disposable; } } };
+  const start = () => module.exports.registerLinkMaps(context,index);
   const service = start();
   await service.ready;
-  return { ...f, candidates, sources, times, workspace, service, start,
+  return { ...f, candidates, sources, times, workspace, service, start, index, sourceChanged, edited,
     deleted:(path:string) => watchers.get('**/*.[dD]')?.(uri(path)), match:() => service.match(sources[0],candidates) };
 }
+
+test('MAP graph shares live translation units with the editor and keeps earlier dependency watches',async()=>{
+  const h=await mapHarness(), dep='file:///p/out/obj/task.d';
+  try {
+    h.texts.set('file:///p/out/app.map',gnuMap.replace('0x00001002 run','').replace('OUTPUT(',
+      ' .text 0x3000 0x8 out/obj/main.o\n  0x3000 start\nOUTPUT('));
+    h.texts.set('file:///p/out/obj/main.d','out/obj/main.o: unit/main.c');
+    await h.service.scan();
+    const links=await h.service.graphLinks();
+    assert.ok(links,'the selected MAP supplies graph evidence');
+    assert.equal(links.root,'file:///p');
+    assert.deepEqual([...links.sources].sort(),[h.sources[0],h.sources[1],h.sources[3]].sort(),'includes static-only caller');
+    assert.deepEqual(new Map(links.symbols),new Map([['report',h.sources[1]],['start',h.sources[3]]]));
+    assert.equal((await h.match()).symbol,h.candidates[0]);
+    assert.equal((await h.service.match(h.sources[3],h.candidates)).symbol,h.candidates[0]);
+    await h.service.graphLinks();
+    assert.equal(h.reads.filter(uri=>uri===dep).length,1);
+    assert.ok(!h.reads.some(uri=>uri.endsWith('.c')));
+    const status=h.service.status;
+    h.texts.delete(dep); h.deleted(dep);
+    assert.notEqual(h.service.status,status);
+    assert.ok(!(await h.service.graphLinks()).sources.includes(h.sources[0]));
+    await h.service.select('off');
+    assert.equal(await h.service.graphLinks(),undefined);
+  } finally { h.service.dispose(); }
+});
+
+test('MAP graph drops dirty, stale, ambiguous and out-of-scope sources when evidence changes',async()=>{
+  const h=await mapHarness(), dep='file:///p/out/obj/sdk/service.d', map='file:///p/out/app.map';
+  try {
+    const target=async()=>new Map((await h.service.graphLinks())?.symbols).get('report');
+    assert.equal(await target(),h.sources[1]);
+    for(const uri of [h.sources[1],dep,map]){
+      const status=h.service.status;
+      h.workspace.textDocuments.push({uri,isDirty:true});
+      if(uri===h.sources[1]) h.sourceChanged(); else h.edited({document:{uri}});
+      assert.notEqual(h.service.status,status,uri);
+      assert.equal(await target(),undefined,uri);
+      h.workspace.textDocuments.length=0;
+      assert.equal(await target(),h.sources[1]);
+    }
+    h.times.set(h.sources[1],2000);
+    const status=h.service.status;
+    h.sourceChanged();
+    assert.notEqual(h.service.status,status);
+    assert.equal(await target(),undefined);
+    h.times.clear();
+    h.sources.push('file:///other/m7/sdk/service.c'); h.index.generation++;
+    assert.equal(await target(),h.sources[1]);
+    h.sources.push('file:///p/work/m7/sdk/service.c'); h.index.generation++;
+    assert.equal(await target(),undefined);
+    h.sources.pop(); h.index.generation++;
+    assert.equal(await target(),h.sources[1]);
+    h.times.set(map,2000);
+    assert.equal(await h.service.graphLinks(),undefined);
+  } finally { h.service.dispose(); }
+});
+
+test('a bare .d source needs a fresh unambiguous sibling mapping for the same object tree',async()=>{
+  const h=await mapHarness(), map='file:///p/out/app.map', anchor='file:///p/out/obj/ebsc/platform/task.d';
+  try {
+    h.sources[0]='file:///p/product/ebsc/platform/task.c';
+    h.candidates[0].location.uri=h.sources[1]='file:///p/product/ebsc/service.c';
+    h.sources.push('file:///p/other/platform/extra.c','file:///p/other/service.c');
+    h.texts.set(map,gnuMap.replaceAll('obj/task.o','obj/ebsc/platform/task.o').replaceAll('obj/sdk/service.o','obj/ebsc/service.o'));
+    h.texts.set(anchor,'out/obj/ebsc/platform/task.o: platform/task.c');
+    h.texts.set('file:///p/out/obj/ebsc/service.d','out/obj/ebsc/service.o: service.c service.h');
+    await h.service.scan();
+    assert.equal((await h.match()).symbol,h.candidates[0]);
+    const target=async()=>new Map((await h.service.graphLinks()).symbols).get('report');
+    assert.equal(await target(),h.sources[1]);
+    h.times.set(h.sources[0],2000); h.sourceChanged();
+    assert.equal(await target(),undefined,'stale anchor');
+    h.times.clear(); h.sourceChanged();
+    h.texts.set(map,h.texts.get(map)!.replace('OUTPUT(',' .text 0x3000 0x8 out/obj/ebsc/platform/extra.o\nOUTPUT('));
+    h.texts.set('file:///p/out/obj/ebsc/platform/extra.d','out/obj/ebsc/platform/extra.o: platform/extra.c');
+    await h.service.scan();
+    assert.equal(await target(),undefined,'conflicting source roots');
+    h.texts.delete(anchor); h.deleted(anchor);
+    assert.equal(await target(),undefined,'only another source tree has evidence');
+  } finally { h.service.dispose(); }
+});
+
+test('very large MAPs bound graph discovery while preserving direct editor matches',async()=>{
+  const h=await mapHarness();
+  try {
+    const extra=Array.from({length:2050},(_,i)=>' .text 0x3000 0x8 out/obj/other'+i+'.o\n').join('');
+    h.texts.set('file:///p/out/app.map',gnuMap.replace('OUTPUT(',extra+'OUTPUT('));
+    await h.service.scan();
+    assert.equal(await h.service.graphLinks(),undefined);
+    assert.ok(!h.reads.some(uri=>uri.endsWith('.d')));
+    assert.equal((await h.match()).symbol,h.candidates[0]);
+  } finally { h.service.dispose(); }
+});
 
 test('GNU MAP resolves only verified caller and target, ignoring discarded sections and web source maps',async()=>{
   const h=await mapHarness();

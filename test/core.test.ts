@@ -217,7 +217,7 @@ test('both-direction graphs share the 300-node budget and retain both sides', ()
   assert.ok(graph.root.children.length >= 149 && graph.callers!.length >= 149);
   assert.equal(graph.truncated, true);
 });
-test('ambiguous Callees graphs keep all displayed call sites without duplicating candidate lists in the view payload', () => {
+test('ambiguous Callees graph counts call sites separately from candidate definitions', () => {
   const sources: Record<string, string> = {};
   for (let n = 0; n < 150; n++) sources[`board-${n}.c`] = 'void send_event(void){}';
   sources['app.c'] = 'void task(void){' + 'send_event();'.repeat(20) + '}';
@@ -226,10 +226,126 @@ test('ambiguous Callees graphs keep all displayed call sites without duplicating
   assert.equal(relations.length, 150);
   assert.ok(relations.every(group => group.sites.length === 20 && group.sites.every(site => site.candidates.length === 150 && site.ambiguous)));
   const graph = value.graph(task.id, 'callees', 1)!;
-  assert.equal(graph.root.children.length, 150);
+  assert.equal(graph.root.children.length, 1);
+  assert.equal(graph.root.children[0].definitionCandidates?.length, 150);
+  assert.equal(new Set(graph.root.children[0].sites.map(s => s.id)).size, 20);
   assert.ok(graph.root.children.every(node => node.ambiguous && node.sites.length === 20));
   assert.equal(graph.root.children[0].sites[0].location.start, sources['app.c'].indexOf('send_event();'));
   assert.ok(Buffer.byteLength(JSON.stringify(graph)) < 2_000_000, 'serialized navigation must not multiply all candidate IDs across candidate nodes and sites');
+});
+test('callee alternatives share a row before truncation and retain every implementation on expansion', () => {
+  const files: Record<string, string> = { 'run.c': 'void run(void){step(); z();}', 'z.c': 'void z(void){}' };
+  for (let n = 0; n < 301; n++) files[n + '.c'] = 'void step(void){' + (n ? 'right' : 'left') + '();}';
+  const value = index(files), id = value.symbolsNamed('run')[0].id;
+  for (const mode of ['callees', 'both'] as const) {
+    const graph = value.graph(id, mode, 2)!;
+    assert.equal(graph.truncated, false);
+    assert.deepEqual(graph.root.children.map(n => n.name), ['step', 'z']);
+    const step = graph.root.children[0];
+    assert.equal(step.definitionCandidates?.length, 301);
+    assert.equal(step.sites.length, 1);
+    assert.deepEqual(step.children.map(n => n.name), ['left', 'right']);
+    assert.equal(step.children[1].sites.length, 300);
+    assert.equal(value.graph(id, mode, 2, { [step.key]: 0 })!.root.children[0].children.length, 0);
+  }
+});
+test('declaration candidates and conditional implementations retain their own paths and conditions', () => {
+  const value = index({ 'x.h': 'void missing(void);', 'y.h': 'void missing(void);',
+    'demo.c': '#if BOARD\nvoid step(void){red();}\n#else\nvoid step(void){blue();}\n#endif\nvoid run(void){step();missing();}' });
+  const uri = 'file:///demo/demo.c';
+  const nodes = value.graph(value.symbolsNamed('run')[0].id,'both',2,{},'all','source',false,
+    { root:'file:///demo', sources:[uri], symbols:[['step',uri]] })!.root.children;
+  assert.deepEqual(nodes.map(n => n.name), ['step','missing']);
+  assert.equal(nodes[0].definitionCandidates?.length,2);
+  assert.notDeepEqual(nodes[0].definitionCandidates![0].conditions, nodes[0].definitionCandidates![1].conditions);
+  assert.deepEqual(nodes[0].children.map(n => n.name), ['red','blue']);
+  assert.deepEqual(nodes[1].definitionCandidates?.map(s=>s.definition),[false,false]);
+});
+test('MAP direct edges agree in both directions at every level and leave raw relations untouched', () => {
+  const value = index({
+    'test.c': 'void step(void){stub();}',
+    'm7.c': 'void step(void){next();}',
+    'mock.c': 'void run(void){step();}',
+    'app.c': 'void run(void){step();step();}',
+    'end.c': 'void next(void){}',
+    'other.c': 'void next(void){}'
+  });
+  const [stub,step] = value.symbolsNamed('step'), [mock,run] = value.symbolsNamed('run'), [next] = value.symbolsNamed('next');
+  const linked = [step,run,next];
+  const links = { root:'file:///demo', sources:linked.map(s=>s.location.uri), symbols:linked.map(s=>[s.name,s.location.uri] as [string,string]) };
+  const graph = (id:string,mode:'callers'|'callees'|'both') => value.graph(id,mode,2,{},'all','name',false,links)!;
+  const out = graph(run.id,'callees').root.children;
+  assert.deepEqual(out.map(s=>s.symbolId),[step.id]);
+  assert.equal(out[0].ambiguous,false);
+  assert.equal(out[0].sites.length,2);
+  assert.deepEqual(out[0].children.map(n=>n.symbolId),[next.id]);
+  const incoming = graph(step.id,'both').callers!;
+  assert.deepEqual(incoming.map(s=>s.symbolId),[run.id]);
+  assert.equal(incoming[0].definitionCandidates,undefined);
+  assert.equal(incoming[0].sites.length,2);
+  assert.equal(incoming[0].ambiguous,false);
+  assert.equal(graph(next.id,'callers').root.children[0].children[0].symbolId,run.id);
+  assert.deepEqual(graph(stub.id,'callers').root.children,[]);
+  assert.equal(value.relations(run.id,'callees').length,2);
+  assert.equal(value.relations(step.id,'callers').length,2);
+  assert.deepEqual(value.graph(step.id,'callers',1)!.root.children[0].definitionCandidates?.map(s=>s.id),[mock.id,run.id]);
+  const uncertain = value.graph(run.id,'callees',1,{},'all','name',false,{...links,sources:[step.location.uri]})!;
+  assert.equal(uncertain.root.children[0].definitionCandidates?.length,2,'unverified caller');
+});
+test('expanding alternative implementations groups their same-name local helpers and keeps both call paths', () => {
+  const value = index({
+    'run.c': 'void run(void){step();}',
+    'a.c': 'static void helper(void){left();} void step(void){helper();}',
+    'b.c': 'static void helper(void){right();} void step(void){helper();}'
+  });
+  const step = value.graph(value.symbolsNamed('run')[0].id,'callees',3)!.root.children[0];
+  assert.deepEqual(step.children.map(node => node.name), ['helper']);
+  const helper = step.children[0];
+  assert.equal(helper.definitionCandidates?.length, 2);
+  assert.equal(new Set(helper.sites.map(site => site.location.uri)).size, 2);
+  assert.deepEqual(helper.children.map(node => node.name), ['left','right']);
+});
+test('distinct same-name static callbacks keep independent sites and descendants even with MAP evidence', () => {
+  const files = analyzer.derive([
+    parse('typedef void(*CB)(void); static void step(void){left();} CB get_a(void){return step;}', 'file:///demo/a.c'),
+    parse('typedef void(*CB)(void); static void step(void){right();} CB get_b(void){return step;}', 'file:///demo/b.c'),
+    parse('typedef void(*CB)(void); CB get_a(void); CB get_b(void); void run(void){CB a=get_a(); CB b=get_b(); a(); b();}', 'file:///demo/run.c')
+  ]);
+  const value = new RelationIndex();
+  files.forEach(file=>value.update(file));
+  const graph = value.graph(value.symbolsNamed('run')[0].id,'both',2,{},'all','source',false,
+    {root:'file:///demo',sources:files.map(f=>f.uri),symbols:[['step',files[0].uri]]})!;
+  const rows = graph.root.children.filter(n=>n.name==='step');
+  assert.deepEqual(rows.map(n=>n.children[0].name),['left','right']);
+  assert.notEqual(rows[0].sites[0].id,rows[1].sites[0].id);
+});
+test('one inferred invocation keeps both same-name targets and their source evidence in one row', () => {
+  const files = analyzer.derive([
+    parse('typedef void(*CB)(void); static void step(void){left();} CB get_a(void){return step;}', 'file:///demo/a.c'),
+    parse('typedef void(*CB)(void); static void step(void){right();} CB get_b(void){return step;}', 'file:///demo/b.c'),
+    parse('typedef void(*CB)(void); CB get_a(void); CB get_b(void); void run(int pick){CB f=pick?get_a():get_b(); f();}', 'file:///demo/run.c')
+  ]);
+  const value = new RelationIndex();
+  files.forEach(file=>value.update(file));
+  const rows = value.graph(value.symbolsNamed('run')[0].id,'callees',2)!.root.children.filter(n=>n.name==='step');
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].sites.length,1);
+  assert.equal(rows[0].definitionCandidates?.length,2);
+  assert.deepEqual(rows[0].children.map(n=>n.name),['left','right']);
+  for (const source of files.slice(0,2)) assert.ok(rows[0].sites[0].inference?.evidence.some(e=>e.location.uri===source.uri));
+});
+test('function arguments from alternative implementations keep all sites in one candidate row', () => {
+  const files = analyzer.derive(['left','right'].map(name => parse(
+    `typedef void(*CB)(void); int send(CB cb); static void helper(void){${name}();} void step(void){send(helper);}`,
+    `file:///demo/${name}.c`)).concat(parse('void run(void){step();}', 'file:///demo/run.c')));
+  const value = new RelationIndex();
+  files.forEach(file=>value.update(file));
+  const step = value.graph(value.symbolsNamed('run')[0].id,'both',3,{},'all','source',true)!.root.children[0];
+  const rows = step.children.filter(n=>n.name==='helper');
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].definitionCandidates?.length,2);
+  assert.equal(rows[0].sites.length,2);
+  assert.ok(rows[0].sites.every(s=>s.argument?.callee==='send'));
 });
 test('Callees resolves static scope and retains conditional candidates', () => {
   const value = index({ 'a.c': 'static void helper(void){} void task(void){helper();}', 'b.c': 'static void helper(void){}',

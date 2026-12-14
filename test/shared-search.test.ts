@@ -353,6 +353,26 @@ for (const phase of ['adoption', 'publication'] as const) {
   });
 }
 
+test('paged navigation applies MAP evidence within its workspace folder only', options, async t => {
+  const store = SearchStore.temporary('portable'), index = new RelationIndex('paged', store);
+  t.after(() => { index.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  for (const folder of ['app2','app']) {
+    index.update(parser.analyze(`file:///${folder}/task.c`, 'void run(void){report();}'));
+    index.update(parser.analyze(`file:///${folder}/svc.c`, 'void report(void){}'));
+  }
+  const root = 'file:///app', sources = [root + '/task.c',root + '/svc.c'];
+  const links = { root, sources, symbols: [['run',sources[0]],['report',sources[1]]] as [string,string][] };
+  const query = (folder: string) => {
+    const uri = `file:///${folder}/task.c`;
+    const { id, name } = index.symbolsNamed('run').find(s => s.location.uri === uri)!;
+    return runNavigation(index, {kind:'graph',root:{id,name,uri},mode:'both',depth:1,expanded:{},
+      filter:'all',sort:'source',includeFunctionArguments:false,links:structuredClone(links)}).graph!.root.children;
+  };
+  assert.deepEqual(query('app').map(row => row.location.uri), [sources[1]]);
+  assert.deepEqual(query('app2').map(row => row.definitionCandidates?.length), [2]);
+});
+
 test('a popular cross-file call graph does not scan all same-name declarations per call site', options, async t => {
   const store = SearchStore.temporary('portable'), index = new RelationIndex('paged', store);
   t.after(() => { index.dispose(); store.cleanup(); });
