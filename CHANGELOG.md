@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.118
+
+- Click **Salgu** in the Relation header to ask English questions about callers, callees, references, variable reads and writes, definitions and analysis status. Open a result to jump to its source line. Salgu uses the local index and sends no AI requests.
+- Salgu has new artwork and visits every 3–7 minutes while the panel is active. You can turn off automatic visits, the code guide or Salgu entirely. Reduced motion keeps the guide available without animation.
+
 ## 0.1.117
 
 - Select the type name in a declaration such as `struct Motor motor;` to show `Motor` in Relation and preview its definition in Context. Selecting the field name still shows its read and write sites.
