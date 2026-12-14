@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.116
+
+- Select the type name in a declaration such as `struct Motor motor;` to show `Motor` in Relation and preview its definition in Context. Selecting the field name still shows its read and write sites.
+- Clear the previous graph and preview when the selected struct definition is unavailable. Show matching definitions when several are visible.
+
 ## 0.1.115
 
 - Type a function or variable name directly in the Relation toolbar. When a graph is taller than the pane, the selected function stays vertically centered as results arrive until you move the graph.
