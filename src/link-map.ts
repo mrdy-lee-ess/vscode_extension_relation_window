@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type { WorkspaceIndex } from './workspace';
 import type { GraphLinks, SymbolRecord } from './model';
-import { buildDirectory, resolveBuildUri } from './build-context';
+import { buildDirectory, canonicalBuildUri, resolveBuildUri } from './build-context';
 
 interface MapFile { uri: string; path: string; detail: string; valid: boolean }
 export interface LinkMapStatus { mode: string; active?: string; files: MapFile[]; scanning?: boolean; message?: string }
@@ -82,6 +82,7 @@ async function readRules(map: LinkMap, objects: Set<string>) {
 }
 
 async function linkSources(map: LinkMap, uris: string[], direct?: Set<string>) {
+  const cachedRules = !direct && !!map.rules;
   const rules = await (direct ? readRules(map, direct) : map.rules ??= readRules(map, map.objects));
   if (!rules) return;
   const sources = new Map<string, { uri:string; local:string }[]>();
@@ -92,11 +93,15 @@ async function linkSources(map: LinkMap, uris: string[], direct?: Set<string>) {
     sources.get(name)!.push({ uri, local });
   }
   const linked = new Map<string, LinkedSource>();
-  const roots = new Map<string, { directory:string; anchor:LinkedSource } | null>();
+  const roots = new Map<string, { directory:string; anchor:LinkedSource; directories:Set<string> } | null>();
+  const workspace = canonicalBuildUri(map.root).replace(/\/$/, '') + '/';
   for (const rule of rules) {
     const path = rule.path.replace(/^(\.\.\/)+/, '');
     if (!path.includes('/')) continue;
-    const matches = sources.get(basename(path))?.filter(({ local }) =>
+    // Never substitute a shorter suffix for an explicit path inside the workspace.
+    const absolute = /^(?:[a-z]:)?\//i.test(rule.path) ? canonicalBuildUri(resolveBuildUri(map.root, rule.path)) : undefined;
+    const matches = sources.get(basename(path))?.filter(({ uri, local }) =>
+      absolute?.startsWith(workspace) ? canonicalBuildUri(uri) === absolute :
       local.slice(1).includes('/') && (path.endsWith(local) || local.endsWith('/' + path)));
     if (matches?.length !== 1) continue;
     const { uri, local } = matches[0], anchor = { uri, rule };
@@ -104,18 +109,31 @@ async function linkSources(map: LinkMap, uris: string[], direct?: Set<string>) {
     // A mirrored relative path (obj/app/sub/a.o ← sub/a.c) ties obj/app/ to one source directory.
     if (rule.path !== path || !rule.object.endsWith('/' + path.replace(/\.c$/i, '.o')) || !local.endsWith('/' + path)) continue;
     const prefix = rule.object.slice(0, -path.length), directory = local.slice(0, -path.length);
-    if (!roots.has(prefix)) roots.set(prefix, { directory, anchor });
+    if (!roots.has(prefix)) roots.set(prefix, { directory, anchor, directories:new Set([directory]) });
     else if (roots.get(prefix)?.directory !== directory) roots.set(prefix, null);
+  }
+  // External libraries can share the object tree. They conflict only if they also contain the bare source.
+  for (const [object, source] of linked) {
+    const local = decodeURIComponent(source.uri.slice(map.root.length));
+    for (let i = object.indexOf('/'); i >= 0; i = object.indexOf('/', i + 1)) {
+      const prefix = object.slice(0, i + 1), root = roots.get(prefix);
+      if (!root) continue;
+      const relative = object.slice(i + 1).replace(/\.o$/i, '.c');
+      if (local.endsWith('/' + relative)) root.directories.add(local.slice(0, -relative.length));
+    }
   }
   for (const rule of rules) {
     if (direct || rule.path.includes('/') || basename(rule.object) !== rule.path.replace(/\.c$/i, '.o')) continue;
     const prefix = rule.object.slice(0, -rule.path.length), root = roots.get(prefix);
     if (!root || basename(prefix.slice(0, -1)) !== basename(root.directory.slice(0, -1))) continue;
-    const matches = sources.get(rule.path)?.filter(s => s.local === root.directory + rule.path);
-    if (matches?.length === 1) linked.set(rule.object, { uri:matches[0].uri, rule, anchor:root.anchor });
+    const matches = sources.get(rule.path)?.filter(s => root.directories.has(s.local.slice(0, -rule.path.length)));
+    if (matches?.length === 1 && matches[0].local === root.directory + rule.path)
+      linked.set(rule.object, { uri:matches[0].uri, rule, anchor:root.anchor });
   }
   const fresh = new Set(await collect([...linked.values()], async source => {
-    if ((await vscode.workspace.fs.stat(vscode.Uri.parse(source.uri))).mtime <= source.rule.mtime) return source;
+    if ((await vscode.workspace.fs.stat(vscode.Uri.parse(source.uri))).mtime > source.rule.mtime) return;
+    if (cachedRules && (await vscode.workspace.fs.stat(vscode.Uri.parse(source.rule.dep))).mtime !== source.rule.mtime) return;
+    return source;
   }));
   for (const [object, source] of linked)
     if (!fresh.has(source) || source.anchor && !fresh.has(source.anchor)) linked.delete(object);
@@ -270,8 +288,10 @@ export function registerLinkMaps(context: vscode.ExtensionContext, workspace: Wo
   if (workspace.sourceChanged) subscriptions.push(workspace.sourceChanged.event(invalidate));
   if (vscode.workspace.onDidChangeTextDocument) subscriptions.push(vscode.workspace.onDidChangeTextDocument(({ document }) => {
     const uri = document.uri.toString();
-    if (active?.uri === uri || active?.dependencies.has(uri)) invalidate('editor-change');
+    if (active?.uri === uri || (document.isDirty && active?.dependencies.has(uri))) invalidate('editor-change');
+    else if (!document.isDirty) recheck(document.uri);
   }));
+  if (vscode.workspace.onDidSaveTextDocument) subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => recheck(document.uri)));
   const service = { get status() { return status; }, ready:workspace.ready.then(scan), scan, match, graphLinks, select,
     dispose() { disposed = true; clearTimeout(timer); subscriptions.forEach(s => s.dispose()); } };
   context.subscriptions.push(service);

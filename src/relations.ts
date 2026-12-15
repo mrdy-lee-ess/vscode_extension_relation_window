@@ -14,12 +14,12 @@ const callsiteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${re
 const callbackTargetKey = (ref: ReferenceRecord) => `${callsiteKey(ref)}:${ref.targetId}`;
 
 // Keep the first symbol as the navigation anchor and retain every branch.
-function groupCallers(groups: RelationGroup[], path: Set<string>) {
+function groupCallers(groups: RelationGroup[]) {
   const rows = new Map<string, RelationGroup>();
   return groups.filter(group => {
     const symbol = group.symbol;
     if (symbol?.kind !== 'function' || !symbol.definition) return true;
-    const key = path.has(symbol.id) ? 'cycle:' + symbol.name : symbol.name;
+    const key = symbol.name;
     const row = rows.get(key);
     if (!row) { rows.set(key, group); return true; }
     (row.definitionCandidates ??= [row.symbol!]).push(symbol);
@@ -28,67 +28,98 @@ function groupCallers(groups: RelationGroup[], path: Set<string>) {
   });
 }
 
-// Inferred and argument references have a separate ID per target at one site.
-function calleeSite(ref: ReferenceRecord) {
+// Derived references have one ID per target, even when they share a source site.
+function siteKey(ref: ReferenceRecord) {
   if (ref.argument) return JSON.stringify([callsiteKey(ref), ref.argument.callee, ref.argument.position]);
+  if (ref.callKind === 'registered') return 'registered:' + ref.kind + ':' + callsiteKey(ref);
   return ref.callKind === 'inferred' ? ref.flowKey ?? callsiteKey(ref) : ref.id;
 }
-function groupCallees(groups: RelationGroup[], path: Set<string>, acrossParents = false) {
-  const rows = new Map<string, { row: RelationGroup; sites: Map<string, RelationGroup['sites'][number]> }>();
-  return groups.filter(group => {
-    const symbol = group.symbol;
-    if (symbol?.kind !== 'function') return true;
-    // Local helpers in alternative implementations have distinct call sites.
-    const alternatives = acrossParents && (!group.callKind || group.callKind === 'direct' || group.callKind === 'expanded');
-    if (!alternatives && !group.sites.some(s => s.candidates.length > 1 || s.argument || s.callKind === 'inferred')) return true;
-    const ids = group.sites.map(calleeSite);
-    const key = JSON.stringify([path.has(symbol.id), symbol.name, symbol.definition, alternatives ? null : ids]);
-    const first = rows.get(key);
-    if (!first) { rows.set(key, { row:group, sites:new Map(group.sites.map((site,i) => [ids[i],site])) }); return true; }
-    const { row, sites } = first;
-    (row.definitionCandidates ??= [row.symbol!]).push(symbol);
-    group.sites.forEach((site,i) => {
-      const existing = sites.get(ids[i]);
-      if (!existing) { sites.set(ids[i], site); row.sites.push(site); return; }
-      if (existing.id === site.id) return;
-      existing.targetId = undefined;
-      existing.ambiguous = true;
-      if (!site.inference) return;
-      const a = existing.inference, b = site.inference;
-      existing.inference = a ? { expression:a.expression, incomplete:a.incomplete || b.incomplete,
-        reasons:[...new Set([...a.reasons,...b.reasons])],
-        evidence:[...new Map([...a.evidence,...b.evidence].map(frame => [JSON.stringify(frame),frame])).values()] } : b;
-    });
+function uniqueSites(sites: RelationGroup['sites']) {
+  const seen = new Map<string, RelationGroup['sites'][number]>();
+  return sites.filter(site => {
+    const key = siteKey(site), existing = seen.get(key);
+    if (!existing) { seen.set(key, site); return true; }
+    if (existing.id === site.id) return false;
+    existing.targetId = undefined;
+    existing.ambiguous = true;
+    const a = existing.inference, b = site.inference;
+    if (b) existing.inference = a ? { expression:a.expression, incomplete:a.incomplete || b.incomplete,
+      reasons:[...new Set([...a.reasons,...b.reasons])],
+      evidence:[...new Map([...a.evidence,...b.evidence].map(frame => [JSON.stringify(frame),frame])).values()] } : b;
     return false;
   });
+}
+function groupCallees(groups: RelationGroup[], acrossParents = false) {
+  // One invocation can share only some targets with the next one. Join overlapping
+  // sets before emitting rows so a later shared target can connect two earlier sets.
+  const parent = groups.map((_,i) => i), first = new Map<string, number>();
+  function root(i: number) {
+    while (i !== parent[i]) i = parent[i] = parent[parent[i]];
+    return i;
+  }
+  groups.forEach(({ symbol, sites, callKind }, i) => {
+    if (symbol?.kind !== 'function') return;
+    const prefix = symbol.name + ':' + symbol.definition + ':';
+    const alternatives = acrossParents && (!callKind || callKind === 'direct' || callKind === 'expanded');
+    for (const site of sites) {
+      if (!alternatives && site.candidates.length < 2 && !site.argument && site.callKind !== 'inferred' && site.callKind !== 'registered') continue;
+      const key = alternatives ? prefix : prefix + siteKey(site);
+      const previous = first.get(key);
+      if (previous === undefined) first.set(key, i);
+      else {
+        const a = root(previous), b = root(i);
+        parent[Math.max(a,b)] = Math.min(a,b);
+      }
+      if (alternatives) break;
+    }
+  });
+  const rows = groups.filter((group,i) => {
+    const row = groups[root(i)];
+    if (row === group) return true;
+    (row.definitionCandidates ??= [row.symbol!]).push(group.symbol!);
+    for (const site of group.sites) row.sites.push(site);
+    return false;
+  });
+  for (const row of rows) if (row.symbol?.kind === 'function' && row.definitionCandidates) {
+    row.sites = uniqueSites(row.sites);
+    if (!acrossParents) row.sites.sort((a,b) => a.location.start - b.location.start);
+  }
+  return rows;
 }
 
 // This binding is scoped to one graph query. Raw index, reference and callback
 // lookups must still see all source definitions, even across build changes.
-function graphBindings(links: GraphLinks, index: RelationIndex) {
+function graphBindings(links: GraphLinks, lookup: (name: string) => { definitions: SymbolRecord[]; inheritedRoots: Map<string, Set<string>> }) {
   const sources = new Set(links.sources), symbols = new Map(links.symbols);
-  const cache = new Map<string, string | undefined>();
+  const cache = new Map<string, string | undefined>(), internal = new Set<string>();
   function linked(name: string) {
     const uri = symbols.get(name);
     if (!uri || !sources.has(uri)) return;
     if (!cache.has(name)) {
-      const matches = index.symbolsNamed(name).filter(s => s.location.uri === uri && s.definition && s.kind === 'function' && s.storage === 'global');
+      const { definitions, inheritedRoots } = lookup(name);
+      for (const id of inheritedRoots.keys()) internal.add(id);
+      const matches = definitions.filter(s => s.location.uri === uri && s.kind === 'function' && !internal.has(s.id));
       cache.set(name, matches.length === 1 ? matches[0].id : undefined);
     }
     return cache.get(name);
   }
   return (ref: ReferenceRecord, candidates: SymbolRecord[], owner?: SymbolRecord) => {
-    if (!ref.location.uri.startsWith(links.root + '/') || !candidates.length || ref.kind !== 'call' || ref.argument || ref.indirect || ref.macroUncertain ||
-        (ref.callKind && ref.callKind !== 'direct' && ref.callKind !== 'expanded') ||
-        !candidates.every(s => s.kind === 'function' && s.definition && s.storage === 'global' && s.name === ref.name)) return;
-    const id = linked(ref.name);
-    const target = id && candidates.find(s => s.id === id);
-    if (!target) return;
+    if (!ref.location.uri.startsWith(links.root + '/') || !candidates.length || ref.indirect || ref.macroUncertain ||
+        (ref.kind !== 'call' && !ref.argument && ref.callKind !== 'registered') ||
+        ref.callKind === 'user-confirmed' || ref.callKind === 'ai-candidate') return;
+    // A unique caller is useful even if the callee was inlined or is still ambiguous.
     if (owner?.kind === 'function' && owner.storage === 'global') {
       const actual = linked(owner.name);
-      if (actual && actual !== owner.id) return null;
+      if (actual && actual !== owner.id && !internal.has(owner.id)) return null;
     }
-    if (sources.has(ref.location.uri)) return target;
+    if (!sources.has(ref.location.uri) ||
+        !candidates.every(s => s.kind === 'function' && s.definition && s.storage === 'global' && s.name === ref.name)) return;
+    const id = linked(ref.name);
+    if (!id || candidates.some(s => internal.has(s.id))) return;
+    // Derived callbacks and arguments produce one record per target. Match only
+    // the linked definition of that name, preserving the original inference.
+    if (ref.targetId && ref.targetId !== id) return null;
+    return candidates.find(s => s.id === id);
   };
 }
 type GraphBinding = ReturnType<typeof graphBindings>;
@@ -898,7 +929,7 @@ export class RelationIndex {
       const linkage=!linked && this.linkageUncertain(ref.location,match);
       const site=linkage?{...ref,inference:{expression:ref.inference?.expression??ref.name,evidence:ref.inference?.evidence??[],incomplete:true,reasons:[...new Set([...(ref.inference?.reasons??[]),'Build link membership is not verified across translation units'])]}}:ref;
       const relation = { ...site, access: variable ? ref.access : undefined,
-        ambiguous: linkage || ref.callKind === 'inferred' || !!ref.argument?.inferred || !!ref.inference?.incomplete || !!ref.macroUncertain || (!!ref.argument && ref.conditions.length > 0) || candidates.length > 1 || conditional || headerStatic, candidates: candidates.map(s => s.id) };
+        ambiguous: linkage || ref.callKind === 'inferred' || !!ref.argument?.inferred || !!ref.inference?.incomplete || !!ref.macroUncertain || ((!!ref.argument || ref.kind === 'call') && ref.conditions.length > 0) || candidates.length > 1 || conditional || headerStatic, candidates: candidates.map(s => s.id) };
       if (mode === 'references' && ref.kind === 'call') {
         // Only the original access distinguishes an unevaluated call expression from a call.
         if (!ref.access) relation.kind = 'reference';
@@ -914,18 +945,20 @@ export class RelationIndex {
     if (!rootSymbol) return undefined;
     if (rootSymbol.kind === 'variable' && (mode === 'callees' || mode === 'both')) mode = 'callers';
     const both = mode === 'both';
-    const bind = links && rootSymbol.kind === 'function' && mode !== 'references' ? graphBindings(links, this) : undefined;
+    const bind = links && rootSymbol.kind === 'function' && mode !== 'references'
+      ? graphBindings(links, name => this.targetsFor(name, false)) : undefined;
     type Direction = Exclude<RelationMode, 'both'>;
     const pending: { node: GraphNode; levels: number; path: Set<string>; direction: Direction }[] = [];
     const make = (symbol: SymbolRecord | undefined, group: RelationGroup | undefined, key: string, remaining: number, path: Set<string>, direction: Direction): GraphNode => {
-      const cycle = !!symbol && path.has(symbol.id);
+      const cycle = !!symbol && path.has(symbol.id) && !group?.definitionCandidates?.some(s => !path.has(s.id));
       const node: GraphNode = { key, symbolId: symbol?.id, name: symbol?.memberOf ? `${symbol.containerName}.${symbol.name}` : symbol?.name ?? group!.name,
         kind: symbol?.kind ?? group!.kind, location: symbol?.location ?? group!.sites[0].location,
         definition: symbol?.definition ?? (group?.sites.every(site => site.kind === 'declaration') ? false : undefined),
         callKind: group?.callKind,
         direction: both && key !== 'root' ? direction as 'callers' | 'callees' : undefined,
         containerName: symbol?.containerName,
-        definitionCandidates: group?.definitionCandidates?.map(({ id, location, conditions, definition }) => ({ id, location, conditions, definition })),
+        definitionCandidates: group?.definitionCandidates?.map(({ id, location, conditions, definition }) =>
+          ({ id, location, conditions, definition, cycle: path.has(id) || undefined })),
         // Candidate IDs are resolver metadata; the view only needs ambiguity and actual sites.
         conditions: symbol?.conditions ?? [], sites: group?.sites.map(({ candidates, ...site }) => site) ?? [], children: [], cycle,
         expanded: false, ambiguous: group?.sites.some(s => s.ambiguous) ?? false };
@@ -950,25 +983,29 @@ export class RelationIndex {
       const children = (side: Direction) => {
         if (node.kind !== 'function')
           return this.relations(node.symbolId!, side, node === root ? filter : 'all', sort, includeFunctionArguments);
+        const members = node.definitionCandidates?.filter(candidate => !candidate.cycle);
         if (side === 'callees') {
           const outgoing = (id: string) => this.relations(id, side, 'all', sort, includeFunctionArguments, false, bind);
-          if (!node.definitionCandidates) return groupCallees(outgoing(node.symbolId!), path);
+          if (!members) return groupCallees(outgoing(node.symbolId!));
           const targets = new Map<string, RelationGroup>();
-          for (const member of node.definitionCandidates) for (const group of outgoing(member.id)) {
+          for (const member of members) for (const group of outgoing(member.id)) {
             const row = targets.get(group.key);
             if (!row) targets.set(group.key, group);
             else for (const site of group.sites) row.sites.push(site);
           }
           const groups = [...targets.values()];
           if (sort === 'name') groups.sort((a,b) => a.name.localeCompare(b.name));
-          return groupCallees(groups, path, true);
+          return groupCallees(groups, true);
         }
         // All members share a name. Scan incoming references once, including
         // sites that resolve only to a non-first file or build context.
-        const groups = node.definitionCandidates
-          ? this.incomingRelations(this.symbol(node.symbolId!)!, side, 'all', includeFunctionArguments, new Set(node.definitionCandidates.map(s => s.id)), false, bind)
+        const groups = members
+          ? this.incomingRelations(this.symbol(members[0].id)!, side, 'all', includeFunctionArguments, new Set(members.map(s => s.id)), false, bind)
           : this.relations(node.symbolId!, side, 'all', sort, includeFunctionArguments, false, bind);
-        return groupCallers(groups, path);
+        if (members && side === 'callers') {
+          for (const group of groups) group.sites = uniqueSites(group.sites);
+        }
+        return groupCallers(groups);
       };
       const groups = children(direction);
       const incoming = node === root && callers ? children('callers') : [];

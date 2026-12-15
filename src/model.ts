@@ -174,7 +174,7 @@ export interface GraphNode {
   callKind?: CallKind;
   direction?: 'callers' | 'callees';
   containerName?: string;
-  definitionCandidates?: (Pick<SymbolRecord, 'id' | 'location' | 'conditions'> & { definition?: boolean })[];
+  definitionCandidates?: (Pick<SymbolRecord, 'id' | 'location' | 'conditions'> & { definition?: boolean; cycle?: boolean })[];
   conditions: string[]; sites: Omit<RelationSite, 'candidates'>[]; children: GraphNode[];
   cycle: boolean; expanded: boolean; ambiguous: boolean;
 }

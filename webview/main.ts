@@ -387,9 +387,10 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
     popup.append(el('strong', 'detail-label', functions ? `Open ${form}` : `${definitions.length} macro definition candidates`));
     for (const candidate of definitions) {
       const label = `${pathLabel(candidate.location)}:${candidate.location.line + 1}`;
-      const definition = button(label, () => { hideDetails(); send('open', { id: candidate.id }); },
+      const definition = button(label, () => { hideDetails(); send('open', { id: candidate.id, key: node.key }); },
         functions ? decodeURIComponent(candidate.location.uri) : `Open macro definition: ${decodeURIComponent(candidate.location.uri)}`);
       definition.className = 'site'; popup.append(definition);
+      if (candidate.cycle && !node.cycle) popup.append(condition('Recursive · this branch stops here'));
       if (functions && candidate.conditions.length) popup.append(condition(candidate.conditions.join(' · ')));
     }
   };

@@ -476,7 +476,7 @@ try {
       const find = node => node.key === message.key ? node : node.children.map(find).find(Boolean);
       const node = find(state.graph.root) ?? state.graph.callers?.map(find).find(Boolean);
       preview(node.callKind === 'ai-candidate' && node.symbolId ? node.symbolId :
-        node.callKind || node.direction || node.sites.some(s => s.argument || s.callKind === 'registered') || node.sites[0]?.access ? node.sites[0].id : node.symbolId ?? node.sites[0]?.id);
+        node.callKind || node.direction || node.definitionCandidates?.length || node.sites.some(s => s.argument || s.callKind === 'registered') || node.sites[0]?.access ? node.sites[0].id : node.symbolId ?? node.sites[0]?.id);
       if (node.name === 'control_task') state.graph = fixture.expandedGraph;
       if (node.name === 'apply' && state.graph === fixture.grouped.initial) state.graph = fixture.grouped.expanded;
       if (node.name === 'set_level' && state.graph === fixture.grouped.callees) state.graph = fixture.grouped.calleesExpanded;
@@ -517,6 +517,7 @@ try {
   assert.equal((await connector(page.locator('[data-node-name="apply"]'))).direction, -1, 'caller points toward its parent');
   assert.match(await groupedCaller.textContent(), /×2/);
   assert.match(await groupedCaller.textContent(), /2 candidates/);
+  assert.equal(await groupedCaller.getAttribute('data-preview'), fixture.grouped.initial.root.children[0].sites[0].id);
   await groupedCaller.click();
   await page.waitForFunction(() => window.pendingBridge === 0);
   assert.equal(await groupedDetails.isVisible(), true, 'click opens sites immediately and expansion preserves them');
@@ -569,6 +570,7 @@ try {
   await groupedDetails.getByRole('button', { name: 'copy/driver.c:2', exact: true }).click();
   const level = fixture.grouped.callees.root.children.find(node => node.name === 'set_level');
   assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).id), level.definitionCandidates[1].id);
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).key), level.key);
   const getter = page.locator('[data-node-name^="get_driver_"] .node-title');
   assert.ok(await getter.locator('.symbol-name').evaluate(n => n.scrollWidth > n.clientWidth));
   assert.ok(await getter.evaluate(n => n.scrollWidth <= n.clientWidth), 'candidate count fits beside the truncated name');

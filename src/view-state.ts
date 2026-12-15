@@ -5,6 +5,7 @@ import type { SlotSummary } from './relation-slots';
 import type { LinkMapStatus } from './link-map';
 
 export function nodePreviewId(node: GraphNode): string | undefined {
+  if (node.kind === 'function' && node.definitionCandidates?.length) return node.sites[0]?.id;
   if (['ai-candidate','user-confirmed'].includes(node.callKind??'') && node.symbolId) return node.symbolId;
   return node.callKind || node.direction || node.sites.some(site => site.argument || site.callKind === 'registered') || node.sites[0]?.access
     ? node.sites[0]?.id : node.symbolId ?? node.sites[0]?.id;

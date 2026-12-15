@@ -1164,18 +1164,113 @@ test('a slot recall waiting for a write cannot replace a newer cursor selection'
   } finally { release(); await Promise.allSettled([writing, recall]); h.view.dispose(); }
 });
 
-test('graph MAP changes update both directions without a cursor move, retaining non-first candidate navigation', async () => {
-  const h = await harness();
+async function mapGraph() {
+  const h = await harness(), paths = ['mock','real'].map(name => 'file:///p/' + name + '.c');
+  for (const [i, file] of paths.entries()) h.index.update(analyzer.analyze(file,
+    'void before(void){A();} void after(void){' + (i ? 'actual' : 'stub') + '();}'));
+  h.index.update(analyzer.analyze(uri, 'void A(void){after();}'));
+  const maps = h.view.linkMaps = { status: { active: 'real.map' as string | undefined }, graphLinks: async () => {
+    const chosen = paths[maps.status.active === 'real.map' ? 1 : 0];
+    return { root:'file://', sources:[uri,chosen], symbols:[['A',uri],['before',chosen],['after',chosen]] };
+  } };
+  h.view.state.mode = 'both';
+  await h.root();
+  return { ...h, paths, maps };
+}
+
+test('MAP slot recall restores a saved implementation inside a non-first grouped branch', async () => {
+  const h = await mapGraph();
   try {
-    const paths = ['mock','real'].map(name => 'file:///p/' + name + '.c');
-    for (const path of paths) h.index.update(analyzer.analyze(path, 'void before(void){A();} void after(void){}'));
-    h.index.update(analyzer.analyze(uri, 'void A(void){after();}'));
-    let chosen = paths[1];
-    const maps = h.view.linkMaps = { status:{active:'app.map' as string | undefined}, graphLinks:async()=>({
-      root:'file://', sources:[uri,chosen], symbols:[['A',uri],['before',chosen],['after',chosen]]
-    }) };
-    h.view.state.mode = 'both';
-    await h.root();
+    const key = h.node('after').key;
+    await h.view.handleMessage({ type:'expand', key });
+    assert.ok(h.node('actual'));
+    await h.view.handleMessage({ type:'saveSlot', slot:0, key });
+    h.maps.status = { active:undefined };
+    await h.view.refresh();
+    await h.view.handleMessage({ type:'recallSlot', slot:0 });
+    assert.equal(h.node('after').definitionCandidates[1].location.uri, h.paths[1]);
+    assert.ok(h.node('actual'));
+    assert.equal(h.view.state.selectedNodeKey, h.node('after').key);
+    assert.equal(h.view.state.context.location.uri, h.paths[1]);
+    assert.deepEqual(h.notices, []);
+  } finally { h.view.dispose(); }
+});
+
+for (const [mode, name] of [['callers','before'],['callees','after']]) test('grouped ' + mode + ' pin and save the explicitly opened candidate', async () => {
+  const h = await mapGraph();
+  try {
+    h.maps.status = { active:undefined };
+    await h.view.handleMessage({ type:'mode', value:mode });
+    const { key, symbolId, definitionCandidates } = h.node(name);
+    await h.view.handleMessage({ type:'selectNode', key });
+    await h.view.handleMessage({ type:'lock' });
+    assert.equal(h.view.state.locked, false, 'an unresolved group must not silently pin its first member');
+    await h.view.handleMessage({ type:'saveSlot', slot:0, key, symbolId });
+    assert.equal(h.view.state.slots[0].name, undefined);
+    await h.view.handleMessage({ type:'open', key, id:definitionCandidates[1].id });
+    await h.view.handleMessage({ type:'saveSlot', slot:0, key, symbolId });
+    await h.view.handleMessage({ type:'lock' });
+    assert.equal(h.view.state.graph.root.location.uri, h.paths[1]);
+    await h.view.handleMessage({ type:'recallSlot', slot:0 });
+    assert.equal(h.view.state.graph.root.name, 'A');
+    assert.equal(h.opened.at(-1).uri, h.paths[1]);
+    assert.equal(h.view.state.selectedNodeKey, key);
+  } finally { h.view.dispose(); }
+});
+
+test('a delayed candidate open cannot replace a newer selection in the same group', async () => {
+  const h = await mapGraph();
+  try {
+    h.maps.status = { active:undefined };
+    await h.view.refresh();
+    const { key, definitionCandidates } = h.node('after');
+    let release!: () => void;
+    h.opening(() => new Promise<void>(resolve => { release = resolve; }));
+    const first = h.view.handleMessage({ type:'open', key, id:definitionCandidates[0].id });
+    h.opening();
+    await h.view.handleMessage({ type:'open', key, id:definitionCandidates[1].id });
+    release(); await first;
+    assert.equal(h.view.lastEditor.document.uri.toString(), h.paths[1]);
+    assert.equal(h.view.state.context.location.uri, h.paths[1]);
+    assert.equal(h.view.state.selectedNodeKey, key);
+  } finally { h.view.dispose(); }
+});
+
+test('MAP changes reject stale pins and slot captures before the graph refresh', async () => {
+  const h = await mapGraph();
+  try {
+    const { key, symbolId } = h.node('after');
+    const pin = h.view.handleMessage({ type:'pinNode', key });
+    h.maps.status = { active:'mock.map' };
+    h.workspace.changed.fire();
+    await pin;
+    assert.equal(h.view.state.locked, false, 'in-flight pin');
+    await h.view.handleMessage({ type:'saveSlot', slot:0, key, symbolId });
+    await h.view.handleMessage({ type:'pinNode', key });
+    assert.equal(h.view.state.slots[0].name, undefined);
+    assert.equal(h.view.state.locked, false);
+  } finally { h.view.dispose(); }
+});
+
+test('failed navigation after a MAP change drops stale graph data and allows a retry', async () => {
+  const h = await mapGraph(), navigate = h.workspace.navigate;
+  try {
+    const old = h.node('after').symbolId;
+    h.maps.status = { active:'mock.map' };
+    h.workspace.navigate = async () => undefined as any;
+    await h.view.refresh();
+    assert.equal(h.view.state.graph, undefined);
+    assert.equal(h.view.state.context, undefined);
+    assert.equal(h.view.locations.has(old), false);
+    h.workspace.navigate = navigate;
+    await h.view.refresh();
+    assert.equal(h.node('after').location.uri, h.paths[0]);
+  } finally { h.view.dispose(); }
+});
+
+test('graph MAP changes update both directions without a cursor move, retaining non-first candidate navigation', async () => {
+  const h = await mapGraph(), { maps, paths } = h;
+  try {
     for (const name of ['before','after']) {
       assert.equal(h.node(name).location.uri,paths[1]);
       assert.equal(h.node(name).definitionCandidates,undefined);
@@ -1191,12 +1286,11 @@ test('graph MAP changes update both directions without a cursor move, retaining 
     }
     await h.view.handleMessage({ type:'selectNode', key:h.node('before').key });
     assert.equal(h.view.state.context.location.uri,paths[0]);
-    maps.status = { active:'app.map' };
+    maps.status = { active:'real.map' };
     await h.view.refresh();
     assert.equal(h.node('after').location.uri,paths[1]);
     assert.equal(h.view.state.context.location.uri,uri);
     await h.view.handleMessage({ type:'selectNode', key:h.node('before').key });
-    chosen = paths[0];
     maps.status = { active:'mock.map' };
     await h.view.refresh();
     assert.equal(h.node('before').location.uri,paths[0]);

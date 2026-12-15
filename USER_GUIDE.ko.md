@@ -220,6 +220,7 @@ Context와 Relation 사이의 경계선을 드래그하면 폭을 조절합니�
 
 - **Following selection**: 편집기에서 선택한 심볼을 Relation이 따라갑니다.
 - Relation에서 원하는 항목을 선택하고 **Following selection**을 누르면 그 심볼을 루트로 고정합니다. 선택한 항목이 없으면 현재 루트를 고정합니다.
+- **N candidates**가 붙은 행을 고정하거나 슬롯에 저장하려면 먼저 행을 클릭하고 **Open definition**에서 원하는 파일을 여세요. 선언만 있으면 **Open declaration**을 사용하세요. 고정과 저장에는 직접 연 후보가 사용됩니다.
 - **Pinned · Follow paused**: 고정 상태입니다. 다시 누르면 편집기를 따라갑니다. 색인과 수동 확장은 계속 사용할 수 있습니다.
 - 다른 항목을 우클릭 → **Pin this symbol**로 고정 대상을 바꿀 수도 있습니다.
 - **↩ Pin**: 고정한 심볼의 소스·Context·루트로 돌아갑니다. 펼친 가지와 설정을 유지합니다.

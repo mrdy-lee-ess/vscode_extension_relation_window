@@ -13,6 +13,8 @@ import type { registerLinkMaps } from './link-map';
 type GraphQuery = Extract<NavigationQuery, { kind: 'graph' }>;
 type SlotRecall = { sequence: number; selectionRequest: number; editor?: vscode.TextEditor; selection?: vscode.Selection };
 type SymbolSearchMatch = { symbol: SymbolRecord; index: WorkspaceIndex['index']; file: FileAnalysis };
+const represents = (node: GraphNode, id: string) => node.symbolId === id ||
+  (node.kind === 'function' && node.definitionCandidates?.some(candidate => candidate.id === id));
 
 const panelAlignments: Partial<Record<ViewState['contextLayout'], string>> = {
   'combined-full-width': 'Justify', 'combined-center': 'Center',
@@ -384,7 +386,6 @@ export class RelationView implements vscode.Disposable {
       else if(!this.workspace.skipInactive)this.state.status+=' · All preprocessing branches shown';
     }
     this.state.buildStatus = this.workspace.buildStatus && { ...this.workspace.buildStatus, selected: !!this.workspace.buildProfile };
-    this.state.linkMaps = maps;
     this.state.fileCount = new Set(files.map(file=>file.uri)).size;
     this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
     const notices = analysisNotices(files, uri => vscode.workspace.asRelativePath(vscode.Uri.parse(uri)),
@@ -406,19 +407,21 @@ export class RelationView implements vscode.Disposable {
         const reply = await pending.reply;
         if (this.pendingGraph === pending) this.pendingGraph = undefined;
         if (!current()) return;
-        if (!reply) { if (publish) this.publish(); return; }
-        const { symbol, graph } = reply.value;
+        if (!reply && previous?.maps === maps) { if (publish) this.publish(); return; }
+        // A failed request cannot carry the previous MAP's graph into a new build.
+        const { symbol, graph } = reply?.value ?? {};
         if (symbol && symbol.id !== root.id) {
           this.root = { ...root, id: symbol.id };
           this.expanded = {}; this.selection = symbol.id;
           operation.expanded = {};
         }
         this.state.graph = graph;
-        this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), index, version, graph, maps,
+        this.graphSnapshot = reply && { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), index, version, graph, maps,
           options, expanded: operation.expanded };
         if (!symbol) this.state.context = undefined;
       }
     } else this.graphSnapshot = undefined;
+    this.state.linkMaps = maps;
     if (this.callbackFocus) {
       const focus = this.callbackFocus;
       const reply = selectedCallback ? undefined : await this.query(index, { kind: 'selection', uri: focus.uri, key: this.contextKey(focus.uri, index), offset: focus.offset });
@@ -480,17 +483,31 @@ export class RelationView implements vscode.Disposable {
       void this.webview?.webview.postMessage({ type: 'salguResult', requestId, rootId, items: [], truncated: false, unavailable: true });
     }
     if (snapshot?.graph && snapshot.graph === this.state.graph) snapshot.options.callGraphDirection = this.state.callGraphDirection;
-    this.state.selectedNodeKey = this.selectedNodeKey && this.selection === this.nodes.get(this.selectedNodeKey)?.symbolId
-      ? this.selectedNodeKey : undefined;
+    const selected = this.selectedNodeKey && this.nodes.get(this.selectedNodeKey);
+    this.state.selectedNodeKey = selected && this.selection && represents(selected, this.selection) ? selected.key : undefined;
     void this.webview?.webview.postMessage({ type: 'state', state: this.state });
     void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context });
   }
+  private currentGraph() {
+    const snapshot = this.graphSnapshot;
+    if (snapshot && snapshot.index === this.index && snapshot.version === snapshot.index.version && snapshot.maps === this.linkMaps?.status)
+      return snapshot;
+  }
+  private nodeTarget(node: GraphNode) {
+    if (node.kind === 'function' && node.definitionCandidates?.length) {
+      const chosen = node.key === this.selectedNodeKey && node.definitionCandidates.find(candidate => candidate.id === this.selection);
+      if (chosen) return chosen;
+      void vscode.window.showInformationMessage('Open a candidate before pinning or saving this function.');
+      return;
+    }
+    if (node.symbolId) return { id: node.symbolId, location: node.location };
+  }
   private async pinNode(key: string | undefined) {
     const node = key && this.nodes.get(key);
-    if (!node || !node.symbolId) return;
-    const index = this.index, version = index.version;
-    const symbol = (await this.query(index, { kind: 'symbol', id: node.symbolId }))?.value;
-    if (!symbol || this.disposed || !this.workspace.foreground || this.index !== index || index.version !== version || this.nodes.get(node.key) !== node) return;
+    const snapshot = this.currentGraph(), target = snapshot && node && this.nodeTarget(node);
+    if (!target) return;
+    const symbol = (await this.query(snapshot.index, { kind: 'symbol', id: target.id }))?.value;
+    if (!symbol || this.disposed || !this.workspace.foreground || this.currentGraph() !== snapshot) return;
     this.state.locked = true;
     this.pendingTrack = false;
     this.selection = symbol.id;
@@ -567,17 +584,19 @@ export class RelationView implements vscode.Disposable {
     return result;
   }
   private captureSlot(key: string): SavedSlot | undefined {
-    const node = this.nodes.get(key), index = this.index, snapshot = this.graphSnapshot;
+    const node = this.nodes.get(key), snapshot = this.currentGraph();
     if (!node || !snapshot?.graph) return;
-    if (snapshot.index !== index || snapshot.version !== index.version) return;
-    const { graph, expanded } = snapshot, options = { ...snapshot.options };
-    const symbols = new Map(this.slotSymbols(index, new Set([...this.nodes.values()].map(node => node.location.uri))).map(symbol => [symbol.id, symbol]));
-    const target = node.symbolId && symbols.get(node.symbolId);
+    const chosen = this.nodeTarget(node);
+    if (!chosen) return;
+    const { graph, expanded, index } = snapshot, options = { ...snapshot.options };
+    const uris = new Set([...this.nodes.values()].map(node => node.location.uri)).add(chosen.location.uri);
+    const symbols = new Map(this.slotSymbols(index, uris).map(symbol => [symbol.id, symbol]));
+    const target = symbols.get(chosen.id);
     if (!target) return;
     const branches: SavedBranch[] = [];
     let targetBranch: number | undefined;
     const visit = (child: GraphNode, parent: number | null) => {
-      const symbol = child.symbolId && symbols.get(child.symbolId);
+      const symbol = child.key === key ? target : child.symbolId && symbols.get(child.symbolId);
       if (!symbol) return;
       const n = branches.length;
       if (child.key === key) targetBranch = n;
@@ -625,7 +644,7 @@ export class RelationView implements vscode.Disposable {
         const parent = graph && (find(graph.root) ?? graph.callers?.map(find).find(Boolean));
         const children = branch.parent === 0 && mode === 'both' && branch.direction === 'callers' ? graph?.callers : parent?.children;
         const current = matchSavedSymbol(branch.symbol, symbols);
-        const matches = parentKey && current ? children?.filter(child => child.symbolId === current.id) ?? [] : [];
+        const matches = parentKey && current ? children?.filter(child => represents(child, current.id)) ?? [] : [];
         if (matches.length === 1) node = matches[0];
       }
       keys[n] = node?.key;
@@ -694,8 +713,11 @@ export class RelationView implements vscode.Disposable {
     const opening = this.openingSource = {};
     try {
       if (loc.context) this.contextChoices.set(loc.uri, loc.context);
-      this.lastEditor = await vscode.window.showTextDocument(vscode.Uri.parse(loc.uri), { viewColumn: this.lastEditor?.viewColumn ?? vscode.ViewColumn.One,
+      const editor = await vscode.window.showTextDocument(vscode.Uri.parse(loc.uri), { viewColumn: this.lastEditor?.viewColumn ?? vscode.ViewColumn.One,
         selection: new vscode.Range(loc.line, loc.column, loc.endLine, loc.endColumn), preview: true });
+      if (this.openingSource !== opening || this.disposed) return false;
+      this.lastEditor = editor;
+      return true;
     } finally { setTimeout(() => { if (this.openingSource === opening) this.openingSource = undefined; }, 150); }
   }
   async handleMessage(message: unknown) {
@@ -908,7 +930,16 @@ export class RelationView implements vscode.Disposable {
         if (typeof m.id !== 'string') return;
         const target = this.locations.get(m.id);
         if (!target) return;
-        await this.openSource(target.location);
+        const key = typeof m.key === 'string' ? m.key : this.selectedNodeKey;
+        const node = key && this.nodes.get(key);
+        const snapshot = this.currentGraph();
+        if (this.graphSnapshot && !snapshot) return;
+        if (!await this.openSource(target.location)) return;
+        if (node && node.kind === 'function' && node.definitionCandidates?.some(candidate => candidate.id === m.id) &&
+            snapshot && this.currentGraph() === snapshot) {
+          this.selectedNodeKey = node.key;
+          this.preview(m.id); this.publish();
+        }
         break;
       }
     }

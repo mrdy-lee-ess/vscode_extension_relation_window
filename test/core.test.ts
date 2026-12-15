@@ -292,6 +292,94 @@ test('MAP direct edges agree in both directions at every level and leave raw rel
   const uncertain = value.graph(run.id,'callees',1,{},'all','name',false,{...links,sources:[step.location.uri]})!;
   assert.equal(uncertain.root.children[0].definitionCandidates?.length,2,'unverified caller');
 });
+test('a verified MAP caller can be identified even when the callee is not in the MAP', () => {
+  const value = index({ 'mock.c':'void run(void){step();}', 'real.c':'void run(void){step();}',
+    'a.c':'void step(void){}', 'b.c':'void step(void){}' });
+  const [,run] = value.symbolsNamed('run'), [step] = value.symbolsNamed('step');
+  const links = { root:'file:///demo', sources:[run.location.uri], symbols:[['run',run.location.uri] as [string,string]] };
+  const callers = value.graph(step.id,'callers',1,{},'all','source',false,links)!.root.children;
+  assert.deepEqual(callers.map(c => c.symbolId), [run.id]);
+  assert.equal(callers[0].definitionCandidates, undefined);
+  assert.equal(callers[0].ambiguous, true);
+  assert.equal(value.graph(run.id,'callees',1,{},'all','source',false,links)!.root.children[0].definitionCandidates?.length,2);
+});
+test('a recursive and a nonrecursive alternative share one row and only the new branch expands', () => {
+  const value = index({ 'board.c':'#if BOARD\nvoid step(void){step();}\n#else\nvoid step(void){step();leaf();}\n#endif\nvoid top(void){step();}' });
+  const [step] = value.symbolsNamed('step');
+  const graph = value.graph(step.id,'both',4)!;
+  for (const rows of [graph.root.children,graph.callers!]) {
+    const matches = rows.filter(n => n.name === 'step');
+    assert.equal(matches.length,1);
+    const [row] = matches;
+    assert.equal(row.cycle,false);
+    assert.equal(row.definitionCandidates?.length,2);
+    assert.deepEqual(row.definitionCandidates?.map(d => !!d.cycle), [true,false]);
+    const repeated = row.children.find(n => n.name === 'step')!;
+    assert.equal(repeated.cycle,true);
+    assert.deepEqual(repeated.children,[]);
+  }
+  assert.equal(graph.root.children[0].sites.length,1);
+  assert.ok(graph.root.children[0].children.some(n => n.name === 'leaf'));
+});
+test('MAP respects internal linkage inherited from a static prototype and keeps conditions in both directions', () => {
+  const value = index({
+    'local.c': 'static void run(void); void run(void){api();}',
+    'external.c': 'void run(void){\n#if BOARD\napi();\n#endif\n}',
+    'api.c': 'void api(void){}'
+  });
+  const [local, external] = value.symbolsNamed('run').filter(s => s.definition);
+  const [api] = value.symbolsNamed('api');
+  const links = { root:'file:///demo', sources:[local,external,api].map(s => s.location.uri),
+    symbols:[external,api].map(s => [s.name,s.location.uri] as [string,string]) };
+  const graph = (id: string) => value.graph(id,'both',1,{},'all','name',false,links)!;
+  assert.deepEqual(graph(local.id).root.children.map(n => n.symbolId), [api.id]);
+  const callers = graph(api.id).callers!;
+  assert.equal(callers[0].definitionCandidates?.length, 2);
+  assert.deepEqual(callers[0].sites.map(site => site.ambiguous), [false,true]);
+  assert.ok(graph(external.id).root.children[0].ambiguous);
+});
+test('MAP keeps direct calls, passed addresses and callback evidence for the same global symbol together', () => {
+  const files = analyzer.derive([
+    parse('void step(void){leaf();}', 'file:///demo/mock.c'),
+    parse('void step(void){leaf();}', 'file:///demo/actual.c'),
+    parse('void leaf(void){} void pass(void(*cb)(void)); void run(void){step(); pass(step); void (*f)(void)=step; f();}', 'file:///demo/run.c')
+  ]);
+  const value = new RelationIndex();
+  files.forEach(file => value.update(file));
+  const [mock,actual] = value.symbolsNamed('step'), [run] = value.symbolsNamed('run');
+  const links = { root:'file:///demo', sources:[actual,run].map(s => s.location.uri),
+    symbols:[actual,run].map(s => [s.name,s.location.uri] as [string,string]) };
+  for (const evidence of [links, undefined]) {
+    const graph = (id:string) => value.graph(id,'both',2,{},'all','source',true,evidence)!;
+    const steps = graph(run.id).root.children.filter(n => n.name === 'step');
+    assert.equal(steps.length,1);
+    assert.equal(steps[0].definitionCandidates?.length,evidence ? undefined : 2);
+    assert.deepEqual(steps[0].sites.map(s => s.argument?.callee ?? s.callKind ?? s.kind), ['call','pass','registered','inferred']);
+    assert.ok(steps[0].sites.at(-1)?.ambiguous, 'a linked symbol cannot prove callback execution');
+    assert.equal(graph(actual.id).callers![0].sites.length,4);
+    if (evidence) {
+      assert.equal(steps[0].symbolId,actual.id);
+      assert.deepEqual(graph(mock.id).callers,[]);
+    } else {
+      const upstream = graph(value.symbolsNamed('leaf')[0].id).callers![0].children[0];
+      assert.equal(upstream.sites.length,4);
+    }
+  }
+});
+test('partially overlapping callback targets group shared sites once without hiding independent calls', () => {
+  const files = analyzer.derive([
+    parse('typedef void(*CB)(void); static void step(void){left();} CB get_a(void){return step;}', 'file:///demo/a.c'),
+    parse('typedef void(*CB)(void); static void step(void){right();} CB get_b(void){return step;}', 'file:///demo/b.c'),
+    parse('typedef void(*CB)(void); CB get_a(void); CB get_b(void); void run(int pick){CB a=get_a(); CB f=pick?get_a():get_b(); f(); a();}', 'file:///demo/run.c')
+  ]);
+  const value = new RelationIndex();
+  files.forEach(file => value.update(file));
+  const rows = value.graph(value.symbolsNamed('run')[0].id,'callees',2)!.root.children.filter(n => n.name === 'step');
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].definitionCandidates?.length,2);
+  assert.deepEqual(rows[0].sites.map(site => site.inference?.expression), ['f','a']);
+  assert.deepEqual(rows[0].children.map(n => n.name), ['left','right']);
+});
 test('expanding alternative implementations groups their same-name local helpers and keeps both call paths', () => {
   const value = index({
     'run.c': 'void run(void){step();}',

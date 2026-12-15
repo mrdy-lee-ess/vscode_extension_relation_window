@@ -89,9 +89,10 @@ async function mapHarness() {
   const folder = { uri:uri('file:///p'), name:'p' }, saved = new Map(), times = new Map<string,number>();
   const disposable = { dispose() {} }, listen = () => disposable;
   const watchers = new Map<string,(file:ReturnType<typeof uri>)=>void>();
-  let edited = (_event:{document:{uri:string}}) => {};
+  let edited = (_event:{document:{uri:string;isDirty?:boolean}}) => {}, savedDocument = (_document:{uri:string}) => {};
   const workspace = { workspaceFolders:[folder], textDocuments:[] as any[], onDidChangeWorkspaceFolders:listen,
     onDidChangeTextDocument:(fn:typeof edited)=>{edited=fn;return disposable;},
+    onDidSaveTextDocument:(fn:typeof savedDocument)=>{savedDocument=fn;return disposable;},
     getWorkspaceFolder: (u:any) => u.toString().startsWith('file:///p/') ? folder : undefined,
     asRelativePath: (u:any) => u.toString().slice('file:///p/'.length),
     findFiles: async (_glob:string, exclude:unknown) => exclude === null ? [...f.texts.keys()].filter(s=>s.endsWith('.map')).map(uri) : [],
@@ -112,7 +113,7 @@ async function mapHarness() {
   const start = () => module.exports.registerLinkMaps(context,index);
   const service = start();
   await service.ready;
-  return { ...f, candidates, sources, times, workspace, service, start, index, sourceChanged, edited,
+  return { ...f, candidates, sources, times, workspace, service, start, index, sourceChanged, edited, savedDocument,
     deleted:(path:string) => watchers.get('**/*.[dD]')?.(uri(path)), match:() => service.match(sources[0],candidates) };
 }
 
@@ -173,13 +174,67 @@ test('MAP graph drops dirty, stale, ambiguous and out-of-scope sources when evid
   } finally { h.service.dispose(); }
 });
 
+test('absolute workspace paths in .d files must match exactly, even for a source at the root',async()=>{
+  const h=await mapHarness();
+  try {
+    h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/sdk/service.o: /p/m7/sdk/service.c');
+    const exact=h.sources[1];
+    h.candidates[0].location.uri=h.sources[1]='file:///p/sdk/service.c';
+    const target=async()=>new Map((await h.service.graphLinks()).symbols).get('report');
+    assert.equal(await target(),undefined,'the shorter path is not the source recorded by GCC');
+    assert.equal((await h.match()).symbol,undefined);
+    h.candidates[1].location.uri=h.sources[2]=exact; h.index.generation++;
+    assert.equal(await target(),exact);
+    assert.equal((await h.match()).symbol,h.candidates[1]);
+    h.sources[0]='file:///p/task.c';
+    h.texts.set('file:///p/out/obj/task.d','out/obj/task.o: /p/task.c');
+    await h.service.scan();
+    assert.equal((await h.match()).symbol,h.candidates[1]);
+  } finally { h.service.dispose(); }
+});
+
+test('a saved dependency cannot revive old MAP evidence before the file watcher fires',async()=>{
+  const h=await mapHarness(), dep='file:///p/out/obj/sdk/service.d';
+  try {
+    const target=async()=>new Map((await h.service.graphLinks()).symbols).get('report');
+    for(const notify of [h.savedDocument, (document:{uri:string})=>h.edited({document})]) {
+      h.times.clear(); await h.service.scan();
+      assert.equal(await target(),h.sources[1]);
+      const document={uri:dep,isDirty:true};
+      h.workspace.textDocuments.push(document); h.edited({document});
+      assert.equal(await target(),undefined);
+      document.isDirty=false; h.times.set(dep,2000); notify(document);
+      assert.equal(await target(),undefined,'newer than the selected MAP');
+      assert.equal((await h.match()).symbol,undefined);
+      h.workspace.textDocuments.length=0;
+    }
+  } finally { h.service.dispose(); }
+});
+
+test('refreshing the source list rechecks cached dependency times without polling on each graph query',async()=>{
+  const h=await mapHarness(), dep='file:///p/out/obj/sdk/service.d';
+  try {
+    const stat=h.workspace.fs.stat, target=async()=>new Map((await h.service.graphLinks()).symbols).get('report');
+    let probes=0;
+    h.workspace.fs.stat=async uri=>{if(uri.toString()===dep) probes++; return stat(uri);};
+    assert.equal(await target(),h.sources[1]);
+    assert.equal(await target(),h.sources[1]);
+    assert.equal(probes,1);
+    h.times.set(dep,2000); h.index.generation++;
+    assert.equal(await target(),undefined);
+    assert.equal(h.reads.filter(uri=>uri===dep).length,1);
+  } finally { h.service.dispose(); }
+});
+
 test('a bare .d source needs a fresh unambiguous sibling mapping for the same object tree',async()=>{
   const h=await mapHarness(), map='file:///p/out/app.map', anchor='file:///p/out/obj/ebsc/platform/task.d';
   try {
     h.sources[0]='file:///p/product/ebsc/platform/task.c';
     h.candidates[0].location.uri=h.sources[1]='file:///p/product/ebsc/service.c';
-    h.sources.push('file:///p/other/platform/extra.c','file:///p/other/service.c');
-    h.texts.set(map,gnuMap.replaceAll('obj/task.o','obj/ebsc/platform/task.o').replaceAll('obj/sdk/service.o','obj/ebsc/service.o'));
+    h.sources.push('file:///p/other/platform/extra.c','file:///p/other/service.c','file:///p/sdk/lib/shared.c');
+    h.texts.set(map,gnuMap.replaceAll('obj/task.o','obj/ebsc/platform/task.o').replaceAll('obj/sdk/service.o','obj/ebsc/service.o')
+      .replace('OUTPUT(',' .text 0x4000 0x8 out/obj/ebsc/lib/shared.o\nOUTPUT('));
+    h.texts.set('file:///p/out/obj/ebsc/lib/shared.d','out/obj/ebsc/lib/shared.o: /work/sdk/lib/shared.c');
     h.texts.set(anchor,'out/obj/ebsc/platform/task.o: platform/task.c');
     h.texts.set('file:///p/out/obj/ebsc/service.d','out/obj/ebsc/service.o: service.c service.h');
     await h.service.scan();
@@ -193,6 +248,9 @@ test('a bare .d source needs a fresh unambiguous sibling mapping for the same ob
     h.texts.set('file:///p/out/obj/ebsc/platform/extra.d','out/obj/ebsc/platform/extra.o: platform/extra.c');
     await h.service.scan();
     assert.equal(await target(),undefined,'conflicting source roots');
+    h.texts.set('file:///p/out/obj/ebsc/platform/extra.d','out/obj/ebsc/platform/extra.o: /p/other/platform/extra.c');
+    await h.service.scan();
+    assert.equal(await target(),undefined,'an absolute path still contradicts the inferred source root');
     h.texts.delete(anchor); h.deleted(anchor);
     assert.equal(await target(),undefined,'only another source tree has evidence');
   } finally { h.service.dispose(); }
