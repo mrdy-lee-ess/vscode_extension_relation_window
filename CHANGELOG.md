@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.123
+
+- **Callers** and **Callees** now show the linked implementation of direct calls at each level when the selected GNU ld MAP and GCC dependency files identify it.
+- When several implementations remain possible, one row lists the candidate count separately from the number of call sites. Click the row to inspect the files and choose a definition before pinning or saving it.
+
 ## 0.1.122
 
 - Use the same **Include** and **Exclude** rules for indexing, file watching, local macro and callback analysis, and AI. Dynsight asks for confirmation before expanding existing AI access.
