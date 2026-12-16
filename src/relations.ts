@@ -883,6 +883,20 @@ export class RelationIndex {
   private incoming(field: 'references' | 'functionArguments' | 'callbackRegistrations', name: string) {
     return this.search ? this.search.incoming(field, name) : this[field].get(name, this.fileOrder);
   }
+  private sameHeaderMember(target: SymbolRecord, candidate: SymbolRecord) {
+    if (!target.memberOf || !candidate.memberOf || target.scope || candidate.scope ||
+        target.location.uri !== candidate.location.uri || target.location.start !== candidate.location.start ||
+        target.name !== candidate.name || target.extent.start !== candidate.extent.start ||
+        target.type?.name !== candidate.type?.name || target.type?.tag !== candidate.type?.tag ||
+        target.type?.layers.join() !== candidate.type?.layers.join()) return false;
+    const a = this.files.get(locationKey(target.location))?.context;
+    const b = this.files.get(locationKey(candidate.location))?.context;
+    // contextualizeFacts prefixes aggregate IDs with the include context. Keep the
+    // owner offset so different conditional aggregates cannot share a field.
+    return !!a && !!b && a.unitId !== b.unitId && a.profileId === b.profileId &&
+      a.configurationFingerprint === b.configurationFingerprint &&
+      target.memberOf.slice(a.key.length) === candidate.memberOf.slice(b.key.length);
+  }
   relations(id: string, mode: RelationMode, filter: AccessFilter = 'all', sort: CalleeSort = 'name', includeFunctionArguments = false, localOnly = false, bind?: GraphBinding): RelationGroup[] {
     const target = this.symbol(id);
     if (!target) return [];
@@ -914,7 +928,7 @@ export class RelationIndex {
         if (ref.location.start === target.location.start && ref.location.uri === target.location.uri) continue;
       }
       const resolved = this.resolve(ref, targetsCache);
-      const matches = (s: SymbolRecord) => ids ? ids.has(s.id) : s.id === target.id;
+      const matches = (s: SymbolRecord) => ids ? ids.has(s.id) : s.id === target.id || this.sameHeaderMember(target, s);
       const match = resolved.find(matches);
       if (!match) continue;
       const ownerId = variable ? ref.functionId ?? ref.ownerId : ref.ownerId;

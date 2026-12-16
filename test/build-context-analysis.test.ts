@@ -223,6 +223,56 @@ test('restored source and header retain shared macro events after validating the
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('shared header members show uses across translation units with the original access and navigation context', async t => {
+  const { profile } = await fixture();
+  const header = 'struct Power { int warning, fault; }; struct Table { struct Power ocpf_diag_conf; };';
+  const read = '#include "table.h"\nstruct Power *apply(struct Table *table){return &table->ocpf_diag_conf;}';
+  const write = '#include "table.h"\nvoid defaults(struct Table flash){flash.ocpf_diag_conf.warning=1; flash.ocpf_diag_conf.fault=2;}';
+  const f = buildFixture({ 'inc/table.h': header, 'inc/generated.h': header, 'a.c': read, 'b.c': write,
+    'targets.c': write.replace('table.h', 'generated.h').replace('defaults', 'unrelated') });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const prepared = await new BuildAnalysis().prepare(parser, raw, profile, new AnalysisWorkBudget());
+  const index = new RelationIndex('paged');
+  t.after(() => index.dispose());
+  parser.basic(prepared).forEach(file => index.update(file));
+  const [a] = index.resolveAt('file:///p/a.c', read.indexOf('ocpf_diag_conf'));
+  const [b] = index.resolveAt('file:///p/b.c', write.indexOf('ocpf_diag_conf'));
+  assert.notEqual(a.id, b.id);
+  for (const field of [a, b]) {
+    const graph = index.graph(field.id, 'references', 1)!;
+    assert.deepEqual(graph.root.children.map(node => [node.name, node.sites.map(site => site.access)]),
+      [['apply', ['address']], ['defaults', ['read', 'read']]]);
+    assert.deepEqual(index.relations(field.id, 'references', 'address').map(row => row.name), ['apply']);
+    const [defaults] = index.relations(field.id, 'references', 'read');
+    assert.equal(defaults.name, 'defaults');
+    assert.deepEqual(defaults.sites[0].candidates, [b.id]);
+    assert.equal(defaults.sites[0].location.context, index.fileAt('file:///p/b.c')!.context!.key);
+    assert.equal(defaults.sites[0].ambiguous, false);
+    assert.deepEqual(index.relations(field.id, 'references', 'write'), []);
+  }
+  const [warning] = index.resolveAt(a.location.context!, header.indexOf('warning'));
+  assert.deepEqual(index.relations(warning.id, 'references', 'write').map(row => row.name), ['defaults']);
+});
+
+test('conditional field and aggregate declarations in the same header stay separate', async () => {
+  const { profile } = await fixture();
+  const header = '#if MODE == 1\nstruct A {\n#else\nstruct A {\n#endif\nint common; };\n' +
+    'struct B {\n#if MODE == 1\nint value;\n#else\nint value;\n#endif\n};';
+  const source = '#include "types.h"\nint first(struct A a, struct B b){return a.common + b.value;}';
+  const other = source.replace('first', 'second');
+  const f = buildFixture({ 'inc/types.h': header, 'a.c': source, 'b.c': other });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const prepared = await new BuildAnalysis().prepare(parser, raw, profile, new AnalysisWorkBudget());
+  const index = new RelationIndex();
+  prepared.forEach(file => index.update(file));
+  for (const name of ['common', 'value']) {
+    const [field] = index.resolveAt('file:///p/a.c', source.indexOf(name));
+    const [variant] = index.resolveAt('file:///p/b.c', other.indexOf(name));
+    assert.deepEqual(index.relations(field.id, 'references').map(row => row.name), ['first']);
+    assert.deepEqual(index.relations(variant.id, 'references').map(row => row.name), ['second']);
+  }
+});
+
 test('same header has independent static storage and callback targets in each translation unit', async () => {
   const { raw, profile } = await fixture(), build = new BuildAnalysis();
   const input = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
