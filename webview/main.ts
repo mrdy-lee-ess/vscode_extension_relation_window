@@ -1,7 +1,7 @@
 import type { Access, GraphNode, Kind } from '../src/model';
 import { locationKey } from '../src/model';
 import type { SymbolSearchResult, ViewState } from '../src/view-state';
-import { nodePreviewId, canExpandNode } from '../src/view-state';
+import { nodePreviewId, canExpandNode, isCallSite } from '../src/view-state';
 import type { Diagnostics } from '../src/diagnostics';
 import type { SlotSummary } from '../src/relation-slots';
 import { copilotWaitMessage } from '../src/diagnostics';
@@ -45,6 +45,11 @@ graph.addEventListener('dblclick', event => {
   if (firstClickId) { event.preventDefault(); send('open', { id: firstClickId }); }
 });
 const graphHeader = el('div', 'pane-heading');
+const journey = el('nav', 'journey');
+journey.setAttribute('aria-label', 'Call journey');
+journey.hidden = true;
+const trail = el('div', 'journey-trail');
+journey.append(el('span', 'journey-label', 'Journey'), trail);
 const candidates = el('div', 'candidates');
 const footer = el('footer');
 const shortcuts = el('span', 'footer-shortcuts muted');
@@ -150,7 +155,7 @@ divider.onpointerdown = event => { divider.setPointerCapture(event.pointerId); }
 divider.onpointermove = event => { if (divider.hasPointerCapture(event.pointerId)) resize((event.clientX - panes.getBoundingClientRect().left) / panes.clientWidth * 100); };
 divider.onpointerup = event => divider.releasePointerCapture(event.pointerId);
 divider.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); resize(split + (event.key === 'ArrowLeft' ? -3 : 3)); } };
-relation.append(graphHeader, candidates, graph);
+relation.append(graphHeader, candidates, journey, graph);
 const salgu = contextOnly ? undefined : createSalguGuide(send);
 const mascot = contextOnly ? undefined : createIdleMascot(relation, salgu?.open);
 panes.append(context, divider, relation);
@@ -203,6 +208,43 @@ app.append(popup);
 let popupAnchor: HTMLButtonElement | undefined;
 let popupScrollLeft = 0, popupScrollTop = 0;
 let popupKey: string | undefined;
+const sitePreview = el('div', 'site-preview');
+sitePreview.setAttribute('role', 'region');
+let siteRequest = 0;
+function requestSite(row: HTMLButtonElement) {
+  if (row.classList.contains('previewing')) return;
+  popup.querySelector('.previewing')?.classList.remove('previewing');
+  row.classList.add('previewing');
+  sitePreview.setAttribute('aria-label', `Call site at ${row.title.split('\n')[0]}`);
+  sitePreview.replaceChildren(el('span', 'site-status', 'Loading source…'));
+  send('requestCallSite', { requestId: ++siteRequest, rootId: rootKey, key: popupKey, id: row.dataset.site });
+}
+function showSitePreview(requestId: number, preview?: { firstLine: number; line: number; column: number; text: string }) {
+  if (requestId !== siteRequest || popup.hidden || !sitePreview.isConnected) return;
+  if (!preview) {
+    sitePreview.replaceChildren(el('span', 'site-status', 'Source unavailable'));
+    return;
+  }
+  const lines = highlightC(preview.text);
+  sitePreview.replaceChildren();
+  lines.forEach((tokens, i) => {
+    const number = preview.firstLine + i, line = el('div', 'site-line');
+    const call = number === preview.line;
+    line.classList.toggle('call-line', call);
+    line.append(el('span', 'site-number', String(number + 1)));
+    let column = 0;
+    for (const token of tokens) {
+      const span = el('span', `syntax-${token.kind}`, token.text);
+      if (call && column === preview.column) span.classList.add('call-token');
+      line.append(span);
+      column += token.text.length;
+    }
+    sitePreview.append(line);
+  });
+  const token = sitePreview.querySelector<HTMLElement>('.call-token');
+  sitePreview.scrollLeft = token && token.offsetLeft + token.offsetWidth > sitePreview.clientWidth
+    ? token.offsetLeft - sitePreview.clientWidth / 3 : 0;
+}
 let clickedDetails = false;
 let closeTimer: ReturnType<typeof setTimeout> | undefined;
 let hoverTimer: ReturnType<typeof setTimeout> | undefined;
@@ -210,6 +252,7 @@ let restoringFocus = false;
 function hideDetails(restoreFocus = false) {
   if(!restoreFocus&&popup.querySelector('.callback-actions[data-active="true"]'))return;
   clearTimeout(hoverTimer); clearTimeout(closeTimer); popup.hidden = true; popupKey = undefined; clickedDetails = false;
+  siteRequest++;
   for(const element of Array.from(popup.querySelectorAll<HTMLElement>('.callback-actions')))element.dataset.active='false';
   popupAnchor?.setAttribute('aria-expanded', 'false');
   if (restoreFocus && popupAnchor?.isConnected) { restoringFocus = true; popupAnchor.focus(); restoringFocus = false; }
@@ -374,6 +417,8 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
   else meta.append(el('span', `detail-kind syntax-${node.kind}`, kindLabel(node)), document.createTextNode(' · '),
     el('span', 'detail-path', decodeURIComponent(node.location.uri)), el('span', 'detail-location', `:${node.location.line + 1}`));
   popup.append(meta);
+  const firstCall = node.sites.find(isCallSite);
+  if (firstCall) popup.append(sitePreview);
   if (node.cycle) popup.append(el('div', 'condition detail-warning', 'Recursion: further expansion stopped on this path.'));
   if (node.ambiguous) popup.append(el('div', 'condition detail-warning', form === 'declaration'
     ? 'Only declarations were found for this call.'
@@ -429,7 +474,7 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
       for (const frame of site.expansion.chain) popup.append(el('div', 'detail-meta', `${frame.name} · ${filename(frame.location.uri)}:${frame.location.line + 1}`));
       popup.append(condition(site.expansion.text));
     }
-    const b = button('', () => send('preview', { id: site.id }));
+    const b = button('', () => send('preview', { id: site.id, key: node.key }));
     const kind = el('span', 'site-kind', site.argument ? 'Function argument' : site.callKind === 'registered' && site.kind === 'reference' ? 'Registration' : site.kind === 'call' ? 'Call' : site.kind === 'declaration' ? 'Declaration' : 'Reference'); kind.dataset.kind = site.argument ? 'argument' : site.kind;
     b.append(site.access ? accessBadge(site.access) : kind, el('span', 'detail-path', functions ? pathLabel(site.location) : filename(site.location.uri)),
       el('span', 'detail-location', `:${site.location.line + 1}:${site.location.column + 1}`));
@@ -439,6 +484,10 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
     b.ondblclick = () => send('open', { id: site.id });
     b.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); send('open', { id: site.id }); } };
     popup.append(b);
+    if (isCallSite(site)) {
+      b.onmouseenter = b.onfocus = () => requestSite(b);
+      if (site === firstCall) requestSite(b);
+    }
   }
   if (functions) showDefinitions(functions);
   if (canExpandNode(node)) {
@@ -449,6 +498,9 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
   }
   popupScrollLeft = graph.scrollLeft; popupScrollTop = graph.scrollTop;
   popup.hidden = false; popup.scrollTop = 0;
+  positionDetails(anchor);
+}
+function positionDetails(anchor: HTMLButtonElement) {
   const rect = anchor.getBoundingClientRect(), width = popup.offsetWidth;
   const right = rect.right + 10, left = rect.left - 10;
   popup.style.maxHeight = ''; popup.style.bottom = '';
@@ -473,10 +525,11 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
     popup.style.setProperty('--tip-x', `${Math.max(22, Math.min(innerWidth - 22, center))}px`);
     popup.style.setProperty('--tip-y', `${edge}px`);
   }
+  popup.classList.toggle('sticky-preview', sitePreview.isConnected && popup.clientHeight >= 280);
 }
 function drawNode(node: GraphNode): HTMLElement {
   const branch = el('div', 'branch');
-  const calls = node.sites.filter(site => site.kind === 'call' && !site.argument && !site.access);
+  const calls = node.sites.filter(isCallSite);
   if (calls.length) {
     branch.classList.add('call-link');
     const direct = calls.some(site => !site.indirect && (!site.callKind || site.callKind === 'direct' || site.callKind === 'expanded'));
@@ -706,6 +759,52 @@ function renderContext(preview: ViewState['context']) {
     } else context.append(el('div', 'empty', 'Select a symbol or call site in Relation.'));
   }
 }
+let journeySignature = '';
+function renderJourney(state: ViewState, graphChanged: boolean) {
+  const steps = state.journey ?? [], next = JSON.stringify(steps);
+  const changed = next !== journeySignature;
+  if (changed) {
+    journeySignature = next;
+    journey.hidden = !steps.length;
+    trail.replaceChildren();
+    steps.forEach(({ key, name, id, location }, index) => {
+      if (index) {
+        const connected = key.slice(0, key.lastIndexOf('/')) === steps[index - 1].key;
+        const separator = el('span', connected ? 'journey-arrow' : 'journey-branch', connected ? '→' : '↳');
+        separator.setAttribute('aria-hidden', 'true');
+        trail.append(separator);
+      }
+      const title = `${name} · ${filename(location.uri)}:${location.line + 1}`;
+      trail.append(button(name, () => send('previewJourney', { index, key, id }), title));
+    });
+  }
+  if (!steps.length && !changed) return;
+  const active = trail.querySelectorAll('button')[state.journeyIndex ?? -1];
+  if (active && !active.hasAttribute('aria-current')) {
+    trail.querySelector('[aria-current]')?.removeAttribute('aria-current');
+    active.setAttribute('aria-current', 'step');
+    active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  if (!graphChanged && !changed) return;
+  const visited = new Set(steps.map(step => step.key));
+  const branches: HTMLElement[] = [];
+  for (const title of Array.from(graph.querySelectorAll<HTMLElement>('.call-link > .node > .node-title'))) {
+    const branch = title.closest<HTMLElement>('.branch')!;
+    const traversed = visited.has(title.dataset.key!);
+    branch.classList.toggle('journey-link', traversed);
+    if (traversed) branches.push(branch);
+  }
+  // The trunk is shared with siblings. Paint only the distance to the parent's midpoint.
+  const distances = branches.map(branch => branch.parentElement!.offsetHeight / 2 - branch.offsetTop - branch.offsetHeight / 2);
+  graph.querySelectorAll('.journey-stem').forEach(stem => stem.remove());
+  branches.forEach((branch, i) => {
+    if (!distances[i]) return;
+    const stem = el('span', 'journey-stem');
+    stem.style.top = `calc(50% + ${Math.min(0, distances[i]) - 2}px)`;
+    stem.style.height = `${Math.abs(distances[i]) + 4}px`;
+    branch.append(stem);
+  });
+}
 function render(state: ViewState) {
   currentSlots = state.slots ?? [];
   slotControls.forEach(({ recall, protect }, slot) => {
@@ -799,10 +898,11 @@ function render(state: ViewState) {
   if (rootChanged) { rootKey = nextRoot; finishDrag(); }
   const next = JSON.stringify([state.graph, direction, state.callback, state.unresolvedType]);
   salgu?.update(state, next !== signature);
-  const key = next !== signature ? (document.activeElement as HTMLElement)?.dataset.key : undefined;
+  const graphChanged = next !== signature;
+  const key = graphChanged ? (document.activeElement as HTMLElement)?.dataset.key : undefined;
   const restoreSites = clickedDetails && key === popupKey && !rootChanged;
   let alignRoot = rootChanged || directionChanged;
-  if (next !== signature) {
+  if (graphChanged) {
     // More results may arrive for the same root. Stop following it once the user navigates.
     alignRoot ||= !!initialScroll && !key && !panX && !panY &&
       graph.scrollLeft === initialScroll.left && graph.scrollTop === initialScroll.top;
@@ -833,6 +933,9 @@ function render(state: ViewState) {
       : state.candidates.length ? 'Select a symbol above to show its references.' : 'Search above or select a function or variable in C source to see its references.'));
     if (!alignRoot) positionGraph();
   }
+  const wasHidden = journey.hidden;
+  renderJourney(state, graphChanged);
+  if (wasHidden !== journey.hidden && !popup.hidden && popupAnchor?.isConnected) positionDetails(popupAnchor);
   const rootTitle = graphRootTitle();
   const marker = rootTitle?.querySelector('.pin-marker');
   if (rootTitle && state.locked) {
@@ -890,6 +993,7 @@ window.addEventListener('message', event => {
     salgu?.enable(guide === true, available === true);
   }
   if (event.data?.type === 'salguResult') salgu?.result(event.data);
+  if (event.data?.type === 'callSitePreview') showSitePreview(event.data.requestId, event.data.preview);
   if (event.data?.type === 'diagnostics') { diagnostics?.update(event.data.diagnostics); renderCopilot(event.data.diagnostics?.copilot); renderLocal(event.data.diagnostics); }
   if (event.data?.type === 'state' && !contextOnly) render(event.data.state);
   if (event.data?.type === 'revealRoot' && !contextOnly && event.data.id === rootKey) revealRoot();

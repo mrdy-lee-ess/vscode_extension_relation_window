@@ -209,7 +209,14 @@ export async function run() {
   assert.equal(api.view.state.context.location.uri, document.uri.toString());
   assert.ok(editor.selection.active.isEqual(document.positionAt(controlOffset)), 'Callees preview preserves editor');
   assert.equal(api.view.state.graph.root.name, 'control_task');
+  const journey = api.view.state.journey;
+  assert.deepEqual(journey.map((step: any) => step.name), ['control_task', 'check_fault']);
+  await api.view.handleMessage({ type: 'previewJourney', index: 1, key: outgoing.key, id: journey[1].id });
+  assert.equal(api.view.state.context.location.uri, outgoing.location.uri);
+  assert.equal(api.view.state.context.location.start, outgoing.location.start);
+  assert.ok(editor.selection.active.isEqual(document.positionAt(controlOffset)), 'journey replay only changes Context');
   await api.view.handleMessage({ type: 'lock' });
+  assert.equal(api.view.state.journey, undefined);
   assert.equal(api.view.state.graph.root.name, 'check_fault', 'pin uses the clicked callee symbol, not its call-site owner');
   assert.equal(api.view.state.locked, true);
   await api.view.handleMessage({ type: 'mode', value: 'callers' });

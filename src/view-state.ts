@@ -4,6 +4,9 @@ import { Diagnostics } from './diagnostics';
 import type { SlotSummary } from './relation-slots';
 import type { LinkMapStatus } from './link-map';
 
+export function isCallSite(site: GraphNode['sites'][number]) {
+  return site.kind === 'call' && !site.argument && !site.access;
+}
 export function nodePreviewId(node: GraphNode): string | undefined {
   if (node.kind === 'function' && node.definitionCandidates?.length) return node.sites[0]?.id;
   if (['ai-candidate','user-confirmed'].includes(node.callKind??'') && node.symbolId) return node.symbolId;
@@ -14,11 +17,13 @@ export function canExpandNode(node: GraphNode): boolean {
   return !!node.symbolId && !node.cycle && (!node.callKind || ['direct', 'expanded', 'inferred', 'ai-candidate', 'user-confirmed'].includes(node.callKind));
 }
 export interface Preview { location: Location; text: string; tokens: SyntaxToken[][]; firstLine: number; path: string; label: string }
+export interface JourneyStep { key: string; name: string; id: string; location: Location }
 export type SymbolSearchResult = Pick<SymbolRecord, 'id' | 'name' | 'kind' | 'definition'> & { path: string; line: number };
 export type SalguItem = { name: string; path: string; line: number; candidate: boolean };
 export type ContextLayout = 'combined' | 'combined-full-width' | 'combined-keep-left-sidebar' | 'combined-center' | 'combined-keep-right-sidebar' | 'separate';
 export interface ViewState {
   slots: SlotSummary[]; canGoBack: boolean; selectedNodeKey?: string;
+  journey?: JourneyStep[]; journeyIndex?: number;
   graph?: GraphData; context?: Preview; candidates: SymbolRecord[];
   unresolvedType?: Pick<CType, 'name' | 'tag'>;
   callback?: CallbackTargets;

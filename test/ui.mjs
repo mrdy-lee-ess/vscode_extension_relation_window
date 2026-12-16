@@ -470,6 +470,20 @@ try {
   preview(fixture.graph.root.symbolId);
   let searchReady = true, includeVariableMatch = true;
   await page.exposeFunction('bridge', async message => {
+    if (message.type === 'requestCallSite') {
+      const location = items.get(message.id);
+      const file = fixture.files.find(f => f.uri === location?.uri);
+      const firstLine = Math.max(0, (location?.line ?? 0) - 3);
+      const preview = file && { firstLine, line: location.line, column: location.column,
+        text: file.text.split('\n').slice(firstLine, firstLine + 7).join('\n') };
+      await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })),
+        { type: 'callSitePreview', requestId: message.requestId, preview });
+      return;
+    }
+    if (message.type === 'previewJourney') {
+      state.journeyIndex = message.index;
+      preview(message.id);
+    }
     if (message.type === 'searchSymbols') {
       const results = searchReady && message.query === 'count' ? [
         { id: 'function', name: 'count', kind: 'function', definition: false, path: 'src/task.c', line: 3 },
@@ -520,6 +534,32 @@ try {
   });
   const groupedCaller = page.locator('[data-node-name="apply"] .node-title');
   const groupedDetails = page.getByRole('dialog', { name: 'Symbol details' });
+  const journey = page.getByRole('navigation', { name: 'Call journey' });
+  const { root: pivot, callers: [entry] } = fixture.navigation.bothExpanded;
+  const alpha = pivot.children.find(node => node.name === 'alpha');
+  const steps = [pivot, entry, pivot, alpha, alpha.children[0]].map(({ name, key, symbolId, location }) =>
+    ({ name, key, id: symbolId, location }));
+  await configure({ graph: fixture.navigation.bothExpanded, mode: 'both', journey: steps, journeyIndex: 4 });
+  assert.deepEqual(await journey.getByRole('button').allTextContents(), ['pivot', 'entry', 'pivot', 'alpha', 'nav_leaf']);
+  assert.equal(await journey.locator('[aria-current=step]').textContent(), 'nav_leaf');
+  for (const side of ['callees-left', 'callers-left']) {
+    await configure({ callGraphDirection: side });
+    for (const name of ['entry', 'alpha', 'nav_leaf']) {
+      const link = await connector(page.locator(`[data-node-name="${name}"]`));
+      assert.ok(link.width >= 4, 'every traversed connector stays emphasized');
+      assert.equal(link.direction, side === 'callees-left' ? -1 : 1);
+    }
+    assert.equal((await connector(page.locator('[data-node-name="zulu"]'))).width, 2);
+    assert.equal((await connector(page.locator('[data-node-name="launch"]'))).width, 2);
+  }
+  await journey.getByRole('button', { name: 'entry', exact: true }).press('Enter');
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(state.context.location.start, entry.location.start);
+  assert.equal(await journey.locator('[aria-current=step]').textContent(), 'entry');
+  assert.equal(await journey.getByRole('button').count(), 5);
+  await page.screenshot({ path: 'output/playwright/call-journey.png' });
+  await configure({ graph: fixture.grouped.initial, mode: 'callers', journey: undefined, journeyIndex: undefined });
+  assert.ok(await journey.isHidden());
   assert.equal(await groupedCaller.count(), 1);
   assert.equal((await connector(page.locator('[data-node-name="apply"]'))).direction, -1, 'caller points toward its parent');
   assert.match(await groupedCaller.textContent(), /×2/);
@@ -760,7 +800,48 @@ try {
   await page.locator('.graph').evaluate(graph => { graph.scrollTop = 0; });
   await groupedDetails.waitFor({ state: 'hidden', timeout: 1500 });
   await page.keyboard.press('Escape');
+  const fault = fixture.expandedGraph.root;
+  const control = fault.children.find(n => n.name === 'control_task');
+  const mainCall = control.children.find(n => n.name === 'main');
+  const faultJourney = [fault, control, mainCall].map(({ name, key, symbolId, location }) =>
+    ({ name, key, id: symbolId, location }));
+  await configure({ graph: fixture.expandedGraph, journey: faultJourney, journeyIndex: 2 });
+  await page.keyboard.press('Escape');
+  await page.locator('.graph > .branch > .node').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: 'output/playwright/journey-narrow.png' });
+  assert.ok((await page.locator('.graph').boundingBox()).height >= 26, 'the journey leaves room for a node on a short panel');
   await page.setViewportSize({ width: 1450, height: 700 });
+  await journey.getByRole('button', { name: 'control_task' }).click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  await page.locator('.graph').evaluate(graph => { graph.scrollTop = 0; });
+  await narrowNode.hover();
+  await groupedDetails.locator('.site-preview .call-line').waitFor({ timeout: 2000 });
+  assert.equal(await page.locator('[data-node-name=main]').count(), 2);
+  assert.equal(await page.locator('.journey-link > [data-node-name=main]').count(), 1, 'only the traversed occurrence is marked');
+  await page.screenshot({ path: 'output/playwright/journey-preview.png' });
+  await page.evaluate(() => document.body.classList.add('vscode-light'));
+  await page.screenshot({ path: 'output/playwright/journey-preview-light.png' });
+  await page.evaluate(() => document.body.classList.remove('vscode-light'));
+  await page.keyboard.press('Escape');
+  const manyCalls = structuredClone(fixture.graph);
+  const repeated = manyCalls.root.children.find(node => node.name === 'control_task');
+  repeated.sites = Array.from({ length: 30 }, (_, index) => {
+    const site = { ...control.sites[index % 2], id: 'occurrence-' + index };
+    items.set(site.id, site.location);
+    return site;
+  });
+  await configure({ graph: manyCalls });
+  await narrowNode.press('Space');
+  await groupedDetails.locator('[data-site=occurrence-29]').focus();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  const highlighted = groupedDetails.locator('.site-preview .call-line');
+  assert.match(await highlighted.textContent(), /check_fault\(2\)/);
+  const previewBox = await highlighted.boundingBox(), dialogBox = await groupedDetails.boundingBox();
+  assert.ok(previewBox.y >= dialogBox.y && previewBox.y + previewBox.height <= dialogBox.y + dialogBox.height,
+    'the call line stays visible when comparing sites near the end of a long list');
+  await page.keyboard.press('Escape');
+  preview(fixture.graph.root.symbolId);
+  await configure({ graph: fixture.graph, journey: undefined, journeyIndex: undefined });
   const savedSymbols = page.getByRole('group', { name: 'Saved symbols', exact: true });
   assert.equal(await savedSymbols.locator('.slot-recall').count(), 5);
   assert.equal(await savedSymbols.getByRole('button', { name: 'Slot 1: empty', exact: true }).isDisabled(), true);
@@ -965,6 +1046,25 @@ try {
   assert.equal(new Set(popupColors).size, 3, 'popup distinguishes symbol, location and reference kind');
 
   assert.equal(await popup.locator('.site').count(), 2);
+  const snippet = popup.locator('.site-preview'), callLine = snippet.locator('.call-line');
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await snippet.locator('.site-line').count(), 7);
+  assert.match(await callLine.textContent(), /check_fault\(1\)/);
+  assert.equal(await callLine.locator('.syntax-function').textContent(), 'check_fault');
+  const firstRequest = await page.evaluate(() => window.sent.filter(m => m.type === 'requestCallSite').at(-1));
+  const oldContext = await page.locator('.context').innerText();
+  await popup.locator('.site').last().hover();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await callLine.textContent(), /check_fault\(2\)/);
+  await page.evaluate(requestId => window.dispatchEvent(new MessageEvent('message', { data: {
+    type: 'callSitePreview', requestId, preview: { firstLine: 0, line: 0, column: 0, text: 'wrong();' }
+  } })), firstRequest.requestId);
+  assert.match(await callLine.textContent(), /check_fault\(2\)/);
+  assert.equal(await page.locator('.context').innerText(), oldContext);
+  await popup.locator('.site').first().focus();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await callLine.textContent(), /check_fault\(1\)/);
+  await caller.hover();
   assert.ok((await connector(caller)).width > (await connector(page.locator('[data-node-name="optional_task"]'))).width,
     'hover highlights the current branch');
   assert.ok((await caller.boundingBox()).height <= 26, 'hover does not resize graph');
@@ -1106,6 +1206,7 @@ try {
   await page.keyboard.press('Space');
   await popup.waitFor({ state: 'visible' });
   assert.equal(await popup.locator('[data-access="write"]').count(), 2);
+  assert.equal(await popup.locator('.site-preview').count(), 0);
   await popup.locator('.site').nth(1).click();
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('state = 2;'));
   assert.equal(await page.locator('[data-root-name]').getAttribute('data-root-name'), 'state');

@@ -67,6 +67,93 @@ async function harness(saved = new Map<string, unknown>()) {
 }
 const graph = (view: any) => JSON.stringify(view.state.graph);
 
+test('call journey remembers separate paths and replays a hidden function in Context without changing the tree', async () => {
+  const h = await harness();
+  try {
+    const select = (name: string) => h.view.handleMessage({ type: 'selectNode', key: h.node(name).key });
+    await select('B'); await select('C'); await select('C'); await select('Side');
+    const steps = h.view.state.journey;
+    assert.deepEqual(Array.from(steps, (s: any) => s.name), ['A', 'B', 'C', 'A', 'Side']);
+    const replay = { type: 'previewJourney', index: 2, key: steps[2].key, id: steps[2].id };
+    await h.view.handleMessage({ type: 'collapse', key: h.node('B').key });
+    assert.equal(h.node('C'), undefined);
+    const tree = graph(h.view), history = h.view.expansionHistory.length;
+    await h.view.handleMessage(replay);
+    assert.equal(h.view.state.context.label, 'C');
+    assert.equal(h.view.state.context.location.start, source.indexOf('C(void)'));
+    assert.equal(h.view.state.journeyIndex, 2);
+    assert.equal(h.view.expansionHistory.length, history);
+    assert.equal(graph(h.view), tree);
+    assert.equal(h.opened.length, 0);
+    await h.view.handleMessage({ type: 'back' });
+    assert.equal(h.view.state.journey.length, 5);
+    await h.root('Side');
+    await h.view.handleMessage(replay);
+    assert.equal(h.view.state.context.label, 'Side');
+    assert.equal(h.view.state.journey?.length ?? 0, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('call journey follows exact deep branches in both directions and rejects stale source', async () => {
+  const h = await harness();
+  try {
+    h.view.state.mode = 'both'; h.view.state.depth = 2; await h.root();
+    for (const name of ['Top', 'C']) await h.view.handleMessage({ type: 'selectNode', key: h.node(name).key });
+    const steps = h.view.state.journey;
+    assert.deepEqual(Array.from(steps, (s: any) => s.key), ['A', 'Entry', 'Top', 'A', 'B', 'C'].map(name => h.node(name).key));
+    h.preference('callGraphDirection', 'callees-left');
+    await h.view.refresh();
+    assert.equal(h.view.state.journey.length, 6);
+    h.index.update(analyzer.analyze(uri, '\n' + source));
+    const previous = h.view.state.context;
+    await h.view.handleMessage({ type: 'previewJourney', index: 1, key: steps[1].key, id: steps[1].id });
+    assert.equal(h.view.state.context, previous);
+    await h.view.refresh();
+    assert.equal(h.view.state.journey?.length ?? 0, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('call journey distinguishes recursive occurrences and ignores plain references', async () => {
+  const h = await harness();
+  try {
+    await h.update('void A(void){A();} void (*fp)(void) = A;');
+    h.view.state.mode = 'references'; await h.root();
+    const [recursive, reference] = h.view.state.graph.root.children;
+    await h.view.handleMessage({ type: 'selectNode', key: recursive.key });
+    await h.view.handleMessage({ type: 'selectNode', key: reference.key });
+    assert.deepEqual(Array.from(h.view.state.journey, (s: any) => s.key), ['root', recursive.key]);
+  } finally { h.view.dispose(); }
+});
+
+test('call journey from the previous root cannot change Context while switching roots', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'selectNode', key: h.node('B').key });
+    const { key, id } = h.view.state.journey[0];
+    const switching = h.root('Entry');
+    await h.view.handleMessage({ type: 'previewJourney', index: 0, key, id });
+    await switching;
+    assert.equal(h.view.state.context.label, 'Entry');
+  } finally { h.view.dispose(); }
+});
+
+test('call journey retains the chosen grouped caller site and definition', async () => {
+  const h = await harness();
+  try {
+    for (const folder of ['a', 'b']) h.index.update(analyzer.analyze('file:///' + folder + '/data.c', 'static void apply(void){\nD();\n}'));
+    h.view.state.mode = 'callers'; await h.root('D');
+    const group = h.node('apply'), key = group.key;
+    await h.view.handleMessage({ type: 'selectNode', key });
+    for (const [type, id] of [['preview', group.sites[1].id], ['open', group.definitionCandidates[1].id]]) {
+      await h.view.handleMessage({ type, id, key });
+      await h.view.handleMessage({ type: 'preview', id: h.node('D').symbolId });
+      await h.view.handleMessage({ type: 'previewJourney', index: 1, key, id });
+      assert.equal(h.view.state.context.location.uri, 'file:///b/data.c');
+      assert.equal(h.view.state.context.location.line, type === 'open' ? 0 : 1);
+    }
+  } finally { h.view.dispose(); }
+});
+
 test('a grouped caller previews and opens the non-first file and definition', async () => {
   const h = await harness();
   try {
@@ -1329,5 +1416,86 @@ test('changing MAP evidence rechecks an open definition chooser and removes a st
     await new Promise(resolve=>setTimeout(resolve,130));
     assert.equal(h.view.state.candidates.length,4);
     assert.equal(h.view.state.buildMatch,undefined);
+  } finally { h.view.dispose(); }
+});
+
+test('call site preview returns the hovered occurrence without changing Context or navigation', async () => {
+  const h = await harness();
+  try {
+    const lines = ['void B(void) {}', 'void A(void) {', '  B();', '', '  // send', '  B();',
+      '  // done', '', '  B();', '}'];
+    await h.update(lines.join('\r\n'));
+    await h.root();
+    const node = h.node('B'), rootId = h.view.state.graph.root.symbolId;
+    const state = JSON.stringify(h.view.state), selection = h.view.selection;
+    h.messages.length = 0;
+    for (const [i, firstLine] of [0, 2, 3].entries()) {
+      const site = node.sites[i];
+      await h.view.handleMessage({ type: 'requestCallSite', requestId: i, rootId, key: node.key, id: site.id });
+      assert.equal(h.messages.length, i + 1);
+      assert.deepEqual({ ...h.messages[i].preview }, { firstLine, line: site.location.line, column: 2,
+        text: lines.slice(firstLine, firstLine + 7).join('\n') });
+      assert.equal(h.messages[i].type, 'callSitePreview');
+      assert.equal(h.messages[i].requestId, i);
+    }
+    assert.equal(JSON.stringify(h.view.state), state);
+    assert.equal(h.view.selection, selection);
+    assert.equal(h.opened.length, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('call site preview uses the selected build context and bounds long source lines around the call', async () => {
+  const h = await harness(), build = new RelationIndex('paged');
+  try {
+    for (const key of ['first', 'second']) {
+      const text = 'static void B(void){}\nstatic void A(void){' + ' '.repeat(6000) + 'B(); /* ' + key + ' */' + ' '.repeat(6000) + '}';
+      build.update(contextualizeFacts(analyzer.analyze(uri, text), { profileId: 'p', unitId: key, key, prepared: { resolvedIncludes: [] } as any }));
+    }
+    h.workspace.indexFor = () => build;
+    const root = build.fileAt(uri, 'second')!.symbols.find(s => s.name === 'A')!;
+    await h.view.setRoot(root);
+    const node = h.node('B');
+    await h.view.handleMessage({ type: 'requestCallSite', requestId: 9, rootId: root.id, key: node.key, id: node.sites[0].id });
+    const preview = h.messages.at(-1).preview;
+    assert.equal(preview.firstLine, 0);
+    assert.equal(preview.line, 1);
+    assert.ok(preview.text.length < 1024);
+    assert.match(preview.text.split('\n')[1].slice(preview.column), /^B\(\); \/\* second \*\//);
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('call site preview rejects unrelated sites, non-calls and stale snapshots', async () => {
+  const h = await harness();
+  try {
+    const node = h.node('B');
+    const request = { type: 'requestCallSite', requestId: 42, rootId: h.view.state.graph.root.symbolId, key: node.key, id: node.sites[0].id };
+    const unavailable = async (patch = {}) => {
+      h.messages.length = 0;
+      await h.view.handleMessage({ ...request, ...patch });
+      assert.equal(h.messages[0]?.type, 'callSitePreview');
+      assert.equal(h.messages[0].requestId, 42);
+      assert.equal(h.messages[0].preview, undefined);
+    };
+    await unavailable({ rootId: node.symbolId });
+    await unavailable({ key: h.node('Side').key });
+    h.index.update(analyzer.analyze(uri, '\n' + source));
+    await unavailable();
+    h.view.state.mode = 'references';
+    await h.root('value');
+    const reference = h.view.state.graph.root.children[0];
+    await unavailable({ rootId: h.view.state.graph.root.symbolId, key: reference.key, id: reference.sites[0].id });
+  } finally { h.view.dispose(); }
+});
+
+test('call site preview keeps the full call at the clipping boundary', async () => {
+  const h = await harness();
+  try {
+    await h.update('void EMS_WRITE(void){} void A(void){\n' + ' '.repeat(511) + 'EMS_WRITE();\n}');
+    await h.root();
+    const node = h.node('EMS_WRITE');
+    await h.view.handleMessage({ type: 'requestCallSite', requestId: 1, rootId: h.view.state.graph.root.symbolId,
+      key: node.key, id: node.sites[0].id });
+    const preview = h.messages.at(-1).preview;
+    assert.match(preview.text.split('\n')[1].slice(preview.column), /^EMS_WRITE\(\);/);
   } finally { h.view.dispose(); }
 });

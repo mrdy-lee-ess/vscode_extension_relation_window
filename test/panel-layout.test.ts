@@ -35,6 +35,14 @@ function harness(layout = 'combined') {
   return { view, index, commands, errors, copied, set, update, pause: (value?: () => Promise<void>) => { pause = value; } };
 }
 
+test('Relation starts without a journey before selecting the first symbol', async () => {
+  const h = harness();
+  try {
+    await h.view.refresh();
+    assert.equal(h.view.state.journey, undefined);
+  } finally { h.view.dispose(); }
+});
+
 test('Salgu visibility and automatic appearances update independently in the open Relation view', () => {
   const h = harness(), states: boolean[][] = [];
   h.view.webview = { visible: true, webview: { postMessage: (message: any) => {

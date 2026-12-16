@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import type { WorkspaceIndex } from './workspace';
 import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
-import { ViewState, nodePreviewId, canExpandNode, type SalguItem, type SymbolSearchResult } from './view-state';
+import { ViewState, nodePreviewId, canExpandNode, isCallSite, type JourneyStep, type SalguItem, type SymbolSearchResult } from './view-state';
 import { analysisNotices } from './analysis-notices';
 import type { CallbackActions } from './copilot-service';
 import { highlightC, SyntaxToken } from './syntax';
@@ -15,6 +15,32 @@ type SlotRecall = { sequence: number; selectionRequest: number; editor?: vscode.
 type SymbolSearchMatch = { symbol: SymbolRecord; index: WorkspaceIndex['index']; file: FileAnalysis };
 const represents = (node: GraphNode, id: string) => node.symbolId === id ||
   (node.kind === 'function' && node.definitionCandidates?.some(candidate => candidate.id === id));
+
+function callSitePreview(text: string, { start, line, column }: Location) {
+  // Walk from the indexed offset so hovering never splits a whole source file.
+  const lineStart = start - column, lines: string[] = [];
+  const width = 512, skip = Math.max(0, column - width / 2);
+  const read = (from: number, end: number, trim = 0) => {
+    if (text[end - 1] === '\r') end--;
+    const to = Math.min(end, from + trim + width);
+    return (trim ? '…' : '') + text.slice(from + trim, to) + (to < end ? '…' : '');
+  };
+  let next = lineStart;
+  while (next < text.length && lines.length < 7 - Math.min(3, line)) {
+    const newline = text.indexOf('\n', next);
+    lines.push(read(next, newline < 0 ? text.length : newline, next === lineStart ? skip : 0));
+    if (newline < 0) break;
+    next = newline + 1;
+  }
+  let previous = lineStart, firstLine = line;
+  while (previous > 0 && lines.length < 7) {
+    const end = previous - 1;
+    previous = end ? text.lastIndexOf('\n', end - 1) + 1 : 0;
+    lines.unshift(read(previous, end));
+    firstLine--;
+  }
+  return { firstLine, line, column: skip ? column - skip + 1 : column, text: lines.join('\n') };
+}
 
 const panelAlignments: Partial<Record<ViewState['contextLayout'], string>> = {
   'combined-full-width': 'Justify', 'combined-center': 'Center',
@@ -449,10 +475,14 @@ export class RelationView implements vscode.Disposable {
     };
     if (this.state.graph) visit(this.state.graph.root);
     this.state.graph?.callers?.forEach(visit);
-    const historyKey = JSON.stringify([this.root?.id, this.slotOptions()]), snapshot = this.graphSnapshot;
+    const historyKey = JSON.stringify(this.root ? this.graphQuery(this.root, this.slotOptions(), {}) : null), snapshot = this.graphSnapshot;
     const sameContext = this.historyContext?.key === historyKey && snapshot?.index === this.historyContext.index &&
       snapshot?.version === this.historyContext.version && snapshot?.maps === this.historyContext.maps;
-    if (!sameContext) this.clearHistory();
+    if (!sameContext) {
+      this.clearHistory();
+      this.state.journey = undefined;
+      this.state.journeyIndex = undefined;
+    }
     this.historyContext = { key: historyKey, index: snapshot?.index, version: snapshot?.version, maps: snapshot?.maps };
     if (this.selectedNodeKey && !this.nodes.has(this.selectedNodeKey)) this.selectedNodeKey = undefined;
     if (this.selection && this.locations.has(this.selection)) this.preview(this.selection);
@@ -462,8 +492,30 @@ export class RelationView implements vscode.Disposable {
     }
     if (publish) this.publish();
   }
-  private preview(id: string) {
-    const selected = this.locations.get(id);
+  private recordJourney(node: GraphNode, target?: string) {
+    const journey = this.state.journey ?? [], last = journey.at(-1);
+    const path: JourneyStep[] = [];
+    // Keys encode each path component, including direction and repeated symbols.
+    let current: GraphNode | undefined = node;
+    while (current && current.key !== last?.key) {
+      if (current.kind !== 'function' || (current.key !== 'root' && !current.sites.some(isCallSite))) return;
+      const definition = current.definitionCandidates?.length ? undefined : current.symbolId;
+      const id = current === node && target ? target : definition ?? nodePreviewId(current);
+      const selected = id && this.locations.get(id);
+      if (!id || !selected) return;
+      path.unshift({ key: current.key, name: current.name, id, location: selected.location });
+      if (current.key === 'root' || last?.key.startsWith(current.key + '/')) break;
+      current = this.nodes.get(current.key.slice(0, current.key.lastIndexOf('/')));
+    }
+    if (!last && path.length < 2) return;
+    if (last?.key === node.key && target) {
+      const selected = this.locations.get(target);
+      if (selected) Object.assign(last, { id: target, location: selected.location });
+    }
+    this.state.journey = journey.concat(path).slice(-100);
+    this.state.journeyIndex = this.state.journey.length - 1;
+  }
+  private preview(id: string, selected = this.locations.get(id)) {
     const file = selected && this.index.fileAt(selected.location.uri, selected.location.context);
     if (!selected || !file) { this.state.context = undefined; return; }
     const lines = file.text.split('\n');
@@ -490,7 +542,8 @@ export class RelationView implements vscode.Disposable {
   }
   private currentGraph() {
     const snapshot = this.graphSnapshot;
-    if (snapshot && snapshot.index === this.index && snapshot.version === snapshot.index.version && snapshot.maps === this.linkMaps?.status)
+    if (snapshot?.graph && snapshot.graph === this.state.graph && snapshot.graph.root.symbolId === this.root?.id &&
+        snapshot.index === this.index && snapshot.version === snapshot.index.version && snapshot.maps === this.linkMaps?.status)
       return snapshot;
   }
   private nodeTarget(node: GraphNode) {
@@ -752,6 +805,17 @@ export class RelationView implements vscode.Disposable {
     }
     if (typeof m.type === 'string' && ['selectNode', 'pinNode', 'navigateContext', 'choose', 'mode', 'depth', 'lock', 'skip', 'refresh', 'expand', 'collapse', 'expandSpecial', 'open'].includes(m.type)) this.activity.fire(m.type);
     switch (m.type) {
+      case 'requestCallSite': {
+        const { requestId, rootId, key, id } = m;
+        if (!Number.isSafeInteger(requestId) || typeof rootId !== 'string' || typeof key !== 'string' || typeof id !== 'string') return;
+        const snapshot = this.currentGraph();
+        const site = this.workspace.foreground && snapshot?.graph?.root.symbolId === rootId &&
+          this.nodes.get(key)?.sites.find(s => s.id === id && isCallSite(s));
+        const file = site && snapshot.index.fileAt(site.location.uri, site.location.context);
+        const preview = file && site ? callSitePreview(file.text, site.location) : undefined;
+        await this.webview?.webview.postMessage({ type: 'callSitePreview', requestId, preview });
+        break;
+      }
       case 'salguQuery': case 'salguOpen': await this.salguMessage(m); break;
       case 'diagnostics': this.workspace.refreshDiagnostics(); break;
       case 'reportIssue': await vscode.commands.executeCommand('dynsight.reportIssue'); break;
@@ -840,7 +904,28 @@ export class RelationView implements vscode.Disposable {
         else await this.setRoot(candidates[0]);
         break;
       }
-      case 'preview': if (typeof m.id === 'string' && this.locations.has(m.id)) { this.preview(m.id); this.publish(); } break;
+      case 'previewJourney': {
+        if (!Number.isInteger(m.index) || !this.currentGraph()) return;
+        const index = Number(m.index), step = this.state.journey?.[index];
+        if (!step || step.key !== m.key || step.id !== m.id) return;
+        this.state.journeyIndex = index;
+        this.selectedNodeKey = this.nodes.has(step.key) ? step.key : undefined;
+        this.preview(step.id, { location: step.location, label: step.name });
+        this.publish();
+        if (this.state.contextLayout === 'separate' && !this.contextView?.visible)
+          await vscode.commands.executeCommand('dynsight.context.focus', { preserveFocus: true });
+        break;
+      }
+      case 'preview': {
+        if (typeof m.id !== 'string' || !this.locations.has(m.id)) return;
+        const node = typeof m.key === 'string' && this.nodes.get(m.key);
+        if (node && node.sites.some(site => site.id === m.id && isCallSite(site))) {
+          this.selectedNodeKey = node.key;
+          this.recordJourney(node, m.id);
+        }
+        this.preview(m.id); this.publish();
+        break;
+      }
       case 'back': {
         await this.queueTreeAction(async current => {
           await this.refresh(false);
@@ -857,6 +942,7 @@ export class RelationView implements vscode.Disposable {
         await this.changeExpansion(m.key, node => {
           this.selectedNodeKey = node.key;
           this.selection = nodePreviewId(node);
+          this.recordJourney(node);
           if (canExpandNode(node)) this.expanded[node.key] = Math.max(this.effectiveLevels(node.key), this.state.depth);
         });
         break;
@@ -923,7 +1009,10 @@ export class RelationView implements vscode.Disposable {
           if (!value || this.nodes.get(key) !== node || !/^[1-8]$/.test(value)) return;
           levels = Number(value);
         }
-        await this.changeExpansion(key, node => { if (canExpandNode(node)) this.expanded[key] = levels; });
+        await this.changeExpansion(key, node => {
+          if (levels > 0) this.recordJourney(node);
+          if (canExpandNode(node)) this.expanded[key] = levels;
+        });
         break;
       }
       case 'open': {
@@ -938,6 +1027,7 @@ export class RelationView implements vscode.Disposable {
         if (node && node.kind === 'function' && node.definitionCandidates?.some(candidate => candidate.id === m.id) &&
             snapshot && this.currentGraph() === snapshot) {
           this.selectedNodeKey = node.key;
+          this.recordJourney(node, m.id);
           this.preview(m.id); this.publish();
         }
         break;
