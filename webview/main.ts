@@ -45,6 +45,7 @@ graph.addEventListener('dblclick', event => {
   if (firstClickId) { event.preventDefault(); send('open', { id: firstClickId }); }
 });
 const graphHeader = el('div', 'pane-heading');
+const graphSummary = el('div', 'relation-summary');
 const journey = el('nav', 'journey');
 journey.setAttribute('aria-label', 'Call journey');
 journey.hidden = true;
@@ -155,8 +156,10 @@ divider.onpointerdown = event => { divider.setPointerCapture(event.pointerId); }
 divider.onpointermove = event => { if (divider.hasPointerCapture(event.pointerId)) resize((event.clientX - panes.getBoundingClientRect().left) / panes.clientWidth * 100); };
 divider.onpointerup = event => divider.releasePointerCapture(event.pointerId);
 divider.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); resize(split + (event.key === 'ArrowLeft' ? -3 : 3)); } };
-relation.append(graphHeader, candidates, journey, graph);
+relation.append(graphHeader, candidates, graph);
 const salgu = contextOnly ? undefined : createSalguGuide(send);
+graphHeader.append(el('strong', '', 'Relation'), graphSummary, journey);
+if (salgu) graphHeader.append(salgu.trigger);
 const mascot = contextOnly ? undefined : createIdleMascot(relation, salgu?.open);
 panes.append(context, divider, relation);
 if (contextOnly) app.append(context); else app.append(toolbar, panes, footer);
@@ -211,8 +214,9 @@ let popupKey: string | undefined;
 const sitePreview = el('div', 'site-preview');
 sitePreview.setAttribute('role', 'region');
 let siteRequest = 0;
-function requestSite(row: HTMLButtonElement) {
-  if (row.classList.contains('previewing')) return;
+let sourceRevision: number | undefined;
+function requestSite(row: HTMLButtonElement, refresh = false) {
+  if (!refresh && row.classList.contains('previewing')) return;
   popup.querySelector('.previewing')?.classList.remove('previewing');
   row.classList.add('previewing');
   sitePreview.setAttribute('aria-label', `Call site at ${row.title.split('\n')[0]}`);
@@ -729,9 +733,10 @@ controls.append(mode, depth, lock, symbolSlots, goToPin, skipLabel, toolbarActio
 toolbar.append(brand, symbolSearch, controls);
 let variableMode: boolean | undefined;
 let candidateSignature: string | undefined;
-function renderContext(preview: ViewState['context']) {
+function renderContext(preview: ViewState['context'], reveal: boolean) {
   const previewNext = JSON.stringify(preview);
-  if (previewNext !== previewSignature) {
+  const changed = previewNext !== previewSignature;
+  if (changed) {
     previewSignature = previewNext; context.replaceChildren();
     const heading = el('div', 'pane-heading'); heading.append(el('strong', '', `Context v${__EXTENSION_VERSION__}`), el('span', 'muted', preview ? `${preview.path}:${preview.location.line + 1}` : 'Code preview'));
     context.append(heading);
@@ -755,9 +760,10 @@ function renderContext(preview: ViewState['context']) {
         };
         line.append(source); code.append(line);
       });
-      context.append(code); code.querySelector('.highlight')?.scrollIntoView({ block: 'center' });
+      context.append(code);
     } else context.append(el('div', 'empty', 'Select a symbol or call site in Relation.'));
   }
+  if (changed || reveal) context.querySelector('.highlight')?.scrollIntoView({ block: 'center' });
 }
 let journeySignature = '';
 function renderJourney(state: ViewState, graphChanged: boolean) {
@@ -805,7 +811,7 @@ function renderJourney(state: ViewState, graphChanged: boolean) {
     branch.append(stem);
   });
 }
-function render(state: ViewState) {
+function render(state: ViewState, revealContext: boolean) {
   currentSlots = state.slots ?? [];
   slotControls.forEach(({ recall, protect }, slot) => {
     const saved = currentSlots[slot];
@@ -877,19 +883,18 @@ function render(state: ViewState) {
   graph.dataset.flow = !variable && state.mode === 'callees' ? 'outgoing' : 'incoming';
   const name = state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? state.unresolvedType?.name ?? 'Select a symbol';
   const subject = el('span', 'relation-subject', name); subject.title = name;
-  graphHeader.replaceChildren(el('strong', '', 'Relation'));
+  graphSummary.replaceChildren();
   graphHeader.title = variable ? '' : 'Solid arrow · Direct call\nDashed arrow · Callback candidate, indirect call or unresolved target\nDotted line · Argument or registration\nPlain line · Reference or declaration';
   if (direction) {
     const reversed = direction === 'callees-left';
     const callers = el('span', 'caller-key', reversed ? '← Callers' : 'Callers →');
     const callees = el('span', 'callee-key', reversed ? 'Callees ←' : '→ Callees');
-    graphHeader.append(reversed ? callees : callers, subject, reversed ? callers : callees);
-  } else graphHeader.append(subject);
+    graphSummary.append(reversed ? callees : callers, subject, reversed ? callers : callees);
+  } else graphSummary.append(subject);
   if (state.buildMatch) {
     const match = el('span', 'build-match', state.buildMatch);
-    match.title = state.buildMatch; graphHeader.append(match);
+    match.title = state.buildMatch; graphSummary.append(match);
   }
-  if (salgu) graphHeader.append(salgu.trigger);
   if (state.graph) graphHeader.dataset.rootName = state.graph.root.name; else delete graphHeader.dataset.rootName;
   const nextRoot = state.graph?.root.symbolId;
   const rootChanged = nextRoot !== rootKey;
@@ -899,6 +904,12 @@ function render(state: ViewState) {
   const next = JSON.stringify([state.graph, direction, state.callback, state.unresolvedType]);
   salgu?.update(state, next !== signature);
   const graphChanged = next !== signature;
+  if (sourceRevision !== state.sourceRevision) {
+    sourceRevision = state.sourceRevision;
+    // Edits to arguments or surrounding lines can leave the graph unchanged.
+    const row = !popup.hidden && !graphChanged && popup.querySelector<HTMLButtonElement>('.site.previewing');
+    if (row) requestSite(row, true);
+  }
   const key = graphChanged ? (document.activeElement as HTMLElement)?.dataset.key : undefined;
   const restoreSites = clickedDetails && key === popupKey && !rootChanged;
   let alignRoot = rootChanged || directionChanged;
@@ -933,9 +944,7 @@ function render(state: ViewState) {
       : state.candidates.length ? 'Select a symbol above to show its references.' : 'Search above or select a function or variable in C source to see its references.'));
     if (!alignRoot) positionGraph();
   }
-  const wasHidden = journey.hidden;
   renderJourney(state, graphChanged);
-  if (wasHidden !== journey.hidden && !popup.hidden && popupAnchor?.isConnected) positionDetails(popupAnchor);
   const rootTitle = graphRootTitle();
   const marker = rootTitle?.querySelector('.pin-marker');
   if (rootTitle && state.locked) {
@@ -947,7 +956,7 @@ function render(state: ViewState) {
     rootTitle.setAttribute('aria-description', 'Pinned root. Following selection is paused.');
   } else { marker?.remove(); rootTitle?.removeAttribute('aria-description'); }
   const preview = state.context;
-  if (state.contextLayout !== 'separate') renderContext(preview);
+  if (state.contextLayout !== 'separate') renderContext(preview, revealContext);
   const previewFile = preview && locationKey(preview.location);
   popup.querySelectorAll<HTMLElement>('.site').forEach(site => site.classList.toggle('selected', site.dataset.site === `${previewFile}@${preview?.location.start}`));
   graph.querySelectorAll<HTMLElement>('.node-title').forEach(title => title.classList.toggle('selected', state.selectedNodeKey
@@ -995,9 +1004,9 @@ window.addEventListener('message', event => {
   if (event.data?.type === 'salguResult') salgu?.result(event.data);
   if (event.data?.type === 'callSitePreview') showSitePreview(event.data.requestId, event.data.preview);
   if (event.data?.type === 'diagnostics') { diagnostics?.update(event.data.diagnostics); renderCopilot(event.data.diagnostics?.copilot); renderLocal(event.data.diagnostics); }
-  if (event.data?.type === 'state' && !contextOnly) render(event.data.state);
+  if (event.data?.type === 'state' && !contextOnly) render(event.data.state, event.data.revealContext);
   if (event.data?.type === 'revealRoot' && !contextOnly && event.data.id === rootKey) revealRoot();
-  if (event.data?.type === 'context' && contextOnly) renderContext(event.data.context);
+  if (event.data?.type === 'context' && contextOnly) renderContext(event.data.context, event.data.revealContext);
 });
 document.getElementById('loading')?.remove();
 send(contextOnly ? 'readyContext' : 'ready', { panel: document.body.dataset.panel });

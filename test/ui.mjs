@@ -496,6 +496,10 @@ try {
     if (message.type === 'selectNode') {
       const find = node => node.key === message.key ? node : node.children.map(find).find(Boolean);
       const node = find(state.graph.root) ?? state.graph.callers?.map(find).find(Boolean);
+      if (state.graph === fixture.navigation.bothExpanded && node.name === 'alpha') {
+        state.journey = [steps[0], steps[3]];
+        state.journeyIndex = 1;
+      }
       preview(node.callKind === 'ai-candidate' && node.symbolId ? node.symbolId :
         node.callKind || node.direction || node.definitionCandidates?.length || node.sites.some(s => s.argument || s.callKind === 'registered') || node.sites[0]?.access ? node.sites[0].id : node.symbolId ?? node.sites[0]?.id);
       if (node.name === 'control_task') state.graph = fixture.expandedGraph;
@@ -509,7 +513,8 @@ try {
     if (message.type === 'depth') state.depth = message.value;
     if (message.type === 'access') { state.accessFilter = message.value; state.graph = fixture.variableGraphs[message.value]; }
     if (message.type === 'mode') { state.mode = message.value; state.graph = message.value === 'both' ? fixture.navigation.both : message.value === 'callees' ? fixture.calleeGraph : fixture.graph; }
-    await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } })), state);
+    await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })),
+      { type: 'state', state, revealContext: message.type === 'previewJourney' });
   });
   async function configure(preferences) {
     Object.assign(state, preferences);
@@ -539,6 +544,17 @@ try {
   const alpha = pivot.children.find(node => node.name === 'alpha');
   const steps = [pivot, entry, pivot, alpha, alpha.children[0]].map(({ name, key, symbolId, location }) =>
     ({ name, key, id: symbolId, location }));
+  await configure({ graph: fixture.navigation.bothExpanded, mode: 'both' });
+  const firstVisit = page.locator('[data-node-name="alpha"] .node-title');
+  const initialY = (await firstVisit.boundingBox()).y;
+  await firstVisit.dblclick({ delay: 110 });
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.ok(await journey.isVisible());
+  assert.deepEqual(await page.evaluate(() => window.sent.filter(m => m.type === 'open').map(m => m.id)),
+    [alpha.sites[0].id], 'the first double-click opens the original target as the journey appears');
+  assert.equal((await firstVisit.boundingBox()).y, initialY, 'the journey keeps the first row under the pointer');
+  assert.equal((await connector(page.locator('[data-node-name="alpha"]'))).width, 4,
+    'the active call keeps its journey highlight under the pointer');
   await configure({ graph: fixture.navigation.bothExpanded, mode: 'both', journey: steps, journeyIndex: 4 });
   assert.deepEqual(await journey.getByRole('button').allTextContents(), ['pivot', 'entry', 'pivot', 'alpha', 'nav_leaf']);
   assert.equal(await journey.locator('[aria-current=step]').textContent(), 'nav_leaf');
@@ -810,9 +826,27 @@ try {
   await page.locator('.graph > .branch > .node').scrollIntoViewIfNeeded();
   await page.screenshot({ path: 'output/playwright/journey-narrow.png' });
   assert.ok((await page.locator('.graph').boundingBox()).height >= 26, 'the journey leaves room for a node on a short panel');
-  await page.setViewportSize({ width: 1450, height: 700 });
-  await journey.getByRole('button', { name: 'control_task' }).click();
+  await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), settings);
+  const longStep = { ...faultJourney[2], name: 'EMS_QUEUE_WRITE_DISPATCH_NEIGHBOR_9' };
+  await configure({ journey: [...faultJourney, longStep], journeyIndex: 3 });
+  assert.ok(await journey.locator('[aria-current=step]').evaluate(button => {
+    const trail = button.parentElement.getBoundingClientRect(), step = button.getBoundingClientRect();
+    return step.left >= trail.left - 1 && step.right <= trail.right + 1;
+  }), 'a long active step fits beside Code Guide in the narrow header');
+  await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), { ...settings, guide: false });
+  await configure({ journey: faultJourney, journeyIndex: 2 });
+  await page.setViewportSize({ width: 1450, height: 350 });
+  const revisit = journey.getByRole('button', { name: 'control_task' });
+  await revisit.click();
   await page.waitForFunction(() => window.pendingBridge === 0);
+  const contextCode = page.locator('.context .code');
+  await contextCode.evaluate(code => code.scrollTop = code.scrollHeight);
+  await configure({});
+  assert.ok(await contextCode.evaluate(code => code.scrollTop > code.clientHeight), 'a refresh preserves manual scrolling');
+  await revisit.click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await contextCode.evaluate(code => code.scrollTop), 0, 'revisiting the same step reveals its line again');
+  await page.setViewportSize({ width: 1450, height: 700 });
   await page.locator('.graph').evaluate(graph => { graph.scrollTop = 0; });
   await narrowNode.hover();
   await groupedDetails.locator('.site-preview .call-line').waitFor({ timeout: 2000 });
@@ -1061,6 +1095,16 @@ try {
   } })), firstRequest.requestId);
   assert.match(await callLine.textContent(), /check_fault\(2\)/);
   assert.equal(await page.locator('.context').innerText(), oldContext);
+  const hoveredFile = fixture.files.find(file => file.uri === control.sites[1].location.uri);
+  const originalText = hoveredFile.text;
+  hoveredFile.text = originalText.replace('check_fault(2)', 'check_fault(3)');
+  await configure({ sourceRevision: 1 });
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await callLine.textContent(), /check_fault\(3\)/, 'an open preview refreshes the hovered call after an edit');
+  hoveredFile.text = originalText;
+  await configure({ sourceRevision: 2 });
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await callLine.textContent(), /check_fault\(2\)/);
   await popup.locator('.site').first().focus();
   await page.waitForFunction(() => window.pendingBridge === 0);
   assert.match(await callLine.textContent(), /check_fault\(1\)/);

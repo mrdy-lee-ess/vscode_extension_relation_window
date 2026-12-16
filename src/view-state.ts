@@ -23,7 +23,7 @@ export type SalguItem = { name: string; path: string; line: number; candidate: b
 export type ContextLayout = 'combined' | 'combined-full-width' | 'combined-keep-left-sidebar' | 'combined-center' | 'combined-keep-right-sidebar' | 'separate';
 export interface ViewState {
   slots: SlotSummary[]; canGoBack: boolean; selectedNodeKey?: string;
-  journey?: JourneyStep[]; journeyIndex?: number;
+  journey?: JourneyStep[]; journeyIndex?: number; sourceRevision?: number;
   graph?: GraphData; context?: Preview; candidates: SymbolRecord[];
   unresolvedType?: Pick<CType, 'name' | 'tag'>;
   callback?: CallbackTargets;

@@ -479,6 +479,7 @@ export class RelationView implements vscode.Disposable {
     const sameContext = this.historyContext?.key === historyKey && snapshot?.index === this.historyContext.index &&
       snapshot?.version === this.historyContext.version && snapshot?.maps === this.historyContext.maps;
     if (!sameContext) {
+      this.state.sourceRevision = (this.state.sourceRevision ?? 0) + 1;
       this.clearHistory();
       this.state.journey = undefined;
       this.state.journeyIndex = undefined;
@@ -492,7 +493,8 @@ export class RelationView implements vscode.Disposable {
     }
     if (publish) this.publish();
   }
-  private recordJourney(node: GraphNode, target?: string) {
+  private recordJourney(node: GraphNode, selectedId?: string) {
+    const target = node.definition && !node.definitionCandidates?.length ? undefined : selectedId;
     const journey = this.state.journey ?? [], last = journey.at(-1);
     const path: JourneyStep[] = [];
     // Keys encode each path component, including direction and repeated symbols.
@@ -526,7 +528,7 @@ export class RelationView implements vscode.Disposable {
       tokens: this.syntaxCache.tokens.slice(firstLine, selected.location.line + 121),
       path: vscode.workspace.asRelativePath(vscode.Uri.parse(selected.location.uri)) };
   }
-  private publish() {
+  private publish(revealContext = false) {
     if (!this.workspace.foreground) return;
     const snapshot = this.graphSnapshot;
     if (this.salguRequest && this.salguRequest.snapshot !== snapshot) {
@@ -537,8 +539,8 @@ export class RelationView implements vscode.Disposable {
     if (snapshot?.graph && snapshot.graph === this.state.graph) snapshot.options.callGraphDirection = this.state.callGraphDirection;
     const selected = this.selectedNodeKey && this.nodes.get(this.selectedNodeKey);
     this.state.selectedNodeKey = selected && this.selection && represents(selected, this.selection) ? selected.key : undefined;
-    void this.webview?.webview.postMessage({ type: 'state', state: this.state });
-    void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context });
+    void this.webview?.webview.postMessage({ type: 'state', state: this.state, revealContext });
+    void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context, revealContext });
   }
   private currentGraph() {
     const snapshot = this.graphSnapshot;
@@ -911,7 +913,7 @@ export class RelationView implements vscode.Disposable {
         this.state.journeyIndex = index;
         this.selectedNodeKey = this.nodes.has(step.key) ? step.key : undefined;
         this.preview(step.id, { location: step.location, label: step.name });
-        this.publish();
+        this.publish(true);
         if (this.state.contextLayout === 'separate' && !this.contextView?.visible)
           await vscode.commands.executeCommand('dynsight.context.focus', { preserveFocus: true });
         break;

@@ -94,6 +94,26 @@ test('call journey remembers separate paths and replays a hidden function in Con
   } finally { h.view.dispose(); }
 });
 
+test('call journey explicitly reveals the same line on repeat visits but leaves ordinary refreshes alone', async () => {
+  const h = await harness();
+  try {
+    const separate: any[] = [];
+    h.view.contextView = { visible: true, webview: { postMessage: (message: any) => separate.push(message) } };
+    await h.view.handleMessage({ type: 'selectNode', key: h.node('B').key });
+    const { key, id } = h.view.state.journey[1];
+    for (const layout of ['combined', 'separate']) {
+      h.view.state.contextLayout = layout;
+      const messages = layout === 'combined' ? h.messages : separate;
+      for (let i = 0; i < 2; i++) {
+        await h.view.handleMessage({ type: 'previewJourney', index: 1, key, id });
+        assert.equal(messages.at(-1).revealContext, true);
+      }
+      await h.view.refresh();
+      assert.ok(!messages.at(-1).revealContext);
+    }
+  } finally { h.view.dispose(); }
+});
+
 test('call journey follows exact deep branches in both directions and rejects stale source', async () => {
   const h = await harness();
   try {
@@ -134,6 +154,22 @@ test('call journey from the previous root cannot change Context while switching 
     await h.view.handleMessage({ type: 'previewJourney', index: 0, key, id });
     await switching;
     assert.equal(h.view.state.context.label, 'Entry');
+  } finally { h.view.dispose(); }
+});
+
+for (const order of ['before', 'after']) test('call journey replays the unique definition when previewing a site ' + order + ' visiting the node', async () => {
+  const h = await harness();
+  try {
+    await h.update('void B(void){}\nvoid A(void){\n  B();\n  B();\n}');
+    await h.root();
+    const { key, sites } = h.node('B');
+    if (order === 'after') await h.view.handleMessage({ type: 'selectNode', key });
+    await h.view.handleMessage({ type: 'preview', key, id: sites[1].id });
+    assert.equal(h.view.state.context.location.line, 3);
+    const [root, step] = h.view.state.journey;
+    await h.view.handleMessage({ type: 'previewJourney', index: 0, key: root.key, id: root.id });
+    await h.view.handleMessage({ type: 'previewJourney', index: 1, key, id: step.id });
+    assert.equal(h.view.state.context.location.line, 0);
   } finally { h.view.dispose(); }
 });
 
@@ -1416,6 +1452,20 @@ test('changing MAP evidence rechecks an open definition chooser and removes a st
     await new Promise(resolve=>setTimeout(resolve,130));
     assert.equal(h.view.state.candidates.length,4);
     assert.equal(h.view.state.buildMatch,undefined);
+  } finally { h.view.dispose(); }
+});
+
+test('call site preview invalidates on source edits even when the graph is identical', async () => {
+  const h = await harness();
+  try {
+    const text = 'void B(int x){}\nvoid A(void){\n  B(1);\n}';
+    await h.update(text); await h.root();
+    const tree = graph(h.view), revision = h.view.state.sourceRevision;
+    await h.view.refresh();
+    assert.equal(h.view.state.sourceRevision, revision, 'ordinary state updates leave the preview alone');
+    await h.update(text.replace('B(1)', 'B(2)'));
+    assert.equal(graph(h.view), tree);
+    assert.notEqual(h.view.state.sourceRevision, revision);
   } finally { h.view.dispose(); }
 });
 
