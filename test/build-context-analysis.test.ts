@@ -422,6 +422,26 @@ test('real contextual raw and derived facts restore after reopening and reject a
   }finally{parser.analyze=original;await rm(directory,{recursive:true,force:true});}
 });
 
+test('fixed build limits restore on restart but permit a manual retry', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-limit-'));
+  try {
+    const { raw, profile } = await fixture(), first = new BuildAnalysis(), next = new BuildAnalysis();
+    await first.setCache(directory, profile.fingerprint);
+    const input = await first.prepare(parser, raw, profile, new AnalysisWorkBudget()), derived = parser.derive(input);
+    const issue = 'Callback function work limit reached';
+    derived[0] = { ...derived[0], issues: [issue] };
+    await first.save(input, derived);
+    assert.equal(first.cachedDerived(input), undefined);
+    await next.setCache(directory, profile.fingerprint);
+    const restored = await next.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    assert.equal(next.cachedDerived(restored), undefined);
+    const cached = next.cachedDerived(restored, true);
+    assert.ok(cached && cached[0].issues.includes(issue));
+    await next.save(restored, cached);
+    assert.equal(next.cachedDerived(restored), undefined);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('saving build facts rewrites changed records and reuses unrelated records on disk', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-reuse-'));
   try {

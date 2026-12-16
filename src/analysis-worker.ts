@@ -96,7 +96,7 @@ type SourceRequest = { sourceEpoch?: number; deferred?: boolean } & (
   | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'remove'; uri: string } | { type: 'reset' });
 type Request = SourceRequest
-  | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][] }
+  | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][]; restoreLimitedBuild?: boolean }
   | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[]; includeOrder?: boolean }
   | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean; buildEpoch?: BuildEpoch }
   | { type: 'cache-save'; id: number; cancellation?: SharedArrayBuffer; versions: [string, number, number][] }
@@ -677,7 +677,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           clearMacroCache(parser.analyze);
           referenceStore?.trimMemory(true);
           const prepared = await buildAnalysis.prepare(parser, files, request.buildProfile, budget, control.shouldCancel, eligibleHeader, fingerprintBuildInput(scope), memoryPressure);
-          const cached = buildAnalysis.cachedDerived(prepared);
+          const cached = buildAnalysis.cachedDerived(prepared, request.restoreLimitedBuild);
           if (cached) {
             buildFiles = cached;
             if (keepIncremental()) buildIncremental.seed(prepared, cached, request.analyzeCallbacks);

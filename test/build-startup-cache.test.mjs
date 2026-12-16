@@ -146,6 +146,30 @@ for (const state of ['version-14', 'damaged', 'missing', 'current']) test('selec
   assert.equal(await readFile(manifest, 'utf8'), before, 'unchanged restart keeps the saved source generation');
 });
 
+for (const action of ['Rebuild', 'Re-run local with a recursive header']) test('selected work limit restores until explicit ' + action, async t => {
+  const s = await scenario(t), rebuild = action === 'Rebuild';
+  const signature = n => `static void f${n}(struct Ops *a, struct Ops *b)`;
+  if (!rebuild) s.files.set(root + '/loop.h', '#include "loop.h"\nvoid base(void);\n');
+  s.files.set(root + '/main.c', [
+    rebuild ? '' : '#include "loop.h"',
+    'typedef void (*CB)(void); struct Ops { CB cb; }; static void target(void) {} static struct Ops ops = { target };',
+    ...Array.from({ length: 19 }, (_, n) => signature(n) + ';'),
+    'void start(void) { f0(&ops, &ops); }',
+    ...Array.from({ length: 18 }, (_, n) => `${signature(n)} { f${n+1}(a,b); f${n+1}(b,a); }`),
+    `${signature(18)} { f0(a,b); a->cb(); }`
+  ].join('\n'));
+  await s.seed();
+  const next = s.open(), { workspace } = next;
+  await next.settle();
+  assert.equal(workspace.diagnostics.index.cache.state, 'restored');
+  assert.equal(workspace.diagnostics.index.callbackAnalysis.limited, true);
+  assert.equal(workspace.diagnostics.worker.phases.macros, undefined);
+  assert.equal(workspace.diagnostics.worker.phases.callbacks, undefined);
+  await bounded(rebuild ? workspace.reindex('toolbar') : workspace.resumeAnalysis());
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.worker.callbacks?.outcome, 'work');
+});
+
 for (const state of ['version', 'settings', 'manifest', 'record']) test('selected cache rejects incompatible or damaged data: ' + state, async t => {
   const s = await scenario(t), profile = await s.seed(), manifest = s.profileManifest(profile.id);
   if (state === 'version') await updateManifest(manifest, data => { data.analysisVersion = 14; });

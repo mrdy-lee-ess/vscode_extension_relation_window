@@ -272,7 +272,8 @@ for (const mode of ['reject v22', 'round-trip v32', 'source text changed', 'inde
         assert.equal(current.savedVersion, 32);
         checkCall(restored.derived, 'x->cb', ['alternate'], true);
         assert.ok(restored.raw.programs?.length);
-        assert.equal(current.matches([uri]), false, 'limited derived results are retried after restart');
+        assert.ok(restored.derived.issues.some(issue => issue.includes(aliasLimit)));
+        assert.equal(current.matches([uri]), true, 'unchanged inputs reuse the limited result after restart');
       }
     } finally {
       await rm(directory, { recursive: true, force: true });

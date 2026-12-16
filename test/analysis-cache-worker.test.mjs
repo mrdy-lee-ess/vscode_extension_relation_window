@@ -198,6 +198,38 @@ test('unchanged restart restores full callback results without source or relatio
   assert.equal((await second.request({ type: 'cache-validate', versions: restored.slice(0, 1) }).promise).valid, false, 'deleted dependencies cannot restore the old graph');
 }));
 
+test('a fixed callback limit survives restart and allows explicit reanalysis and edits', async () => temporary(async (directory, spawn) => {
+  const init = { type: 'cache-init', directory, key: 'fixed-limit' }, uri = 'file:///cycle.c';
+  const signature = n => `static void f${n}(struct Ops *a, struct Ops *b)`;
+  const text = [
+    'typedef void (*CB)(void); struct Ops { CB cb; }; static void target(void) {} static struct Ops ops = { target };',
+    ...Array.from({ length: 19 }, (_, n) => signature(n) + ';'),
+    'void start(void) { f0(&ops, &ops); }',
+    ...Array.from({ length: 18 }, (_, n) => `${signature(n)} { f${n+1}(a,b); f${n+1}(b,a); }`),
+    `${signature(18)} { f0(a,b); a->cb(); }`
+  ].join('\n');
+  const first = spawn();
+  await first.request(init).promise;
+  const versions = await build(first, [[uri, text]]);
+  assert.equal((await first.request({ type: 'cache-save', versions }).promise).saved, true);
+  await first.worker.terminate();
+  const next = spawn(await mkdtemp(path.join(directory, 'pages-')));
+  await next.request(init).promise;
+  const restore = next.request({ type: 'cache-restore', uri, text, skip: true, expandMacros: false });
+  const { file, stamp } = await restore.promise, restored = [[uri, restore.id, stamp]];
+  assert.ok(file.issues.some(issue => issue.includes('alias work limit')));
+  assert.ok(file.references.some(ref => ref.name === 'target' && ref.inference?.incomplete));
+  assert.equal((await next.request({ type: 'cache-validate', versions: restored }).promise).valid, true);
+  assert.deepEqual(next.diagnostics.phases, {});
+  const retry = await next.request({ type: 'derive', versions: restored }).promise;
+  assert.ok(retry.files[0].issues.some(issue => issue.includes('alias work limit')));
+  const edit = next.request({ uri, text: text.replace('f0(a,b); ', ''), skip: true, expandMacros: false });
+  await edit.promise;
+  const changed = await next.request({ type: 'derive', versions: [[uri, edit.id, -edit.id]] }).promise;
+  assert.ok(changed.files[0].references.some(ref => ref.name === 'target' && ref.inference?.incomplete === false));
+  assert.deepEqual(changed.files[0].issues, []);
+}));
+
 test('a retryable cache restores raw pages without retaining a second reference table', async () => temporary(async (directory, spawn) => {
   const uri = 'file:///large.c', text = 'void target(void){} void run(void){' + 'target();'.repeat(140) + '}';
   const first = spawn();

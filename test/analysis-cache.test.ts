@@ -206,7 +206,8 @@ test('old deadline caches retain parsed sources but recompute relationships unde
   assert.equal(reopened.matches(['file:///main.c']), false);
 }));
 
-for (const issue of ['Callback analysis cancelled; targets may be incomplete.', 'Callback analysis budget: 10 seconds; targets may be incomplete'])
+for (const issue of ['Callback analysis cancelled; targets may be incomplete.', 'Callback analysis budget: 10 seconds; targets may be incomplete',
+  'Callback analysis memory budget reached', 'Callback analysis cancelled after a work limit'])
 test(`transient results retain raw input but are never validated as a finished cache: ${issue}`, async () => temporary(async directory => {
   const cache = await AnalysisCache.open(directory, 'workspace-v1');
   const record = entry(); record.derived = { ...record.derived, issues: [issue] };
@@ -608,11 +609,17 @@ test('a pinned snapshot outlives competing publications and reuses only verified
   assert.equal((await other.restore(uri, 'old', true, false))?.raw.text, 'old');
 }));
 
-test('a partial generation cannot replace the working set', async () => temporary(async directory => {
+for (const issue of ['Callback function work limit reached', 'Macro analysis work limit reached'])
+test(`fixed limits restore the warning without replacing the working set: ${issue}`, async () => temporary(async directory => {
   const cache = await AnalysisCache.open(directory, 'retry');
-  const record = entry(); record.derived.issues = ['Callback function work limit reached'];
+  const record = entry(); record.derived.issues = [issue];
   assert.equal((await cache.save([record])).saved, true);
   assert.equal(cache.pin(directory), undefined);
+  const reopened = await AnalysisCache.open(directory, 'retry');
+  assert.equal(reopened.matches([record.raw.uri]), true);
+  assert.deepEqual((await reopened.restore(record.raw.uri, record.raw.text, true, false))?.derived.issues, [issue]);
+  assert.equal(reopened.pin(directory), undefined);
+  assert.equal(await reopened.restore(record.raw.uri, 'void changed(void){}', true, false), undefined);
 }));
 
 test('repeated cache rows reuse encoded field names and preserve escaped values', async () => temporary(async directory => {

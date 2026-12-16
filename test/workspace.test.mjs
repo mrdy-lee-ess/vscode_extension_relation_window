@@ -148,7 +148,7 @@ test('a scope change before first activation is consumed by the first hidden Reb
   assert.equal(workspace.analysisRunnable, false);
 });
 
-for (const mode of ['fast Rebuild', 'debounced Rebuild', 'Resume']) test(`hidden ${mode} waits for a replacement cache save`, async t => {
+for (const mode of ['fast Rebuild', 'debounced Rebuild', 'refocused Rebuild', 'Resume']) test(`hidden ${mode} waits for a replacement cache save`, async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-background-cache-retry-'));
   t.after(() => rm(storage, { recursive: true, force: true }));
   const file = uri('cache-retry.c');
@@ -174,13 +174,22 @@ for (const mode of ['fast Rebuild', 'debounced Rebuild', 'Resume']) test(`hidden
   try {
     await bounded(firstSave.promise);
     changed.fire(file);
-    if (mode === 'debounced Rebuild') {
+    if (mode === 'debounced Rebuild' || mode === 'refocused Rebuild') {
       await bounded((async () => { while (!workspace.deferredSources.size) await new Promise(resolve => setTimeout(resolve, 10)); })());
+      if (mode === 'refocused Rebuild') {
+        workspace.setForeground(true);
+        await new Promise(resolve => setImmediate(resolve));
+        workspace.setForeground(false);
+      }
     }
     previous.resolve({ saved: false, reason: 'Cache save cancelled' });
     await bounded(secondSave.promise);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(workspace.analysisRunnable, true, 'the replacement cache save owns the background job');
+    if (mode !== 'Resume') {
+      assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'running');
+      assert.equal(workspace.status, 'Saving index cache…');
+    }
   } finally {
     previous.resolve({ saved: false, reason: 'Cache save cancelled' });
     release.resolve();
@@ -188,6 +197,164 @@ for (const mode of ['fast Rebuild', 'debounced Rebuild', 'Resume']) test(`hidden
   await bounded(rebuilding);
   assert.equal(workspace.diagnostics.index.cache.state, 'updated');
   assert.equal(workspace.analysisRunnable, false);
+});
+
+for (const mode of ['startup', 'manual']) test(`${mode} Rebuild publishes edits saved during a source read`, async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-rebuild-edit-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = ['first.c', 'second.c'].map(uri);
+  const sources = new Map(files.map((file, n) => [file.toString(), `void original${n}(void){}`]));
+  if (mode === 'manual') {
+    const old = fixture(t, files, { storage, sources, macro: false }).workspace;
+    await bounded(old.ready); await old.dispose();
+  }
+  const { workspace, adapter, saved } = fixture(t, files, { storage, sources });
+  if (mode === 'manual') {
+    await bounded(workspace.ready);
+    assert.equal(workspace.diagnostics.index.cache.state, 'incompatible');
+    workspace.setForeground(false);
+  }
+  const read = adapter.fs.readFile;
+  let reads = 0, progress;
+  adapter.fs.readFile = async file => {
+    const contents = read(file);
+    if (file === files[0] && ++reads === 2) progress = workspace.status;
+    if (file === files[mode === 'startup' ? 0 : 1] && reads === 1) {
+      sources.set(files[0].toString(), 'void replacement(void){}');
+      saved.fire({ uri: files[0] });
+    }
+    return contents;
+  };
+  await bounded(mode === 'manual' ? workspace.reindex() : workspace.ready);
+  assert.equal(workspace.diagnostics.index.rebuilds.at(-1).files.indexed, 2);
+  assert.equal(progress, 'Updating C sources…');
+  assert.equal(workspace.diagnostics.index.cache.state, 'updated');
+  assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'completed');
+  assert.equal(workspace.diagnostics.index.deferredUpdate, undefined);
+  await workspace.dispose();
+  const next = fixture(t, files, { storage, sources }).workspace;
+  await bounded(next.ready);
+  assert.equal(next.diagnostics.index.cache.state, 'restored');
+  assert.equal(next.diagnostics.index.sourceParses, 0);
+  assert.ok(next.index.symbols().some(symbol => symbol.name === 'replacement'));
+});
+
+test('a settings change while processing a saved edit during hidden startup replaces the rebuild', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-rebuild-settings-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('first.c'), sources = new Map([[file.toString(), 'void original(void){}']]);
+  const options = { storage, sources, foreground: false, macro: true };
+  const { workspace, adapter, saved, configuration } = fixture(t, [file], options);
+  const read = adapter.fs.readFile;
+  let reads = 0;
+  adapter.fs.readFile = async uri => {
+    const contents = read(uri);
+    if (++reads === 1) {
+      sources.set(uri.toString(), 'void replacement(void){}');
+      saved.fire({ uri });
+    } else if (reads === 2) {
+      options.macro = false;
+      configuration.fire({ affectsConfiguration: name => name === 'dynsight.smartAnalysis.macro' });
+    }
+    return contents;
+  };
+  await bounded(workspace.reindex());
+  await bounded(workspace.whenIdle());
+  await workspace.dispose();
+  const next = fixture(t, [file], { storage, sources, macro: false }).workspace;
+  await bounded(next.ready);
+  assert.equal(next.diagnostics.index.cache.state, 'restored');
+  assert.ok(next.index.symbols().some(symbol => symbol.name === 'replacement'));
+});
+
+test('Resume lets Rebuild process a save queued between idle checks', async t => {
+  const file = uri('resume.c'), sources = new Map([[file.toString(), 'void original(void){}']]);
+  let debounce, resume;
+  const clock = { Date, clearTimeout, setTimeout(callback, delay, ...args) {
+    if (delay === 100) { debounce = callback; return {}; }
+    if (delay === 30 && debounce) {
+      const save = debounce; debounce = undefined;
+      queueMicrotask(() => { save(); resume = workspace.resumeAnalysis().catch(error => error); });
+    }
+    return setTimeout(callback, delay, ...args);
+  } };
+  const { workspace, adapter, saved } = fixture(t, [file], { sources, clock });
+  await bounded(workspace.ready);
+  const read = adapter.fs.readFile;
+  adapter.fs.readFile = async uri => {
+    adapter.fs.readFile = read;
+    const contents = read(uri);
+    sources.set(uri.toString(), 'void latest(void){}');
+    saved.fire({ uri });
+    return contents;
+  };
+  // A microtask loop also blocks the test timeout. Fail it synchronously.
+  const drain = workspace.drainDeferredSources.bind(workspace);
+  let checks = 0;
+  workspace.drainDeferredSources = epoch => {
+    assert.ok(++checks < 1000, 'Resume must yield to the rebuild timer');
+    return drain(epoch);
+  };
+  await bounded(workspace.reindex());
+  assert.ok(resume);
+  assert.equal(await bounded(resume), undefined);
+  assert.equal(workspace.status, 'Index ready');
+  assert.ok(workspace.index.symbols().some(symbol => symbol.name === 'latest'));
+});
+
+for (const changes of [1, 2, 3]) test(`mid-scan settings changes preserve the saved file list (changes=${changes})`, async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-rebuild-scan-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = ['first.c', 'second.c', 'third.c'].map(uri), options = { storage, macro: true };
+  const { workspace, adapter, configuration } = fixture(t, files, options);
+  await bounded(workspace.ready);
+  const read = adapter.fs.readFile;
+  let toggles = 0;
+  const toggle = () => {
+    toggles++;
+    options.macro = !options.macro;
+    configuration.fire({ affectsConfiguration: name => name === 'dynsight.smartAnalysis.macro' });
+  };
+  adapter.fs.readFile = async file => {
+    if (file === files.at(-1) && (!toggles || toggles < changes - 1)) toggle();
+    return read(file);
+  };
+  adapter.findFiles = async () => {
+    if (toggles && toggles === changes - 1) {
+      // Let the previous scan return from its last read during rediscovery.
+      await new Promise(resolve => setImmediate(resolve));
+      toggle();
+    }
+    return files;
+  };
+  await bounded(workspace.reindex());
+  await bounded(workspace.whenIdle());
+  assert.equal(toggles, changes);
+  assert.equal(workspace.sourceFiles.size, files.length);
+  await workspace.dispose();
+  const next = fixture(t, files, options).workspace;
+  await bounded(next.ready);
+  assert.equal(next.diagnostics.index.cache.restored, files.length);
+  assert.equal(next.diagnostics.index.sourceParses, 0);
+});
+
+test('Rebuild with unsaved sources stays partial and preserves the previous cache', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-rebuild-dirty-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('dirty.c'), sources = new Map([[file.toString(), 'void original(void){}']]);
+  const { workspace, adapter, saved } = fixture(t, [file], { storage, sources });
+  await bounded(workspace.ready);
+  const manifest = path.join(storage, 'analysis-cache', 'manifest.json'), previous = await readFile(manifest, 'utf8');
+  const document = { uri: file, isDirty: true, getText: () => 'void edited(void){}' };
+  adapter.textDocuments = [document];
+  await bounded(workspace.reindex());
+  assert.equal(await readFile(manifest, 'utf8'), previous);
+  assert.match(workspace.status, /Unsaved changes/);
+  assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'partial');
+  document.isDirty = false; sources.set(file.toString(), document.getText()); saved.fire(document);
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.status, 'Index ready');
+  assert.notEqual(await readFile(manifest, 'utf8'), previous);
 });
 
 test('changing the build profile during hidden Rebuild saves only the current profile', async t => {

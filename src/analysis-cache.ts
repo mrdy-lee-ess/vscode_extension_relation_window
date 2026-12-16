@@ -640,7 +640,8 @@ export class AnalysisCache {
   // A session can outlive two publications by another window. Preserve
   // immutable bytes privately before dropping the in-memory source snapshot.
   pin(scratch: string, checkpoint?: () => void) {
-    if (!this.canValidateRelations || [...this.entries.values()].some(entry => !entry.name.endsWith('.gz'))) return;
+    // Keep limited inputs resident so Re-run local can actually retry them.
+    if (!this.canValidateRelations || this.workLimited || [...this.entries.values()].some(entry => !entry.name.endsWith('.gz'))) return;
     if (!this.entries.size) return new Map<string, PinnedRecord>();
     let directory: string | undefined;
     try {
@@ -762,9 +763,11 @@ export class AnalysisCache {
   get publishedDirectory() {
     return this.canValidateRelations ? path.join(this.directory, this.manifest!.generation) : undefined;
   }
+  get workLimited() { return this.manifest?.callbackPolicy === 'work-limit'; }
   get canValidateRelations() {
-    // Recompute relationships from partial and old fixed-deadline caches while retaining IR.
-    return !this.needsRepair && this.state === 'ready' && this.manifest?.callbackPolicy === 'manual-stop' && !this.manifest.retryable;
+    // Fixed work limits repeat on identical inputs. Interruptions and missing records still need a new pass.
+    return !this.needsRepair && this.state === 'ready' && !!this.manifest && !this.manifest.retryable &&
+      (this.manifest.callbackPolicy === 'manual-stop' || this.workLimited);
   }
   matches(uris: string[]) {
     return this.canValidateRelations && uris.length === this.entries.size &&
@@ -813,8 +816,11 @@ export class AnalysisCache {
         if (seen.has(fileKey(record.raw)) || seen.size >= maxIndexEntries || fileKey(record.derived) !== fileKey(record.raw) || record.derived.text !== record.raw.text)
           throw new Error('Invalid analysis cache generation');
         seen.add(fileKey(record.raw));
-        retryable ||= record.derived.callbackDiagnostics?.some(detail => ['cancelled', 'time', 'memory', 'work'].includes(detail.kind)) ?? false;
-        retryable ||= record.derived.issues.some(issue => /analysis cancelled|memory budget|analysis (?:time )?budget|work limit/i.test(issue));
+        const { callbackDiagnostics, issues } = record.derived;
+        retryable ||= callbackDiagnostics?.some(detail => ['cancelled', 'time', 'memory'].includes(detail.kind)) ?? false;
+        retryable ||= issues.some(issue => /analysis cancelled|memory budget|analysis (?:time )?budget/i.test(issue));
+        if (callbackDiagnostics?.some(detail => detail.kind === 'work') || issues.some(issue => /work limit/i.test(issue)))
+          base.callbackPolicy = 'work-limit';
         const uri = fileKey(record.raw);
         if (Buffer.byteLength(uri) > maxEntryUriBytes) { skipped++; continue; }
         const name = hash(uri) + '.jsonl.gz', source = hash(record.raw.text);

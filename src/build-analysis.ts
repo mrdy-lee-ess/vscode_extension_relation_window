@@ -75,7 +75,9 @@ export class BuildAnalysis {
     this.disk = await AnalysisCache.open(directory, fingerprintBuildInput([key, 'conditional-includes-v5']));
     this.restored.clear();
   }
-  cachedDerived(files: FileAnalysis[]) {
+  cachedDerived(files: FileAnalysis[], restoreLimited = false) {
+    // prepare() can reload limited facts from disk even during a manual retry.
+    if (this.disk?.workLimited && !restoreLimited) return;
     return this.disk?.matches(files.map(fileKey)) && files.every(file => this.restored.get(fileKey(file))?.raw === file)
       ? files.map(file => this.restored.get(fileKey(file))!.derived) : undefined;
   }
