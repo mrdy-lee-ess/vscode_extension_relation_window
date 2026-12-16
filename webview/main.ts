@@ -886,8 +886,8 @@ window.addEventListener('message', event => {
   if (event.data?.type === 'symbolSearchResults' && !contextOnly) showSymbolMatches(event.data.requestId, event.data.results, event.data.unavailable);
   if (event.data?.type === 'mascotAvailability') {
     const { available, enabled, automatic, guide } = event.data;
-    mascot?.setAvailable(available === true && automatic !== false);
-    salgu?.enable(enabled === true && guide !== false, available === true);
+    mascot?.setAvailable(available === true && enabled === true && automatic !== false);
+    salgu?.enable(guide === true, available === true);
   }
   if (event.data?.type === 'salguResult') salgu?.result(event.data);
   if (event.data?.type === 'diagnostics') { diagnostics?.update(event.data.diagnostics); renderCopilot(event.data.diagnostics?.copilot); renderLocal(event.data.diagnostics); }

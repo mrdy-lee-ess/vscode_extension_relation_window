@@ -244,21 +244,21 @@
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Show Salgu in the Relation view. Turn this off to hide Salgu and the code guide."
+          "description": "Show the animated Salgu character in the Relation view."
         },
         "dynsight.salgu.automatic": {
           "order": 13,
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Let Salgu visit every 3–7 minutes while the Relation view is active. Turn this off to use the Salgu button on demand."
+          "description": "Let Salgu visit every 3–7 minutes while the Relation view is active. The Code Guide remains available from the Relation header."
         },
         "dynsight.salgu.codeGuide": {
           "order": 14,
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Let Salgu answer questions about the selected symbol using only the local index. No AI requests are sent."
+          "description": "Enable the Code Guide for the selected symbol. It uses the local index and sends no AI requests."
         },
         "dynsight.include": {
           "order": 20,
