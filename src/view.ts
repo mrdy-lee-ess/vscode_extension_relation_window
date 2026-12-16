@@ -500,7 +500,8 @@ export class RelationView implements vscode.Disposable {
     // Keys encode each path component, including direction and repeated symbols.
     let current: GraphNode | undefined = node;
     while (current && current.key !== last?.key) {
-      if (current.kind !== 'function' || (current.key !== 'root' && !current.sites.some(isCallSite))) return;
+      // A function path can cross callback references and end at a declaration.
+      if (current.kind !== 'function') return;
       const definition = current.definitionCandidates?.length ? undefined : current.symbolId;
       const id = current === node && target ? target : definition ?? nodePreviewId(current);
       const selected = id && this.locations.get(id);
@@ -921,7 +922,7 @@ export class RelationView implements vscode.Disposable {
       case 'preview': {
         if (typeof m.id !== 'string' || !this.locations.has(m.id)) return;
         const node = typeof m.key === 'string' && this.nodes.get(m.key);
-        if (node && node.sites.some(site => site.id === m.id && isCallSite(site))) {
+        if (node && node.kind === 'function' && node.sites.some(site => site.id === m.id)) {
           this.selectedNodeKey = node.key;
           this.recordJourney(node, m.id);
         }

@@ -794,7 +794,7 @@ function renderJourney(state: ViewState, graphChanged: boolean) {
   if (!graphChanged && !changed) return;
   const visited = new Set(steps.map(step => step.key));
   const branches: HTMLElement[] = [];
-  for (const title of Array.from(graph.querySelectorAll<HTMLElement>('.call-link > .node > .node-title'))) {
+  for (const title of Array.from(graph.querySelectorAll<HTMLElement>('.children > .branch > .node > .node-title'))) {
     const branch = title.closest<HTMLElement>('.branch')!;
     const traversed = visited.has(title.dataset.key!);
     branch.classList.toggle('journey-link', traversed);

@@ -189,7 +189,7 @@ button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 }
 .journey-stem { position: absolute; left: -24px; width: 4px; pointer-events: none; background: var(--journey); z-index: 1; }
 .left-branches .journey-stem { left: auto; right: -24px; }
-.journey-link > .node::before { background: var(--journey); height: 14px; width: 10px; }
+.journey-link.call-link > .node::before { background: var(--journey); height: 14px; width: 10px; }
 .code { overflow: auto; flex: 1; padding: 12px 0; font: 12px/1.8 var(--vscode-editor-font-family, Menlo, Consolas, monospace); }.code-line { cursor: pointer; display: flex; width: max-content; min-width: 100%; white-space: pre; }.line-number { position: sticky; left: 0; flex: 0 0 46px; text-align: right; padding-right: 14px; color: var(--muted); background: var(--bg); user-select: none; }.source { padding-right: 20px; }.highlight { background: var(--selection); }.highlight .line-number { color: var(--accent); }
 .empty { padding: 28px 20px; color: var(--muted); line-height: 1.8; }.candidates:not(:empty) { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--border); }.candidates label { flex-shrink: 0; }.candidates select { min-width: 0; flex: 1; }
 .callback-candidates { flex-wrap: wrap; }.callback-note { flex-basis: 100%; overflow-wrap: anywhere; }

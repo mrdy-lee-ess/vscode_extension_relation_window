@@ -133,7 +133,49 @@ test('call journey follows exact deep branches in both directions and rejects st
   } finally { h.view.dispose(); }
 });
 
-test('call journey distinguishes recursive occurrences and ignores plain references', async () => {
+test('call journey follows callback references through the last function and its sibling declaration', async () => {
+  const h = await harness();
+  try {
+    await h.update([
+      'void apply(void);',
+      'void bind(void (*callback)(void));',
+      'void analyze(void){}',
+      'void on_data(void){analyze();}',
+      'void apply(void){bind(on_data);}',
+      'void configure(void){apply();}',
+      'void start(void){bind(configure);}'
+    ].join('\n'));
+    h.view.state.mode = 'references'; h.view.state.depth = 4; await h.root('analyze');
+    const visit = (node: any) => h.view.handleMessage({ type: 'selectNode', key: node.key });
+    const names = () => Array.from(h.view.state.journey, (step: any) => step.name);
+    await visit(h.node('on_data'));
+    await visit(h.node('start'));
+    assert.deepEqual(names(), ['analyze', 'on_data', 'apply', 'configure', 'start']);
+    const declaration = h.node('apply').children.find((n: any) => n.definition === false);
+    await visit(declaration);
+    const step = h.view.state.journey.at(-1);
+    assert.equal(step.key, declaration.key);
+    assert.equal(step.location.line, 0);
+    const apply = h.view.state.journey[2];
+    await h.view.handleMessage({ type: 'previewJourney', index: 2, key: apply.key, id: apply.id });
+    assert.equal(h.view.state.context.location.line, 4);
+  } finally { h.view.dispose(); }
+});
+
+test('call journey records a function reference selected in the details popup', async () => {
+  const h = await harness();
+  try {
+    await h.update('void A(void){}\nvoid bind(void (*fn)(void));\nvoid setup(void){bind(A);}');
+    h.view.state.mode = 'references'; await h.root();
+    const { key, sites } = h.node('setup');
+    assert.equal(sites[0].kind, 'reference');
+    await h.view.handleMessage({ type: 'preview', key, id: sites[0].id });
+    assert.equal(h.view.state.journey?.at(-1).key, key);
+    assert.equal(h.view.state.context.location.start, sites[0].location.start);
+  } finally { h.view.dispose(); }
+});
+
+test('call journey distinguishes recursive occurrences and ignores variable references', async () => {
   const h = await harness();
   try {
     await h.update('void A(void){A();} void (*fp)(void) = A;');

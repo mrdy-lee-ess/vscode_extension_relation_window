@@ -1297,7 +1297,16 @@ try {
   await unevaluated.locator('.node-title').press('Space');
   assert.equal(await popup.locator('.site-kind').textContent(), 'Reference');
   await page.keyboard.press('Escape');
-  await configure({ graph: fixture.macroReferences });
+  const compute = fixture.evaluationGraph.root;
+  const referenceSteps = [compute, compute.children.find(n => n.name === 'unevaluated')]
+    .map(({ name, key, symbolId, location }) => ({ name, key, id: symbolId, location }));
+  await configure({ journey: referenceSteps, journeyIndex: 1 });
+  const traversedReference = await connector(unevaluated);
+  assert.equal(traversedReference.width, 4, 'the journey continues across a plain function reference');
+  assert.equal(traversedReference.direction, 0, 'a visited reference still has no call arrow');
+  assert.equal(await unevaluated.locator('..').locator(':scope > .journey-stem').count(), 1);
+  assert.equal((await connector(page.locator('[data-node-name="actual"]'))).width, 2, 'unvisited sibling stays thin');
+  await configure({ graph: fixture.macroReferences, journey: undefined, journeyIndex: undefined });
   const macroCaller = page.locator('[data-node-name="outgoing"]');
   assert.equal((await connector(macroCaller)).style, 'dashed', 'unexpanded macros use the same line in References and Callees');
   await macroCaller.locator('.node-title').press('Space');
