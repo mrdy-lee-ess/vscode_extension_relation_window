@@ -1,4 +1,4 @@
-import { closeSync, constants, copyFileSync, linkSync, openSync, readSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, linkSync, openSync, readSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { deserialize, serialize } from 'node:v8';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -58,12 +58,12 @@ export function recordsFromPacket<K extends Field>(packet: Packet, field: K, sto
 }
 
 function queryPacket(packet: Packet, source?: Block) {
-  const { uri, context, projectScoped, includes, systemIncludes } = packet;
+  const { uri, context, projectScoped, includes, systemIncludes, includeSites, guard } = packet;
   // The host view keeps this snapshot file alive while the revision is active.
   const navigation = !source ? packet.navigation : { ...packet.navigation, source: {
     offset: source.offset, bytes: source.bytes, portable: !!source.portable, snapshotPath: source.file.filename
   } };
-  return JSON.stringify({ uri, projectScoped, includes, systemIncludes, navigation, issues: [],
+  return JSON.stringify({ uri, projectScoped, includes, systemIncludes, includeSites, guard, navigation, issues: [],
     text: navigation.source ? '' : packet.text, symbols: packet.symbols, references: packet.references,
     functionArguments: packet.functionArguments, callbackRegistrations: packet.callbackRegistrations,
     context: context && { ...context, prepared: { key: context.key, uri, text: '', maskedText: '',
@@ -144,6 +144,7 @@ export class NavigationPages {
   });
   private cleanup = () => this.dispose();
 
+  get scratchMissing() { return !!this.directory && !existsSync(this.directory); }
   sourceFor(file: FileAnalysis) { return this.tables.get(file)?.source; }
 
   pack(file: FileAnalysis, store?: SearchStore, borrow = false, sourceFrom?: FileAnalysis) {

@@ -1,5 +1,5 @@
 import type { Access, GraphNode, Kind } from '../src/model';
-import type { ViewState } from '../src/view-state';
+import type { SymbolSearchResult, ViewState } from '../src/view-state';
 import { nodePreviewId, canExpandNode } from '../src/view-state';
 import type { Diagnostics } from '../src/diagnostics';
 import type { SlotSummary } from '../src/relation-slots';
@@ -9,6 +9,7 @@ import { createDiagnostics } from './diagnostics';
 import { createLocalProgress } from './local-progress';
 import { createCallbackActions } from './callback-actions';
 import { createIdleMascot } from './idle-mascot';
+import { createSalguGuide } from './salgu-guide';
 declare const __EXTENSION_VERSION__: string;
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void };
 const api = acquireVsCodeApi();
@@ -45,6 +46,66 @@ graph.addEventListener('dblclick', event => {
 const graphHeader = el('div', 'pane-heading');
 const candidates = el('div', 'candidates');
 const footer = el('footer');
+const buildPanel = el('dialog', 'build-panel');
+buildPanel.setAttribute('aria-label', 'Build configuration');
+const buildHeading = el('div', 'diagnostics-heading');
+buildHeading.append(el('strong', '', 'Build configuration'), button('Close', () => buildPanel.close()));
+const buildBody = el('div');
+buildPanel.append(buildHeading, buildBody);
+if (!contextOnly) document.body.append(buildPanel);
+let buildSignature = '';
+function renderBuild(state: ViewState) {
+  const maps = state.linkMaps, config = state.buildStatus;
+  const active = maps?.files.find(file => file.uri === maps.active);
+  const compiler = config?.selected && config.resolved + config.unresolved > 0;
+  let label = 'None';
+  if (maps?.scanning) label = 'Scanning…';
+  else if (active) label = active.path.split(/[\\/]/).pop()!;
+  else if (maps && maps.mode !== 'auto' && maps.mode !== 'off') label = 'MAP unavailable';
+  else if (maps?.mode !== 'off' && maps?.files.some(file => file.valid)) label = 'Choose MAP';
+  else if (config?.state === 'discovering') label = 'Checking…';
+  else if (config?.state === 'error' || (config?.selected && !compiler)) label = 'Failed';
+  else if (compiler) label = config.state === 'partial' ? 'Partial' : config.label;
+  const control = button(`Build · ${label}`, () => buildPanel.showModal(), 'Inspect build evidence and choose a configuration');
+  control.className = 'build-button';
+  control.setAttribute('aria-haspopup', 'dialog');
+  footer.append(control);
+  const signature = JSON.stringify([maps, config, state.buildMatch, state.skipInactive]);
+  if (signature === buildSignature) return;
+  buildSignature = signature;
+  const select = (value: string) => send('selectLinkMap', { value });
+  const summary = active ? `${maps?.mode === 'auto' ? 'Auto-selected' : 'Selected'} · ${label}` :
+    maps?.scanning ? 'Looking for linker maps…' : maps?.message ?? 'No MAP selected.';
+  buildBody.replaceChildren(el('div', 'build-summary', summary));
+  if (state.buildMatch) buildBody.append(el('div', 'build-evidence', state.buildMatch));
+  buildBody.append(el('p', 'muted', 'Dynsight reads existing files without running a build. A GNU ld MAP and matching .d files can resolve duplicate function definitions.'));
+  const actions = el('div', 'build-actions');
+  actions.append(button('Browse MAP…', () => select('browse')), button('Rescan', () => send('rescanLinkMaps')));
+  if (maps?.mode !== 'auto') actions.append(button('Use automatic selection', () => select('auto')));
+  if (maps?.mode !== 'off') actions.append(button('Disable MAP', () => select('off')));
+  buildBody.append(actions);
+  for (const file of maps?.files ?? []) {
+    const row = el('div', 'build-entry'), name = el('div');
+    name.append(el('div', '', file.path), el('div', 'muted', file.detail));
+    row.append(name);
+    if (file === active) row.append(el('strong', 'build-active', 'Active'));
+    else if (file.valid) row.append(button('Apply', () => select(file.uri), `Apply ${file.path}`));
+    buildBody.append(row);
+  }
+  const details = el('div', 'build-compiler');
+  details.append(el('strong', '', 'Compiler settings (optional)'));
+  const result = config?.selected && config.state !== 'discovering' ? !compiler
+    ? 'No compile commands found. Choose a current compile_commands.json for this workspace.'
+    : `${config.resolved} resolved · ${config.unresolved} unresolved · ${config.state}` : '';
+  const name = config && !config.selected && (config.state === 'ready' || config.state === 'partial')
+    ? `No compiler settings selected · ${config.candidates} entries found${config.state === 'partial' ? ' · Discovery incomplete' : ''}` : config?.label;
+  details.append(el('div', '', name ?? 'Checking compiler settings…'));
+  if (result) details.append(el('div', 'muted', result));
+  if (!state.skipInactive) details.append(el('div', '', 'Enable Skip inactive branches to use compiler conditions.'));
+  details.append(button('Choose compiler settings…', () => { buildPanel.close(); send('selectBuildConfiguration'); },
+    'Select a Makefile, build script or compile_commands.json for defines and include paths'));
+  buildBody.append(details);
+}
 const local = createLocalProgress(send);
 const localProgress = local.element;
 const renderLocal = local.update;
@@ -72,7 +133,7 @@ function renderCopilot(ai: Diagnostics['copilot']) {
   if (ai.excluded) copilotProgress.append(el('span', 'muted', `Excluded by path: ${ai.excluded}`));
   if (total) copilotProgress.append(el('span', 'muted', `Candidates: ${ai.candidates} · No candidate in supplied context: ${ai.notFound} · Context limited: ${ai.contextLimited}`));
   copilotProgress.title = 'Coverage of detected callback sites in the current saved index. Failed sites remain pending. Processing every site does not prove every runtime target was found.';
-  if (ready && !total && ai.excluded) copilotProgress.title = 'Callback sites exist outside the AI scope. Check Smart Analysis Include and Exclude. No AI requests were sent.';
+  if (ready && !total && ai.excluded) copilotProgress.title = 'Callback sites exist outside the AI scope. Check Include and Exclude. No AI requests were sent.';
   if (ai.state === 'analyzing' || ai.automatic) stop();
 }
 const divider = el('div', 'divider'); divider.tabIndex = 0;
@@ -85,7 +146,8 @@ divider.onpointermove = event => { if (divider.hasPointerCapture(event.pointerId
 divider.onpointerup = event => divider.releasePointerCapture(event.pointerId);
 divider.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); resize(split + (event.key === 'ArrowLeft' ? -3 : 3)); } };
 relation.append(graphHeader, candidates, graph);
-const mascot = contextOnly ? undefined : createIdleMascot(relation);
+const salgu = contextOnly ? undefined : createSalguGuide(send);
+const mascot = contextOnly ? undefined : createIdleMascot(relation, salgu?.open);
 panes.append(context, divider, relation);
 if (contextOnly) app.append(context); else app.append(toolbar, panes, footer);
 let signature: string | undefined = '', previewSignature: string | undefined = '';
@@ -425,11 +487,120 @@ goToPin.setAttribute('aria-label', 'Go to pinned symbol'); goToPin.hidden = true
 const skipLabel = el('label', 'skip'); const skip = el('input'); skip.type = 'checkbox';
 skipLabel.title = 'Skip branches disabled by literal #if/#elif 0 or 1. Macro conditions (#ifdef, #ifndef, defined) are kept; #define and #undef are not evaluated.';
 skip.onchange = () => send('skip', { value: skip.checked }); skipLabel.append(skip, document.createTextNode('Skip inactive branches'));
-const userGuide = button('Help · 사용법', () => send('help'), '한국어 / English · Quick start, settings and troubleshooting · 오프라인 사용 설명서');
+const userGuide = button('Help', () => send('help'), '한국어 / English · Quick start, settings and troubleshooting · 오프라인 사용 설명서');
+userGuide.setAttribute('aria-label', 'Help · 사용법');
 userGuide.classList.add('user-guide');
+const toolbarHelp = el('div', 'toolbar-help');
+const symbolInput = el('input', 'symbol-search-input');
+symbolInput.placeholder = 'Search functions and variables…';
+symbolInput.maxLength = 256;
+symbolInput.autocomplete = 'off'; symbolInput.spellcheck = false;
+symbolInput.setAttribute('role', 'combobox');
+symbolInput.setAttribute('aria-label', 'Search symbols');
+symbolInput.setAttribute('aria-autocomplete', 'list');
+symbolInput.setAttribute('aria-expanded', 'false');
+const searchPopup = el('div', 'symbol-search-popup'); searchPopup.hidden = true;
+const searchStatus = el('div', 'symbol-search-status'); searchStatus.setAttribute('role', 'status');
+const searchOptions = el('div'); searchOptions.id = 'symbol-search-results';
+searchOptions.setAttribute('role', 'listbox'); searchOptions.setAttribute('aria-label', 'Matching symbols');
+symbolInput.setAttribute('aria-controls', searchOptions.id);
+toolbarHelp.append(userGuide, symbolInput);
+searchPopup.append(searchStatus, searchOptions);
+let searchRequest = 0, activeMatch = 0;
+let searchTimer: ReturnType<typeof setTimeout>;
+let symbolSearchActive = true;
+let preferredSymbol: string | undefined;
+function positionSearchPopup() {
+  const field = symbolInput.getBoundingClientRect(), panel = panes.getBoundingClientRect();
+  const gap = 4;
+  const spaceAbove = field.top - gap, spaceBelow = Math.min(panel.bottom, innerHeight) - field.bottom - gap;
+  const contentHeight = searchPopup.scrollHeight + searchPopup.offsetHeight - searchPopup.clientHeight;
+  const above = spaceBelow < Math.min(spaceAbove, contentHeight);
+  searchPopup.classList.toggle('above', above);
+  searchPopup.style.top = `${(above ? field.top - gap : field.bottom + gap) - panel.top}px`;
+  searchPopup.style.setProperty('--symbol-search-left', `${field.left - panel.left}px`);
+  searchPopup.style.setProperty('--symbol-search-space', `${Math.max(0, above ? spaceAbove : spaceBelow)}px`);
+}
+function clearSymbolMatches() {
+  clearTimeout(searchTimer); searchRequest++;
+  searchOptions.replaceChildren(); searchPopup.hidden = true;
+  symbolInput.setAttribute('aria-expanded', 'false'); symbolInput.removeAttribute('aria-activedescendant');
+}
+function requestSymbols(preserveSelection = false) {
+  const selected = searchOptions.children[activeMatch] as HTMLButtonElement | undefined;
+  preferredSymbol = preserveSelection ? selected?.dataset.symbolId ?? preferredSymbol : undefined;
+  clearSymbolMatches();
+  const query = symbolInput.value.trim(), requestId = searchRequest;
+  if (!query) return;
+  searchPopup.hidden = false;
+  searchStatus.textContent = symbolSearchActive ? 'Searching symbols…' : 'Search resumes when Dynsight is active.';
+  positionSearchPopup();
+  if (!symbolSearchActive) return;
+  searchTimer = setTimeout(() => send('searchSymbols', { requestId, query }), 120);
+}
+function highlightSearchMatch(index: number) {
+  searchOptions.children[activeMatch]?.setAttribute('aria-selected', 'false');
+  activeMatch = index;
+  const option = searchOptions.children[activeMatch];
+  option.setAttribute('aria-selected', 'true'); symbolInput.setAttribute('aria-activedescendant', option.id);
+}
+function showSymbolMatches(requestId: number, results: SymbolSearchResult[], unavailable: boolean) {
+  if (requestId !== searchRequest) return;
+  searchStatus.textContent = unavailable ? 'Symbol search is temporarily unavailable.' : results.length ? '' : 'No matching functions or variables.';
+  searchOptions.replaceChildren(...results.map((result, index) => {
+    const option = button('', () => {
+      clearSymbolMatches();
+      send('openSearchSymbol', { requestId, id: result.id });
+    }, `${result.name} · ${result.path}:${result.line + 1}`);
+    option.onmousedown = event => event.preventDefault();
+    option.className = 'symbol-search-option'; option.id = `symbol-match-${index}`; option.tabIndex = -1;
+    option.dataset.symbolId = result.id;
+    option.setAttribute('role', 'option'); option.setAttribute('aria-selected', 'false');
+    option.append(el('span', 'symbol-name', result.name), el('span', 'muted', `${kindNames[result.kind]} ${result.definition ? 'definition' : 'declaration'}`),
+      el('span', 'symbol-search-path muted', `${result.path}:${result.line + 1}`));
+    return option;
+  }));
+  positionSearchPopup();
+  symbolInput.setAttribute('aria-expanded', String(results.length > 0));
+  const selected = preferredSymbol ? results.findIndex(result => result.id === preferredSymbol) : 0;
+  activeMatch = -1;
+  if (results.length && selected >= 0) {
+    highlightSearchMatch(selected);
+    searchOptions.children[selected].scrollIntoView({ block: 'nearest' });
+  }
+}
+symbolInput.oninput = symbolInput.onfocus = () => requestSymbols();
+symbolInput.onclick = () => { if (searchPopup.hidden) requestSymbols(); };
+app.addEventListener('focusout', event => {
+  const next = event.relatedTarget as Node | null;
+  if (!searchPopup.hidden && next !== symbolInput && !searchPopup.contains(next)) clearSymbolMatches();
+});
+document.addEventListener('pointerdown', event => {
+  const target = event.target as Node;
+  if (!searchPopup.hidden && target !== symbolInput && !searchPopup.contains(target)) clearSymbolMatches();
+});
+window.addEventListener('resize', () => { if (!searchPopup.hidden) positionSearchPopup(); });
+symbolInput.onkeydown = event => {
+  if (event.isComposing) return;
+  if (searchPopup.hidden) {
+    if (event.key === 'ArrowDown' && symbolInput.value.trim()) { event.preventDefault(); requestSymbols(); }
+    return;
+  }
+  if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); clearSymbolMatches(); return; }
+  const count = searchOptions.children.length;
+  if (count && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+    event.preventDefault();
+    const step = event.key === 'ArrowDown' ? 1 : -1;
+    highlightSearchMatch(activeMatch < 0 ? (step > 0 ? 0 : count - 1) : (activeMatch + step + count) % count);
+    searchOptions.children[activeMatch].scrollIntoView({ block: 'nearest' });
+  } else if (count && activeMatch >= 0 && event.key === 'Enter') {
+    event.preventDefault(); (searchOptions.children[activeMatch] as HTMLButtonElement).click();
+  }
+};
 toolbar.append(brand, mode, depth, lock, symbolSlots, goToPin, skipLabel, button('Rebuild index', () => send('refresh')),
   button('Settings', () => send('settings'), 'Configure layout, sorting, call graph direction and analysis scope'),
-  userGuide);
+  toolbarHelp);
+panes.prepend(searchPopup);
 let variableMode: boolean | undefined;
 let candidateSignature: string | undefined;
 function renderContext(preview: ViewState['context']) {
@@ -515,12 +686,15 @@ function render(state: ViewState) {
       }
     }
     if (choices.length) {
-      const label = el('label', '', `${choices.length} ${state.callback ? (choices.length === 1 ? 'candidate' : 'candidates') : 'definitions'}`); label.htmlFor = 'definition-choice';
-      const choice = el('select'); choice.id = 'definition-choice'; choice.setAttribute('aria-label', state.callback ? 'Select callback target' : 'Select definition');
+      const hasDeclarations = !state.callback && choices.some(candidate => candidate.definition === false);
+      const noun = state.callback || hasDeclarations ? 'candidate' : 'definition';
+      const label = el('label', '', `${choices.length} ${noun}${choices.length === 1 ? '' : 's'}`); label.htmlFor = 'definition-choice';
+      const choice = el('select'); choice.id = 'definition-choice'; choice.setAttribute('aria-label', state.callback ? 'Select callback target' : hasDeclarations ? 'Select symbol' : 'Select definition');
       const placeholder = el('option', '', state.callback ? 'Select a callback target' : 'Select a file'); placeholder.value = ''; placeholder.disabled = true; placeholder.selected = true;
       choice.append(placeholder);
       for (const candidate of choices) {
-        const option = el('option', '', `${state.callback ? candidate.name + ' · ' : ''}${decodeURIComponent(candidate.location.uri).replace(/^file:\/\//, '')}:${candidate.location.line + 1}`);
+        const form = hasDeclarations ? (candidate.definition ? 'definition · ' : 'declaration · ') : '';
+        const option = el('option', '', `${state.callback ? candidate.name + ' · ' : form}${decodeURIComponent(candidate.location.uri).replace(/^file:\/\//, '')}:${candidate.location.line + 1}`);
         option.value = candidate.id; choice.append(option);
       }
       choice.onchange = () => send('choose', { id: choice.value });
@@ -528,6 +702,11 @@ function render(state: ViewState) {
     }
   }
   graphHeader.replaceChildren(el('strong', '', 'Relation'), el('span', 'muted', state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? 'Select a symbol'));
+  if (state.buildMatch) {
+    const match = el('span', 'build-match', state.buildMatch);
+    match.title = state.buildMatch; graphHeader.append(match);
+  }
+  if (salgu) graphHeader.append(salgu.trigger);
   if (state.graph) graphHeader.dataset.rootName = state.graph.root.name; else delete graphHeader.dataset.rootName;
   const nextRoot = state.graph?.root.symbolId;
   const rootChanged = nextRoot !== rootKey;
@@ -536,6 +715,7 @@ function render(state: ViewState) {
   currentDirection = direction;
   if (rootChanged) { rootKey = nextRoot; finishDrag(); }
   const next = JSON.stringify([state.graph, direction, state.callback]);
+  salgu?.update(state, next !== signature);
   if (next !== signature) {
     const key = (document.activeElement as HTMLElement)?.dataset.key;
     hideDetails(); closeOptions();
@@ -560,7 +740,7 @@ function render(state: ViewState) {
     }
     else graph.append(el('div', 'empty', state.callback
       ? state.callback.targets.length ? 'Select a callback target above to explore its relations. Candidates do not prove runtime execution.' : 'No callback targets resolved at this call. Check analysis scope and notices; the pointer value may be unknown.'
-      : state.candidates.length ? 'Select a definition above to show its references.' : 'Click a function or variable name in C source to show its references.'));
+      : state.candidates.length ? 'Select a symbol above to show its references.' : 'Click a function or variable name in C source to show its references.'));
     positionGraph();
     if (rootChanged || directionChanged) resetGraphPosition();
     if (key) (Array.from(graph.querySelectorAll<HTMLButtonElement>('.node-title')).find(b => b.dataset.key === key) ?? graph).focus({ preventScroll: true });
@@ -585,24 +765,41 @@ function render(state: ViewState) {
   indexStatus.title = indexStatus.textContent ?? '';
   footer.replaceChildren(indexStatus);
   footer.append(localProgress); renderLocal(state.diagnostics);
-  if (state.buildStatus && (state.buildStatus.candidates || state.buildStatus.state === 'error' || state.buildStatus.state === 'partial')) {
-    const build = button('Build', () => send('selectBuildConfiguration'), `${state.buildStatus.label} · ${state.buildStatus.state}\nCommands: ${state.buildStatus.resolved} resolved · ${state.buildStatus.unresolved} unresolved`);
-    footer.append(build);
-  }
+  if (state.linkMaps || state.buildStatus) renderBuild(state);
   footer.append(copilotProgress); renderCopilot(state.diagnostics?.copilot);
   diagnostics?.update(state.diagnostics, state);
   if (state.issues.length) {
     const details = el('details', 'warning'); details.append(el('summary', '', `Analysis notices: ${state.issues.length}`), el('pre', '', state.issues.slice(0, 100).join('\n'))); footer.append(details);
   }
-  if (state.graph?.truncated) footer.append(el('span', 'warning', 'Limited to 300 nodes'));
+  if (state.graph?.truncated) {
+    const omitted = state.graph.omittedDirect;
+    const detail = omitted ? ' · Hidden direct ' + Object.entries(omitted).map(([side, count]) => `${side} ${count}`).join(', ') : '';
+    footer.append(el('span', 'warning', 'Limited to 300 nodes' + detail));
+  }
   footer.append(el('span', 'footer-shortcuts muted', 'Backspace Undo · Space Details · → Expand · ← Collapse · Shift+→ Levels · Enter Open source'));
   footer.append(button('Diagnostics', () => diagnostics?.open(), 'Show memory measurements for a screenshot'));
+  if (!searchPopup.hidden) positionSearchPopup();
 }
 window.addEventListener('message', event => {
-  if (event.data?.type === 'mascotAvailability') mascot?.setAvailable(event.data.available === true);
+  if (event.data?.type === 'checkPanel' && !contextOnly && toolbar.isConnected && graph.isConnected) {
+    send('panelStatus', { panel: document.body.dataset.panel, request: event.data.request,
+      root: graph.querySelector(':scope > .branch > .node > .node-title .symbol-name')?.textContent });
+  }
+  if (event.data?.type === 'symbolSearchIndex' && !contextOnly) {
+    symbolSearchActive = event.data.active === true;
+    if (!searchPopup.hidden) requestSymbols(true);
+  }
+  if (event.data?.type === 'symbolSearchResults' && !contextOnly) showSymbolMatches(event.data.requestId, event.data.results, event.data.unavailable);
+  if (event.data?.type === 'mascotAvailability') {
+    const { available, enabled, automatic, guide } = event.data;
+    mascot?.setAvailable(available === true && enabled === true && automatic !== false);
+    salgu?.enable(guide === true, available === true);
+  }
+  if (event.data?.type === 'salguResult') salgu?.result(event.data);
   if (event.data?.type === 'diagnostics') { diagnostics?.update(event.data.diagnostics); renderCopilot(event.data.diagnostics?.copilot); renderLocal(event.data.diagnostics); }
   if (event.data?.type === 'state' && !contextOnly) render(event.data.state);
   if (event.data?.type === 'revealRoot' && !contextOnly && event.data.id === rootKey) revealRoot();
   if (event.data?.type === 'context' && contextOnly) renderContext(event.data.context);
 });
-send(contextOnly ? 'readyContext' : 'ready');
+document.getElementById('loading')?.remove();
+send(contextOnly ? 'readyContext' : 'ready', { panel: document.body.dataset.panel });

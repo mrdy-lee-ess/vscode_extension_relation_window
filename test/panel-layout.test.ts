@@ -4,6 +4,7 @@ import { buildSync } from 'esbuild';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import path from 'node:path';
+import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
 import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 
@@ -34,16 +35,177 @@ function harness(layout = 'combined') {
   return { view, index, commands, errors, copied, set, update, pause: (value?: () => Promise<void>) => { pause = value; } };
 }
 
-test('changing Salgu visibility immediately updates the open Relation view', () => {
-  const h = harness(), available: boolean[] = [];
-  h.view.webview = { visible: true, webview: { postMessage: (message: { type: string; available: boolean }) => {
-    if (message.type === 'mascotAvailability') available.push(message.available);
+test('Salgu visibility and automatic appearances update independently in the open Relation view', () => {
+  const h = harness(), states: boolean[][] = [];
+  h.view.webview = { visible: true, webview: { postMessage: (message: any) => {
+    if (message.type === 'mascotAvailability') states.push([message.available, message.enabled, message.automatic, message.guide]);
   } } };
   try {
     h.view.publishMascotAvailability();
+    h.set('salgu.automatic', false);
+    h.set('salgu.codeGuide', false);
     h.set('salgu.enabled', false);
+    h.view.webview.visible = false;
     h.set('salgu.enabled', true);
-    assert.deepEqual(available, [true, false, true]);
+    assert.deepEqual(states, [[true, true, true, true], [true, true, false, true], [true, true, false, false],
+      [true, false, false, false], [false, true, false, false]]);
+  } finally { h.view.dispose(); }
+});
+
+async function salguHarness() {
+  const h = harness(), replies: any[] = [], opened: number[] = [];
+  const parser = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm'));
+  const file = parser.analyze('file:///demo.c', 'int count;\nvoid leaf(void){}\nvoid run(void) {\n leaf();\n unknown();\n count = 5;\n count++;\n int tmp = count;\n}');
+  const symbol = (name: string) => file.symbols.find(s => s.name === name)!;
+  h.view.webview = { visible: true, webview: { postMessage: (message: any) => {
+    if (message.type === 'salguResult') replies.push(structuredClone(message));
+  } } };
+  h.view.openSource = async (location: { line: number }) => opened.push(location.line);
+  const query = async (question: string, requestId: number, rootId = h.view.root.id) => {
+    await h.view.handleMessage({ type: 'salguQuery', question, requestId, rootId });
+    return replies.find(reply => reply.requestId === requestId);
+  };
+  const open = (requestId: number, index = 0) => h.view.handleMessage({ type: 'salguOpen', requestId, index, rootId: h.view.root.id });
+  h.index.update(file);
+  return { ...h, file, symbol, query, open, opened, replies };
+}
+
+test('Code Guide can find and open source locations with the Salgu animation disabled', async () => {
+  const h = await salguHarness();
+  try {
+    await h.view.setRoot(h.symbol('run'));
+    await h.query('callees', 1);
+    h.set('salgu.enabled', false);
+    await h.open(1);
+    const reply = await h.query('callees', 2);
+    assert.deepEqual(reply.items[0], { name: 'leaf', path: h.file.uri, line: 4, candidate: false });
+    await h.open(2);
+    assert.deepEqual(h.opened, [3, 3]);
+  } finally { h.view.dispose(); }
+});
+
+test('Salgu answers from direct sites and local candidates without changing the displayed graph', async () => {
+  const h = await salguHarness();
+  try {
+    const call = h.file.references.find(ref => ref.name === 'leaf')!;
+    const extra = (['inferred', 'ai-candidate', 'registered'] as const).map((callKind, i) => ({
+      ...call, id: callKind, callKind, targetId: h.symbol('leaf').id, location: { ...call.location, start: 100 + i, line: 10 + i }
+    }));
+    h.index.update({ ...h.file, references: [...h.file.references, ...extra] });
+    await h.view.setRoot(h.symbol('run'));
+    h.view.state.locked = true;
+    const graph = h.view.state.graph;
+    assert.deepEqual(await h.query('callees', 1), { type: 'salguResult', requestId: 1, rootId: h.symbol('run').id, truncated: false, items: [
+      { name: 'leaf', path: h.file.uri, line: 4, candidate: false },
+      { name: 'leaf', path: h.file.uri, line: 11, candidate: true },
+      { name: 'unknown', path: h.file.uri, line: 5, candidate: true },
+    ] });
+    assert.equal(h.view.state.graph, graph);
+    assert.equal(h.view.state.locked, true);
+    await h.view.setRoot(h.symbol('leaf'));
+    assert.deepEqual((await h.query('callers', 2)).items.map((item: any) => [item.name, item.line]), [['run', 4], ['run', 11]]);
+  } finally { h.view.dispose(); }
+});
+
+test('Salgu uses read/write filters including readwrite, and refuses unrelated questions and roots', async () => {
+  const h = await salguHarness();
+  try {
+    await h.view.setRoot(h.symbol('count'));
+    let requestId = 0;
+    for (const [question, lines] of [['read', [7, 8]], ['write', [6, 7]], ['references', [6, 7, 8]]] as const) {
+      assert.deepEqual((await h.query(question, ++requestId)).items.map((item: any) => item.line), lines);
+    }
+    assert.ok((await h.query('callers', 10)).unavailable);
+    assert.ok((await h.query('references', 11, h.symbol('run').id)).unavailable);
+    await h.query('read', 12);
+    h.set('salgu.codeGuide', false); await h.open(12);
+    assert.ok((await h.query('read', 13)).unavailable);
+    assert.deepEqual(h.opened, []);
+  } finally { h.view.dispose(); }
+});
+
+test('Salgu keeps locally inferred calls when the displayed graph has AI suggestions at the same site', async () => {
+  const h = await salguHarness();
+  try {
+    const call = h.file.references.find(ref => ref.name === 'leaf')!;
+    const targetId = h.symbol('leaf').id;
+    const local = { ...call, targetId, callKind: 'inferred' as const };
+    const hint = { ...local, id: 'suggestion', callKind: 'ai-candidate' as const };
+    h.index.update({ ...h.file, references: [local, hint] });
+    await h.view.setRoot(h.symbol('run'));
+    assert.equal(h.index.relations(h.symbol('run').id, 'callees')[0].callKind, 'ai-candidate');
+    assert.deepEqual((await h.query('callees', 1)).items, [{ name: 'leaf', path: h.file.uri, line: 4, candidate: true }]);
+    await h.view.setRoot(h.symbol('leaf'));
+    assert.deepEqual((await h.query('callers', 2)).items, [{ name: 'run', path: h.file.uri, line: 4, candidate: true }]);
+  } finally { h.view.dispose(); }
+});
+
+test('Salgu invalidates displayed locations when the index changes but the current graph looks the same', async () => {
+  const h = await salguHarness();
+  try {
+    await h.view.setRoot(h.symbol('run'));
+    const graph = JSON.stringify(h.view.state.graph);
+    assert.ok((await h.query('callees', 1)).items.length);
+    await h.view.refresh();
+    assert.equal(h.replies.length, 1);
+    h.index.update({ ...h.file });
+    await h.view.refresh();
+    assert.equal(JSON.stringify(h.view.state.graph), graph);
+    assert.ok(h.replies.at(-1).unavailable);
+    await h.open(1);
+    assert.deepEqual(h.opened, []);
+  } finally { h.view.dispose(); }
+});
+
+test('Salgu caps displayed locations after filtering out callback registrations', async () => {
+  const h = await salguHarness();
+  try {
+    const call = h.file.references.find(ref => ref.name === 'leaf')!;
+    const many = Array.from({ length: 61 }, (_, i) => ({ ...call, id: String(i), location: { ...call.location, line: i } }));
+    h.index.update({ ...h.file, references: many });
+    await h.view.setRoot(h.symbol('run'));
+    const reply = await h.query('callees', 1);
+    assert.equal(reply.items.length, 60);
+    assert.equal(reply.truncated, true);
+    await h.open(1, 60);
+    assert.deepEqual(h.opened, []);
+    const registrations = Array.from({ length: 300 }, (_, i) => ({ ...call, id: String(i), name: 'cb' + i, callKind: 'registered' as const }));
+    h.index.update({ ...h.file, references: [call], callbackRegistrations: registrations });
+    await h.view.refresh();
+    const limited = await h.query('callees', 2);
+    assert.deepEqual(limited.items, [{ name: 'leaf', path: h.file.uri, line: 4, candidate: false }]);
+    assert.equal(limited.truncated, false);
+  } finally { h.view.dispose(); }
+});
+
+test('Salgu opens only the latest validated locations and drops stale responses', async () => {
+  const h = await salguHarness();
+  try {
+    await h.view.setRoot(h.symbol('run'));
+    const navigate = h.view.workspace.navigate;
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    h.view.workspace.navigate = async (...args: unknown[]) => { await wait; return navigate(...args); };
+    const pending = h.query('callers', 1);
+    h.view.workspace.navigate = navigate;
+    await h.query('callees', 2);
+    release();
+    assert.equal(await pending, undefined);
+    await h.open(2); await h.open(2, 99);
+    assert.deepEqual(h.opened, [3]);
+    await h.query('callers', 3); await h.open(2);
+    await h.query('callees', 4);
+    h.set('salgu.codeGuide', false); h.set('salgu.codeGuide', true); await h.open(4);
+    await h.query('callees', 5);
+    await h.view.handleMessage({ type: 'depth', value: 2 }); await h.open(5);
+    await h.query('callees', 6);
+    h.index.remove(h.file.uri); await h.open(6);
+    assert.ok((await h.query('callees', 7)).unavailable);
+    h.index.update(h.file); await h.view.refresh();
+    const stale = h.query('callees', 8);
+    h.index.remove(h.file.uri);
+    assert.ok((await stale).unavailable);
+    assert.deepEqual(h.opened, [3]);
   } finally { h.view.dispose(); }
 });
 

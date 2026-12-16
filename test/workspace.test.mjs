@@ -57,8 +57,8 @@ function fixture(t, files = [], options = {}) {
   const configuration = new Emitter(), folders = new Emitter();
   const adapter = {
     workspaceFolders: options.folders ?? [folder], textDocuments: [],
-    getConfiguration: () => ({ get: (key, fallback) => key === 'detailedAnalysisFolders' && options.detailedFolders !== undefined ? options.detailedFolders : fallback,
-      inspect: key => options.newWorkspace ? undefined : options.detailedFolders !== undefined ? { workspaceValue: key === 'detailedAnalysisFolders' ? options.detailedFolders : undefined } : { workspaceValue: key === 'analyzeCallbacks' ? true : undefined } }),
+    getConfiguration: () => ({ get: (key, fallback) => key === 'smartAnalysis.macro' ? options.macro ?? fallback : fallback,
+      inspect: key => options.newWorkspace ? undefined : { workspaceValue: key === 'analyzeCallbacks' ? true : undefined } }),
     getWorkspaceFolder: () => folder, asRelativePath: value => value.path.slice('/review/'.length),
     findFiles: async () => files,
     createFileSystemWatcher: () => ({ dispose() {}, onDidCreate: created.event, onDidChange: changed.event, onDidDelete: deleted.event }),
@@ -522,41 +522,39 @@ for(const metadata of [{analysisVersion:4},{schema:1}])test(`legacy cache eviden
   const {workspace}=fixture(t,[],{storage,folders,newWorkspace:true});
   await workspace.ready;
   assert.equal(workspace.scope(folders[0]).legacy,true);
-  assert.equal(workspace.scope(folders[1]).legacy,false,'new roots must start with basic navigation');
+  assert.equal(workspace.scope(folders[1]).legacy,false,'only the old root has legacy cache metadata');
 });
-test('upgrading an unconfigured unified-policy cache never enables legacy full analysis',async t=>{
-  const storage=await mkdtemp(path.join(os.tmpdir(),'dynsight-unified-upgrade-'));t.after(()=>rm(storage,{recursive:true,force:true}));
-  await mkdir(path.join(storage,'analysis-cache'));
-  await writeFile(path.join(storage,'analysis-cache','manifest.json'),JSON.stringify({analysisVersion:5,legacyRoots:[],entries:[{uri:'file:///review/current.c'}]}));
-  const {workspace}=fixture(t,[],{storage,newWorkspace:true});await workspace.ready;
-  assert.equal(workspace.scope({uri:Uri.parse('file:///review')}).legacy,false);assert.equal(workspace.analyzeCallbacks,false);
-});
-test('adding and removing an explicit legacy callback setting refreshes root policy',async t=>{
-  const file=uri('legacy-toggle.c'),{workspace,adapter,configuration}=fixture(t,[file],{newWorkspace:true,sources:new Map([[file.toString(),'typedef void(*CB)(void);void target(void){}void run(void){CB cb=target;cb();}']])});
-  await workspace.ready;await bounded(workspace.whenIdle());assert.equal(workspace.analyzeCallbacks,false);
-  const original=adapter.getConfiguration;
-  adapter.getConfiguration=()=>({...original(),inspect:key=>key==='analyzeCallbacks'?{workspaceValue:true}:undefined});
-  configuration.fire({affectsConfiguration:name=>name==='dynsight.analyzeCallbacks'});await bounded(workspace.whenIdle());
-  assert.equal(workspace.analyzeCallbacks,true);assert.ok(workspace.diagnostics.worker.counts.programs>0);
-  adapter.getConfiguration=original;configuration.fire({affectsConfiguration:name=>name==='dynsight.analyzeCallbacks'});await bounded(workspace.whenIdle());
-  assert.equal(workspace.analyzeCallbacks,false);assert.equal(workspace.diagnostics.worker.counts.programs,0);
-});
-test('Smart Analysis scope and Macro switch refresh local stages without dropping basic files',async t=>{
-  const app=uri('App/main.c'),generated=uri('App/generated/main.c');
+test('shared Include and Exclude control indexing and both local stages, independently of old paths',async t=>{
+  const app=uri('App/main.c'),generated=uri('App/generated/main.c'),sdk=uri('SDK/main.c');
   const source='typedef void(*CB)(void);void target(void){}void run(void){CB cb=target;cb();}';
-  const {workspace,adapter,configuration}=fixture(t,[app,generated],{newWorkspace:true,sources:new Map([[app.toString(),source],[generated.toString(),source]])});
-  await workspace.ready;await bounded(workspace.whenIdle());
-  const values=new Map([['smartAnalysis.include',['App/**']],['smartAnalysis.exclude',['App/generated/**']],['smartAnalysis.macro',true]]);
+  const files=[app,generated,sdk];
+  const {workspace,adapter,configuration}=fixture(t,files,{sources:new Map(files.map(file=>[file.toString(),source]))});
+  const values=new Map([['include',['App/**']],['exclude',['App/generated/**']],['smartAnalysis.include',['SDK/**']],['smartAnalysis.exclude',['App/**']]]);
   adapter.getConfiguration=()=>({get:(key,fallback)=>values.get(key)??fallback,inspect:key=>({workspaceValue:values.get(key)})});
-  configuration.fire({affectsConfiguration:name=>name==='dynsight.smartAnalysis.include'});await bounded(workspace.whenIdle());
-  assert.equal(workspace.index.files.size,2);assert.equal(workspace.analyzeCallbacks,true);
+  await workspace.ready;await bounded(workspace.whenIdle());
+  const change=async(key,value)=>{
+    values.set(key,value);configuration.fire({affectsConfiguration:name=>name==='dynsight.'+key});await bounded(workspace.whenIdle());
+  };
+  assert.deepEqual([...workspace.index.files.keys()],[app.toString()]);
+  assert.equal(workspace.analyzeCallbacks,true);
   assert.equal(workspace.index.files.get(app.toString()).analysisPolicy.propagateCallbacks,true);
-  assert.equal(workspace.index.files.get(generated.toString()).analysisPolicy.propagateCallbacks,false);
+  assert.equal(workspace.index.files.get(app.toString()).analysisPolicy.expandMacros,true);
   const key=workspace.analysisKey;
-  values.set('smartAnalysis.macro',false);configuration.fire({affectsConfiguration:name=>name==='dynsight.smartAnalysis.macro'});await bounded(workspace.whenIdle());
-  assert.equal(workspace.analyzeCallbacks,false);assert.notEqual(workspace.analysisKey,key);
-  assert.equal(workspace.index.files.get(app.toString()).analysisPolicy.expandMacros,false);
+  await change('smartAnalysis.include',[]);
+  assert.equal(workspace.analysisKey,key);
+  await change('include',[]);
+  assert.notEqual(workspace.analysisKey,key);
   assert.equal(workspace.index.files.size,2);
+  assert.equal(workspace.index.files.get(sdk.toString()).analysisPolicy.expandMacros,true);
+  await change('exclude',[]);
+  assert.equal(workspace.index.files.get(generated.toString()).analysisPolicy.propagateCallbacks,true);
+  const enabledKey=workspace.analysisKey;
+  await change('smartAnalysis.macro',false);
+  assert.equal(workspace.analyzeCallbacks,false);assert.notEqual(workspace.analysisKey,enabledKey);
+  assert.equal(workspace.index.files.get(app.toString()).analysisPolicy.expandMacros,false);
+  assert.equal(workspace.index.files.size,3);
+  await change('exclude',['SDK/**']);
+  assert.equal(workspace.index.files.has(sdk.toString()),false);
 });
 
 test('disk cache restores unchanged startup without parses or relationship passes; one edit reparses one file', async t => {
@@ -1512,6 +1510,7 @@ test('damaged manifest waits for explicit Rebuild and does not silently analyze'
   const first = fixture(t, files, { storage, sources }).workspace;
   await first.ready; await bounded(first.whenIdle()); first.dispose();
   await writeFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'damaged');
+  await rm(path.join(storage, 'analysis-cache', 'manifest.backup.json'));
   const { workspace, changed } = fixture(t, files, { storage, sources });
   await workspace.ready;
   assert.equal(workspace.diagnostics.index.cache.state, 'invalid');
@@ -1880,9 +1879,9 @@ test('failed scope discovery cannot later report excluded old source as a ready 
   'excluded source must not silently remain in a current index after failed scope change');
 });
 
-test('new explicit empty detailed scope retains basic navigation without propagation programs', async t => {
+test('disabling Macro retains basic navigation without propagation programs', async t => {
   const file=uri('basic-policy.c');
-  const {workspace}=fixture(t,[file],{detailedFolders:[],sources:new Map([[file.toString(),latest]])});
+  const {workspace}=fixture(t,[file],{macro:false,sources:new Map([[file.toString(),latest]])});
   await workspace.ready;await bounded(workspace.whenIdle());
   assert.equal(workspace.copilotSnapshotReady,true);
   assert.equal(workspace.diagnostics.worker.counts.programs,0);
@@ -1892,7 +1891,7 @@ test('new explicit empty detailed scope retains basic navigation without propaga
 
 test('registered targets and literal arguments are published before detailed macro work and survive Stop',async t=>{
   const file=uri('basic-first.c'),source='typedef void(*CB)(void);void target(void){}void take(CB);CB cb=target;void run(void){take(target);cb();}';
-  const {workspace}=fixture(t,[file],{detailedFolders:['**'],sources:new Map([[file.toString(),source]])});
+  const {workspace}=fixture(t,[file],{macro:true,sources:new Map([[file.toString(),source]])});
   let before,collectingReady,transfer;
   workspace.worker.on('message',message=>{if(message.type==='basic-file')transfer=message.file;});
   const subscription=workspace.diagnosticsChanged.event(()=>{
@@ -1915,7 +1914,7 @@ test('registered targets and literal arguments are published before detailed mac
 });
 
 test('basic relation messages cannot replace a newer source or policy generation',async t=>{
-  const file=uri('basic-generation.c'),{workspace}=fixture(t,[file],{detailedFolders:['**'],sources:new Map([[file.toString(),'void current(void){}']])});
+  const file=uri('basic-generation.c'),{workspace}=fixture(t,[file],{macro:true,sources:new Map([[file.toString(),'void current(void){}']])});
   await workspace.ready;await bounded(workspace.whenIdle());
   const current=workspace.index.files.get(file.toString()),version=workspace.rawVersions.get(file.toString());
   const message={type:'basic-file',requestId:123,version,file:{...current,issues:['stale basic facts']}};
@@ -1942,7 +1941,7 @@ test('basic relation publication leaves a paged source unread until preview', {
     if (decoded.includes('source padding source padding')) sourceReads++;
     return decoded;
   });
-  const { workspace } = fixture(t, [file], { detailedFolders: [], sources: new Map([[file.toString(), text]]) });
+  const { workspace } = fixture(t, [file], { macro: false, sources: new Map([[file.toString(), text]]) });
   await workspace.ready;
   await bounded(workspace.whenIdle());
   assert.equal(workspace.status, 'Index ready');
@@ -1958,7 +1957,7 @@ test('basic macro bindings replace raw reference metadata before detail and rema
   const header=uri('a.h'),other=uri('b.h'),main=uri('macro-first.c');
   const sources=new Map([[header.toString(),'#define CHECK_FAULT1(x) ((x)>0)'],[other.toString(),'#define CHECK_FAULT1(x) ((x)<0)'],
     [main.toString(),'#include "a.h"\nint run(int x){'+'CHECK_FAULT1(x);'.repeat(2000)+'return x;}']]);
-  const {workspace}=fixture(t,[header,other,main],{detailedFolders:['**'],sources});let before;
+  const {workspace}=fixture(t,[header,other,main],{macro:true,sources});let before;
   const subscription=workspace.diagnosticsChanged.event(()=>{
     if(before||workspace.diagnostics.worker?.phase!=='macros')return;
     before=workspace.index.files.get(main.toString()).references.filter(ref=>ref.name==='CHECK_FAULT1');workspace.stopAnalysis();
@@ -1995,4 +1994,223 @@ test('closing an unchanged editor after engine exit preserves its accepted graph
   await bounded(eventHandled.promise);
   const after = await workspace.navigate(index, operation);
   assert.equal(after.value.graph?.root.children[0]?.name, 'call_site', 'closing an unchanged editor erased the accepted graph');
+});
+
+test('failed discovery preserves navigation and the published cache through Resume until a successful empty rebuild', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-discovery-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('healthy.c');
+  const { workspace, adapter } = fixture(t, [file], { storage, sources: new Map([[file.toString(), 'void healthy(void){}']]) });
+  await workspace.ready;
+  const manifest = path.join(storage, 'analysis-cache', 'manifest.json');
+  const before = await readFile(manifest, 'utf8');
+  adapter.findFiles = async () => { throw new Error('offline filesystem'); };
+  await workspace.reindex();
+  await workspace.resumeAnalysis();
+  assert.equal(workspace.index.findFunctions('healthy', 1)[0]?.name, 'healthy');
+  assert.match(workspace.status, /offline filesystem/);
+  assert.equal(await readFile(manifest, 'utf8'), before);
+  adapter.findFiles = async () => [];
+  await workspace.reindex();
+  assert.equal(workspace.status, 'Index ready');
+  assert.equal(JSON.parse(await readFile(manifest, 'utf8')).entries.length, 0);
+});
+
+test('Rebuild replaces a missing session database and restores navigation', async t => {
+  const file = uri('lookup.c');
+  const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), 'void lookup(void){}']]) });
+  await workspace.ready;
+  const before = workspace.search.filename, directory = path.dirname(before);
+  await nodeFs.rename(directory, directory + '-moved');
+  t.after(() => rm(directory + '-moved', { recursive: true, force: true }));
+  await bounded(workspace.reindex());
+  assert.notEqual(workspace.search.filename, before);
+  assert.equal(workspace.index.findFunctions('lookup', 1)[0]?.name, 'lookup');
+  assert.equal(workspace.status, 'Index ready');
+});
+
+test('ordinary cache write failures stay visible until a successful retry', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-write-error-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const { workspace } = fixture(t, [uri('main.c')], { storage });
+  await workspace.ready;
+  const request = workspace.request.bind(workspace);
+  workspace.request = message => message.type === 'cache-save'
+    ? { promise: Promise.resolve({ saved: false, reason: 'ENOSPC' }) } : request(message);
+  await workspace.reindex();
+  assert.equal(workspace.diagnostics.index.cache.state, 'error');
+  assert.match(workspace.status, /could not be saved/i);
+  assert.equal(workspace.diagnostics.index.rebuilds.at(-1).outcome, 'partial');
+  assert.equal(workspace.index.files.size, 1);
+  workspace.request = request;
+  await workspace.resumeAnalysis();
+  assert.equal(workspace.diagnostics.index.cache.state, 'updated');
+  assert.equal(workspace.status, 'Index ready');
+});
+
+test('Rebuild recovers after the host navigation scratch directory disappears', async t => {
+  const file = uri('page.c');
+  const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), 'void page(void){}']]) });
+  await workspace.ready;
+  const directory = workspace.basicIndex.pages.directory;
+  await nodeFs.rename(directory, directory + '-moved');
+  t.after(() => rm(directory + '-moved', { recursive: true, force: true }));
+  await workspace.reindex();
+  assert.equal(workspace.status, 'Index ready');
+  assert.equal(workspace.index.findFunctions('page', 1)[0]?.name, 'page');
+});
+
+test('restart repairs a truncated primary manifest from its backup and validates changed sources', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-repair-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('main.c'), sources = new Map([[file.toString(), 'void old_name(void){}']]);
+  const first = fixture(t, [file], { storage, sources }).workspace;
+  await first.ready; await first.dispose();
+  const filename = path.join(storage, 'analysis-cache', 'manifest.json');
+  await writeFile(filename, '{');
+  sources.set(file.toString(), 'void new_name(void){}');
+  const next = fixture(t, [file], { storage, sources }).workspace;
+  await next.ready;
+  assert.equal(next.index.findFunctions('new_name', 1)[0]?.name, 'new_name');
+  assert.equal(JSON.parse(await readFile(filename, 'utf8')).entries.length, 1);
+});
+
+test('a file created during rebuild discovery survives the subsequent worker reset and restart', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-discovery-create-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('incoming.c'), sources = new Map([[file.toString(), 'void incoming(void){}']]);
+  const { workspace, adapter, created } = fixture(t, [], { storage, sources });
+  await workspace.ready;
+  const entered = deferred(), release = deferred();
+  adapter.findFiles = async () => { entered.resolve(); await release.promise; return []; };
+  const rebuilding = workspace.reindex();
+  await bounded(entered.promise);
+  created.fire(file);
+  await new Promise(resolve => setTimeout(resolve, 180));
+  release.resolve();
+  await bounded(rebuilding);
+  await bounded(workspace.whenIdle());
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(workspace.index.findFunctions('incoming', 1)[0]?.name, 'incoming');
+  const manifest = JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.entries.map(entry => entry.uri), [file.toString()]);
+});
+
+test('Rebuild starts a fresh worker if its reference directory disappears', async t => {
+  const { workspace } = fixture(t);
+  await workspace.ready;
+  const previous = workspace.worker;
+  await nodeFs.rename(previous.directory, previous.directory + '-moved');
+  t.after(() => rm(previous.directory + '-moved', { recursive: true, force: true }));
+  await bounded(workspace.reindex());
+  assert.notEqual(workspace.worker.pid, previous.pid);
+  assert.equal(workspace.status, 'Index ready');
+});
+
+test('a new source snapshot is saved even when the preceding save is still returning', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-overlap-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('later.c');
+  const { workspace, adapter } = fixture(t, [], { storage });
+  await workspace.ready;
+  const request = workspace.request.bind(workspace), entered = deferred(), release = deferred();
+  workspace.request = message => {
+    const job = request(message);
+    if (message.type !== 'cache-save') return job;
+    return { ...job, promise: job.promise.then(async result => {
+      entered.resolve(); await release.promise; return result;
+    }) };
+  };
+  workspace.savedRevision = -1;
+  const first = workspace.saveCache();
+  await bounded(entered.promise);
+  const save = workspace.saveCache.bind(workspace);
+  workspace.saveCache = () => {
+    const next = save();
+    release.resolve();
+    return next;
+  };
+  adapter.findFiles = async () => [file];
+  await bounded(Promise.all([first, workspace.reconcile()]));
+  const manifest = JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8'));
+  assert.deepEqual(manifest.entries.map(entry => entry.uri), [file.toString()]);
+});
+
+test('shutdown can discard navigation after the session database has closed', async t => {
+  const { workspace } = fixture(t, [uri('shutdown.c')]);
+  await workspace.ready;
+  workspace.search.close();
+  await bounded(workspace.dispose());
+});
+
+test('Rebuild detects a missing lookup table even when SQLite reports a healthy file', async t => {
+  const file = uri('schema.c');
+  const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), 'void restored(void){}']]) });
+  await workspace.ready;
+  workspace.search.db.exec('DROP TABLE navigation_versions');
+  assert.equal(workspace.search.db.prepare('PRAGMA quick_check').get().quick_check, 'ok');
+  await bounded(workspace.reindex());
+  assert.equal(workspace.index.findFunctions('restored', 1)[0]?.name, 'restored');
+  assert.equal(workspace.status, 'Index ready');
+});
+
+test('opening a healthy index replenishes a damaged backup before the primary is lost', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-backup-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('backup.c');
+  const open = async () => {
+    const { workspace } = fixture(t, [file], { storage });
+    await workspace.ready;
+    assert.equal(workspace.status, 'Index ready');
+    assert.ok(workspace.index.files.has(file.toString()));
+    await workspace.dispose();
+  };
+  await open();
+  const directory = path.join(storage, 'analysis-cache');
+  await writeFile(path.join(directory, 'manifest.backup.json'), '{}');
+  await open();
+  await writeFile(path.join(directory, 'manifest.json'), '{');
+  await open();
+});
+
+test('header signature changes reach basic navigation, detailed navigation and restored search in both directions', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-header-signature-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const header = uri('decl.h'), file = uri('use.c');
+  const sources = new Map([[header.toString(), '#define FN(ret,name) ret name(void)'],
+    [file.toString(), '#include "decl.h"\nFN(int,target){return 1;} int caller(void){return target();}']]);
+  const open = () => fixture(t, [header, file], { storage, sources, macro: true });
+  const { workspace, changed } = open();
+  const links = w => {
+    const idx = w.basicIndex;
+    const target = idx.symbolsNamed('target').find(s => s.definition && s.kind === 'function');
+    const caller = idx.symbolsNamed('caller').find(s => s.definition);
+    return !!target && !!caller && idx.relations(caller.id, 'callees').some(g => g.symbol?.id === target.id) &&
+      idx.relations(target.id, 'callers').some(g => g.symbol?.id === caller.id);
+  };
+  const snapshots = [];
+  workspace.worker.on('message', m => { if (m.type === 'basic-ready') snapshots.push(links(workspace)); });
+  await bounded(workspace.ready);
+  assert.equal(links(workspace), true, 'detailed');
+  assert.equal(snapshots.at(-1), true, 'basic');
+  for (const [definition, expected] of [['', false], ['#define FN(ret,name) ret name(void)', true]]) {
+    sources.set(header.toString(), definition);
+    changed.fire(header);
+    await bounded(workspace.whenIdle());
+    await bounded(workspace.resumeAnalysis());
+    assert.equal(links(workspace), expected, 'header-only edit');
+    assert.equal(snapshots.at(-1), expected, 'basic after header-only edit');
+  }
+  await workspace.dispose();
+  const { workspace: next, changed: edit } = open();
+  await bounded(next.ready);
+  assert.equal(next.diagnostics.index.cache.state, 'restored');
+  assert.equal(links(next), true);
+  for (const [definition, expected] of [['', false], ['#define FN(ret,name) ret name(void)', true]]) {
+    sources.set(header.toString(), definition);
+    edit.fire(header);
+    await bounded(next.whenIdle());
+    await bounded(next.resumeAnalysis());
+    assert.equal(links(next), expected, 'header-only edit after restore');
+  }
 });

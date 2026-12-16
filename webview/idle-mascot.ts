@@ -1,5 +1,5 @@
-const minIntervalMs = 10_000;
-const maxIntervalMs = 20_000;
+const minIntervalMs = 3 * 60_000;
+const maxIntervalMs = 7 * 60_000;
 const spriteSize = 48;
 
 type Move = readonly [time: number, x: number, y: number, rotation?: number, easing?: string, scaleY?: number, flip?: boolean];
@@ -337,7 +337,7 @@ function tilePosition(tile: number) {
   return `${(tile % 4) * 100 / 3}% ${Math.floor(tile / 4) * 100 / 6}%`;
 }
 
-export function createIdleMascot(parent: HTMLElement) {
+export function createIdleMascot(parent: HTMLElement, greet?: () => void) {
   const mascot = document.createElement('div');
   mascot.className = 'idle-mascot';
   mascot.hidden = true;
@@ -437,6 +437,7 @@ export function createIdleMascot(parent: HTMLElement) {
 
   cat.addEventListener('click', () => {
     if (mascot.hidden || !heart.hidden) return;
+    greet?.();
     const playing = animations;
     for (const animation of playing) animation.pause();
     const panel = mascot.getBoundingClientRect();

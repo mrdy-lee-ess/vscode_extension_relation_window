@@ -25,14 +25,14 @@ export async function run() {
     }
     return originalFetch(input, init);
   };
-  await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.macro',true,vscode.ConfigurationTarget.Workspace);
-  await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.include',['**'],vscode.ConfigurationTarget.Workspace);
   const api = await ext.activate();
   const waitFor = async (condition: () => boolean, message: string) => {
     const deadline = Date.now() + 5000;
     while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
     assert.ok(condition(), `${message} (window focused=${vscode.window.state.focused}, panel visible=${api.view.webview?.visible})`);
   };
+  // A native selection event can supersede the explicit track request before the engine responds.
+  const waitForRoot = (name: string) => waitFor(() => api.view.state.graph?.root.name === name, `the selection displays ${name}`);
   // Electron integration test windows may never receive OS focus on headless runners.
   api.view.setWindowFocused(true);
   await vscode.commands.executeCommand('workbench.action.terminal.focus');
@@ -81,6 +81,13 @@ export async function run() {
     assert.ok((await vscode.commands.getCommands()).includes(command), `${command} opens a specific guide language`);
   assert.ok((await vscode.commands.getCommands()).includes('dynsight.selectCopilotModel'), 'Copilot model picker command registered');
   assert.equal(ext.packageJSON.contributes.configuration.properties['dynsight.copilotModel'].included,false,'raw model setting is hidden');
+  for (const key of ['include', 'exclude']) {
+    const properties = ext.packageJSON.contributes.configuration.properties;
+    assert.ok(properties[`dynsight.${key}`] && properties[`dynsight.${key}`].included !== false);
+    const legacy = properties[`dynsight.smartAnalysis.${key}`];
+    assert.ok(!legacy || legacy.included === false, `only the shared ${key} setting is visible`);
+  }
+  assert.equal(vscode.workspace.getConfiguration('dynsight', root).get('smartAnalysis.macro'), true, 'Macro defaults to on');
   assert.equal(vscode.workspace.getConfiguration('dynsight').get('smartAnalysis.ai'), false, 'AI requests are opt-in');
   assert.equal(ext.packageJSON.contributes.configuration.properties['dynsight.smartAnalysis.provider'].included,false,'separate provider setting is hidden');
   assert.match(ext.packageJSON.contributes.configuration.properties['dynsight.smartAnalysis.ai'].markdownDescription,/command:dynsight.configureAi/,'the single AI row opens the whole picker flow');
@@ -122,6 +129,7 @@ export async function run() {
       await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     }
     await new Promise(resolve => setTimeout(resolve, 250));
+    api.view.setWindowFocused(true);
     await api.workspace.whenIdle();
   } finally { closedDuringNavigation.dispose(); }
   assert.ok(navigationCloses > 0, 'exercise actual VS Code document-close events');
@@ -163,8 +171,29 @@ export async function run() {
   assert.ok(editor.selection.active.isEqual(before), 'preview preserves main editor');
   assert.equal(api.view.state.graph.root.name, 'check_fault');
   const controlOffset = document.getText().indexOf('control_task(void)');
-  editor.selection = new vscode.Selection(document.positionAt(controlOffset), document.positionAt(controlOffset));
-  await new Promise(resolve => setTimeout(resolve, 300));
+  const panel: vscode.Webview = api.view.webview.webview;
+  let renderedRoot: string | undefined, reloads = 0;
+  const panelListener = panel.onDidReceiveMessage(message => {
+    if (message.type === 'ready') reloads++;
+    if (message.type === 'panelStatus') renderedRoot = message.root;
+  });
+  const waitForPanel = async (name: string) => {
+    const check = () => panel.postMessage({ type: 'checkPanel', request: 'test' });
+    const timer = setInterval(check, 100);
+    try { await check(); await waitFor(() => renderedRoot === name, 'the Dynsight toolbar and graph display ' + name); }
+    finally { clearInterval(timer); }
+  };
+  try {
+    await waitForPanel('check_fault');
+    reloads = 0;
+    await vscode.commands.executeCommand('workbench.action.terminal.focus');
+    await waitFor(() => !api.view.webview.visible, 'Terminal hides Dynsight');
+    editor.selection = new vscode.Selection(document.positionAt(controlOffset), document.positionAt(controlOffset));
+    await vscode.commands.executeCommand('dynsight.explorer.focus');
+    await waitForRoot('control_task');
+    await waitForPanel('control_task');
+    assert.equal(reloads, 0, 'returning from Terminal reuses the healthy panel');
+  } finally { panelListener.dispose(); }
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   assert.equal(api.view.state.mode, 'callees');
   assert.equal(api.view.state.graph.root.name, 'control_task');
@@ -192,7 +221,7 @@ export async function run() {
   await api.view.handleMessage({ type: 'mode', value: 'invalid' });
   assert.equal(api.view.state.mode, 'callees', 'invalid mode rejected');
   editor.selection = new vscode.Selection(document.positionAt(offset), document.positionAt(offset));
-  await new Promise(resolve => setTimeout(resolve, 300));
+  await waitForRoot('check_fault');
   await api.view.handleMessage({ type: 'mode', value: 'callers' });
   assert.equal(api.view.state.graph.root.children.some((g: any) => g.name === 'fault_handlers'), false);
   await api.view.handleMessage({ type: 'depth', value: 2 });
@@ -281,7 +310,7 @@ export async function run() {
   const ambiguousPosition = ambiguousDocument.positionAt(ambiguousDocument.getText().indexOf('PORT_READY'));
   ambiguousEditor.selection = new vscode.Selection(ambiguousPosition, ambiguousPosition);
   await api.view.track(ambiguousEditor);
-  assert.equal(api.view.state.candidates.length, 2);
+  await waitFor(() => api.view.state.candidates.length === 2, 'the selection displays both macro definitions');
   assert.equal(api.view.state.graph, undefined, 'ambiguous new symbol clears previous graph');
   assert.equal(api.view.state.context, undefined, 'ambiguous new symbol clears previous Context');
   await api.view.refresh();
@@ -299,7 +328,7 @@ export async function run() {
   const variablePosition = variableDocument.positionAt(variableDocument.getText().indexOf('state'));
   variableEditor.selection = new vscode.Selection(variablePosition, variablePosition);
   await api.view.track(variableEditor);
-  assert.equal(api.view.state.graph.root.name, 'state');
+  await waitForRoot('state');
   assert.equal(api.view.state.mode, 'callers', 'function preference persists for variable selection');
   assert.equal(api.view.state.graph.root.children.length, 4);
   await api.view.handleMessage({ type: 'access', value: 'write' });
@@ -374,6 +403,15 @@ export async function run() {
   assert.equal(vscode.window.activeTextEditor?.document.uri.toString(), faultDocument.uri.toString(), 'Context can navigate into a different file');
   assert.ok(vscode.window.activeTextEditor?.selection.active.isEqual(countPosition));
   assert.equal(api.view.state.graph?.root.name, 'fault_count', 'Context variable click switches to variable relations');
+  for (const [requestId, name, query] of [[1, 'background_task', 'BACKGROUND'], [2, 'fault_count', 'FAULT_COU']] as const) {
+    await api.view.handleMessage({ type: 'searchSymbols', requestId, query });
+    const match = api.view.symbolSearch?.matches.find(({ symbol }: { symbol: { name: string } }) => symbol.name === name)?.symbol;
+    assert.ok(match, `the index supplies a ${name} search result`);
+    await api.view.handleMessage({ type: 'openSearchSymbol', requestId, id: match.id });
+    assert.equal(vscode.window.activeTextEditor?.document.uri.toString(), requestId === 1 ? document.uri.toString() : faultDocument.uri.toString());
+    assert.equal(vscode.window.activeTextEditor?.document.getText(vscode.window.activeTextEditor.selection), name);
+    assert.equal(api.view.state.graph?.root.name, name);
+  }
   const excludedDocument = await vscode.workspace.openTextDocument(excludedUri);
   if (process.platform === 'win32') {
     assert.equal(api.workspace.eligible(excludedUri.with({ path: excludedUri.path.toLowerCase() })), false, 'Windows exclusions ignore path casing');
@@ -605,6 +643,7 @@ export async function run() {
   const includePosition = includeDocument.positionAt(includeSource.indexOf('include_task'));
   includeEditor.selection = new vscode.Selection(includePosition, includePosition);
   await api.view.track(includeEditor, true);
+  await waitForRoot('include_task');
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   assert.equal(api.view.state.graph.root.name, 'include_task');
   assert.equal(api.view.state.graph.root.children[0].name, 'include_target');
@@ -618,10 +657,12 @@ export async function run() {
   const includeArgumentPosition = includeDocument.positionAt(includeSource.indexOf('include_argument(void)'));
   includeEditor.selection = new vscode.Selection(includeArgumentPosition, includeArgumentPosition);
   await api.view.track(includeEditor, true);
+  await waitForRoot('include_argument');
   await api.view.handleMessage({ type: 'mode', value: 'callers' });
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['include_task']);
   includeEditor.selection = new vscode.Selection(includePosition, includePosition);
   await api.view.track(includeEditor, true);
+  await waitForRoot('include_task');
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(includeRoot, 'h27.h'), Buffer.from(''));
   await includeIdle();
@@ -654,12 +695,12 @@ export async function run() {
   assert.deepEqual(api.view.state.graph.root.children.map((node: any) => node.name), ['changed_target']);
   const macroSettings = vscode.workspace.getConfiguration('dynsight');
   const indexedBeforePolicy = [...api.workspace.index.files.keys()].sort();
-  await macroSettings.update('smartAnalysis.include', ['control.c'], vscode.ConfigurationTarget.Workspace);
+  await macroSettings.update('smartAnalysis.macro', false, vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.deepEqual([...api.workspace.index.files.keys()].sort(), indexedBeforePolicy, 'macro folder policy does not change base source scope');
-  assert.equal(api.workspace.index.files.get(macroUri.toString()).expandMacros, false);
-  assert.equal(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.expansion), false);
-  assert.equal(api.workspace.index.files.has(excludedUri.toString()), false, 'macro folder policy never restores excluded files');
+  assert.deepEqual([...api.workspace.index.files.keys()].sort(), indexedBeforePolicy, 'disabling Macro preserves the index');
+  assert.ok([...api.workspace.index.files.values()].every((file: any) => file.expandMacros === false && !file.references.some((ref: any) => ref.expansion)), 'Macro off disables expansion across the index');
+  assert.ok(api.workspace.index.files.get(document.uri.toString()).references.some((ref: any) => ref.kind === 'call'), 'basic calls remain with expansion off');
+  assert.equal(api.workspace.index.files.has(excludedUri.toString()), false, 'changing Macro never restores excluded files');
   const uncheckedMacroUri = vscode.Uri.joinPath(root, 'unchecked-macro.c');
   await vscode.workspace.fs.writeFile(uncheckedMacroUri, Buffer.from('#include "macro-review.h"\nvoid unchecked_run(void){WRAP(1);leaf();}'));
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
@@ -667,17 +708,23 @@ export async function run() {
   assert.equal(unchecked.expandMacros, false, 'new source uses the current macro policy');
   assert.equal(unchecked.references.some((ref: any) => ref.expansion), false);
   assert.ok(unchecked.references.some((ref: any) => ref.name === 'leaf' && ref.kind === 'call'));
-  await macroSettings.update('smartAnalysis.include', ['macro-review.c'], vscode.ConfigurationTarget.Workspace);
+  await macroSettings.update('include', ['macro-review.c', 'macro-review.h'], vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.equal(api.workspace.index.files.get(macroHeader.toString()).expandMacros, false);
-  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'selected source expands macros from unchecked headers');
-  await macroSettings.update('smartAnalysis.include', [], vscode.ConfigurationTarget.Workspace);
+  assert.deepEqual([...api.workspace.index.files.keys()].sort(), [macroUri.toString(), macroHeader.toString()], 'Include narrows the index while Macro is off');
+  await macroSettings.update('smartAnalysis.macro', true, vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.ok([...api.workspace.index.files.values()].every((file: any) => file.expandMacros === false && !file.references.some((ref: any) => ref.expansion)), 'empty macro scope disables expansion across the index');
-  assert.ok(api.workspace.index.files.get(document.uri.toString()).references.some((ref: any) => ref.kind === 'call'), 'basic calls remain with expansion off');
-  await macroSettings.update('smartAnalysis.include', ['**'], vscode.ConfigurationTarget.Workspace);
+  assert.equal(api.workspace.index.files.has(uncheckedMacroUri.toString()), false, 'enabling Macro respects Include');
+  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'included headers supply macro definitions');
+  await macroSettings.update('exclude', [...excludedPatterns, 'macro-review.h'], vscode.ConfigurationTarget.Workspace);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
-  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'all-folder policy restores expansion automatically');
+  assert.equal(api.workspace.index.files.has(macroHeader.toString()), false, 'Exclude overrides Include for the header');
+  assert.equal(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.expansion), false, 'excluded headers cannot supply macro definitions');
+  await macroSettings.update('exclude', excludedPatterns, vscode.ConfigurationTarget.Workspace);
+  await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
+  await macroSettings.update('include', [], vscode.ConfigurationTarget.Workspace);
+  await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
+  assert.ok(api.workspace.index.files.get(uncheckedMacroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'empty Include restores expansion for all indexed sources');
+  assert.ok(api.workspace.index.files.get(macroUri.toString()).references.some((ref: any) => ref.name === 'changed_target' && ref.expansion), 'restoring the header restores expansion automatically');
   await vscode.workspace.fs.delete(macroHeader);
   await new Promise(resolve => setTimeout(resolve, 500)); await updateRelations();
   assert.equal(api.view.state.graph.root.children.some((node: any) => node.name === 'changed_target'), false);
@@ -788,6 +835,7 @@ export async function run() {
   for (const name of ['sparse_run', 'sparse_array']) {
     const position = sparseDocument.positionAt(sparseSource.indexOf(name + '('));
     sparseEditor.selection = new vscode.Selection(position,position); await api.view.track(sparseEditor,true);
+    await waitForRoot(name);
     const target = api.view.state.graph.root.children.find((node:any)=>node.name==='sparse_target');
     assert.equal(target.callKind,'inferred');
     assert.ok(target.sites.every((site:any)=>site.inference.incomplete===false));
@@ -835,6 +883,7 @@ export async function run() {
   const layoutPosition = layoutDocument.positionAt(layoutSource.indexOf('layout_pivot(void)'));
   layoutEditor.selection = new vscode.Selection(layoutPosition, layoutPosition);
   await api.view.track(layoutEditor, true);
+  await waitForRoot('layout_pivot');
   await api.view.handleMessage({ type: 'mode', value: 'both' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
   assert.equal(api.view.state.graph.root.name, 'layout_pivot');
@@ -890,6 +939,7 @@ export async function run() {
   const selectArgumentSymbol = async (name: string) => {
     const pos = argumentsDocument.positionAt(argumentsSource.indexOf(name + '(void)'));
     argumentsEditor.selection = new vscode.Selection(pos, pos); await api.view.track(argumentsEditor, true);
+    await waitForRoot(name);
   };
   await selectArgumentSymbol('arg_target'); await api.view.handleMessage({ type: 'mode', value: 'callers' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
@@ -984,7 +1034,6 @@ export async function run() {
   const buildSourceUri=vscode.Uri.joinPath(root,'native-build-context.c'),makeUri=vscode.Uri.joinPath(root,'Makefile');
   const buildSource='typedef void(*CB)(void);void native_first(void){}void native_second(void){}\n#if MODE==1\nCB native_cb=native_first;\n#else\nCB native_cb=native_second;\n#endif\nvoid native_run(void){native_cb();}';
   await vscode.workspace.getConfiguration('dynsight').update('skipInactive',true,vscode.ConfigurationTarget.Workspace);
-  await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.include',['**'],vscode.ConfigurationTarget.Workspace);
   await vscode.workspace.fs.writeFile(buildSourceUri,Buffer.from(buildSource));
   const makeText=(mode:number)=>`MODE=${mode}\nifeq "$(MODE)" "1"\nCC=gcc\nelse\nCC=dcc\nendif\ndefine FLAGS_${mode}\n$(foreach key,MODE,-D$(key)=${mode})\nendef\nOBJS := $(addprefix objects/,native.o)\nall: $(OBJS)\n$(OBJS): CFLAGS := $(FLAGS_$(MODE))\nobjects/native.o: native-build-context.c\n\t$(CC) $(CFLAGS) -c $< -o $@\n`;
   await vscode.workspace.fs.writeFile(makeUri,Buffer.from(makeText(1)));
@@ -1018,6 +1067,7 @@ export async function run() {
   const slotPosition = slotDocument.positionAt(slotSource.indexOf('slot_A('));
   slotEditor.selection = new vscode.Selection(slotPosition, slotPosition);
   api.view.state.locked = false; await api.view.track(slotEditor, true);
+  await waitForRoot('slot_A');
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   await api.view.handleMessage({ type: 'depth', value: 1 });
   await api.view.handleMessage({ type: 'selectNode', key: api.view.state.graph.root.children.find((node: any) => node.name === 'slot_Side').key });
@@ -1096,8 +1146,11 @@ export async function run() {
   if(process.env.DYNSIGHT_AI_SETUP_TEST==='1') {
     const config=vscode.workspace.getConfiguration('dynsight');
     const currentConfig=()=>vscode.workspace.getConfiguration('dynsight');
-    await config.update('smartAnalysis.include',[],vscode.ConfigurationTarget.Workspace);
+    const originalInclude=config.inspect<string[]>('include')?.workspaceValue;
     await config.update('smartAnalysis.ai',false,vscode.ConfigurationTarget.Workspace);
+    await config.update('include',['no-such-folder/**'],vscode.ConfigurationTarget.Workspace);
+    await api.workspace.whenIdle();
+    await waitFor(()=>api.workspace.callbackIndexes.every((index:any)=>index.files.size===0),'all callback indexes are empty before enabling AI');
     async function drivePicker(done:()=>boolean,next=false,cancel=false) {
       const deadline=Date.now()+30_000;
       while(!done()&&Date.now()<deadline) {
@@ -1127,6 +1180,11 @@ export async function run() {
     await config.update('smartAnalysis.ai',true,vscode.ConfigurationTarget.Global);
     await drivePicker(()=>currentConfig().inspect<boolean>('smartAnalysis.ai')?.globalValue===false,false,true);
     assert.equal(currentConfig().inspect('smartAnalysis.ai')?.workspaceValue,undefined,'cancelling a User checkbox does not leave a hidden workspace override');
+    assert.equal(currentConfig().get('smartAnalysis.ai'),false);
+    assert.equal(api.workspace.copilotDiagnostics.requests,0,'AI setup sends no inference requests');
+    await config.update('include',originalInclude,vscode.ConfigurationTarget.Workspace);
+    await waitFor(()=>api.workspace.sourceFiles.has(savedAlpha.toString()),'restoring Include restores indexed sources');
+    await updateRelations();
     console.log('Native AI setup passed: two real pickers, default/live-catalog model choice, checkbox enable/cancel, zero inference requests');
   }
   const foregroundUri = vscode.Uri.joinPath(root, 'foreground-check.c'), worker = api.workspace.worker;

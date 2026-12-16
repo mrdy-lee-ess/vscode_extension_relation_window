@@ -6,6 +6,10 @@ import { RelationIndex } from '../src/relations';
 import { MacroExpander } from '../src/macro-expansion';
 import { tokenizeC, locationIn } from '../src/c-tokens';
 import { outsideBranches } from '../src/preprocessor-branches';
+import { normalizeCompileContext } from '../src/build-context';
+import { preparePreprocessorContext } from '../src/preprocessor-context';
+import { AnalysisWorkBudget } from '../src/analysis-budget';
+import { buildFixture } from './build-fixtures';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
 before(async () => { analyzer = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm')); });
@@ -16,6 +20,139 @@ function project(sources: Record<string, string>) {
   return index;
 }
 const calls = (index: RelationIndex, name = 'run') => index.relations(index.symbols().find(s => s.name === name && s.kind === 'function' && s.definition)!.id, 'callees');
+
+test('an iterator macro block keeps calls in its enclosing function without inventing a nested function', () => {
+  const source = 'void step(void){} void run(void){int item; EACH(item) { step(); }}';
+  const raw = analyzer.analyze('file:///demo/loop.c', source);
+  for (const file of [raw, analyzer.basic([raw])[0], analyzer.derive([raw])[0]]) {
+    const index = new RelationIndex(); index.update(file);
+    assert.deepEqual(file.symbols.filter(s => s.kind === 'function').map(s => s.name), ['step', 'run']);
+    assert.deepEqual(calls(index).map(g => g.name), ['step']);
+    assert.deepEqual(index.relations(index.symbolsNamed('step')[0].id, 'callers').map(g => g.name), ['run']);
+  }
+});
+
+test('signature macros keep definition IDs, original locations and both call directions', () => {
+  const uri = 'file:///demo/signatures.c';
+  const source = [
+    '#define FN(ret, name) ret name(void)', '#define FUNC(ret, cls) ret',
+    'FN(int, target);', 'FN(int, target) { return 1; }',
+    'FUNC(int, CODE) middle(void) { return target(); }',
+    'FN(int, caller) { return middle(); }', 'int run(void) { return caller(); }'
+  ].join('\r\n');
+  const raw = analyzer.analyze(uri, source);
+  for (const file of [raw, analyzer.basic([raw])[0], analyzer.derive([raw])[0]]) {
+    const functions = file.symbols.filter(s => s.kind === 'function');
+    assert.deepEqual(functions.map(s => s.name), ['target', 'target', 'middle', 'caller', 'run']);
+    assert.equal(functions[0].definition, false);
+    assert.deepEqual(file.issues, []);
+    const index = new RelationIndex(); index.update(file);
+    for (const [i, fn] of functions.entries()) {
+      assert.equal(fn.id, uri + '#' + fn.location.start);
+      assert.deepEqual(fn.location, locationIn(source, uri)(fn.location.start, fn.location.start + fn.name.length));
+      assert.equal(source.slice(fn.location.start, fn.location.end), fn.name);
+      assert.equal(fn.location.line, i + 2);
+      assert.deepEqual(fn.signature, { result: 'int', parameters: [], variadic: false });
+      if (i < 2) continue;
+      const target = functions[i - 1], outgoing = index.relations(fn.id, 'callees');
+      assert.deepEqual(outgoing.map(g => g.symbol?.id), [target.id]);
+      assert.deepEqual(index.relations(target.id, 'callers').map(g => g.symbol?.id), [fn.id]);
+      const site = outgoing[0].sites[0];
+      assert.equal(site.location.start, source.indexOf(target.name + '()', fn.location.end));
+      assert.equal(site.functionId, fn.id);
+    }
+  }
+});
+
+test('signature macros preserve callback parameters when the body also expands', () => {
+  const source = [
+    '#define FN(name, cb) static int name(int (*cb)(void))', '#define INVOKE(cb) cb()',
+    'int target(void) { return 1; }', 'FN(run, action) { return INVOKE(action); }',
+    'int caller(void) { return run(target); }'
+  ].join('\n');
+  const index = project({'callbacks.c': source});
+  const file = [...index.files.values()][0];
+  const run = file.symbols.find(s => s.name === 'run')!;
+  assert.equal(run.storage, 'static');
+  assert.equal(run.extent.start, source.indexOf('FN(run'));
+  const param = file.symbols.find(s => s.name === 'action')!;
+  assert.equal(param.location.start, source.indexOf('action'));
+  assert.deepEqual(param.scope, {start: run.extent.start, end: run.extent.end});
+  assert.deepEqual(file.issues, []);
+  assert.equal(file.programs!.find(p => p.id === run.id)?.locals[0].location.start, param.location.start);
+  assert.deepEqual(calls(index).filter(g => g.callKind === 'inferred').map(g => g.symbol?.name), ['target']);
+});
+
+test('signature macros follow included definitions, edits and undef without guessing between branches', () => {
+  const source = '#include "decl.h"\nFN(int, run) { return 1; }\n#undef FN\nFN(int, ignored);';
+  const main = analyzer.analyze('file:///demo/main.c', source);
+  const first = '#define FN(ret, name) static ret name(void)\n';
+  const second = '#define FN(ret, name) ret name(void)\n';
+  for (const [header, expected] of [
+    [first, ['static']], [second, ['global']], ['#if BOARD\n' + first + '#else\n' + second + '#endif\n', []]
+  ] as const) {
+    const files = [main, analyzer.analyze('file:///demo/decl.h', header)];
+    for (const file of [analyzer.basic(files)[0], analyzer.derive(files)[0]]) {
+      assert.deepEqual(file.symbols.filter(s => s.kind === 'function').map(s => s.storage), expected);
+      assert.ok(!file.symbols.some(s => s.name === 'ignored'));
+    }
+  }
+});
+
+test('longer signature expansions preserve subsequent include and aggregate offsets', () => {
+  const source = '#define FN(r,n) r n(void)\nFN(int,B){return 1;}\n#include "x.h"\nstruct Thing { int value; } item;';
+  const file = analyzer.analyze('file:///demo/later.c', source);
+  assert.deepEqual(file.includeSites?.map(site => site.start), [source.indexOf('#include')]);
+  const id = file.uri + '#' + source.indexOf('Thing');
+  assert.equal(file.symbols.find(s => s.name === 'Thing')?.id, id);
+  assert.equal(file.symbols.find(s => s.name === 'item')?.type?.id, id);
+  assert.equal(file.symbols.find(s => s.name === 'value')?.memberOf, id);
+});
+
+test('guarded single-argument signature macros keep distinct generated parameters', () => {
+  const source = '#ifndef HEADER\n#define HEADER\n#define FN(n) static int n(int a, int b)\nFN(run) {return a+b;}\n#endif\n';
+  const file = analyzer.analyze('file:///demo/guard.h', source);
+  const run = file.symbols.find(s => s.name === 'run')!;
+  assert.equal(run.storage, 'static');
+  assert.deepEqual(run.signature?.parameters, ['int', 'int']);
+  assert.deepEqual(file.symbols.filter(s => s.storage === 'local').map(s => s.name), ['a', 'b']);
+  assert.equal(new Set(file.symbols.map(s => s.id)).size, file.symbols.length);
+});
+
+test('signature macros use the active build header and keep namespaced IDs', async () => {
+  const source = '#include <decl.h>\nFN(int, target) { return 42; }\nint run(void){return target();}';
+  const header = '#ifndef DECL_H\n#define DECL_H\n#if LOCAL\n#define FN(r,n) static r n(void)\n#else\n#define FN(r,n) r n(void)\n#endif\n#endif\n';
+  const {fs} = buildFixture({'inc/decl.h': header});
+  const uri = 'file:///p/a.c';
+  const unit = await normalizeCompileContext({profileId:'A', sourceUri:uri, cwdUri:'file:///p',
+    argv:['gcc','-Iinc','-DLOCAL=1','-c','a.c'], dialect:'posix', evidence:[]}, fs);
+  const result = await preparePreprocessorContext(unit, fs, source, {workBudget: new AnalysisWorkBudget(), eligibleHeader: () => true});
+  const prepared = result.occurrences.find(o => o.uri === uri)!;
+  const file = analyzer.analyze(uri, source, true, undefined, {profileId:'A', unitId:unit.id, key:prepared.key, prepared});
+  const index = new RelationIndex(); index.update(file);
+  const target = calls(index)[0].symbol;
+  assert.equal(target?.storage, 'static');
+  assert.equal(target?.id, prepared.key + '#' + source.indexOf('target'));
+});
+
+test('ambiguous return macros never create a function named void or claim body calls', () => {
+  const source = '#if BOARD\n#define FUNC(r,c) static r\n#else\n#define FUNC(r,c) r\n#endif\n' +
+    'int (real)(void) {return 1;}\nFUNC(int,CODE) uncertain(void) {return real();}';
+  const file = analyzer.analyze('file:///demo/ambiguous.c', source);
+  assert.deepEqual(file.symbols.filter(s => s.kind === 'function').map(s => s.name), ['real']);
+  assert.deepEqual(file.programs?.map(p => p.id), file.functions?.map(f => f.id));
+  assert.ok(file.issues.some(issue => /unsupported/.test(issue)));
+});
+
+test('detailed analysis retains explicit registrations of header-declared macro functions', () => {
+  const header = analyzer.analyze('file:///demo/decl.h', '#define FN(r,n) r n(void)\n');
+  const main = analyzer.analyze('file:///demo/main.c', '#include "decl.h"\nFN(void,target){}\nvoid (*saved)(void);\nvoid run(void){saved=target;}');
+  const files = [main, header];
+  for (const file of [analyzer.basic(files)[0], analyzer.derive(files)[0]]) {
+    const target = file.symbols.find(s => s.name === 'target')!;
+    assert.deepEqual(file.callbackRegistrations?.map(r => r.targetId), [target.id]);
+  }
+});
 
 test('conditional redefinitions retain exactly the old definition outside the update',()=>{
   const states=Array.from({length:27},(_,n)=>['A','B','C'].flatMap((key,i)=>{

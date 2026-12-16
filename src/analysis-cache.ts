@@ -1,18 +1,23 @@
 import { FileAnalysis, fileKey } from './model';
 import { unpackRegistrations } from './registration-storage';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants, createReadStream, createWriteStream, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { StringDecoder } from 'node:string_decoder';
+import { createGunzip, createGzip } from 'node:zlib';
 import { processHasExited } from './scratch-directory';
 
 export interface CachedAnalysis { raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean }
 export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true }
 interface Entry { uri: string; name: string; digest: string; source: string; skip: boolean; expandMacros: boolean }
+type StoredRecord = CachedAnalysis & { removed?: (keyof FileAnalysis)[] };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
-export const ANALYSIS_CACHE_VERSION = 21;
+export const ANALYSIS_CACHE_VERSION = 24;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
-interface Manifest { legacyRoots?: string[]; schema: 2; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
+interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
 const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
 const maxFiles = 10_000, maxRecordBytes = 64 * 1024 * 1024, maxGenerationBytes = 1024 * 1024 * 1024;
 const maxManifestBytes = 4 * 1024 * 1024;
@@ -21,11 +26,76 @@ const digestPattern = /^[a-f0-9]{64}$/;
 const generationPattern = /^generation-[a-f0-9-]{36}$/;
 const pendingPattern = /^pending-([1-9][0-9]*)-([a-f0-9-]{36})$/;
 class CacheSaveLimitError extends Error {}
+// The host also needs legacy policy before it can compute the workspace key.
+export function readPublishedManifest(directory: string, allowLegacyPolicy = false) {
+  function read(name: string): Manifest {
+    const filename = path.join(directory, name);
+    if (statSync(filename).size > maxManifestBytes) throw new Error('Analysis cache size limit');
+    const data = JSON.parse(readFileSync(filename, 'utf8')) as Manifest;
+    if (allowLegacyPolicy && (data.legacyAnalysis || data.schema === 1 || data.analysisVersion < 5)) return data;
+    if (!Number.isSafeInteger(data.schema) || data.schema < 1 || typeof data.key !== 'string' ||
+        typeof data.generation !== 'string' || !generationPattern.test(data.generation) ||
+        (data.previous !== undefined && (typeof data.previous !== 'string' || !generationPattern.test(data.previous) || data.previous === data.generation)) ||
+        !Array.isArray(data.entries) || data.entries.length > maxFiles || data.entries.some(entry => !validEntry(entry)) ||
+        new Set(data.entries.map(entry => entry.uri)).size !== data.entries.length) throw new Error('Invalid analysis cache');
+    if (data.schema === 2 && (!Number.isSafeInteger(data.analysisVersion) || data.analysisVersion < 1)) throw new Error('Invalid analysis cache version');
+    if (data.callbackPolicy !== undefined && typeof data.callbackPolicy !== 'string') throw new Error('Invalid callback policy');
+    if (data.retryable !== undefined && typeof data.retryable !== 'boolean') throw new Error('Invalid callback retry state');
+    return data;
+  }
+  try { return { manifest: read('manifest.json'), recovered: false }; }
+  catch (primary) {
+    const code = (primary as NodeJS.ErrnoException).code;
+    if (code && code !== 'ENOENT') throw primary;
+    try { return { manifest: read('manifest.backup.json'), recovered: true }; }
+    catch (backup) {
+      const backupCode = (backup as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || (backupCode && backupCode !== 'ENOENT')) throw backup;
+      throw primary;
+    }
+  }
+}
 async function boundedRead(filename: string, limit: number) {
   if ((await stat(filename)).size > limit) throw new Error('Analysis cache size limit');
   const data = await readFile(filename, 'utf8');
   if (Buffer.byteLength(data) > limit) throw new Error('Analysis cache size limit');
   return data;
+}
+async function readRecord(filename: string): Promise<{ record: StoredRecord; digest: string }> {
+  if (filename.endsWith('.json')) {
+    const data = await boundedRead(filename, maxRecordBytes);
+    return { record: JSON.parse(data), digest: hash(data) };
+  }
+  if ((await stat(filename)).size > maxRecordBytes) throw new Error('Analysis cache size limit');
+  const digest = createHash('sha256'), decoder = new StringDecoder('utf8');
+  let parts: string[] = [], size = 0;
+  const sections: unknown[] = [];
+  // Each gzip record contains one JSON line for raw facts and one for derived facts and options.
+  await pipeline(createReadStream(filename, { end: maxRecordBytes - 1 }), createGunzip(), async (input: AsyncIterable<Buffer>) => {
+    for await (const bytes of input) {
+      digest.update(bytes);
+      for (let start = 0; start < bytes.length;) {
+        const newline = bytes.indexOf(0x0a, start);
+        const end = newline === -1 ? bytes.length : newline;
+        size += end - start;
+        if (size > maxRecordBytes || sections.length === 2) throw new Error('Analysis cache size limit');
+        parts.push(decoder.write(bytes.subarray(start, end)));
+        if (newline === -1) break;
+        parts.push(decoder.end());
+        sections.push(JSON.parse(parts.join('')));
+        parts = []; size = 0; start = end + 1;
+      }
+    }
+  });
+  if (sections.length !== 2 || size) throw new Error('Invalid analysis cache record');
+  const [raw, derived] = sections as [FileAnalysis, Omit<StoredRecord, 'raw'>];
+  return { record: { ...derived, raw }, digest: digest.digest('hex') };
+}
+function validEntry(entry: Entry) {
+  if (!entry || typeof entry.uri !== 'string' || !digestPattern.test(entry.digest) || !digestPattern.test(entry.source) ||
+      typeof entry.skip !== 'boolean' || typeof entry.expandMacros !== 'boolean') return false;
+  const prefix = hash(entry.uri);
+  return entry.name === prefix + '.json' || entry.name === prefix + '.jsonl.gz';
 }
 function pendingSave(directory: string, pid: number, token: string) {
   const generation = `generation-${token}`;
@@ -34,8 +104,19 @@ function pendingSave(directory: string, pid: number, token: string) {
 }
 async function removePendingSave(save: ReturnType<typeof pendingSave>, published: boolean) {
   await rm(save.temporary, { force: true });
+  await rm(save.temporary + '.backup', { force: true });
   if (!published) await rm(save.directory, { recursive: true, force: true, maxRetries: 2 });
   await rm(save.marker, { force: true });
+}
+// SQLite releases the publication lock on process exit. Never await while holding
+// it, since a second writer on the same event loop could block the lock owner.
+function withPublicationLock<T>(directory: string, publish: () => T): T {
+  const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
+  const lock = new sqlite.DatabaseSync(path.join(directory, 'publication.lock'));
+  try {
+    lock.exec('PRAGMA busy_timeout=10000; BEGIN IMMEDIATE');
+    return publish();
+  } finally { lock.close(); }
 }
 async function reclaimAbandonedSaves(directory: string) {
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
@@ -47,17 +128,28 @@ async function reclaimAbandonedSaves(directory: string) {
 
   // Read the manifest after verifying the writers are gone. A writer could
   // have published successfully just before exiting and leaving its marker.
-  let published: (string | undefined)[] = [];
+  const published = new Set<string>();
+  let retired: string | undefined;
   try {
-    const manifest = JSON.parse(await boundedRead(path.join(directory, 'manifest.json'), maxManifestBytes)) as Manifest;
-    if (!generationPattern.test(manifest.generation) ||
-        (manifest.previous !== undefined && !generationPattern.test(manifest.previous))) return;
-    published = [manifest.generation, manifest.previous];
+    withPublicationLock(directory, () => {
+      const { manifest, recovered } = readPublishedManifest(directory);
+      published.add(manifest.generation);
+      if (manifest.previous) published.add(manifest.previous);
+      const interrupted = abandoned.find(save => save.generation === manifest.generation);
+      if (!interrupted || recovered) return;
+      // Finish a publication interrupted between the two renames or before retirement.
+      const backup = interrupted.temporary + '.backup';
+      writeFileSync(backup, JSON.stringify(manifest), { flush: true });
+      renameSync(backup, path.join(directory, 'manifest.backup.json'));
+      if (statSync(interrupted.marker).size <= 64) retired = readFileSync(interrupted.marker, 'utf8');
+    });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
   }
+  if (retired && generationPattern.test(retired) && !published.has(retired))
+    await rm(path.join(directory, retired), { recursive: true, force: true }).catch(() => {});
   for (const save of abandoned)
-    await removePendingSave(save, published.includes(save.generation)).catch(() => {});
+    await removePendingSave(save, published.has(save.generation)).catch(() => {});
 }
 function validFile(value: FileAnalysis, uri: string) {
   return !!value && fileKey(value) === uri && typeof value.text === 'string' && Array.isArray(value.symbols) &&
@@ -97,37 +189,63 @@ async function writeCacheRecord(filename: string, record: Omit<CachedAnalysis, '
   raw: object; derived: Partial<FileAnalysis>; removed: (keyof FileAnalysis)[];
 }, limit: number, checkpoint?: () => void) {
   const digest = createHash('sha256');
-  let size = 0;
-  function* json() {
-    yield '{"raw":';
-    yield* cacheJson(record.raw);
-    yield ',"derived":';
-    yield* cacheJson(record.derived);
-    yield ',' + JSON.stringify({ skip: record.skip, expandMacros: record.expandMacros, removed: record.removed }).slice(1);
-  }
+  const { raw, ...derived } = record;
+  let storedSize = 0;
   function* chunks() {
-    const parts: string[] = [];
-    let pending = 0;
-    for (const part of json()) {
-      const bytes = Buffer.byteLength(part);
-      size += bytes;
-      if (size > limit) throw new CacheSaveLimitError('Analysis cache size limit');
-      parts.push(part); pending += bytes;
-      if (pending < 64 * 1024) continue;
-      const chunk = parts.join('');
-      digest.update(chunk);
-      yield chunk;
-      checkpoint?.();
-      parts.length = 0; pending = 0;
-    }
-    if (parts.length) {
+    for (const section of [raw, derived]) {
+      const parts: string[] = [];
+      let pending = 0, decodedSize = 0;
+      for (const part of cacheJson(section)) {
+        const bytes = Buffer.byteLength(part);
+        decodedSize += bytes;
+        if (decodedSize > maxRecordBytes) throw new CacheSaveLimitError('Analysis cache size limit');
+        parts.push(part); pending += bytes;
+        if (pending < 64 * 1024) continue;
+        const chunk = parts.join('');
+        digest.update(chunk);
+        yield chunk;
+        checkpoint?.();
+        parts.length = 0; pending = 0;
+      }
+      parts.push('\n');
       const chunk = parts.join('');
       digest.update(chunk);
       yield chunk;
     }
   }
-  await writeFile(filename, chunks());
-  return { size, digest: digest.digest('hex') };
+  async function* boundedOutput(output: AsyncIterable<Buffer>) {
+    for await (const bytes of output) {
+      storedSize += bytes.length;
+      if (storedSize > limit) throw new CacheSaveLimitError('Analysis cache size limit');
+      yield bytes;
+    }
+  }
+  await pipeline(chunks(), createGzip({ level: 1 }), boundedOutput, createWriteStream(filename));
+  return { size: storedSize, digest: digest.digest('hex') };
+}
+
+async function copyVerified(source: string, destination: string, expected: string, checkpoint?: () => void) {
+  try {
+    if ((await stat(source)).size > maxRecordBytes) return;
+    // A clone can share disk blocks while isolating future writes to either generation.
+    await copyFile(source, destination, constants.COPYFILE_FICLONE);
+    const size = (await stat(destination)).size;
+    const digest = createHash('sha256');
+    let decoded = 0;
+    await pipeline(createReadStream(destination, { end: maxRecordBytes - 1 }), createGunzip(), async input => {
+      for await (const chunk of input) {
+        checkpoint?.();
+        decoded += chunk.length;
+        if (decoded > 2 * (maxRecordBytes + 1)) throw new CacheSaveLimitError('Invalid cached record size');
+        digest.update(chunk);
+      }
+    });
+    if (size <= maxRecordBytes && digest.digest('hex') === expected) return size;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!(error instanceof CacheSaveLimitError) && code !== 'ENOENT' && code !== 'Z_DATA_ERROR' && code !== 'Z_BUF_ERROR') throw error;
+  }
+  await rm(destination, { force: true });
 }
 
 export class AnalysisCache {
@@ -136,38 +254,57 @@ export class AnalysisCache {
   reason?: CacheIncompatibility;
   savedVersion?: number;
   private manifest?: Manifest;
+  private needsRepair = false;
+  private replacementGeneration?: string;
   private entries = new Map<string, Entry>();
   private constructor(private directory: string, private key: string, private analysisVersion: number) {}
   static async open(directory: string, key: string, analysisVersion = ANALYSIS_CACHE_VERSION) {
     const cache = new AnalysisCache(directory, key, analysisVersion);
     await reclaimAbandonedSaves(directory);
     try {
-      const data = JSON.parse(await boundedRead(path.join(directory, 'manifest.json'), maxManifestBytes)) as Manifest;
-      if (!Number.isSafeInteger(data.schema) || data.schema < 1 || typeof data.key !== 'string' || !generationPattern.test(data.generation) ||
-        (data.previous !== undefined && (!generationPattern.test(data.previous) || data.previous === data.generation)) ||
-        !Array.isArray(data.entries) || data.entries.length > maxFiles || data.entries.some(entry =>
-          !entry || typeof entry.uri !== 'string' || !digestPattern.test(entry.digest) || !digestPattern.test(entry.source) ||
-          entry.name !== hash(entry.uri) + '.json' || typeof entry.skip !== 'boolean' || typeof entry.expandMacros !== 'boolean') ||
-        new Set(data.entries.map(entry => entry.uri)).size !== data.entries.length) throw new Error('Invalid analysis cache');
+      const { manifest: data, recovered } = readPublishedManifest(directory);
       if (data.schema !== 2) { cache.state = 'incompatible'; cache.reason = 'legacy-format'; return cache; }
-      if (!Number.isSafeInteger(data.analysisVersion) || data.analysisVersion < 1) throw new Error('Invalid analysis cache version');
-      if (data.callbackPolicy !== undefined && typeof data.callbackPolicy !== 'string') throw new Error('Invalid callback policy');
-      if (data.retryable !== undefined && typeof data.retryable !== 'boolean') throw new Error('Invalid callback retry state');
       cache.savedVersion = data.analysisVersion;
       if (data.analysisVersion !== analysisVersion || data.key !== key) {
         cache.state = 'incompatible'; cache.reason = data.analysisVersion !== analysisVersion ? 'analysis-version' : 'workspace-settings'; return cache;
       }
+      // Republish only after checking the source inventory and the records.
+      const backup = path.join(directory, 'manifest.backup.json');
+      try {
+        cache.needsRepair = recovered || statSync(backup).size > maxManifestBytes ||
+          readFileSync(backup, 'utf8') !== JSON.stringify(data);
+      } catch { cache.needsRepair = true; }
       cache.manifest = data; cache.entries = new Map(data.entries.map(entry => [entry.uri, entry])); cache.state = 'ready';
     } catch (error) { cache.state = (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'invalid'; }
     return cache;
+  }
+  private async verifiedRecord(entry: Entry) {
+    const manifest = this.manifest!;
+    const read = async (generation: string) => {
+      const { record, digest } = await readRecord(path.join(this.directory, generation, entry.name));
+      if (digest !== entry.digest) throw new Error('Analysis cache checksum mismatch');
+      return record;
+    };
+    if (this.replacementGeneration) return read(this.replacementGeneration).catch(() => undefined);
+    try { return await read(manifest.generation); }
+    catch {
+      this.needsRepair = true;
+      const { manifest: current } = readPublishedManifest(this.directory);
+      if (current.generation !== manifest.generation) {
+        // A slow reader may outlive retention. Never combine different derived snapshots.
+        this.replacementGeneration = current.generation;
+        return read(current.generation).catch(() => undefined);
+      }
+      if (manifest.previous) return read(manifest.previous);
+      throw new Error('Damaged analysis cache record');
+    }
   }
   async restore(uri: string, text: string, skip: boolean, expandMacros: boolean, propagateCallbacks = true): Promise<CachedAnalysis | undefined> {
     const entry = this.entries.get(uri);
     if (this.state !== 'ready' || !this.manifest || !entry || entry.source !== hash(text) || entry.skip !== skip || entry.expandMacros !== expandMacros) return;
     try {
-      const data = await boundedRead(path.join(this.directory, this.manifest.generation, entry.name), maxRecordBytes);
-      if (hash(data) !== entry.digest) throw new Error('Analysis cache checksum mismatch');
-      const record = JSON.parse(data) as CachedAnalysis & { removed?: (keyof FileAnalysis)[] };
+      const record = await this.verifiedRecord(entry);
+      if (!record) return;
       if (record.raw?.context) { record.raw.text = text; record.raw.context.prepared.text = text; }
       record.derived = { ...record.raw, ...record.derived, text: record.raw?.text,
         programs: undefined, initializers: undefined, argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined, statementConditions: undefined };
@@ -179,14 +316,14 @@ export class AnalysisCache {
   }
   matches(uris: string[]) {
     // Recompute relationships from old fixed-deadline caches while retaining IR.
-    return this.state === 'ready' && this.manifest?.callbackPolicy === 'manual-stop' && !this.manifest.retryable &&
+    return !this.needsRepair && this.state === 'ready' && this.manifest?.callbackPolicy === 'manual-stop' && !this.manifest.retryable &&
       uris.length === this.entries.size && new Set(uris).size === uris.length && uris.every(uri => this.entries.has(uri));
   }
   async save(records: Iterable<CachedAnalysis>, reuseUris: ReadonlySet<string> = new Set(), checkpoint?: () => void): Promise<CacheSaveResult> {
     const pending = pendingSave(this.directory, process.pid, randomUUID());
     const { generation, directory, temporary, marker } = pending;
     const previous = this.manifest?.generation;
-    const retired = this.manifest?.previous;
+    let retired: string | undefined;
     let committed = false;
     try {
       await mkdir(this.directory, { recursive: true });
@@ -201,13 +338,15 @@ export class AnalysisCache {
         retryable ||= record.derived.callbackDiagnostics?.some(detail => ['cancelled', 'time', 'memory', 'work'].includes(detail.kind)) ?? false;
         retryable ||= record.derived.issues.some(issue => /analysis cancelled|memory budget|analysis (?:time )?budget|work limit/i.test(issue));
         const cached = this.entries.get(fileKey(record.raw));
-        // The Worker proves both raw input and derived identity unchanged.
-        if (reuseUris.has(fileKey(record.raw)) && previous && cached && cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
+        // The Worker proves that the compressed record's input and derived snapshot are unchanged.
+        if (reuseUris.has(fileKey(record.raw)) && previous && cached?.name.endsWith('.gz') && cached.source === hash(record.raw.text) && cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
           const source = path.join(this.directory, previous, cached.name), destination = path.join(directory, cached.name);
-          const size = (await stat(source)).size; bytes += size;
-          if (size > maxRecordBytes || bytes > maxGenerationBytes) throw new CacheSaveLimitError('Analysis cache size limit');
-          await link(source, destination).catch(() => copyFile(source, destination));
-          entries.push(cached); continue;
+          const size = await copyVerified(source, destination, cached.digest, checkpoint);
+          if (size !== undefined) {
+            bytes += size;
+            if (bytes > maxGenerationBytes) throw new CacheSaveLimitError('Analysis cache size limit');
+            entries.push(cached); continue;
+          }
         }
         // Preserve shared arrays between raw and derived data when hydrating.
         const derived: Partial<FileAnalysis> = {}, removed: (keyof FileAnalysis)[] = [];
@@ -220,27 +359,38 @@ export class AnalysisCache {
         }
         const unpacked = unpackRegistrations(record.raw);
         const raw = unpacked.context ? {...unpacked, text:undefined, context:{...unpacked.context, prepared:{...unpacked.context.prepared, text:undefined}}} : unpacked;
-        const name = hash(fileKey(record.raw)) + '.json';
+        const name = hash(fileKey(record.raw)) + '.jsonl.gz';
         const { size, digest } = await writeCacheRecord(path.join(directory, name), { ...record, raw, derived, removed },
           Math.min(maxRecordBytes, maxGenerationBytes - bytes), checkpoint);
         bytes += size;
         entries.push({ uri: fileKey(record.raw), name, digest, source: hash(record.raw.text), skip: record.skip, expandMacros: record.expandMacros });
       }
-      const manifest: Manifest = { legacyRoots: this.legacyRoots, schema: 2, analysisVersion: this.analysisVersion, key: this.key, generation, previous, entries, callbackPolicy: 'manual-stop', retryable };
-      const serialized = JSON.stringify(manifest);
-      if (Buffer.byteLength(serialized) > maxManifestBytes) throw new CacheSaveLimitError('Analysis cache manifest size limit');
       checkpoint?.();
-      await writeFile(temporary, serialized);
-      checkpoint?.();
-      await rename(temporary, path.join(this.directory, 'manifest.json'));
-      committed = true; this.manifest = manifest; this.entries = new Map(entries.map(entry => [entry.uri, entry])); this.state = 'ready';
-      this.reason = undefined; this.savedVersion = this.analysisVersion;
-      // Keep the previous published generation for readers. Abandoned saves
-      // have their own markers and are recovered when opening the cache.
+      withPublicationLock(this.directory, () => {
+        let prior: Manifest | undefined;
+        try { prior = readPublishedManifest(this.directory).manifest; }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code && code !== 'ENOENT') throw error;
+        }
+        const previous = prior?.generation;
+        retired = prior?.previous;
+        const manifest: Manifest = { legacyRoots: this.legacyRoots, schema: 2, analysisVersion: this.analysisVersion, key: this.key, generation, previous, entries, callbackPolicy: 'manual-stop', retryable };
+        const serialized = JSON.stringify(manifest);
+        if (Buffer.byteLength(serialized) > maxManifestBytes) throw new CacheSaveLimitError('Analysis cache manifest size limit');
+        writeFileSync(temporary, serialized, { flush: true });
+        writeFileSync(temporary + '.backup', serialized, { flush: true });
+        if (retired) writeFileSync(marker, retired);
+        renameSync(temporary, path.join(this.directory, 'manifest.json'));
+        committed = true;
+        renameSync(temporary + '.backup', path.join(this.directory, 'manifest.backup.json'));
+        this.manifest = manifest; this.entries = new Map(entries.map(entry => [entry.uri, entry])); this.state = 'ready';
+        this.needsRepair = false; this.replacementGeneration = undefined; this.reason = undefined; this.savedVersion = this.analysisVersion;
+      });
       if (retired) await rm(path.join(this.directory, retired), { recursive: true, force: true }).catch(() => {});
       return { saved: true };
     } catch (error) {
-      return committed ? { saved: true } : { saved: false, reason: String(error),
+      return { saved: false, reason: String(error),
         ...(error instanceof CacheSaveLimitError && { limitReached: true }) };
     }
     finally {

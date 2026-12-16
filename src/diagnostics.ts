@@ -39,7 +39,7 @@ export interface IndexDiagnostics {
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
   cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
-    reason?: CacheIncompatibility | 'size-limit'; version?: number; savedVersion?: number; restored: number; saved: number };
+    reason?: CacheIncompatibility | 'size-limit' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {
   run: string;

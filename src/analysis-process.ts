@@ -1,6 +1,6 @@
 import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { rmSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { deserialize } from 'node:v8';
 import path from 'node:path';
 import { FileAnalysis, fileKey } from './model';
@@ -30,10 +30,12 @@ export class AnalysisProcess extends EventEmitter {
   private readonly closed: Promise<void>;
   private readonly stopWatchdog: () => void;
   private stopping = false;
+  private readonly directory = createScratchDirectory('worker');
+  get scratchMissing() { return !existsSync(this.directory); }
 
   constructor(assets: string, searchPath?: string, execPath = process.execPath, navigation = false) {
     super();
-    const directory = createScratchDirectory('worker');
+    const directory = this.directory;
     const cleanup = () => {
       try { rmSync(directory, { recursive: true, force: true, maxRetries: 2 }); }
       catch (error) { console.warn('Dynsight could not remove its worker scratch directory', error); }
@@ -48,12 +50,15 @@ export class AnalysisProcess extends EventEmitter {
       this.child = fork(path.join(assets, 'analysis-worker.cjs'), args, {
         execPath, env,
         execArgv: ['--expose-gc'],
+        windowsHide: true,
         // Binary replies originate in the pinned engine and retain their typed arrays.
         serialization: 'advanced',
-        stdio: ['pipe', 'ignore', 'inherit', 'ipc']
+        // Windows can skip console creation only when no stdio descriptor is inherited.
+        stdio: ['pipe', 'ignore', process.platform === 'win32' ? 'pipe' : 'inherit', 'ipc']
       });
     } catch (error) { cleanup(); throw error; }
     const child = this.child;
+    child.stderr?.pipe(process.stderr, { end: false });
     let sent = 0, acknowledged = 0, lastPong = Date.now();
     this.stopWatchdog = startWatchdogTimer((now, interrupted) => {
       if (interrupted) { lastPong = now; acknowledged = sent; }

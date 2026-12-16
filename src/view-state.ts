@@ -2,6 +2,7 @@ import { CallbackDiagnostic, AccessFilter, CallbackTargets, CalleeSort, GraphDat
 import { SyntaxToken } from './syntax';
 import { Diagnostics } from './diagnostics';
 import type { SlotSummary } from './relation-slots';
+import type { LinkMapStatus } from './link-map';
 
 export function nodePreviewId(node: GraphNode): string | undefined {
   if (['ai-candidate','user-confirmed'].includes(node.callKind??'') && node.symbolId) return node.symbolId;
@@ -12,13 +13,17 @@ export function canExpandNode(node: GraphNode): boolean {
   return !!node.symbolId && !node.cycle && (!node.callKind || ['direct', 'expanded', 'inferred', 'ai-candidate', 'user-confirmed'].includes(node.callKind));
 }
 export interface Preview { location: Location; text: string; tokens: SyntaxToken[][]; firstLine: number; path: string; label: string }
+export type SymbolSearchResult = Pick<SymbolRecord, 'id' | 'name' | 'kind' | 'definition'> & { path: string; line: number };
+export type SalguItem = { name: string; path: string; line: number; candidate: boolean };
 export type ContextLayout = 'combined' | 'combined-full-width' | 'combined-keep-left-sidebar' | 'combined-center' | 'combined-keep-right-sidebar' | 'separate';
 export interface ViewState {
   slots: SlotSummary[]; canGoBack: boolean; selectedNodeKey?: string;
   graph?: GraphData; context?: Preview; candidates: SymbolRecord[];
   callback?: CallbackTargets;
   callbackDiagnostics?: CallbackDiagnostic[];
-  buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number};
+  buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number;selected?:boolean};
+  linkMaps?: LinkMapStatus;
+  buildMatch?: string;
   status: string; fileCount: number; issues: string[];
   mode: RelationMode; accessFilter: AccessFilter; depth: number; locked: boolean; skipInactive: boolean;
   calleeSort: CalleeSort; contextLayout: ContextLayout;

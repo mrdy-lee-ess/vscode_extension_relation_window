@@ -12,7 +12,11 @@ try {
     await mkdir(path.join(root, '.vscode'), { recursive: true });
     await mkdir(path.join(root, 'App'));
     await writeFile(path.join(root, 'App', 'main.c'), 'void scope_test(void) {}');
-    await writeFile(path.join(root, '.vscode', 'settings.json'), JSON.stringify({ 'dynsight.include': ['App/**'], 'dynsight.exclude': ['Generated/**'] }));
+    const nested = path.join(root, 'sub', 'App');
+    await mkdir(path.join(nested, 'Generated'), { recursive: true });
+    await writeFile(path.join(nested, 'nested.h'), '#define NESTED 1');
+    await writeFile(path.join(nested, 'Generated', 'skip.c'), 'void skip(void) {}');
+    await writeFile(path.join(root, '.vscode', 'settings.json'), JSON.stringify({ 'dynsight.include': [root === roots[0] ? './App' : 'App'], 'dynsight.exclude': ['Generated'], 'dynsight.smartAnalysis.include': [], 'dynsight.smartAnalysis.exclude': ['App/**'] }));
   }
   const profile = path.join(scratch, 'profile');
   await mkdir(path.join(profile, 'User'), { recursive: true });

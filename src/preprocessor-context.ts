@@ -112,6 +112,7 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     const guardName = tokens[0]?.text === '#' && tokens[1]?.text === 'ifndef' && tokens.at(-2)?.text === '#' && tokens.at(-1)?.text === 'endif' ? tokens[2]?.text : undefined;
     const guardDefine = guardName && tokens[3]?.text === '#' && tokens[4]?.text === 'define' && tokens[5]?.text === guardName;
     const hasGuardUndef = guardName && tokens.some((token, n) => token.text === '#' && tokens[n+1]?.text === 'undef' && tokens[n+2]?.text === guardName);
+    let guardBranch: MacroBranch | undefined;
     const guardOpaqueVersion = opaqueVersion;
     for (const [name, macro] of env) if (macro !== undefined && !macro?.opaque) occurrence.timeline.push({ offset: -1, inherited: true,
       value: macro ? { kind: 'define', location: macro.location, conditions: [], macro: { ...macro, conditions: [], branches: [] } } : { kind: 'undef', location: origin, conditions: [], name } });
@@ -153,6 +154,7 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
         const value = test(directive), label = raw, branchKey = conditionIdentity(directive, expression, env, key + ':' + location.start);
         conditional.push({ parent: active, remaining: inverse(value), branch: both(active, value), base: new Map(env), outcomes: [], key: branchKey, label,
           choices: value === undefined ? [{ key: branchKey, value: true, condition: label }] : [], remainingChoices: value === undefined ? [{key:branchKey,value:false,condition:`else of ${label}`}] : [] });
+        if (guardDefine && !hasGuardUndef && token === tokens[0]) guardBranch = conditional[0].choices[0];
         active = both(active, value);
         if (value !== undefined) replacements.push({ start: location.start, end, value: `#if ${value ? 1 : 0}` });
       } else if (['elif', 'elifdef', 'elifndef', 'else'].includes(directive)) {
@@ -167,6 +169,9 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
         if (directive !== 'else' && value !== undefined) replacements.push({ start: location.start, end, value: `#elif ${value ? 1 : 0}` });
       } else if (directive === 'endif') {
         const state = conditional.pop(); if (!state) { addIssue('invalid-condition', `Unexpected #endif in ${uri}`); continue; }
+        // Keep uncertainty for ordinary preprocessing. Signature recovery can
+        // recognize the positive branch of a whole-header include guard.
+        if (guardBranch && state.choices[0] === guardBranch && last === tokens.length) guardBranch.includeGuard = true;
         if (state.branch !== false) state.outcomes.push(new Map(env));
         if (state.remaining !== false || state.parent === false) state.outcomes.push(state.base);
         merge(state.outcomes); active = state.parent;

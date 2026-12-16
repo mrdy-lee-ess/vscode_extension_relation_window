@@ -499,6 +499,37 @@ for (const operation of ['memcpy', 'memmove', 'memset']) test(`${operation} with
   assert.ok(inferred(index, 'run').every(group => group.sites.every(site => !site.inference?.incomplete)));
 });
 
+for (const operation of ['memcpy', 'memmove', 'memset']) for (const wrapper of [false, true])
+  test(`${operation} preserves callbacks in destinations that may be untouched (wrapper=${wrapper})`, () => {
+    const args = `p,${operation === 'memset' ? '0' : '&source'},sizeof(*p)`;
+    const index = project(`typedef void(*CB)(void); static void first(void){} static void second(void){}
+      static CB a=first,b=second,source=second;
+      extern void *${operation}(void*,${operation === 'memset' ? 'int' : 'const void*'},unsigned long);
+      ${wrapper ? `static void update(CB *p){${operation}(${args});}` : ''}
+      void run(int choice){CB *p=choice?&a:&b;${wrapper ? 'update(p);' : `${operation}(${args});`}a();b();}`);
+    const expected = [['a', 'first'], ['b', 'second']];
+    for (const [expression, name] of expected) {
+      const group = inferred(index, 'run').find(group => group.name === name);
+      assert.ok(group?.sites.some(site => site.inference?.expression === expression && site.inference.incomplete), expression);
+    }
+  });
+
+for (const possible of ['memset(p,0,sizeof(*p));', 'if(choice){memset(p,0,sizeof(*p));}'])
+  test(`a later possible byte write preserves earlier definite invalidation (${possible.startsWith('if') ? 'branch' : 'sequence'})`, () => {
+    const index = project(`typedef void(*CB)(void); static void first(void){} static void second(void){}
+      static CB a=first,b=second; extern void *memset(void*,int,unsigned long);
+      void run(int choice){CB *p=choice?&a:&b; memset(&a,0,sizeof(a)); ${possible} a();b();}`);
+    assert.deepEqual(inferred(index, 'run').map(group => group.name), ['second']);
+  });
+
+test('a byte write through a parameter preserves other possible caller destinations inside the helper', () => {
+  const index = project(`typedef void(*CB)(void); static void first(void){} static void second(void){}
+    static CB a=first,b=second; extern void *memset(void*,int,unsigned long);
+    static void update(CB *p){memset(p,0,sizeof(*p)); a();b();}
+    void run(int choice){update(choice?&a:&b);}`);
+  assert.deepEqual(inferred(index, 'update').map(group => group.name).sort(), ['first', 'second']);
+});
+
 for (const operation of ['memcpy', 'memmove', 'memset']) test(`270 ${operation} byte writes do not consume callback regions`, () => {
   const writes = Array.from({ length: 270 }, (_, n) => `${operation}(&dst[${n}],${operation === 'memset' ? '0' : `&src[${n}]`},1);`).join('');
   const index = project(`typedef void(*CB)(void);void target(void){}static CB cb=target;

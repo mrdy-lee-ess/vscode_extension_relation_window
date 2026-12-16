@@ -21,20 +21,16 @@ VS Code 데스크톱 1.95 이상이 필요합니다. 기본 분석은 로컬 WAS
 
 Copilot은 VS Code 모델 API를 사용하고, Claude Code·Codex는 설치된 확장에 포함된 실행 엔진을 자동으로 찾아 기존 로그인을 사용합니다. 기존 채팅창에 메시지를 입력하는 방식은 아닙니다. 제공자를 바꾸면 이전 요청이 끝난 뒤 새 요청을 시작합니다. WSL·SSH에서는 해당 환경에서 사용할 수 있는 확장이 필요합니다. 실패하면 선택한 확장의 로그인·업데이트 상태를 확인한 뒤 **Analyze Callbacks with AI**로 재개하세요. 기존 Copilot 사용 여부는 새 AI 설정을 명시적으로 저장하기 전까지 적용됩니다.
 
-설정은 **보기 → Include → Exclude → Smart Analysis Include / Exclude →
-Smart Analysis Macro / AI → 기타 옵션** 순서입니다. UI 문구는 영어로 제공합니다.
+설정은 **보기 → Include → Exclude → Smart Analysis Macro / AI → 기타 옵션** 순서입니다. UI 문구는 영어로 제공합니다.
 
-경로는 일반 **Include / Exclude**와 **Smart Analysis Include / Exclude** 네 개만
-사용합니다. 일반 범위는 기본 색인을 정하며, Smart Analysis 범위는 그 안에서 추가
-분석할 파일을 정합니다. **Macro**는 로컬 매크로 확장과 콜백 전파를 함께 켜고 끕니다.
-**AI**는 미해결 콜백의 AI 후보 분석이며 Macro와 독립적으로 켤 수 있습니다.
-새 프로젝트의 Smart Analysis Include는 비어 있으므로 기본 탐색부터 시작합니다.
-`["**"]`는 모든 색인 파일을 선택하며 Smart Analysis Exclude가 우선합니다.
-기존 경로 설정은 화면에서 숨기고, 새 Include를 명시적으로 저장하기 전까지 기존
-분석 범위와 AI 허용 범위를 유지합니다. 새 Include를 저장하면 두 기능이 이 범위를
-공유합니다. 색인된 외부 헤더 정의는 참조하지만 외부 함수 본문을 자동으로 추적하지 않습니다.
+**Include / Exclude**에서 색인, 파일 변경 감시, 매크로·콜백 분석과 AI에 사용할 경로를 한 번만 지정합니다.
+Include를 비우면 전체 C/H 파일이 대상이며 Exclude가 우선합니다.
+**Macro**는 기본적으로 켜져 있어 색인된 파일에서 로컬 매크로 확장과 콜백 전파를 수행합니다.
+**AI**는 기본적으로 꺼져 있으며 Macro와 독립적으로 켤 수 있습니다.
+이전 Smart Analysis·상세 분석·Copilot 경로는 별도 범위로 적용되지 않습니다.
+기존 AI 허용 범위가 넓어지는 경우, Dynsight는 새로 포함된 파일의 소스를 보내기 전에 사용자에게 확인을 요청합니다.
 
-AI 사용 여부·제공자·모델·허용 경로를 지정하면 저장된 색인이 준비된 뒤 미해결 콜백을
+AI를 켜고 제공자와 모델을 선택하면 저장된 색인이 준비된 뒤 미해결 콜백을
 자동으로 하나씩 분석합니다. 기존 유효 캐시는 재사용하며 5개 뒤에도 이어서 처리합니다.
 호출 팝업의 **Find target with AI**로 한 호출만 조사할 수도 있습니다.
 **AI candidate** 팝업에는 **Set manually / Recheck with AI**가
@@ -50,8 +46,7 @@ User confirmed에서도 AI로 재확인할 수 있습니다. 다른 후보는 �
 분석합니다. **Stop analysis**는 완료 결과를 유지하고 이 세션의 자동 요청을 멈춥니다.
 **Analyze Callbacks with AI** 명령, 설정 다시 켜기, 모델/범위 변경으로 재개합니다.
 요청 실패도 자동 반복하지 않고 일시 중단합니다. User confirmed는 자동 분석에서 제외합니다.
-Smart Analysis Include는 일반 Include에서 자동 복사되지 않으며 빈 목록은 요청을 허용하지 않습니다.
-호출 위치는 공유 Smart Analysis 범위에 들어가야 합니다. 근거 소스는 다른 기본 색인 경로에서 수집될 수 있습니다.
+호출 위치와 근거 코드는 모두 색인 범위에 있어야 하며, 다른 색인 파일도 근거로 사용할 수 있습니다.
 
 **Stop local**은 함수명 길이가 바뀌어도 고정된 위치를 유지합니다. 말줄임 함수명에
 마우스를 올리거나 키보드로 포커스하면 전체 이름이 나오며 **Copy**로 복사할 수 있습니다.
@@ -90,66 +85,69 @@ GitHub를 방문하지 않아도 Dynsight 상단의 두 버튼으로 사용할 �
 
 ## 분석 범위 설정: Include / Exclude
 
-Include는 v0.1.18부터 구현되었으며, 여러 패턴을 함께 사용할 때의 누락 수정까지 포함한 **v0.1.19 이상**을 권장합니다. Exclude는 v0.1.16 이상에서 사용할 수 있습니다. 분석할 폴더가 적으면 **Include**로 포함할 범위를 지정하고, 불필요한 도구·생성 코드 폴더는 **Exclude**로 제외하세요. 기본 Exclude는 모든 깊이의 테스트 폴더(`unit_test*`, `unit-test*`, `unittest*`, `test`, `tests`, `mock*`), 외부 코드 폴더(`third*`), 빌드·측정 산출물 폴더(`build`, `CMakeFiles`, `cmake-build-*`, `coverage`)를 제외합니다. 각 이름은 `**/test/**`처럼 폴더 하위 전체를 제외하는 패턴으로 적용됩니다. 직접 저장한 Exclude 목록은 이 기본값을 대체하며, `[]`로 저장하면 이 기본 제외를 해제할 수 있습니다. Polyspace 계열 폴더와 펌웨어 도구 출력도 기본 제외에 포함됩니다. SDK·HAL·BSP·RTOS 소스는 기본 제외에 추가하지 않습니다.
+Include는 v0.1.18부터 구현되었으며, 여러 패턴을 함께 사용할 때의 누락 수정까지 포함한 **v0.1.19 이상**을 권장합니다. Exclude는 v0.1.16 이상에서 사용할 수 있습니다. 분석할 폴더는 **Include**에, 건너뛸 폴더는 **Exclude**에 입력하세요. `App`은 어느 위치에 있든 이름이 App인 모든 폴더를, `./App`은 워크스페이스 바로 아래의 App 폴더만 선택합니다.
 
-펌웨어 도구용 기본 제외는 다음과 같습니다. 폴더 이름에 따른 기본 규칙이므로 실제 소스가 같은 이름을 사용한다면 해당 규칙을 제거하세요.
+직접 저장한 Exclude 목록은 다음 기본 규칙 23개를 대체합니다. `[]`로 저장하면 변경 가능한 기본 제외를 해제합니다. 실제 소스가 아래 폴더 이름을 사용한다면 해당 규칙을 제거하세요.
 
-| 용도 | 추가 기본 패턴 |
+| 용도 | 기본 Exclude 규칙 |
 | --- | --- |
-| Polyspace 도구·분석 생성물 | `**/[Pp]oly[Ss]pace*/**`, `**/POLYSPACE*/**` |
-| 테스트 프레임워크 | `**/[Uu]nity/**`, `**/[Cc][Mm]ock*/**`, `**/[Cc]pp[Uu][Tt]est/**` |
-| 컴파일·목록 출력 | `**/[Oo]bj/**`, `**/[Oo]bjects/**`, `**/[Ll]istings/**` |
-| IAR 탐색·정적 분석 정보 | `**/BrowseInfo/**`, `**/C-STAT/**` |
-| IAR 출력 중 일반적인 이름 | `**/EWARM/**/List/**`, `**/EWARM/**/Exe/**` |
+| 테스트·모의 코드 | `unit_test*/`, `unit-test*/`, `unittest*/`, `test`, `tests`, `mock*/` |
+| 테스트 프레임워크 | `[Uu]nity/`, `[Cc][Mm]ock*/`, `[Cc]pp[Uu][Tt]est/` |
+| 외부 코드 | `third*/` |
+| 빌드·측정 산출물 | `build`, `CMakeFiles`, `cmake-build-*/`, `coverage` |
+| Polyspace | `[Pp]oly[Ss]pace*/`, `POLYSPACE*/` |
+| 컴파일·목록 출력 | `[Oo]bj/`, `[Oo]bjects/`, `[Ll]istings/` |
+| IAR 탐색·정적 분석 정보 | `BrowseInfo`, `C-STAT` |
+| EWARM 하위의 IAR 출력 | `EWARM/**/List/`, `EWARM/**/Exe/` |
 
-`Debug`, `Release`, `generated`, `MDK-ARM`, `EWARM` 전체는 자동 제외하지 않습니다. PlatformIO의 `.pio/build`는 기존 `**/build/**`로 제외하고, 의존 소스가 있는 `.pio/libdeps`는 유지합니다.
+`Debug`, `Release`, `generated`, `MDK-ARM`, `EWARM` 전체와 SDK·HAL·BSP·RTOS 소스는 자동 제외하지 않습니다. PlatformIO의 `.pio/build`는 `build` 규칙으로 제외하고, 의존 소스가 있는 `.pio/libdeps`는 유지합니다.
 
 1. C 소스 폴더를 연 VS Code 창에서 명령 팔레트의 **Preferences: Open Workspace Settings (JSON)**을 실행합니다. WSL 프로젝트라면 WSL에 연결된 창에서 설정합니다.
 2. 설정 객체에 `dynsight.include`와 `dynsight.exclude`를 필요에 맞게 추가하고 저장합니다. 기존 설정이 있다면 다른 항목을 지우지 말고 이 항목을 합칩니다. 일반적인 단일 폴더 프로젝트에서는 `.vscode/settings.json`에 저장됩니다.
 
 ```json
 {
-  "dynsight.exclude": [
-    "**/Tools/Polyspace/**",
-    "**/build/**"
-  ]
+  "dynsight.exclude": ["Tools/Polyspace/", "build"]
 }
 ```
 
 3. 저장하면 자동으로 다시 분석합니다. 하단 상태가 **Indexing C sources…**에서 **Index ready**로 바뀌는지 확인한 뒤 원본 `.c` / `.h`의 함수 이름을 클릭합니다. 필요할 때만 **Rebuild index**로 전체 분석을 다시 실행하세요.
 
-위 예시는 전체 C/H 파일 중 Polyspace와 build만 제외합니다. **App과 Drivers만 분석하면서 그 안의 generated와 test는 제외**하려면 다음과 같이 설정합니다.
+위 예시는 모든 깊이의 `Tools/Polyspace`와 `build` 폴더를 제외합니다. **최상위 App과 Drivers만 분석하면서 그 안의 generated와 test는 제외**하려면 다음과 같이 설정합니다.
 
 ```json
 {
-  "dynsight.include": ["App/**", "Drivers/**"],
-  "dynsight.exclude": ["**/generated/**", "**/test/**"]
+  "dynsight.include": ["./App", "./Drivers"],
+  "dynsight.exclude": ["generated", "test"]
 }
 ```
 
 | Include | Exclude | 분석 범위 |
 | --- | --- | --- |
-| 비어 있음 (`[]`) | 비어 있음 (`[]`) | 전체 C/H 파일 (기본 제외 폴더는 제외) |
+| 비어 있음 (`[]`) | 비어 있음 (`[]`) | 전체 C/H 파일 (항상 제외하는 `.git`, `node_modules`, `.vscode-test` 제외) |
 | 설정 | 비어 있음 | Include에 일치하는 C/H 파일 |
 | 비어 있음 | 설정 | 전체 C/H에서 Exclude를 제외 |
 | 설정 | 설정 | Include에 일치하는 C/H에서 Exclude를 제외 |
 
 **Exclude가 최종 우선**입니다. Include는 패턴 중 하나에 일치하면 포함하며, 겹치는 패턴으로 같은 파일을 중복 분석하지 않습니다. v0.1.19부터는 `App/**/*.{c,h}`와 `Drivers/**`처럼 중괄호 패턴과 다른 패턴을 함께 써도 각각의 의미를 유지합니다. Include가 설정되어 있지만 일치하는 파일이 없으면 분석 결과는 0개입니다. 전체 범위로 돌아가려면 Include를 `[]`로 비우세요.
 
-Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를 검색하고 **Workspace** 범위에서 항목을 추가할 수 있습니다. 폴더 안의 모든 파일을 지정할 때는 `App` 대신 `App/**`처럼 작성하세요. 폴더 패턴에 다른 종류의 파일이 있어도 분석은 C/H 파일만 대상으로 합니다.
+Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를 검색하고 **Workspace** 범위에서 항목을 추가할 수 있습니다. 폴더 선택기나 탐색기에서 선택하면 `./App/control`처럼 해당 폴더의 정확한 경로가 자동으로 입력됩니다. 폴더 패턴에 다른 종류의 파일이 있어도 분석은 C/H 파일만 대상으로 합니다.
 
 패턴을 직접 입력하지 않으려면 Include/Exclude 설명의 **Select folders…**를 누르세요. **Add folders…**에서 하위 폴더를 여러 개 선택하고, 목록에서 불필요한 규칙을 선택해 제거한 뒤 **Apply**로 한 번에 저장합니다. **Esc**로 닫으면 변경을 버립니다. Include의 **Analyze all C/H files**는 전체 분석으로 돌아가며, Include가 비어 있을 때 폴더를 추가하면 선택한 경로만 분석합니다. 기존 `**` 같은 광범위한 glob은 보존하므로 범위를 좁히려면 목록에서 해당 규칙을 제거하세요. Exclude에 걸리는 폴더에는 일치하는 폴더 제외 규칙을 표시합니다. 기본 제외 복원과 기존 glob 직접 편집도 가능합니다. 설정 편집으로 이동하면 선택기의 미적용 변경은 버립니다.
 
-탐색기에서도 폴더를 여러 개 선택한 뒤 우클릭 → **Dynsight → Add to Analysis Include / Exclude from Analysis**로 같은 검토 목록을 열 수 있습니다. 여러 루트를 연 경우 각 루트의 설정으로 저장하며, 기본 Exclude와 직접 작성한 기존 패턴은 추가 시 유지합니다. 이 선택기는 일반 분석 범위용이며 **Smart Analysis**의 Macro/AI 범위와는 별개입니다.
+탐색기에서도 폴더를 여러 개 선택한 뒤 우클릭 → **Dynsight → Add to Analysis Include / Exclude from Analysis**로 같은 검토 목록을 열 수 있습니다. 여러 루트를 연 경우 각 루트의 설정으로 저장하며, 기본 Exclude와 직접 작성한 기존 패턴은 추가 시 유지합니다. 이 선택은 색인과 **Smart Analysis**에 함께 적용됩니다.
 
 워크스페이스 루트를 Include로 선택하면 기존 Include를 비워 검색 제한이 적용되는 전체 C/H 분석으로 돌아갑니다. 루트를 Exclude로 선택하면 전체 파일을 제외합니다. 폴더별 설정이 적용되는 경우 설정 편집은 선택한 루트의 설정을 엽니다. `node_modules`, `.git`, `.vscode-test`에는 설정으로 해제할 수 없는 고정 제외라는 안내를 표시합니다.
 
 | 패턴 예시 | 일치 범위 (Include/Exclude 공통) |
 | --- | --- |
-| `**/Tools/Polyspace/**` | 어느 깊이에 있든 `Tools/Polyspace` 아래 파일 |
-| `**/build/**` | 모든 `build` 폴더 아래 파일 |
-| `generated/**` | 열린 워크스페이스 폴더 바로 아래의 `generated` 폴더 |
-| `**/vendor/**` | 모든 `vendor` 폴더 아래 파일. 해당 라이브러리 관계가 필요 없는 경우에만 사용 |
+| `App` | 모든 깊이의 App 폴더와 그 아래 파일 |
+| `./App` | 최상위 App 폴더와 그 아래 파일 |
+| `./App/control` | 최상위 App 바로 아래의 control 폴더와 그 아래 파일 |
+| `mock*/` | 어느 깊이에서든 이름이 mock으로 시작하는 폴더와 그 아래 파일 |
+| `Tools/Polyspace/` | 어느 깊이에서든 Tools 바로 아래의 Polyspace 폴더와 그 아래 파일 |
+
+폴더 패턴은 끝에 `/`를 붙이세요. `mock*`은 기존처럼 파일 이름을 찾는 glob입니다. 저장해 둔 `**/App/**`, `App/**` 등의 glob은 그대로 사용할 수 있습니다.
 
 - 패턴은 **열린 워크스페이스 폴더 기준**입니다. 실제 폴더 이름에 맞게 바꾸고 Windows에서도 경로 구분자는 `/`를 사용하세요. WSL에서는 경로의 대소문자가 일치해야 합니다. Windows에서 실행되는 확장은 대소문자를 구분하지 않습니다.
 - 여러 폴더를 연 워크스페이스에서는 각 폴더를 기준으로 패턴을 적용하며, 폴더별 설정도 가능합니다.
@@ -158,17 +156,15 @@ Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를
 - `files.exclude`, `search.exclude`, `C_Cpp.files.exclude`는 이 확장의 분석 범위에 적용되지 않습니다. `dynsight.include`와 `dynsight.exclude`를 사용하세요.
 - `node_modules`, `.git`, `.vscode-test`는 기본으로 제외합니다. 사용자 제외 후에도 초기 분석 대상이 10,000개를 넘으면 **Partial index**가 표시됩니다. 불필요한 경로를 더 제외하거나 필요한 소스 폴더를 별도로 여세요.
 
-## Smart Analysis 범위 선택
+## 매크로와 콜백 분석 설정
 
-**Settings → Smart Analysis: Include → Select folders…**에서 매크로 확장과 콜백 추론을
-수행할 폴더를 함께 선택합니다. Include/Exclude는 기본 색인 범위를 정하며 Exclude가
-우선합니다. 상세 범위를 줄이면 본격적인 전파 자료와 작업량도 줄입니다.
+**Settings → Include → Select folders…**에서 분석할 폴더를 선택합니다.
+아래 설정은 `App/control`과 `SDK`를 색인하고 두 폴더 모두에서 매크로와 콜백을 로컬로 분석합니다.
+기본 탐색만 필요하면 **Smart Analysis: Macro**와 **Smart Analysis: AI**를 모두 끄세요.
 
 ```json
 {
-  "dynsight.include": ["App/**", "SDK/**"],
-  "dynsight.smartAnalysis.include": ["App/control/**"],
-  "dynsight.smartAnalysis.exclude": ["App/control/generated/**"],
+  "dynsight.include": ["./App/control", "./SDK"],
   "dynsight.smartAnalysis.macro": true,
   "dynsight.smartAnalysis.ai": false
 }
@@ -237,7 +233,7 @@ Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를
 - `ƒ` 함수, `v` 변수, `T` 타입, `#` 매크로를 구분합니다. 구조체·union 멤버도 `v` 아이콘으로 표시하며, 타입 자체의 사용처는 아직 수집하지 않습니다.
 - 점선 아이콘은 조건부·후보·재귀 상태가 있음을 나타냅니다. 정확한 상태는 상세 팝업에 표시합니다.
 - Context에서 함수명, 기본 타입과 `_t` 타입 이름, 키워드, 변수, 숫자, 대문자 매크로/상수, 문자열, 주석, 전처리 지시자를 색으로 구별합니다. 밝은/어두운 VS Code 테마에 맞는 색을 사용합니다. 임의의 사용자 정의 타입과 매크로를 완전히 판별하는 의미 분석은 아닙니다.
-- 미저장 편집과 파일 추가·변경·삭제를 자동 반영합니다. 변경 없는 파일을 탐색하거나 닫을 때는 기존 인덱스를 재사용합니다. 수정 취소와 외부 파일 변경은 다시 반영합니다. 인덱스는 현재 창의 메모리에 유지되며, 창을 다시 열거나 **Rebuild index**를 실행하면 새로 분석합니다.
+- 미저장 편집과 파일 추가·변경·삭제를 자동 반영합니다. 창을 다시 열면 작업공간에 저장한 인덱스를 원본 파일과 대조해 재사용합니다. 검색용 SQLite DB는 세션마다 다시 만듭니다. 저장된 인덱스를 복구할 수 없다는 안내가 나오면 **Rebuild index**를 실행하세요.
 
 ## 콜백 제한 진단 (v0.1.52)
 
@@ -271,10 +267,8 @@ Settings 화면에서는 `@id:dynsight.include` 또는 `@id:dynsight.exclude`를
 
 ## 콜백 분석 범위
 
-새 작업 공간에서는 **Smart Analysis Include / Exclude**를 사용합니다. 기존
-`dynsight.analyzeCallbacks`와 `dynsight.macroExpansionFolders`는 통합 설정 저장 전의
-호환 옵션입니다. 단순 등록·직접 호출·문자 그대로 전달한 함수 인자는 기본 분석에 남고,
-여러 함수를 거치는 별칭·콜백 전파는 상세 범위에 적용합니다.
+**Smart Analysis: Macro**를 켜면 색인 범위 안에서 여러 함수를 거치는 별칭·콜백을 추적합니다.
+꺼도 단순 등록·직접 호출·문자 그대로 전달한 함수 인자는 기본 분석에 남습니다.
 
 ## 함수 인자 전달 관계 (v0.1.31)
 
@@ -504,8 +498,8 @@ F5로 Extension Development Host를 실행할 수 있습니다. 예제는 `examp
 
 기존 `compile_commands.json`을 **Dynsight: Select Build Configuration**에서 선택하면 스크립트를 해석하지 않고 기록된 C 컴파일 명령으로 파일의 빌드 포함 여부를 확인합니다. 명령은 실행하지 않습니다. 현재 작업 복사본·빌드 설정의 최신 기록을 사용하세요. 증분 기록에 없는 파일은 `unknown`을 유지하며, 최종 링크 포함 여부나 전체 소스 목록의 완전성은 보증하지 않습니다.
 
-**Dynsight: Select Build Configuration**에서 기존 Makefile 또는 `.sh`·`.bat`·`.cmd` 진입점을 선택할 수 있습니다. 일반 Include/Exclude로 발견한 C/H의 폴더와 상위 경로에서 후보를 찾고, 선택한 진입점의 실제 Make include·하위 Make·스크립트 호출을 따라 파일별 옵션과 출처를 확인합니다. 모듈 안의 여러 `.mk`와 공유 설정을 지원하며 `compile_commands.json`은 필요하지 않습니다. 스크립트와 compiler를 실행하지 않습니다.
+**Dynsight: Select Build Configuration**에서 기존 Makefile 또는 `.sh`·`.bat`·`.cmd` 진입점을 선택할 수 있습니다. Include/Exclude로 발견한 C/H의 폴더와 상위 경로에서 후보를 찾고, 선택한 진입점의 실제 Make include·하위 Make·스크립트 호출을 따라 파일별 옵션과 출처를 확인합니다. 모듈 안의 여러 `.mk`와 공유 설정을 지원하며 `compile_commands.json`은 필요하지 않습니다. 스크립트와 compiler를 실행하지 않습니다.
 
-지원되는 GCC 및 Diab `dcc`의 명시적 `-D/-U/-I` 옵션은 조건·헤더 검색·매크로 확장에 적용됩니다. 같은 헤더의 TU별 정적 변수와 함수는 분리하며, 필요한 경우 해당 헤더를 포함한 소스 문맥을 선택합니다. 일반/Smart Include·Exclude는 유지하고 소스 편집 시 빌드 설정 캐시를 재사용합니다. 설정 파일을 수정한 뒤에는 자동 갱신하거나 **Dynsight: Refresh Build Configuration**으로 근거를 다시 확인할 수 있습니다.
+지원되는 GCC 및 Diab `dcc`의 명시적 `-D/-U/-I` 옵션은 조건·헤더 검색·매크로 확장에 적용됩니다. 같은 헤더의 TU별 정적 변수와 함수는 분리하며, 필요한 경우 해당 헤더를 포함한 소스 문맥을 선택합니다. Include/Exclude 범위는 유지하고 소스 편집 시 빌드 설정 캐시를 재사용합니다. 설정 파일을 수정한 뒤에는 자동 갱신하거나 **Dynsight: Refresh Build Configuration**으로 근거를 다시 확인할 수 있습니다.
 
 동적 shell/Make 표현식, 미확인 compiler 옵션, 제외된 필수 헤더는 미확정으로 표시합니다. 추가 Diab 전용 옵션·compiler 기본 환경·최종 링크 소속은 검증하지 않으므로 전체 빌드 완전성을 보증하지 않습니다. 활성 코드 자체의 callback 한도와 전파 비용은 그대로 남습니다. `skipInactive=false`는 모든 분기 보기이며 빌드 조건으로 분기를 제거하지 않습니다.

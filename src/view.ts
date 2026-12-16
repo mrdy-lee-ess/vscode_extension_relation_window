@@ -1,16 +1,18 @@
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import type { WorkspaceIndex } from './workspace';
-import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey } from './model';
-import { ViewState, nodePreviewId, canExpandNode } from './view-state';
+import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
+import { ViewState, nodePreviewId, canExpandNode, type SalguItem, type SymbolSearchResult } from './view-state';
 import { analysisNotices } from './analysis-notices';
 import type { CallbackActions } from './copilot-service';
 import { highlightC, SyntaxToken } from './syntax';
 import { matchSavedSymbol, readSlots, SavedBranch, SavedSlot, SavedSymbol, SlotViewOptions } from './relation-slots';
 import type { NavigationQuery, NavigationResult } from './navigation-query';
+import type { registerLinkMaps } from './link-map';
 
 type GraphQuery = Extract<NavigationQuery, { kind: 'graph' }>;
 type SlotRecall = { sequence: number; selectionRequest: number; editor?: vscode.TextEditor; selection?: vscode.Selection };
+type SymbolSearchMatch = { symbol: SymbolRecord; index: WorkspaceIndex['index']; file: FileAnalysis };
 
 const panelAlignments: Partial<Record<ViewState['contextLayout'], string>> = {
   'combined-full-width': 'Justify', 'combined-center': 'Center',
@@ -60,21 +62,25 @@ export class RelationView implements vscode.Disposable {
   private historyContext?: { key: string; index?: WorkspaceIndex['index']; version?: number };
   private selectionRequest = 0;
   private slotRecallRequest = 0;
+  private symbolSearch?: { requestId: number; build?: string; matches: SymbolSearchMatch[] };
+  private symbolSearchRevision?: string;
+  private salguRequest?: { requestId: number; rootId: string; snapshot: RelationView['graphSnapshot']; locations: Location[] };
   private refreshRequest = 0;
   private disposed = false;
   constructor(private workspace: WorkspaceIndex, private extensionUri: vscode.Uri, private callbackActions?: CallbackActions,
-    private storage?: Pick<vscode.Memento, 'get' | 'update'>) {
+    private storage?: Pick<vscode.Memento, 'get' | 'update'>, private linkMaps?: ReturnType<typeof registerLinkMaps>) {
     this.savedSlots = readSlots(storage?.get('relationSlots-v1'));
     this.slotSummaries();
     this.diagnosticsListener = workspace.diagnosticsChanged.event(() => {
+      this.publishSymbolSearchIndex();
       if (!workspace.foreground) return;
       this.state.diagnostics = workspace.diagnostics;
       void this.webview?.webview.postMessage({ type: 'diagnostics', diagnostics: this.state.diagnostics });
     });
     this.readPreferences();
     this.preferences = vscode.workspace.onDidChangeConfiguration(event => {
-      if (event.affectsConfiguration('dynsight.salgu.enabled')) this.publishMascotAvailability();
-      const analysisChanged = ['analyzeCallbacks', 'detailedAnalysisFolders', 'smartAnalysis.macro', 'smartAnalysis.include', 'smartAnalysis.exclude'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`));
+      if (['enabled', 'automatic', 'codeGuide'].some(key => event.affectsConfiguration(`dynsight.salgu.${key}`))) this.publishMascotAvailability();
+      const analysisChanged = ['include', 'exclude', 'analyzeCallbacks', 'smartAnalysis.macro'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`));
       const graphOptionsChanged = event.affectsConfiguration('dynsight.calleeSort') || event.affectsConfiguration('dynsight.includeFunctionArguments');
       if (graphOptionsChanged || event.affectsConfiguration('dynsight.contextLayout') || analysisChanged) {
         if (graphOptionsChanged) this.slotRecallRequest++;
@@ -97,6 +103,14 @@ export class RelationView implements vscode.Disposable {
       }
     });
     this.listener = workspace.changed.event(() => {
+      this.publishSymbolSearchIndex();
+      const mapChanged = this.linkMaps?.status !== this.state.linkMaps;
+      const matchedIndexChanged = this.state.buildMatch && this.graphSnapshot &&
+        (this.graphSnapshot.index !== this.index || this.graphSnapshot.version !== this.graphSnapshot.index.version);
+      if (matchedIndexChanged || (mapChanged && (this.state.buildMatch || this.state.candidates.length))) {
+        this.state.buildMatch = undefined;
+        if (!this.state.locked) this.pendingTrack = true;
+      }
       clearTimeout(this.refreshTimer);
       if (!workspace.foreground) return;
       this.refreshTimer = setTimeout(async () => {
@@ -130,17 +144,67 @@ export class RelationView implements vscode.Disposable {
     view.webview.options = { enableScripts: true, localResourceRoots: [assets] };
     const css = view.webview.asWebviewUri(vscode.Uri.joinPath(assets, 'webview.css'));
     const js = view.webview.asWebviewUri(vscode.Uri.joinPath(assets, 'webview.js'));
-    const nonce = randomBytes(18).toString('hex');
-    view.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource}; style-src ${view.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
-      <link rel="stylesheet" href="${css}"><title>Dynsight</title></head><body data-view="${contextOnly ? 'context' : 'relation'}"><div id="app"></div><script nonce="${nonce}" src="${js}"></script></body></html>`;
-    view.webview.onDidReceiveMessage(message => { void this.handleMessage(message).catch(error => vscode.window.showErrorMessage(`Dynsight: ${String(error)}`)); });
-    view.onDidDispose(() => {
-      if (contextOnly && this.contextView === view) this.contextView = undefined;
-      if (!contextOnly && this.webview === view) { this.webview = undefined; this.updateForeground(); }
+    let panel = 0, request = 0, ready = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const current = () => !this.disposed && (contextOnly ? this.contextView : this.webview) === view;
+    const load = (failed = false) => {
+      ready = false;
+      if (!contextOnly) this.salguRequest = undefined;
+      const nonce = randomBytes(18).toString('hex');
+      const content = failed
+        ? `<p role="alert">Dynsight could not load the panel.</p><button id="retry">Retry</button>
+           <script nonce="${nonce}">const api = acquireVsCodeApi();
+             document.getElementById('retry').onclick = () => api.postMessage({ type: 'retryPanel', panel: document.body.dataset.panel });
+           </script>`
+        : `<div id="loading" role="status">Loading Dynsight…</div><div id="app"></div><script nonce="${nonce}" src="${js}"></script>`;
+      view.webview.html = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${view.webview.cspSource}; style-src ${view.webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
+        ${failed ? '' : `<link rel="stylesheet" href="${css}">`}<title>Dynsight</title></head>
+        <body data-view="${contextOnly ? 'context' : 'relation'}" data-panel="${++panel}">${content}</body></html>`;
+    };
+    // Check only on startup and reveal. A slow or missing script gets one fresh document.
+    const waitForPanel = (retried = false) => {
+      timer = setTimeout(() => {
+        if (!current() || !view.visible) return;
+        if (retried) { load(true); return; }
+        load();
+        waitForPanel(true);
+      }, 5000);
+    };
+    const checkPanel = () => {
+      clearTimeout(timer);
+      if (!view.visible) return;
+      if (ready) void view.webview.postMessage({ type: 'checkPanel', request: ++request });
+      else load();
+      waitForPanel();
+    };
+    view.webview.onDidReceiveMessage(message => {
+      if (!current()) return;
+      if (message?.type === 'ready' || message?.type === 'panelStatus' || message?.type === 'retryPanel') {
+        if (contextOnly || message.panel !== String(panel)) return;
+        if (message.type === 'retryPanel') { checkPanel(); return; }
+        if (message.type === 'panelStatus') {
+          if (message.request === request) clearTimeout(timer);
+          return;
+        }
+        ready = true;
+        clearTimeout(timer);
+      }
+      void this.handleMessage(message).catch(error => vscode.window.showErrorMessage(`Dynsight: ${String(error)}`));
     });
+    view.onDidDispose(() => {
+      clearTimeout(timer);
+      if (contextOnly && this.contextView === view) this.contextView = undefined;
+      if (!contextOnly && this.webview === view) { this.webview = undefined; this.symbolSearch = undefined; this.updateForeground(); }
+    });
+    load();
     if (!contextOnly) {
-      view.onDidChangeVisibility(() => { if (this.webview === view) this.updateForeground(); });
+      if (view.visible) waitForPanel();
+      view.onDidChangeVisibility(() => {
+        if (!current()) return;
+        checkPanel();
+        this.updateForeground();
+      });
       this.updateForeground();
       this.publish(); void this.applyPanelLayout();
     }
@@ -156,13 +220,65 @@ export class RelationView implements vscode.Disposable {
     this.workspace.setForeground(active);
     if (!active) { this.selectionRequest++; this.refreshRequest++; this.pendingGraph = undefined; }
     if (resumed) void this.track(vscode.window.activeTextEditor).then(changed => { if (!changed) void this.refresh(); });
+    this.publishSymbolSearchIndex();
     this.publishMascotAvailability();
+  }
+  private publishSymbolSearchIndex(force = false) {
+    const view = this.webview;
+    if (!view) return;
+    const { index, basicIndex, foreground: active, basicReady } = this.workspace;
+    const revision = `${active}:${basicReady}:${index === basicIndex}:${index.version}:${basicIndex.version}`;
+    if (!force && revision === this.symbolSearchRevision) return;
+    this.symbolSearchRevision = revision;
+    void view.webview.postMessage({ type: 'symbolSearchIndex', active });
+  }
+  private salguSettings() {
+    const config = vscode.workspace.getConfiguration('dynsight');
+    return { enabled: config.get('salgu.enabled', true), automatic: config.get('salgu.automatic', true), guide: config.get('salgu.codeGuide', true) };
   }
   publishMascotAvailability() {
     const view = this.webview;
-    if (!view) return;
-    const enabled = vscode.workspace.getConfiguration('dynsight').get('salgu.enabled', true);
-    void view.webview.postMessage({ type: 'mascotAvailability', available: enabled && view.visible && this.windowFocused });
+    const { enabled, automatic, guide } = this.salguSettings();
+    const available = !!view?.visible && this.windowFocused;
+    if (!available || !guide) this.salguRequest = undefined;
+    void view?.webview.postMessage({ type: 'mascotAvailability', available, enabled, automatic, guide });
+  }
+  private currentSalguRoot(request: NonNullable<RelationView['salguRequest']>) {
+    const { rootId, snapshot } = request, { guide } = this.salguSettings();
+    if (!guide || this.disposed || !this.workspace.foreground || !this.webview?.visible || !this.windowFocused ||
+        !snapshot?.graph || snapshot !== this.graphSnapshot || snapshot.graph !== this.state.graph ||
+        snapshot.index !== this.index || snapshot.version !== snapshot.index.version ||
+        snapshot.graph.root.symbolId !== rootId || this.root?.id !== rootId) return;
+    return this.root;
+  }
+  private async salguMessage(m: Record<string, unknown>) {
+    const { requestId, rootId, question } = m, view = this.webview;
+    if (!view || typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || typeof rootId !== 'string') return;
+    const result = { type: 'salguResult', requestId, rootId, items: [] as SalguItem[], truncated: false };
+    const unavailable = () => view.webview.postMessage({ ...result, unavailable: true });
+    if (m.type === 'salguOpen') {
+      const previous = this.salguRequest;
+      if (!previous || previous.requestId !== requestId || previous.rootId !== rootId || !this.currentSalguRoot(previous) ||
+          typeof m.index !== 'number' || !Number.isSafeInteger(m.index) || !previous.locations[m.index]) return unavailable();
+      return this.openSource(previous.locations[m.index]);
+    }
+    const snapshot = this.graphSnapshot;
+    const request = { requestId, rootId, snapshot, locations: [] as Location[] };
+    this.salguRequest = request;
+    const root = this.currentSalguRoot(request), kind = snapshot?.graph?.root.kind;
+    const calls = question === 'callers' || question === 'callees';
+    const access = question === 'read' || question === 'write';
+    if (!root || !snapshot || !(question === 'references' || (calls && kind === 'function') || (access && kind === 'variable'))) return unavailable();
+    const reply = await this.query(snapshot.index, { kind: 'salgu', id: rootId, mode: calls ? question : 'references',
+      filter: access ? question : 'all', sort: this.state.calleeSort });
+    if (this.disposed || this.webview !== view || this.salguRequest !== request) return;
+    if (!reply || !this.currentSalguRoot(request)) return unavailable();
+    result.truncated = reply.value.truncated;
+    for (const { name, location, candidate } of reply.value.items) {
+      request.locations.push(location);
+      result.items.push({ name, path: vscode.workspace.asRelativePath(vscode.Uri.parse(location.uri)), line: location.line + 1, candidate });
+    }
+    return view.webview.postMessage(result);
   }
   private get index() { const uri = this.root?.uri ?? this.lastEditor?.document.uri.toString(); return uri ? this.workspace.indexFor(uri) : this.workspace.index; }
   private contextKey(uri: string, index = this.index) { const key = this.contextChoices.get(uri); return key && index.files.has(key) ? key : uri; }
@@ -197,8 +313,11 @@ export class RelationView implements vscode.Disposable {
     const documentVersion = editor.document.version, version = index.version;
     this.pendingTrack = true;
     const reply = await this.query(index, { kind: 'selection', uri, key: this.contextKey(uri, index), offset });
+    const maps = this.linkMaps?.status;
+    const match = reply && !reply.value.callback && reply.value.candidates.length > 1
+      ? await this.linkMaps?.match(uri, reply.value.candidates) : undefined;
     const currentPosition = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
-    if (!reply || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
+    if (!reply || maps !== this.linkMaps?.status || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
       this.workspace.indexFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
       editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
     this.pendingTrack = false;
@@ -209,22 +328,31 @@ export class RelationView implements vscode.Disposable {
       this.activity.fire('callback-selection');
       this.callbackFocus = { uri, offset, text: callbackText };
       this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
+      this.state.buildMatch = undefined;
       this.state.graph = undefined; this.state.candidates = []; await this.refresh(true, callback); return true;
     }
     if (!candidates.length) { this.pendingTrack = true; return false; }
+    if (match?.symbol) {
+      await this.setRoot(match.symbol, match.message); return true;
+    }
     if (candidates.length > 1) {
-      this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
-      this.callbackFocus = undefined; this.state.callback = undefined;
-      this.state.graph = undefined; this.state.context = undefined;
-      this.state.candidates = candidates; await this.refresh(); return true;
+      await this.showCandidates(candidates, match?.message); return true;
     }
     // Cursor movement inside an unchanged symbol must not resend a large graph to WSL.
-    if (this.root?.id === candidates[0].id && this.state.graph) return false;
+    if (this.root?.id === candidates[0].id && this.state.graph && !this.state.buildMatch) return false;
     this.activity.fire('editor-selection');
     await this.setRoot(candidates[0]);
     return true;
   }
-  private setRoot(symbol: SymbolRecord) {
+  private showCandidates(candidates: SymbolRecord[], evidence?: string) {
+    this.state.buildMatch = evidence;
+    this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
+    this.callbackFocus = undefined; this.state.callback = undefined;
+    this.state.graph = undefined; this.state.context = undefined;
+    this.state.candidates = candidates; return this.refresh();
+  }
+  private setRoot(symbol: SymbolRecord, evidence?: string) {
+    this.state.buildMatch = evidence;
     this.selectionRequest++;
     this.callbackFocus = undefined; this.state.callback = undefined;
     if (symbol.id !== this.root?.id) { this.expanded = {}; this.selection = symbol.id; this.selectedNodeKey = undefined; }
@@ -246,7 +374,8 @@ export class RelationView implements vscode.Disposable {
       if(membership==='unknown'||membership==='excluded')this.state.status+=' · Basic navigation: build membership '+membership;
       else if(!this.workspace.skipInactive)this.state.status+=' · All preprocessing branches shown';
     }
-    this.state.buildStatus = this.workspace.buildStatus;
+    this.state.buildStatus = this.workspace.buildStatus && { ...this.workspace.buildStatus, selected: !!this.workspace.buildProfile };
+    this.state.linkMaps = this.linkMaps?.status;
     this.state.fileCount = new Set(files.map(file=>file.uri)).size;
     this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
     this.state.issues = [
@@ -333,6 +462,11 @@ export class RelationView implements vscode.Disposable {
   private publish() {
     if (!this.workspace.foreground) return;
     const snapshot = this.graphSnapshot;
+    if (this.salguRequest && this.salguRequest.snapshot !== snapshot) {
+      const { requestId, rootId } = this.salguRequest;
+      this.salguRequest = undefined;
+      void this.webview?.webview.postMessage({ type: 'salguResult', requestId, rootId, items: [], truncated: false, unavailable: true });
+    }
     if (snapshot?.graph && snapshot.graph === this.state.graph) snapshot.options.callGraphDirection = this.state.callGraphDirection;
     this.state.selectedNodeKey = this.selectedNodeKey && this.selection === this.nodes.get(this.selectedNodeKey)?.symbolId
       ? this.selectedNodeKey : undefined;
@@ -492,6 +626,7 @@ export class RelationView implements vscode.Disposable {
     if (!current()) return;
     Object.assign(this.state, slot.options);
     this.clearHistory();
+    this.state.buildMatch = undefined;
     this.state.candidates = []; this.state.callback = undefined;
     this.callbackFocus = undefined;
     this.root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
@@ -549,6 +684,8 @@ export class RelationView implements vscode.Disposable {
     const m = message as Record<string, unknown>;
     if (typeof m.type === 'string' && ['saveSlot', 'recallSlot', 'lockSlot', 'clearSlot'].includes(m.type)) return this.slotAction(m);
     if (m.type === 'selectBuildConfiguration') { await vscode.commands.executeCommand('dynsight.selectBuildConfiguration'); return; }
+    if (m.type === 'rescanLinkMaps') { await this.linkMaps?.scan(); return; }
+    if (m.type === 'selectLinkMap' && typeof m.value === 'string') { await this.linkMaps?.select(m.value); return; }
     if(m.type === 'copyFunctionName') {
       if(typeof m.requestId !== 'string'||!m.requestId.length||m.requestId.length>128)return;
       let ok=false;if(typeof m.name==='string'&&m.name.length>0&&m.name.length<=4096)try{await vscode.env.clipboard.writeText(m.name);ok=true;}catch{/* UI keeps selectable text on clipboard failure. */}
@@ -574,15 +711,94 @@ export class RelationView implements vscode.Disposable {
     }
     if (typeof m.type === 'string' && ['selectNode', 'pinNode', 'navigateContext', 'choose', 'mode', 'depth', 'lock', 'skip', 'refresh', 'expand', 'collapse', 'expandSpecial', 'open'].includes(m.type)) this.activity.fire(m.type);
     switch (m.type) {
+      case 'salguQuery': case 'salguOpen': await this.salguMessage(m); break;
       case 'diagnostics': this.workspace.refreshDiagnostics(); break;
       case 'reportIssue': await vscode.commands.executeCommand('dynsight.reportIssue'); break;
       case 'copilotStop': await vscode.commands.executeCommand('dynsight.stopAiAnalysis'); break;
       case 'localStop': this.workspace.stopAnalysis(); break;
       case 'localResume': await this.workspace.resumeAnalysis(); break;
-      case 'ready': await this.refresh(); await this.track(vscode.window.activeTextEditor); this.publishMascotAvailability(); break;
+      case 'ready': this.publishSymbolSearchIndex(true); await this.refresh(); await this.track(vscode.window.activeTextEditor); this.publishMascotAvailability(); break;
       case 'readyContext': void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context }); break;
       case 'settings': await vscode.commands.executeCommand('dynsight.openSettings'); break;
       case 'help': await vscode.commands.executeCommand('dynsight.help'); break;
+      case 'searchSymbols': {
+        const view = this.webview;
+        if (!view || typeof m.requestId !== 'number' || !Number.isSafeInteger(m.requestId) ||
+            typeof m.query !== 'string' || !m.query.trim() || m.query.length > 256) return;
+        if (!this.workspace.foreground) {
+          await view.webview.postMessage({ type: 'symbolSearchResults', requestId: m.requestId, results: [], unavailable: true });
+          return;
+        }
+        const index = this.workspace.index, basic = this.workspace.basicIndex;
+        const version = index.version, basicVersion = basic.version;
+        const text = m.query.trim(), folded = text.toLowerCase(), limit = 30;
+        const search: NonNullable<RelationView['symbolSearch']> = { requestId: m.requestId, build: this.workspace.buildProfile?.fingerprint, matches: [] };
+        this.symbolSearch = search;
+        const operation = { kind: 'symbols', text, limit } as const;
+        const [active, fallback] = await Promise.all([this.query(index, operation), index === basic ? undefined :
+          this.query(basic, { ...operation, excludeUris: [...new Set([...index.files.values()].map(file => file.uri))] })]);
+        if (this.disposed || this.webview !== view || this.symbolSearch !== search) return;
+        const current = active && this.workspace.index === index && index.version === version &&
+          (index === basic || (fallback && basic.version === basicVersion));
+        if (current) {
+          for (const [scope, reply] of [[index, active], [basic, fallback]] as const) {
+            for (const symbol of reply?.value ?? []) {
+              const file = scope.fileAt(symbol.location.uri, symbol.location.context);
+              if (file) search.matches.push({ symbol, index: scope, file });
+            }
+          }
+          search.matches.sort((a, b) => symbolNameRank(a.symbol.name, text, folded) - symbolNameRank(b.symbol.name, text, folded));
+          search.matches.length = Math.min(search.matches.length, limit);
+        }
+        const results: SymbolSearchResult[] = search.matches.map(({ symbol: { id, name, kind, definition, location } }) => ({ id, name, kind, definition,
+          path: vscode.workspace.asRelativePath(vscode.Uri.parse(location.uri)), line: location.line }));
+        await view.webview.postMessage({ type: 'symbolSearchResults', requestId: search.requestId, results, unavailable: !current });
+        break;
+      }
+      case 'openSearchSymbol': {
+        const search = this.symbolSearch;
+        if (!search || m.requestId !== search.requestId || !this.workspace.foreground) return;
+        const match = search.matches.find(result => result.symbol.id === m.id);
+        if (!match) return;
+        const { symbol } = match, loc = symbol.location;
+        const selectionRequest = ++this.selectionRequest, slotRequest = ++this.slotRecallRequest;
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(loc.uri));
+        if (this.disposed || !this.workspace.foreground || this.symbolSearch !== search ||
+            this.selectionRequest !== selectionRequest || this.slotRecallRequest !== slotRequest) return;
+        this.symbolSearch = undefined;
+        const index = this.workspace.indexFor(loc.uri);
+        const sameIndex = index === match.index;
+        const basicFallback = !sameIndex && index === this.workspace.basicIndex && search.build === this.workspace.buildProfile?.fingerprint;
+        const file = sameIndex || basicFallback ? index.fileAt(loc.uri, sameIndex ? loc.context : undefined) : undefined;
+        const source = match.file.text, live = document.getText();
+        const bom = source.startsWith('\uFEFF') && !live.startsWith('\uFEFF') ? 1 : 0;
+        const sameText = source === live || source.slice(bom).replace(/\r\n/g, '\n') === live.replace(/\r\n/g, '\n');
+        // Build IDs carry the preprocessing context; a switch to basic keeps the physical source range.
+        const current = file === match.file ? symbol : file?.text === source ? file.symbols.find(candidate =>
+          candidate.name === symbol.name && candidate.kind === symbol.kind && (sameIndex ? candidate.id === symbol.id :
+            candidate.location.uri === loc.uri && candidate.location.start === loc.start && candidate.location.end === loc.end)) : undefined;
+        if (!current || !sameText) {
+          void vscode.window.showInformationMessage('Dynsight: The source or analysis changed. Reopen symbol search for the current location.');
+          return;
+        }
+        this.activity.fire('open');
+        const location = current.location, documentVersion = document.version;
+        await this.openSource(bom ? { ...location, column: location.column - (location.line === 0 ? bom : 0),
+          endColumn: location.endColumn - (location.endLine === 0 ? bom : 0) } : location);
+        const following = () => !this.disposed && this.workspace.foreground && !this.state.locked &&
+          this.selectionRequest === selectionRequest && this.slotRecallRequest === slotRequest && document.version === documentVersion &&
+          this.workspace.indexFor(loc.uri) === index && index.fileAt(location.uri, location.context) === file;
+        if (!following()) break;
+        if (current.definition) { await this.setRoot(current); break; }
+        const version = index.version;
+        const reply = await this.query(index, { kind: 'selection', uri: location.uri, key: locationKey(location), offset: location.start });
+        if (!reply || !following() || index.version !== version) break;
+        const candidates = reply.value.candidates.filter(s => s.kind === current.kind && s.name === current.name);
+        if (!candidates.some(s => s.definition)) await this.setRoot(current);
+        else if (candidates.length > 1) await this.showCandidates(candidates);
+        else await this.setRoot(candidates[0]);
+        break;
+      }
       case 'preview': if (typeof m.id === 'string' && this.locations.has(m.id)) { this.preview(m.id); this.publish(); } break;
       case 'back': {
         await this.queueTreeAction(async current => {
@@ -624,15 +840,23 @@ export class RelationView implements vscode.Disposable {
         break;
       }
       case 'choose': if (typeof m.id === 'string') {
-        let choices = this.state.candidates;
         if (this.callbackFocus) {
           const focus = this.callbackFocus, index = this.index, version = index.version;
           const reply = await this.query(index, { kind: 'selection', uri: focus.uri, key: this.contextKey(focus.uri, index), offset: focus.offset });
           if (!reply || this.callbackFocus !== focus || this.index !== index || index.version !== version) break;
-          choices = reply.value.callbackText === focus.text ? reply.value.callback?.targets ?? [] : [];
+          const symbol = reply.value.callbackText === focus.text ? reply.value.callback?.targets.find(s => s.id === m.id) : undefined;
+          if (symbol) await this.setRoot(symbol); else await this.refresh();
+          break;
         }
-        const symbol = choices.find(s => s.id === m.id);
-        if (symbol) await this.setRoot(symbol); else if (this.callbackFocus) await this.refresh();
+        const choices = this.state.candidates, selected = choices.find(s => s.id === m.id);
+        if (!selected) break;
+        const index = this.index, version = index.version, request = ++this.selectionRequest;
+        const reply = await this.query(index, { kind: 'symbol', id: selected.id });
+        if (!reply || this.disposed || !this.workspace.foreground || this.state.locked || this.selectionRequest !== request ||
+            this.state.candidates !== choices || this.index !== index || index.version !== version) break;
+        const current = reply.value;
+        if (current && current.name === selected.name && current.kind === selected.kind && current.definition === selected.definition) await this.setRoot(current);
+        else { this.state.candidates = choices.filter(s => s !== selected); await this.refresh(); }
       } break;
       case 'mode': if (m.value === 'references' || m.value === 'callers' || m.value === 'callees' || m.value === 'both') { this.slotRecallRequest++; this.clearHistory(); this.state.mode = m.value; this.expanded = {}; await this.refresh(); } break;
       case 'access': if (m.value === 'all' || m.value === 'read' || m.value === 'write' || m.value === 'readwrite' || m.value === 'address') {

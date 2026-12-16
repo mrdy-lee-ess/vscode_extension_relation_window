@@ -86,6 +86,10 @@ test('the native engine queries the accepted view while the analyzer is waiting 
     assert.deepEqual(await query(snapshot, { kind: 'graph', root: { id: root.id, name: root.name, uri: data }, mode: 'both', depth: 2,
       expanded: {}, filter: 'all', sort: 'name', includeFunctionArguments: true }),
       { value: { symbol: root, graph: source.graph(root.id, 'both', 2, {}, 'all', 'name', true) } });
+    const salgu = await query(snapshot, { kind: 'salgu', id: root.id, mode: 'callers', filter: 'all', sort: 'name' });
+    assert.equal(salgu.value.truncated, false);
+    assert.deepEqual(salgu.value.items.map(item => [item.name, item.location.uri, item.location.line]),
+      [['priv_ctrl_done_init_bms_data', ctrl, 4], ['priv_try_finalize_stop', cmd, 4]]);
     assert.deepEqual(await query(snapshot, { kind: 'functions', text: 'not_adopted', limit: 5 }), { value: [] });
 
     // An extension-host-authored revision (as used by local callback overlays) also has to be readable by the engine.

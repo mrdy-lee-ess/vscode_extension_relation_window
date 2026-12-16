@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { Minimatch } from 'minimatch';
 import { WorkspaceIndex } from './workspace';
 import { CopilotCallbackController, CallbackHint, CopilotSnapshot, CopilotProgress, CopilotProvider } from './copilot-callbacks';
 import { createCliCallbackProvider, listCliModels, AiModelChoice, CliProvider } from './cli-callback-provider';
@@ -10,7 +9,7 @@ import { prepareCallbackContexts, CallbackSite } from './copilot-context';
 import { applyCallbackHints } from './copilot-relations';
 import { CallbackOverrideStore, makeCallbackOverride, ResolvedOverride } from './callback-overrides';
 import { Location, SymbolRecord, fileKey, locationKey } from './model';
-import { analysisConfiguration, configured, smartAnalysisScope } from './analysis-policy';
+import { analysisConfiguration, configured, previousAiScope } from './analysis-policy';
 
 export interface CallbackActionHandle { siteKey: string; targetId?: string; overrideKey?: string }
 export interface CallbackTargetChoice { id: string; name: string; location: Location; compatibility: 'compatible' | 'unknown' | 'incompatible'; reason?: string }
@@ -18,6 +17,7 @@ export interface CallbackActionResult { hint?: CallbackHint; suggestionId?: stri
 interface SavedModel { id: string; version: string }
 interface AiSelection { provider: 'copilot' | CliProvider; modelId: string; modelLabel: string }
 const selectionKey='smartAiSelection-v1';
+const sharedScopeKey='sharedAiScope-v1';
 const storageKey = 'callbackOverrides-v1';
 export function registerCopilotCallbacks(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
   let savedModel = context.workspaceState.get<SavedModel>('copilotCallbackModel');
@@ -52,32 +52,34 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     for (const key of ['total', 'completed', 'remaining', 'failures', 'candidates', 'notFound', 'contextLimited', 'excluded'] as const) activity[key] = value[key] ?? 0;
     activity.cacheHits = value.cached;
   }
-  function configFor(uri: string) {
-    const value = vscode.Uri.parse(uri), resource = vscode.workspace.getWorkspaceFolder(value)?.uri;
-    return {config: analysisConfiguration(vscode.workspace.getConfiguration('dynsight', resource), vscode.workspace.getConfiguration('cRelation', resource)), relative: vscode.workspace.asRelativePath(value, false).replace(/\\/g, '/')};
-  }
-  function match(patterns: readonly string[], relative: string) { return patterns.some(pattern => new Minimatch(pattern, {dot: true, nonegate: true, nocomment: true, noext: true, nocase: process.platform === 'win32'}).match(relative)); }
-  function detailed(uri: string) {
-    const {config,relative}=configFor(uri),scope=smartAnalysisScope(config);
-    return (scope.include===undefined||match(scope.include,relative))&&!match(scope.exclude,relative);
-  }
-  function eligible(uri: string) {
-    const {config, relative} = configFor(uri),scope=smartAnalysisScope(config);
-    return detailed(uri) && (scope.unified || (match(config.get<string[]>('copilotInclude', []), relative) && !match(config.get<string[]>('copilotExclude', []), relative)));
+  const eligible = (uri: string) => workspace.eligible(vscode.Uri.parse(uri));
+  function expandsAiScope(snapshot: CopilotSnapshot) {
+    if (context.workspaceState.get<boolean>(sharedScopeKey)) return false;
+    const previous = new Map<string, ReturnType<typeof previousAiScope>>();
+    return snapshot.files.some(file => {
+      const uri = vscode.Uri.parse(file.uri), root = vscode.workspace.getWorkspaceFolder(uri)?.uri;
+      if (!root) return true;
+      let allowed = previous.get(root.toString());
+      if (!allowed) {
+        allowed = previousAiScope(analysisConfiguration(vscode.workspace.getConfiguration('dynsight', root), vscode.workspace.getConfiguration('cRelation', root)));
+        previous.set(root.toString(), allowed);
+      }
+      return !allowed(vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/'));
+    });
   }
   function project() {
     if (disposed || workspace.foreground === false) return;
     const resolved=resolvedOverrides();
     activity.manualReview=resolved.filter(value=>value.status==='needs-review').length;activity.manualInactive=resolved.filter(value=>value.status==='inactive').length;
-    const manual = resolved.filter(value => value.status !== 'active' || detailed(value.record.uri));
+    const manual = resolved.filter(value => value.status !== 'active' || eligible(value.record.uri));
     for(const index of indexes())applyCallbackHints(index, [...hints.values()].filter(hint => enabled() && eligible(hint.callsite.uri)), workspace.hasDirtySources ? [] : manual);
     workspace.copilotDiagnostics={...activity};workspace.diagnosticsChanged.fire();workspace.changed.fire();
   }
   function snapshot(): CopilotSnapshot {
     const all=new Map(indexes().flatMap(index=>[...index.files.values()].map(file=>[fileKey(file),{file,index}] as const)));
-    const files = [...all.values()].map(({file,index}) => index.hasCallbackHints(file) ?
+    const files = [...all.values()].filter(({file}) => eligible(file.uri)).map(({file,index}) => index.hasCallbackHints(file) ?
       {...file, references: file.references.filter(ref => !['ai-candidate', 'user-confirmed'].includes(ref.callKind ?? ''))} : file);
-    return {generation: workspace.generation, settingsKey: workspace.analysisKey, scopeRevision: revision, files, callsiteUris: new Set(files.filter(file => eligible(file.uri)).map(file => file.uri))};
+    return {generation: workspace.generation, settingsKey: workspace.analysisKey, scopeRevision: revision, files};
   }
   function stop(value = 'stopped') {
     if (value === 'stopped') automaticPaused = true;
@@ -92,7 +94,7 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
       const choices=installedAiExtensions();
       choices.sort((a,b)=>Number(b.value===provider())-Number(a.value===provider()));
       if(!choices.length)throw new Error('Install and sign in to Copilot, Claude Code or Codex in this VS Code environment.');
-      const chosen=await vscode.window.showQuickPick(choices,{title:'Smart Analysis AI · 1/2: Choose an extension',placeHolder:'Only this extension will receive analysis requests.'},cancellation.token);
+      const chosen=await vscode.window.showQuickPick(choices,{title:'Smart Analysis AI · 1/2: Choose an extension',placeHolder:'When AI is enabled, this extension receives snippets from files selected by Include and Exclude. Empty Include covers all indexed files.'},cancellation.token);
       if(!chosen||!current())return false;
       let choicesForModel:AiModelChoice[];
       if(chosen.value==='copilot') {
@@ -122,8 +124,19 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
       if(setupAbort===abort){setupAbort=undefined;pickerCancellation=undefined;}
     }
   }
-  async function selectModel() {
+  async function selectModel(value: CopilotSnapshot) {
     const epoch = revision;
+    if (expandsAiScope(value)) {
+      const allow = 'Use Include and Exclude';
+      const answer = await vscode.window.showWarningMessage(
+        'Allow Dynsight AI to use the wider Include and Exclude scope?',
+        { modal: true, detail: 'The selected AI provider may receive source snippets from additional files in this workspace. Empty Include covers all indexed C/H files. Cancel to pause AI and review the paths in Dynsight Settings.' }, allow);
+      if (disposed || !enabled()) return false;
+      if (answer !== allow) { stop(); return false; }
+      if (epoch !== revision) return false;
+      await context.workspaceState.update(sharedScopeKey, true);
+      if (disposed || epoch !== revision || !enabled()) return false;
+    }
     if((provider()==='auto'||provider()==='copilot'&&!configuredModel())&&!await pickSelection()){status('provider-unavailable');return false;}
     if(disposed||epoch!==revision)return false;
     const id = configuredModel();
@@ -199,14 +212,12 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     activity.error=undefined;
     const task = (async () => {
       const value = snapshot();
-      if (!value.callsiteUris?.size) {
-        const builder = await prepareCallbackContexts(value.files, () => epoch === revision && !disposed && canAnalyze() && value.generation === workspace.generation);
-        if (epoch !== revision || disposed || !canAnalyze() || value.generation !== workspace.generation) return;
-        Object.assign(activity, {total: 0, completed: 0, cacheHits: 0, remaining: 0, failures: 0, candidates: 0, notFound: 0, contextLimited: 0, excluded: builder.sites.length, automatic: false});
+      if (!value.files.length) {
+        Object.assign(activity, {total: 0, completed: 0, cacheHits: 0, remaining: 0, failures: 0, candidates: 0, notFound: 0, contextLimited: 0, excluded: 0, automatic: false});
         project(); status('ready'); return;
       }
       activity.automatic = true; status('restoring-cache');
-      if (!await selectModel()) {
+      if (!await selectModel(value)) {
         if (epoch === revision && !disposed) { automaticPaused = true; activity.automatic = false; status(activity.state); }
         return;
       }
@@ -286,9 +297,9 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
       const task = (async () => {
         const {site, snapshot: value} = await siteFor(action);
         if(disposed||startRevision!==revision||startManualRevision!==manualRevision)throw new Error('The callback or selection changed during AI analysis.');
-        if (!eligible(site.file.uri)) throw new Error('This callback is outside the Smart Analysis AI scope.');
+        if (!eligible(site.file.uri)) throw new Error('This callback is outside the configured Include and Exclude paths.');
         const epoch = revision, confirmedRevision = manualRevision;
-        if (!await selectModel() || epoch !== revision) throw new Error('AI model selection cancelled.');
+        if (!await selectModel(value) || epoch !== revision) throw new Error('AI model selection cancelled.');
         setup(); if (!controller) throw new Error('AI storage is unavailable.');
         value.scopeRevision = revision;
         if(action.overrideKey)value.preferredTargetId=resolvedOverrides().find(value=>value.record.key===action.overrideKey)?.target?.id;
@@ -338,7 +349,10 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     try {
       await running?.catch(()=>{});
       if(disposed||wasEnabled&&!enabled())return;
-      if(await pickSelection()){automaticPaused=false;return selection;}
+      if(await pickSelection()){
+        if(enabling)await context.workspaceState.update(sharedScopeKey,true);
+        automaticPaused=false;return selection;
+      }
       if(enabling)await turnOff();else automaticPaused=wasPaused;
     }catch(error){
       if(enabling)await turnOff();
@@ -376,7 +390,7 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
         if(changed&&enabled()){void configureAi(target);return;}
         setupAbort?.abort();pickerCancellation?.cancel();
       }
-      if (['copilotCallbacks', 'copilotModel', 'copilotInclude', 'copilotExclude', 'detailedAnalysisFolders', 'smartAnalysis.include', 'smartAnalysis.exclude', 'smartAnalysis.copilot', 'smartAnalysis.ai', 'smartAnalysis.provider', 'include', 'exclude'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`))) {
+      if (['copilotCallbacks', 'copilotModel', 'smartAnalysis.copilot', 'smartAnalysis.ai', 'smartAnalysis.provider', 'include', 'exclude'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`))) {
         automaticPaused = false;
         stop(enabled() ? 'waiting-for-saved-index' : 'off'); controller?.dispose(); controller = undefined; model = undefined; cliProvider=undefined; activity.error=undefined; hints.clear(); project(); schedule();
       }

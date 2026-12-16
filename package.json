@@ -117,10 +117,6 @@
         "enablement": "explorerResourceIsFolder"
       },
       {
-        "command": "dynsight.selectSmartAnalysisFolders",
-        "title": "Dynsight: Select Smart Analysis Folders"
-      },
-      {
         "command": "dynsight.selectBuildConfiguration",
         "title": "Dynsight: Select Build Configuration"
       },
@@ -248,7 +244,21 @@
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Show Salgu, the animated cat in the Relation view. Uncheck to hide Salgu immediately."
+          "description": "Show the animated Salgu character in the Relation view."
+        },
+        "dynsight.salgu.automatic": {
+          "order": 13,
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Let Salgu visit every 3–7 minutes while the Relation view is active. The Code Guide remains available from the Relation header."
+        },
+        "dynsight.salgu.codeGuide": {
+          "order": 14,
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Enable the Code Guide for the selected symbol. It uses the local index and sends no AI requests."
         },
         "dynsight.include": {
           "order": 20,
@@ -259,7 +269,7 @@
           },
           "default": [],
           "scope": "resource",
-          "markdownDescription": "[Select folders…](command:dynsight.selectIncludeFolders) · Workspace-relative glob patterns to include in C/H analysis, for example App/** or Drivers/**. Empty includes all C/H files. Exclude always takes priority. Uses forward slashes. Changes reconcile selected files while reusing unchanged source analysis. Review folder additions and rule removals, then Apply to save. Esc cancels without saving."
+          "markdownDescription": "[Select folders…](command:dynsight.selectIncludeFolders) · Type a folder name such as `Drivers` to include it at any depth for indexing, Macro and AI. Use `./Drivers` for the top-level folder only. A trailing slash marks a folder pattern such as `driver*/`. Empty includes all C/H files. With AI enabled, relevant snippets from these files may be sent to the selected provider. Exclude always takes priority. Uses forward slashes. Changes reconcile selected files while reusing unchanged source analysis. Review folder additions and rule removals, then Apply to save. Esc cancels without saving."
         },
         "dynsight.exclude": {
           "order": 21,
@@ -269,32 +279,32 @@
             "minLength": 1
           },
           "default": [
-            "**/unit_test*/**",
-            "**/unit-test*/**",
-            "**/unittest*/**",
-            "**/test/**",
-            "**/tests/**",
-            "**/mock*/**",
-            "**/[Uu]nity/**",
-            "**/[Cc][Mm]ock*/**",
-            "**/[Cc]pp[Uu][Tt]est/**",
-            "**/third*/**",
-            "**/build/**",
-            "**/CMakeFiles/**",
-            "**/cmake-build-*/**",
-            "**/coverage/**",
-            "**/[Pp]oly[Ss]pace*/**",
-            "**/POLYSPACE*/**",
-            "**/[Oo]bj/**",
-            "**/[Oo]bjects/**",
-            "**/[Ll]istings/**",
-            "**/BrowseInfo/**",
-            "**/C-STAT/**",
-            "**/EWARM/**/List/**",
-            "**/EWARM/**/Exe/**"
+            "unit_test*/",
+            "unit-test*/",
+            "unittest*/",
+            "test",
+            "tests",
+            "mock*/",
+            "[Uu]nity/",
+            "[Cc][Mm]ock*/",
+            "[Cc]pp[Uu][Tt]est/",
+            "third*/",
+            "build",
+            "CMakeFiles",
+            "cmake-build-*/",
+            "coverage",
+            "[Pp]oly[Ss]pace*/",
+            "POLYSPACE*/",
+            "[Oo]bj/",
+            "[Oo]bjects/",
+            "[Ll]istings/",
+            "BrowseInfo",
+            "C-STAT",
+            "EWARM/**/List/",
+            "EWARM/**/Exe/"
           ],
           "scope": "resource",
-          "markdownDescription": "[Select folders…](command:dynsight.selectExcludeFolders) · Workspace-relative glob patterns excluded from indexing and file watching. Defaults exclude test/mock folders, Unity/CMock/CppUTest frameworks, `third*`, build/coverage output, Polyspace folders, `Obj`/`obj`, `Objects`/`objects`, `Listings`/`listings`, `BrowseInfo`, `C-STAT` and `List`/`Exe` under `EWARM`. See the default list for exact patterns. A saved list replaces these defaults; use [] to disable them. Exclude takes priority over Include. Uses forward slashes. Changes reconcile selected files while reusing unchanged source analysis. Independent of files.exclude, search.exclude and C_Cpp.files.exclude. Review folder additions and rule removals, then Apply to save. Esc cancels without saving."
+          "markdownDescription": "[Select folders…](command:dynsight.selectExcludeFolders) · Type a folder name such as `Generated` to exclude it at any depth from indexing, file watching, Macro and AI. Use `./Generated` for the top-level folder only. A trailing slash marks a folder pattern such as `mock*/`. Defaults exclude test/mock folders, Unity/CMock/CppUTest frameworks, `third*`, build/coverage output, Polyspace folders, `Obj`/`obj`, `Objects`/`objects`, `Listings`/`listings`, `BrowseInfo`, `C-STAT` and `List`/`Exe` under `EWARM`. See the default list for exact patterns. A saved list replaces these defaults; use [] to disable them. Exclude takes priority over Include. Uses forward slashes. Changes reconcile selected files while reusing unchanged source analysis. Independent of files.exclude, search.exclude and C_Cpp.files.exclude. Review folder additions and rule removals, then Apply to save. Esc cancels without saving."
         },
         "dynsight.detailedAnalysisFolders": {
           "type": "array",
@@ -305,9 +315,8 @@
           "default": [],
           "scope": "resource",
           "order": 30,
-          "markdownDescription": "[Select folders…](command:dynsight.selectDetailedAnalysisFolders) for macro expansion and callback propagation. Empty keeps basic navigation and explicit registrations only. Include/Exclude still control indexing; definitions from indexed headers remain available. External function bodies are not traced automatically. Changes refresh affected analysis and relationships. Legacy settings remain active until this setting is explicitly saved.",
           "included": false,
-          "deprecationMessage": "Use Smart Analysis Include / Exclude and the Macro / Copilot switches. Saved legacy scopes remain active until Smart Analysis Include is explicitly saved."
+          "deprecationMessage": "Use Dynsight Include and Exclude for indexing, Macro and AI."
         },
         "dynsight.smartAnalysis.include": {
           "order": 30,
@@ -318,7 +327,8 @@
           },
           "default": [],
           "scope": "resource",
-          "markdownDescription": "[Select folders…](command:dynsight.selectSmartAnalysisFolders) for both Macro and AI, using workspace-relative globs such as `App/**`. Empty disables Smart Analysis. General Include/Exclude still control indexing. Saving this list replaces legacy detailed-analysis and Copilot paths for this workspace. When AI is enabled, eligible callback snippets are sent to the selected provider/model; supporting evidence may come from other indexed files."
+          "included": false,
+          "deprecationMessage": "Use Dynsight Include and Exclude for indexing, Macro and AI."
         },
         "dynsight.smartAnalysis.exclude": {
           "order": 31,
@@ -329,14 +339,15 @@
           },
           "default": [],
           "scope": "resource",
-          "description": "Workspace-relative glob patterns skipped by both Macro and AI, for example App/Generated/**. Takes priority over Smart Analysis Include. Files remain available for basic navigation and as supporting definitions unless excluded from the general index."
+          "included": false,
+          "deprecationMessage": "Use Dynsight Include and Exclude for indexing, Macro and AI."
         },
         "dynsight.smartAnalysis.macro": {
           "order": 32,
           "type": "boolean",
           "default": true,
           "scope": "resource",
-          "description": "Expand macros and propagate local function-pointer and callback targets inside the Smart Analysis scope. Both stages run locally without a build toolchain. Turning off keeps basic navigation and explicit registrations. AI is controlled separately."
+          "description": "Expand macros and propagate local function-pointer and callback targets in indexed files selected by Include and Exclude. Both stages run locally without a build toolchain. Turning off keeps basic navigation and explicit registrations. AI is controlled separately."
         },
         "dynsight.smartAnalysis.copilot": {
           "order": 33,
@@ -344,8 +355,7 @@
           "default": false,
           "scope": "window",
           "included": false,
-          "deprecationMessage": "Use Smart Analysis: AI and Smart Analysis: Provider. This value remains effective until Smart Analysis: AI is explicitly saved.",
-          "markdownDescription": "Automatically request AI candidates for unresolved callbacks inside Smart Analysis Include and outside exclusions, using your GitHub Copilot account. Works independently of Macro. Relevant source is sent to the selected Copilot model and account usage limits apply. Requests run one at a time and reuse valid cache. Stop Copilot Analysis pauses requests for this session; [Analyze Callbacks with Copilot](command:dynsight.analyzeCallbacksWithCopilot), changing this setting, model or scope resumes analysis. User confirmed targets are skipped; use Recheck with AI for individual comparisons. AI candidates are suggestions, not proven calls."
+          "deprecationMessage": "Use Smart Analysis: AI. This value remains effective until Smart Analysis: AI is explicitly saved."
         },
         "dynsight.copilotModel": {
           "order": 35,
@@ -361,7 +371,7 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "markdownDescription": "Check AI to choose an installed extension, then choose its model from a list. [Choose or change AI extension and model…](command:dynsight.configureAi). The complete choice is saved together; cancelling setup leaves a newly enabled checkbox off. Only the selected provider receives requests. Relevant source snippets are sent after setup when Smart Analysis Include is nonempty; account limits apply. Requests reuse provider/model-specific cache and pause after failure. [Analyze Callbacks with AI](command:dynsight.analyzeCallbacksWithAI) resumes; Stop AI Analysis pauses. AI candidates are suggestions, not proven calls."
+          "markdownDescription": "Check AI to choose an installed extension, then choose its model from a list. [Choose or change AI extension and model…](command:dynsight.configureAi). The complete choice is saved together; cancelling setup leaves a newly enabled checkbox off. Only the selected provider receives requests. AI uses Include and Exclude. Empty Include covers all indexed C/H files. After setup the selected provider receives relevant source snippets and account limits apply. Requests reuse provider/model-specific cache and pause after failure. [Analyze Callbacks with AI](command:dynsight.analyzeCallbacksWithAI) resumes; Stop AI Analysis pauses. AI candidates are suggestions, not proven calls."
         },
         "dynsight.smartAnalysis.provider": {
           "order": 34,
@@ -407,9 +417,8 @@
           "type": "boolean",
           "default": false,
           "scope": "window",
-          "markdownDescription": "Automatically request AI candidates for unresolved callbacks using your existing GitHub Copilot account. When enabled, startup, saved source changes and Rebuild analyze eligible calls one at a time and reuse valid cache. Calls must be in Copilot Include and Detailed Analysis Folders and outside exclusions. Choose a model when prompted; relevant source is sent to Copilot and account usage limits apply. Stop Copilot Analysis pauses automatic requests for this session and keeps completed results. [Analyze Callbacks with Copilot](command:dynsight.analyzeCallbacksWithCopilot), toggling this setting, or changing the model or scope resumes automatic analysis. Active User confirmed targets are skipped; use Recheck with AI for an individual comparison. AI candidates are suggestions, not proven calls.",
           "included": false,
-          "deprecationMessage": "Use Smart Analysis Include / Exclude and the Macro / Copilot switches. Saved legacy scopes remain active until Smart Analysis Include is explicitly saved."
+          "deprecationMessage": "Use Smart Analysis: AI. This value remains effective until Smart Analysis: AI is explicitly saved."
         },
         "dynsight.copilotInclude": {
           "order": 62,
@@ -420,9 +429,8 @@
           },
           "default": [],
           "scope": "resource",
-          "description": "Files whose callback call sites may use AI, using workspace-relative globs. Only explicit paths are used; they are not copied from Include. Call locations must also be in Detailed Analysis Folders. Empty disables all AI callback requests. Copilot Exclude takes priority. Local analysis is unchanged and supporting evidence may come from other indexed paths. When Copilot Callbacks is enabled, scope changes cancel the active AI run and automatically analyze missing eligible results while reusing valid cache.",
           "included": false,
-          "deprecationMessage": "Use Smart Analysis Include / Exclude and the Macro / Copilot switches. Saved legacy scopes remain active until Smart Analysis Include is explicitly saved."
+          "deprecationMessage": "Use Dynsight Include and Exclude for indexing, Macro and AI."
         },
         "dynsight.copilotExclude": {
           "order": 63,
@@ -433,9 +441,8 @@
           },
           "default": [],
           "scope": "resource",
-          "description": "Workspace-relative glob patterns whose callback call sites skip AI, for example Vendor/** or Generated/**. Exclude takes priority over Copilot Include. Excluded sites use no AI requests and are omitted from AI results and pending counts; existing cached results are kept for later reuse. Local callback analysis and use as supporting source evidence remain available.",
           "included": false,
-          "deprecationMessage": "Use Smart Analysis Include / Exclude and the Macro / Copilot switches. Saved legacy scopes remain active until Smart Analysis Include is explicitly saved."
+          "deprecationMessage": "Use Dynsight Include and Exclude for indexing, Macro and AI."
         },
         "dynsight.markdownPreview": {
           "order": 80,
@@ -464,7 +471,6 @@
           "description": "Check GitHub Releases daily and ask before installing a newer version."
         },
         "dynsight.macroExpansionFolders": {
-          "deprecationMessage": "Use Smart Analysis Include / Exclude and the Macro / Copilot switches. Saved legacy scopes remain active until Smart Analysis Include is explicitly saved.",
           "order": 100,
           "type": "array",
           "items": {
@@ -475,17 +481,16 @@
             "**"
           ],
           "scope": "resource",
-          "markdownDescription": "[Select folders…](command:dynsight.selectMacroExpansionFolders) with checkboxes, or enter workspace-relative glob patterns such as `App/**`. Default `[\"**\"]` expands all indexed sources; an empty list disables macro expansion. Unchecked sources keep basic analysis and header definitions remain available to checked sources. Include/Exclude still control which files are indexed. Changes refresh affected source analysis and relationships.",
-          "included": false
+          "included": false,
+          "deprecationMessage": "Use Dynsight Include and Exclude for indexing, Macro and AI."
         },
         "dynsight.analyzeCallbacks": {
-          "deprecationMessage": "Use Smart Analysis Include / Exclude and the Macro / Copilot switches. Saved legacy scopes remain active until Smart Analysis Include is explicitly saved.",
           "order": 101,
           "type": "boolean",
           "default": true,
           "scope": "window",
-          "description": "Infer function-pointer and structure callback targets in Callers, Callees and Callers & Callees, and trace callbacks when clicking their call sites. Turning off skips full callback propagation. Literal function assignments appear as Registration even without calls. Simple function-pointer and local structure-member assignments remain traceable, and available Copilot candidates remain selectable; unresolved sites use ordinary symbol navigation. Direct calls, macro expansion and literal function arguments remain available; alias-derived arguments require this option. Changes recalculate relationships without reparsing source files, after any running analysis finishes.",
-          "included": false
+          "included": false,
+          "deprecationMessage": "Use Smart Analysis: Macro to control macro expansion and local callback analysis."
         }
       }
     }
@@ -494,7 +499,7 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test:analysis-performance": "tsx test/analysis-performance.ts",
-    "test": "tsx --test test/engine-runtime.test.ts test/shared-search.test.ts test/partial-index-correctness.test.ts test/markdown-preview.test.ts test/relation-navigation.test.ts test/relation-slots.test.ts test/analysis-policy.test.ts test/analysis-budget.test.ts test/scoped-analysis.test.ts test/callback-overrides.test.ts test/copilot-single-site.test.ts test/core.test.ts test/analysis-notices.test.ts test/macros.test.ts test/pointer-calls.test.ts test/callback-effects.test.ts test/callback-uncertainty.test.ts test/callback-safety.test.ts test/callback-index-regressions.test.ts test/analysis-cache.test.ts test/incremental-analysis.test.ts test/copilot-callbacks.test.ts test/copilot-progress.test.ts test/explicit-callbacks.test.ts test/copilot-relations.test.ts test/copilot-service.test.ts test/cli-callback-provider.test.ts test/ai-extensions.test.ts test/ai-models.test.ts test/panel-layout.test.ts test/function-arguments.test.ts test/members.test.ts test/syntax.test.ts test/updates.test.ts test/issue-report.test.ts test/issue-report-service.test.ts test/diagnostic-history.test.ts test/branding-migration.test.ts test/build-context.test.ts test/build-discovery.test.ts test/build-options.test.ts test/build-compilation-database.test.ts test/build-make-parser.test.ts test/build-context-cache.test.ts test/preprocessor-context.test.ts test/build-context-analysis.test.ts test/build-service.test.ts test/build-context-copilot.test.ts",
+    "test": "tsx --test test/engine-runtime.test.ts test/shared-search.test.ts test/partial-index-correctness.test.ts test/markdown-preview.test.ts test/relation-navigation.test.ts test/relation-slots.test.ts test/analysis-policy.test.ts test/analysis-budget.test.ts test/analysis-alias-matrix.test.ts test/scoped-analysis.test.ts test/callback-overrides.test.ts test/copilot-single-site.test.ts test/core.test.ts test/analysis-notices.test.ts test/macros.test.ts test/pointer-calls.test.ts test/callback-effects.test.ts test/callback-uncertainty.test.ts test/callback-safety.test.ts test/callback-index-regressions.test.ts test/analysis-cache.test.ts test/incremental-analysis.test.ts test/copilot-callbacks.test.ts test/copilot-progress.test.ts test/explicit-callbacks.test.ts test/copilot-relations.test.ts test/copilot-service.test.ts test/cli-callback-provider.test.ts test/ai-extensions.test.ts test/ai-models.test.ts test/panel-layout.test.ts test/function-arguments.test.ts test/members.test.ts test/syntax.test.ts test/updates.test.ts test/issue-report.test.ts test/issue-report-service.test.ts test/diagnostic-history.test.ts test/branding-migration.test.ts test/build-context.test.ts test/build-discovery.test.ts test/build-options.test.ts test/build-compilation-database.test.ts test/build-make-parser.test.ts test/build-context-cache.test.ts test/preprocessor-context.test.ts test/build-context-analysis.test.ts test/build-service.test.ts test/build-context-copilot.test.ts",
     "test:extension": "npm run build && node scripts/test-extension.mjs",
     "test:scope-folders:host": "npm run build && node scripts/test-scope-folders.mjs",
     "test:worker": "npm run build && node --test test/engine-accuracy.test.mjs test/analysis-worker.test.mjs test/analysis-cache-worker.test.mjs test/workspace.test.mjs test/scope-folders.test.mjs test/build-context-workspace.test.mjs test/build-startup-cache.test.mjs",
@@ -509,6 +514,7 @@
     "test:build-context-performance": "tsx test/build-context-performance.ts"
   },
   "dependencies": {
+    "iconv-lite": "0.6.3",
     "minimatch": "10.2.6",
     "tree-sitter-c": "0.24.1",
     "tree-sitter-make": "1.1.1",

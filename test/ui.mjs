@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 const fixture = JSON.parse(await readFile('test-results/ui-fixture.json', 'utf8'));
 const script = await readFile('dist/webview.js');
 const css = await readFile('dist/webview.css');
-const sprites = await readFile('dist/webview.salgu.webp');
+const sprites = await readFile('dist/webview.salgu.svg');
 const server = createServer((req, res) => {
   if (req.url === '/app.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(script); }
   else if (req.url === '/app.css') { res.setHeader('Content-Type', 'text/css'); res.end(css); }
-  else if (req.url === '/webview.salgu.webp') { res.setHeader('Content-Type', 'image/webp'); res.end(sprites); }
+  else if (req.url === '/webview.salgu.svg') { res.setHeader('Content-Type', 'image/svg+xml'); res.end(sprites); }
   else res.end(`<!doctype html><html lang="ko"><head><link rel="stylesheet" href="/app.css"></head><body data-view="${req.url === '/context' ? 'context' : 'relation'}"><div id="app"></div><script src="/app.js"></script></body></html>`);
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -19,7 +19,7 @@ try {
   const mascotPage = await browser.newPage({ viewport: { width: 540, height: 320 } });
   await mascotPage.clock.install({ time: new Date(0) });
   await mascotPage.clock.pauseAt(new Date(60_000));
-  await mascotPage.addInitScript(() => { window.acquireVsCodeApi = () => ({ postMessage() {} }); });
+  await mascotPage.addInitScript(() => { window.sent = []; window.acquireVsCodeApi = () => ({ postMessage(message) { window.sent.push(message); } }); });
   const url = `http://127.0.0.1:${server.address().port}`;
   await mascotPage.goto(url);
   const mascot = mascotPage.locator('.idle-mascot');
@@ -29,7 +29,7 @@ try {
     Math.random = () => values[Math.min(index++, values.length - 1)];
   }, values);
   const setAvailable = available => mascotPage.evaluate(available => {
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'mascotAvailability', available } }));
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'mascotAvailability', available, enabled: true } }));
   }, available);
   const showGraph = graph => mascotPage.evaluate(state => {
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } }));
@@ -38,7 +38,7 @@ try {
   const startScene = async (index, ...draws) => {
     await draw(0, sceneDraw(index), ...draws);
     await setAvailable(true);
-    await mascotPage.clock.fastForward(10_000);
+    await mascotPage.clock.fastForward(180_000);
   };
   const assertSideExit = async scene => {
     const [start, middle, end] = await cat.evaluate(node => {
@@ -60,7 +60,7 @@ try {
   assert.equal(await mascot.count(), 1, 'the Relation view has one mascot');
   assert.ok(await mascot.isHidden(), 'the mascot waits for the visible, focused view');
   await showGraph(fixture.graph);
-  await draw(0, sceneDraw(0), .99999, sceneDraw(1), 0);
+  await draw(0, sceneDraw(0), .999999, sceneDraw(1), 0);
   await setAvailable(true);
   await mascotPage.clock.fastForward(5_000);
   await setAvailable(true);
@@ -82,11 +82,12 @@ try {
   await mascotPage.mouse.down();
   await mascotPage.mouse.move(titleBox.x + titleBox.width / 2, titleBox.y + titleBox.height / 2, { steps: 3 });
   await mascotPage.mouse.up();
-  await mascotPage.clock.fastForward(4_999);
-  assert.ok(await mascot.isHidden(), 'the first wait lasts at least 10 seconds');
+  await mascotPage.clock.fastForward(174_999);
+  assert.ok(await mascot.isHidden(), 'the first wait lasts at least 3 minutes');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'wheel, dragging over the graph or title, redraw and variable selection preserve the timer');
   assert.equal(await mascot.getAttribute('data-scene'), 'play');
+  assert.match(await cat.evaluate(node => getComputedStyle(node).backgroundImage), /webview\.salgu\.svg/);
   const spriteSize = await cat.evaluate(async node => {
     const image = new Image();
     image.src = getComputedStyle(node).backgroundImage.slice(5, -2);
@@ -117,8 +118,8 @@ try {
   await assertSideExit('play');
   await cat.evaluate(node => node.getAnimations()[0].finish());
   await mascot.waitFor({ state: 'hidden' });
-  await mascotPage.clock.fastForward(19_999);
-  assert.ok(await mascot.isHidden(), 'the next random interval can last 20 seconds');
+  await mascotPage.clock.fastForward(419_999);
+  assert.ok(await mascot.isHidden(), 'the next random interval can last 7 minutes');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'the next scene plays without further input');
   assert.equal(await mascot.getAttribute('data-scene'), 'gaze');
@@ -127,7 +128,7 @@ try {
   await draw(.5, sceneDraw(4), 0);
   await functionTitle.click();
   assert.ok(await mascot.isHidden(), 'clicking a function interrupts the current scene');
-  await mascotPage.clock.fastForward(14_999);
+  await mascotPage.clock.fastForward(299_999);
   assert.ok(await mascot.isHidden(), 'clicking a function replaces the pending interval');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'the fresh interval starts at the function click');
@@ -135,7 +136,7 @@ try {
   await setAvailable(false);
   await draw(0, sceneDraw(0));
   await setAvailable(true);
-  await mascotPage.clock.fastForward(9_999);
+  await mascotPage.clock.fastForward(179_999);
   await setAvailable(false);
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isHidden(), 'losing availability cancels a pending scene');
@@ -244,14 +245,14 @@ try {
         const gaps = [cat.left - panel.left, panel.right - cat.right, cat.top - panel.top, panel.bottom - cat.bottom].map(Math.abs);
         travel.currentTime = (index + .88) * beat;
         const hidden = node.getBoundingClientRect();
-        const outside = hidden.right <= panel.left || hidden.left >= panel.right ||
-          hidden.bottom <= panel.top || hidden.top >= panel.bottom;
+        const edge = [hidden.right <= panel.left, hidden.left >= panel.right,
+          hidden.bottom <= panel.top, hidden.top >= panel.bottom].indexOf(true);
         const height = Math.round((cat.top + cat.height / 2 - panel.top) / panel.height * 100);
-        return { edge: gaps.indexOf(Math.min(...gaps)), outside, height };
+        return { edge, gap: gaps[edge], height };
       });
     });
     assert.deepEqual(edges.map(({ edge }) => edge), value === 0 ? [0, 1, 2, 1] : [1, 2, 1, 0]);
-    assert.ok(edges.every(({ outside }) => outside), 'each pop hides before the next edge');
+    assert.ok(edges.every(({ gap }) => gap <= 2), 'each pop peeks through the same edge it hides behind');
     assert.deepEqual(edges.filter(({ edge }) => edge === 1).map(({ height }) => height).sort(), [44, 82],
       'the two right-edge peeks include the lower spot that replaced the bottom peek');
     await setAvailable(false);
@@ -330,10 +331,10 @@ try {
   await setVSCodeReduceMotion(true);
   assert.ok(await mascot.isHidden());
   assert.equal(await cat.evaluate(node => node.getAnimations().length), 0, 'VS Code reduced motion stops an active scene');
-  await mascotPage.clock.fastForward(20_000);
+  await mascotPage.clock.fastForward(420_000);
   await draw(0, sceneDraw(1), 0);
   await setVSCodeReduceMotion(false);
-  await mascotPage.clock.fastForward(9_999);
+  await mascotPage.clock.fastForward(179_999);
   assert.ok(await mascot.isHidden(), 'disabling VS Code reduced motion starts a fresh wait');
   await mascotPage.clock.fastForward(1);
   assert.ok(await mascot.isVisible(), 'Salgu resumes after a fresh wait without moving focus');
@@ -341,6 +342,87 @@ try {
   await mascotPage.emulateMedia({ reducedMotion: 'reduce' });
   await startScene(0);
   assert.ok(await mascot.isHidden(), 'reduced motion suppresses the stroll');
+  const post = data => mascotPage.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), data);
+  const ask = mascotPage.getByRole('button', { name: 'Code Guide', exact: true });
+  const guide = mascotPage.getByRole('dialog', { name: 'Code Guide', exact: true });
+  const clickQuestion = name => guide.getByRole('button', { name }).click({ timeout: 2000 });
+  const lastMessage = () => mascotPage.evaluate(() => window.sent.at(-1));
+  const settings = { type: 'mascotAvailability', enabled: true, available: true, automatic: false, guide: true };
+  await post(settings);
+  assert.ok(await ask.isVisible(), 'the static guide is accessible with reduced motion');
+  await mascotPage.emulateMedia({ reducedMotion: 'no-preference' });
+  await mascotPage.clock.fastForward(420_000);
+  assert.ok(await mascot.isHidden(), 'on-demand mode waits for the user');
+  await showGraph({ ...fixture.graph, root: { ...fixture.graph.root, name: 'long_symbol_name_'.repeat(8) } });
+  assert.ok(await ask.evaluate(button => button.getBoundingClientRect().right <= button.parentElement.getBoundingClientRect().right),
+    'a long symbol name does not push Code Guide out of the header');
+  await showGraph(fixture.graph);
+  await ask.press('Enter');
+  assert.ok(await guide.isVisible());
+  assert.equal(await ask.innerText(), 'Code Guide');
+  assert.ok(await ask.locator('svg[aria-hidden="true"]').isVisible(), 'the guide button displays a relation icon');
+  assert.equal(await guide.getAttribute('lang'), 'en');
+  assert.ok(await guide.getByRole('button', { name: 'Close' }).isVisible());
+  assert.match(await guide.innerText(), /What would you like to know/);
+  await clickQuestion('Who calls this function?');
+  const request = await lastMessage();
+  assert.deepEqual(request, { type: 'salguQuery', rootId: fixture.graph.root.symbolId, question: 'callers', requestId: request.requestId });
+  const result = { ...request, type: 'salguResult', items: [{ name: 'control_task', path: 'control.c', line: 8, candidate: true }], truncated: true };
+  await post({ ...result, requestId: request.requestId - 1 });
+  assert.doesNotMatch(await guide.innerText(), /control_task/);
+  await post(result);
+  assert.match(await guide.locator('[role=status]').innerText(), /Call sites · 1 result \(1 candidate\)/);
+  assert.match(await guide.innerText(), /Showing partial results/);
+  await clickQuestion(/control_task/);
+  assert.deepEqual(await lastMessage(), { type: 'salguOpen', rootId: request.rootId, requestId: request.requestId, index: 0 });
+  await ask.click();
+  await clickQuestion('Where is it defined?');
+  await clickQuestion(/fault.c/);
+  assert.deepEqual(await lastMessage(), { type: 'open', id: request.rootId });
+  await showGraph(fixture.variableGraphs.all);
+  await ask.click();
+  await clickQuestion('Where is it written?');
+  assert.equal((await lastMessage()).question, 'write');
+  const write = await lastMessage();
+  await post({ ...result, requestId: write.requestId, rootId: write.rootId });
+  assert.match(await guide.innerText(), /control_task/);
+  await post({ ...write, type: 'salguResult', items: [], unavailable: true, truncated: false });
+  assert.match(await guide.innerText(), /Results are unavailable/);
+  assert.doesNotMatch(await guide.innerText(), /control_task/);
+  await showGraph(fixture.graph);
+  await post(result);
+  assert.ok(await guide.isHidden(), 'a changed root dismisses stale answers');
+  const callback = fixture.callback;
+  await post({ type: 'state', state: { ...state, graph: undefined, callback: { ...callback, targets: [...callback.targets, { ...callback.targets[0], id: 'ai-only', name: 'ai_only' }] } } });
+  await ask.click();
+  await clickQuestion('What could this call?');
+  assert.doesNotMatch(await guide.innerText(), /ai_only/);
+  await clickQuestion(/callback_target/);
+  assert.deepEqual(await lastMessage(), { type: 'choose', id: callback.targets[0].id });
+  await showGraph(undefined);
+  await ask.click();
+  await clickQuestion('What’s the analysis status?');
+  assert.match(await guide.innerText(), /Index ready/);
+  assert.match(await guide.innerText(), /4 files · 0 issues/);
+  await mascotPage.keyboard.press('Escape');
+  assert.ok(await guide.isHidden());
+  await ask.click();
+  await post({ ...settings, guide: false });
+  assert.ok(await guide.isHidden() && await ask.isHidden());
+  await showGraph(fixture.graph);
+  await draw(0, sceneDraw(1));
+  await post({ ...settings, automatic: true });
+  await mascotPage.clock.fastForward(180_000);
+  await cat.press('Enter');
+  assert.ok(await heart.isVisible() && await guide.isVisible(), 'the animated cat opens the same code guide when enabled');
+  await post({ ...settings, enabled: false, automatic: true });
+  assert.ok(await ask.isVisible() && await guide.isVisible(), 'disabling Salgu keeps the Code Guide available and open');
+  await mascotPage.clock.fastForward(420_000);
+  assert.ok(await mascot.isHidden(), 'disabled Salgu does not return on the automatic schedule');
+  await post({ ...settings, enabled: false, available: false });
+  assert.ok(await ask.isVisible() && await guide.isHidden(), 'losing focus closes the guide while keeping its button');
+  assert.ok(await mascotPage.evaluate(() => window.sent.every(m =>
+    ['ready', 'preview', 'selectNode', 'salguQuery', 'salguOpen', 'open', 'choose'].includes(m.type))), 'no AI or graph mode messages');
   await mascotPage.goto(`${url}/context`);
   assert.equal(await mascot.count(), 0, 'the separate Context view does not create a second mascot');
   await mascotPage.close();
@@ -378,7 +460,16 @@ try {
     state.context = { location, text: file.text, tokens: file.tokens, firstLine: 0, path: file.uri.split('/').pop(), label: 'Preview' };
   }
   preview(fixture.graph.root.symbolId);
+  let searchReady = true, includeVariableMatch = true;
   await page.exposeFunction('bridge', async message => {
+    if (message.type === 'searchSymbols') {
+      const results = searchReady && message.query === 'count' ? [
+        { id: 'function', name: 'count', kind: 'function', definition: false, path: 'src/task.c', line: 3 },
+        ...(includeVariableMatch ? [{ id: 'variable', name: 'counter', kind: 'variable', definition: true, path: 'src/state.c', line: 6 }] : []),
+      ] : [];
+      await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })),
+        { type: 'symbolSearchResults', requestId: message.requestId, results });
+    }
     if (message.type === 'preview') preview(message.id);
     if (message.type === 'selectNode') {
       const find = node => node.key === message.key ? node : node.children.map(find).find(Boolean);
@@ -411,6 +502,144 @@ try {
   });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('[data-node-name="check_fault"]').waitFor({ timeout: 3000 });
+  const mapPath = 'file:///p/m7/out/ebsc.map';
+  const mapStatus = { mode:'auto', active:mapPath, files:[{uri:mapPath, path:'m7/out/ebsc.map', detail:'14 linked symbols', valid:true}] };
+  await configure({ linkMaps:mapStatus, buildMatch:'ebsc.map · 4 definitions → 1 linked', buildStatus:{
+    label:'build_ebsc.sh',state:'partial',candidates:2,resolved:0,unresolved:0,selected:true } });
+  const build = page.locator('footer .build-button');
+  assert.equal(await build.count(),1,'build status is visible without hovering');
+  assert.match(await build.textContent(),/ebsc.map/);
+  assert.match(await page.locator('.build-match').textContent(),/4 definitions/);
+  await build.click();
+  const buildPanel = page.getByRole('dialog',{ name:'Build configuration' });
+  assert.ok(await buildPanel.isVisible());
+  assert.match(await buildPanel.textContent(),/No compile commands/i);
+  assert.match(await buildPanel.textContent(),/m7\/out\/ebsc.map/);
+  assert.equal(await page.evaluate(()=>window.sent.some(m=>m.type==='selectBuildConfiguration')),false);
+  await configure({buildStatus:{label:'No build selected · 22 found',state:'ready',candidates:22,resolved:0,unresolved:0}});
+  assert.doesNotMatch(await buildPanel.textContent(),/No build selected/);
+  assert.match(await buildPanel.textContent(),/22/);
+  await mkdir('output/playwright', { recursive: true });
+  await page.screenshot({ path: 'output/playwright/build-configuration.png' });
+  await configure({buildStatus:{label:'No build selected · 22 found · Discovery incomplete',state:'partial',candidates:22,resolved:0,unresolved:0}});
+  assert.doesNotMatch(await buildPanel.textContent(),/No build selected/);
+  assert.match(await buildPanel.textContent(),/Discovery incomplete/);
+  await configure({linkMaps:{mode:mapPath,files:[],message:'Selected MAP unavailable.'},buildMatch:undefined});
+  assert.match(await build.textContent(),/MAP unavailable/);
+  await page.setViewportSize({width:480,height:290});
+  await configure({linkMaps:{mode:'auto',files:[...mapStatus.files,{uri:'file:///p/dev.map',path:'dev.map',valid:true,detail:'42 linked symbols'}]}, buildMatch:undefined});
+  assert.ok(await buildPanel.evaluate(el=>el.scrollWidth<=el.clientWidth));
+  await buildPanel.getByRole('button',{name:'Apply',exact:true}).first().click();
+  assert.ok(await page.evaluate(uri=>window.sent.some(m=>m.type==='selectLinkMap' && m.value===uri),mapPath));
+  await buildPanel.getByRole('button',{name:'Rescan'}).click();
+  assert.ok(await page.evaluate(()=>window.sent.some(m=>m.type==='rescanLinkMaps')));
+  await page.keyboard.press('Escape');
+  assert.ok(await buildPanel.isHidden());
+  await page.setViewportSize({width:1450,height:700});
+  await configure({linkMaps:undefined,buildStatus:undefined});
+  const search = page.getByRole('combobox', { name: 'Search symbols', exact: true });
+  const searchToggle = page.getByRole('button', { name: 'Search symbols', exact: true });
+  const help = page.getByRole('button', { name: 'Help · 사용법', exact: true });
+  for (const width of [320, 390, 520, 760, 1450]) {
+    await page.setViewportSize({ width, height: 700 });
+    assert.ok(await search.isVisible(), `${width}px: search field is visible without a click`);
+    const box = await search.boundingBox(), helpBox = await help.boundingBox();
+    assert.ok(box && box.y >= helpBox.y + helpBox.height && Math.abs(box.x - helpBox.x) < 1 &&
+      box.x >= 0 && box.x + box.width <= width, 'search field sits below Help inside the viewport');
+  }
+  assert.equal(await searchToggle.count(), 0, 'search has no separate trigger');
+  const searchResults = page.locator('.symbol-search-popup');
+  const panes = await page.locator('.panes').boundingBox();
+  assert.ok(await searchResults.isHidden(), 'only the input is visible before typing');
+  await search.fill('count');
+  await page.getByRole('option', { name: /counter.*Variable definition.*state.c:7/ }).waitFor();
+  assert.deepEqual(await page.locator('.panes').boundingBox(), panes, 'opening search results does not resize the panes');
+  assert.ok(await page.getByRole('option', { name: /count.*Function declaration.*task.c:4/ }).isVisible());
+  await search.press('ArrowDown');
+  await search.press('Enter');
+  await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'variable'));
+  assert.ok(await searchResults.isHidden(), 'choosing a symbol dismisses the results');
+  assert.ok(await search.isVisible(), 'the search field remains visible after choosing a symbol');
+  assert.equal(await search.inputValue(), 'count', 'choosing a symbol keeps the query');
+  await search.click();
+  await page.setViewportSize({ width: 900, height: 700 });
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor();
+  await configure({ locked: true });
+  const movedInput = await search.boundingBox(), movedResults = await searchResults.boundingBox();
+  const alignedLeft = Math.max(8, Math.min(movedInput.x, 900 - movedResults.width - 8));
+  assert.ok(Math.abs(movedResults.x - alignedLeft) < 1, 'open results follow the field after the toolbar reflows');
+  await configure({ locked: false });
+  await page.setViewportSize({ width: 1450, height: 700 });
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).click();
+  await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === 'function'));
+  await search.fill('no_such_symbol');
+  await page.getByText('No matching functions or variables.').waitFor();
+  await search.press('Escape');
+  assert.ok(await searchResults.isHidden(), 'Escape dismisses the results');
+  assert.ok(await search.evaluate(input => input === document.activeElement), 'Escape keeps focus on the field');
+  searchReady = false;
+  await search.fill('count');
+  await page.getByText('No matching functions or variables.').waitFor();
+  searchReady = true;
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor({ timeout: 1500 });
+  const beforePause = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').at(-1).requestId);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: false } })));
+  assert.ok(await page.getByText('Search resumes when Dynsight is active.').isVisible());
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor({ timeout: 1500 });
+  await page.evaluate(requestId => window.dispatchEvent(new MessageEvent('message', { data: {
+    type: 'symbolSearchResults', requestId, unavailable: true, results: []
+  } })), beforePause);
+  assert.ok(await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).isVisible(), 'a reply from before suspension cannot replace the resumed search');
+  await search.press('ArrowDown');
+  const selectedCount = page.getByRole('option', { name: /counter.*Variable/ });
+  assert.equal(await selectedCount.getAttribute('aria-selected'), 'true');
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true, ready: true } })));
+  await selectedCount.waitFor({ timeout: 1500 });
+  assert.equal(await selectedCount.getAttribute('aria-selected'), 'true', 'an index refresh preserves the keyboard-selected symbol');
+  includeVariableMatch = false;
+  const openCount = await page.evaluate(() => window.sent.filter(m => m.type === 'openSearchSymbol').length);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor({ timeout: 1500 });
+  await search.press('Enter');
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'openSearchSymbol').length), openCount,
+    'if an index refresh removes the selected symbol, Enter never opens a different result');
+  includeVariableMatch = true;
+  await search.press('Escape');
+  const requestsBeforeClosedUpdate = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').length);
+  await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'symbolSearchIndex', active: true } })));
+  await page.waitForTimeout(200);
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').length), requestsBeforeClosedUpdate,
+    'dismissed results stay closed when the index updates');
+  await search.press('ArrowDown');
+  await page.getByRole('option', { name: /count.*Function.*task.c:4/ }).waitFor({ timeout: 1500 });
+  assert.equal(await search.inputValue(), 'count', 'ArrowDown reopens the results for the existing query');
+  await help.click();
+  assert.ok(await searchResults.isHidden(), 'clicking Help dismisses the results');
+  assert.ok(await page.evaluate(() => window.sent.some(m => m.type === 'help')), 'Help still opens the guide directly');
+
+  await configure({ locked: true });
+  await page.setViewportSize({ width: 320, height: 180 });
+  await search.click();
+  await page.getByRole('option', { name: /counter.*Variable/ }).waitFor();
+  const requestId = await page.evaluate(() => window.sent.filter(m => m.type === 'searchSymbols').at(-1).requestId);
+  await page.evaluate(requestId => window.dispatchEvent(new MessageEvent('message', { data: {
+    type: 'symbolSearchResults', requestId, results: Array.from({ length: 30 }, (_, n) =>
+      ({ id: String(n), name: `count_${n}`, kind: 'variable', definition: true, path: 'src/state.c', line: n }))
+  } })), requestId);
+  const shortOverlay = await searchResults.boundingBox(), shortInput = await search.boundingBox();
+  assert.ok(shortOverlay.y >= 0 && shortOverlay.y + shortOverlay.height <= shortInput.y,
+    'search results open above the input when the panel has little room below');
+  await search.press('ArrowUp');
+  const lastMatch = page.getByRole('option', { name: /count_29 / });
+  assert.equal(await lastMatch.getAttribute('aria-selected'), 'true');
+  assert.ok(await lastMatch.evaluate(option => option.getBoundingClientRect().bottom <= option.closest('.symbol-search-popup').getBoundingClientRect().bottom),
+    'keyboard navigation scrolls the last search result into the visible panel');
+  await lastMatch.click({ timeout: 1500 });
+  await page.waitForFunction(() => window.sent.some(m => m.type === 'openSearchSymbol' && m.id === '29'));
+  await configure({ locked: false });
+  await page.setViewportSize({ width: 1450, height: 700 });
   const savedSymbols = page.getByRole('group', { name: 'Saved symbols', exact: true });
   assert.equal(await savedSymbols.locator('.slot-recall').count(), 5);
   assert.equal(await savedSymbols.getByRole('button', { name: 'Slot 1: empty', exact: true }).isDisabled(), true);
@@ -1021,6 +1250,8 @@ try {
   await contextPage.goto(`http://127.0.0.1:${server.address().port}/context`);
   await contextPage.evaluate(context => window.dispatchEvent(new MessageEvent('message', { data: { type: 'context', context } })), state.context);
   assert.equal(await contextPage.locator('.relation').count(), 0);
+  assert.equal(await contextPage.getByRole('combobox', { name: 'Search symbols', exact: true }).count(), 0);
+  assert.equal(await contextPage.getByRole('button', { name: 'Search symbols', exact: true }).count(), 0);
   assert.ok(await contextPage.locator('.syntax-function').count() > 0, 'separate Context retains syntax colors');
   await contextPage.locator('.code-line.highlight .syntax-function').first().click();
   assert.ok(await contextPage.evaluate(() => window.sent.some(m => m.type === 'navigateContext')), 'separate Context navigates with the shared protocol');
@@ -1066,11 +1297,17 @@ try {
   await page.keyboard.press('Escape');
   await chooser.selectOption('port-1');
   assert.ok(await page.evaluate(() => window.sent.some(m => m.type === 'choose' && m.id === 'port-1')));
+  await page.evaluate(state => window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } })),
+    { ...state, graph: undefined, candidates: [{ ...manyCandidates[0], definition: false }, { ...manyCandidates[1], definition: true }] });
+  const mixed = page.getByRole('combobox', { name: 'Select symbol', exact: true });
+  assert.equal(await mixed.count(), 1);
+  assert.match(await mixed.locator('option').nth(1).textContent(), /declaration/);
+  assert.match(await mixed.locator('option').nth(2).textContent(), /definition/);
   await page.setViewportSize({ width: 520, height: 700 });
   const narrowSlots = await savedSymbols.boundingBox();
   assert.ok(narrowSlots && narrowSlots.x >= 0 && narrowSlots.x + narrowSlots.width <= 520, 'five slots remain together in a narrow toolbar');
   const narrowHelp = await page.getByRole('button', { name: 'Help · 사용법', exact: true }).boundingBox();
-  assert.ok(narrowHelp && narrowHelp.x >= 0 && narrowHelp.x + narrowHelp.width <= 520, 'bilingual help remains visible in a narrow toolbar');
+  assert.ok(narrowHelp && narrowHelp.x >= 0 && narrowHelp.x + narrowHelp.width <= 520, 'Help remains visible in a narrow toolbar');
   assert.ok(await page.locator('.context').isVisible());
   assert.ok(await page.locator('.relation').isVisible());
   assert.equal(await divider.isVisible(), false);

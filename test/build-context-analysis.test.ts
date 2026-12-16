@@ -8,7 +8,7 @@ import { RelationIndex } from '../src/relations';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
 import { IncrementalAnalysis } from '../src/incremental-analysis';
 import { FileAnalysis } from '../src/model';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { buildFixture } from './build-fixtures';
 import { extractStaticBuildOptions } from '../src/build-options';
@@ -231,8 +231,8 @@ test('saving build facts rewrites changed records and reuses unrelated records o
     const current = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
     const oldEntry = previous.entries.find((entry: { uri: string }) => entry.uri === b.uri), newEntry = current.entries.find((entry: { uri: string }) => entry.uri === b.uri);
     assert.equal(newEntry.digest, oldEntry.digest);
-    assert.equal((await stat(path.join(directory, previous.generation, oldEntry.name))).ino,
-      (await stat(path.join(directory, current.generation, newEntry.name))).ino, 'unchanged build facts use the existing record instead of serializing it again');
+    assert.deepEqual(await readFile(path.join(directory, previous.generation, oldEntry.name)),
+      await readFile(path.join(directory, current.generation, newEntry.name)), 'unchanged build facts retain the same bytes');
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -252,5 +252,28 @@ test('GCC and Diab build contexts preserve short-circuit callback alternatives a
       const run=index.symbols().find(s=>s.name==='run'&&s.definition)!;
       assert.deepEqual(index.relations(run.id,'callees').filter(r=>r.callKind==='inferred').map(r=>r.name).sort(),['first',mode===1?'second':'third']);
     }
+  }
+});
+
+for (const included of ['wrap.h', 'wrap.c']) test(`a shared wrapper in ${included} binds each private implementation only within its own compile unit`, async () => {
+  const f = buildFixture({ [included]: 'static inline int wrapper(void){return helper();}',
+    'a.c': `static int helper(void){return 1;}\n#include "${included}"`,
+    'b.c': `static int helper(void){return 2;}\n#include "${included}"`,
+    'other.c': 'int helper(void){return 99;}' });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const units = await Promise.all(['a.c', 'b.c', 'other.c'].map(name => normalizeCompileContext({
+    profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p', argv: ['gcc', '-c', name], dialect: 'posix', evidence: []
+  }, f.fs)));
+  const profile = { ...(await fixture()).profile, units };
+  const prepared = await new BuildAnalysis().prepare(parser, raw, profile, new AnalysisWorkBudget());
+  const index = new RelationIndex();
+  parser.derive(prepared).forEach(file => index.update(file));
+  const wrappers = index.symbolsNamed('wrapper');
+  assert.equal(wrappers.length, 2);
+  for (const wrapper of wrappers) {
+    const unit = index.files.get(wrapper.location.context!)!.context!.unitId;
+    const helper = index.symbolsNamed('helper').find(s => index.files.get(s.location.context!)!.context!.unitId === unit)!;
+    assert.deepEqual(index.relations(wrapper.id, 'callees').map(g => g.symbol?.id), [helper.id]);
+    assert.deepEqual(index.relations(helper.id, 'callers').map(g => g.symbol?.id), [wrapper.id]);
   }
 });

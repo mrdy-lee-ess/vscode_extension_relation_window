@@ -1,12 +1,10 @@
 import { Minimatch } from 'minimatch';
-import { FileAnalysisPolicy } from './model';
 
-export interface LegacyAnalysisPolicy { macroFolders: readonly string[]; analyzeCallbacks: boolean }
 interface AnalysisConfiguration {
   get<T>(key: string, fallback: T): T;
   inspect?(key: string): { globalValue?: unknown; workspaceValue?: unknown; workspaceFolderValue?: unknown } | undefined;
 }
-const legacyKeys = new Set(['macroExpansionFolders', 'analyzeCallbacks', 'detailedAnalysisFolders', 'copilotCallbacks', 'copilotInclude', 'copilotExclude']);
+const legacyKeys = new Set(['analyzeCallbacks', 'detailedAnalysisFolders', 'copilotCallbacks', 'copilotInclude', 'copilotExclude']);
 export function analysisConfiguration(current: AnalysisConfiguration, previous: AnalysisConfiguration): AnalysisConfiguration {
   const inspect = (key: string) => {
     const entry = current.inspect?.(key); if (!legacyKeys.has(key)) return entry;
@@ -25,19 +23,44 @@ export function configured<T>(config: AnalysisConfiguration, key: string): T | u
   return entry && [entry.globalValue, entry.workspaceValue, entry.workspaceFolderValue].some(value => value !== undefined)
     ? config.get<T | undefined>(key, undefined) : undefined;
 }
-export function smartAnalysisScope(config: AnalysisConfiguration) {
-  const include = configured<string[]>(config, 'smartAnalysis.include');
-  return { include: include ?? configured<string[]>(config, 'detailedAnalysisFolders'),
-    exclude: config.get<string[]>('smartAnalysis.exclude', []), unified: include !== undefined };
-}
-export function resolveAnalysisPolicy(relativePath: string, detailedFolders: readonly string[] | undefined,
-  legacy?: LegacyAnalysisPolicy, nocase = false, exclude: readonly string[] = [], macro = true): FileAnalysisPolicy {
-  const matches = (patterns: readonly string[]) => patterns.some(pattern => new Minimatch(pattern,
-    { dot: true, nonegate: true, nocomment: true, noext: true, nocase }).match(relativePath.replace(/\\/g, '/')));
-  if (!macro || matches(exclude)) return { expandMacros: false, propagateCallbacks: false };
-  if (detailedFolders !== undefined) {
-    const enabled = matches(detailedFolders);
-    return { expandMacros: enabled, propagateCallbacks: enabled };
+export const builtInExcludes = ['**/node_modules/**', '**/.git/**', '**/.vscode-test/**'];
+
+export function scopePattern(value: string) {
+  if (value.startsWith('./')) {
+    // A picked folder is a literal workspace path, including any glob characters in its name.
+    const path = value.slice(2).replace(/\/$/, '').replace(/[\[\]*?{},]/g, char => `[${char}]`);
+    return path ? path + '/**' : '**';
   }
-  return { expandMacros: legacy ? matches(legacy.macroFolders) : false, propagateCallbacks: legacy?.analyzeCallbacks ?? false };
+  // A trailing slash distinguishes a folder glob (mock*/) from a file glob (mock*).
+  if (value.length > 1 && value.endsWith('/')) return '**/' + value + '**';
+  if (!value || value === '.' || value === '..' || /[/\\*?\[\]{}]|\.[ch]$/i.test(value)) return value;
+  // Discovery combines exclusions in a comma-separated glob.
+  return '**/' + value.replace(/,/g, '[,]') + '/**';
+}
+
+function matchPatterns(patterns: string[], nocase = process.platform === 'win32') {
+  const matchers = patterns.map(pattern => new Minimatch(pattern, { dot: true, nonegate: true, nocomment: true, noext: true, nocase }));
+  return (relative: string) => matchers.some(matcher => matcher.match(relative));
+}
+
+export function analysisScope(config: AnalysisConfiguration, nocase = process.platform === 'win32') {
+  const include = config.get<string[]>('include', []).map(scopePattern);
+  const exclude = [...builtInExcludes, ...config.get<string[]>('exclude', []).map(scopePattern)];
+  const included = matchPatterns(include, nocase), excluded = matchPatterns(exclude, nocase);
+  const macro = config.get<boolean>('smartAnalysis.macro', true);
+  return { include, exclude, macro, matches(relativePath: string) {
+    const relative = relativePath.replace(/\\/g, '/');
+    return (!include.length || included(relative)) && !excluded(relative);
+  } };
+}
+
+// Only used to detect whether switching an existing AI setup to the shared scope needs consent.
+export function previousAiScope(config: AnalysisConfiguration) {
+  const smart = configured<string[]>(config, 'smartAnalysis.include');
+  const included = matchPatterns(smart ?? config.get<string[]>('copilotInclude', []));
+  const excluded = matchPatterns(config.get<string[]>('smartAnalysis.exclude', []));
+  if (smart !== undefined) return (relative: string) => included(relative) && !excluded(relative);
+  const detailed = matchPatterns(configured<string[]>(config, 'detailedAnalysisFolders') ?? ['**']);
+  const copilotExcluded = matchPatterns(config.get<string[]>('copilotExclude', []));
+  return (relative: string) => included(relative) && !excluded(relative) && detailed(relative) && !copilotExcluded(relative);
 }

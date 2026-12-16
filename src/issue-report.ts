@@ -91,7 +91,7 @@ export function createIssueReport(input: IssueReportInput): string {
     } : null,
     workerError: diagnostics.workerError ? noticeKind(diagnostics.workerError) : 'none',
     diskCache: index?.cache ? { state: choice(index.cache.state, ['disabled', 'checking', 'restored', 'updated', 'missing', 'incompatible', 'invalid', 'deferred', 'error']),
-      reason: choice(index.cache.reason ?? '', ['analysis-version', 'workspace-settings', 'legacy-format', 'size-limit']),
+      reason: choice(index.cache.reason ?? '', ['analysis-version', 'workspace-settings', 'legacy-format', 'size-limit', 'write-failed']),
       version: number(index.cache.version), savedVersion: number(index.cache.savedVersion),
       restored: number(index.cache.restored), saved: number(index.cache.saved) } : null,
     copilot: diagnostics.copilot ? { state: choice(diagnostics.copilot.state, ['off', 'model-unavailable', 'model-selection-required', 'permission-required', 'ready', 'more-callbacks-available', 'request-failed', 'waiting-for-saved-index', 'analyzing', 'restoring-cache', 'stopped']),
@@ -105,7 +105,7 @@ export function createIssueReport(input: IssueReportInput): string {
         kind: choice(index.lastSourceEvent.kind, ['editor-change', 'editor-save', 'editor-close', 'file-create', 'file-change', 'file-delete']) } : null,
       rebuilds: index.rebuilds.slice(-5).map(record => ({ number: number(record.number), ageSeconds: age(record.at),
         reason: choice(record.reason, ['startup', 'configuration', 'workspace-folders', 'command', 'toolbar']),
-        settings: (record.settings ?? []).filter(key => ['skipInactive', 'include', 'exclude', 'macroExpansionFolders', 'detailedAnalysisFolders', 'smartAnalysis.include', 'smartAnalysis.exclude', 'smartAnalysis.macro'].includes(key)),
+        settings: (record.settings ?? []).filter(key => ['skipInactive', 'include', 'exclude', 'smartAnalysis.macro'].includes(key)),
         outcome: choice(record.outcome, ['running', 'completed', 'partial', 'failed', 'superseded']),
         files: reportFileCounts(record.files),
         durationMs: record.finishedAt === undefined ? null : number(record.finishedAt - record.at) }))

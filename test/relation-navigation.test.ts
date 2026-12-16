@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
+import { contextualizeFacts } from '../src/build-analysis';
 import { RelationIndex } from '../src/relations';
 import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 
@@ -24,6 +25,7 @@ async function harness(saved = new Map<string, unknown>()) {
   const changed = new Emitter(), settings = new Emitter(), diagnosticsChanged = new Emitter();
   const index = new RelationIndex(); index.update(analyzer.analyze(uri, source));
   const opened: any[] = [], messages: any[] = [], notices: string[] = [];
+  const liveText = new Map<string, string>();
   const config = new Map<string, unknown>(); let writing: (() => Promise<void>) | undefined, notifying: (() => Promise<void>) | undefined,
     opening: (() => Promise<void>) | undefined, input: string | undefined, activeEditor: unknown;
   const storage = { get: (key: string) => saved.get(key), update: async (key: string, value: unknown) => {
@@ -31,9 +33,13 @@ async function harness(saved = new Map<string, unknown>()) {
   } };
   const vscode = { EventEmitter: Emitter,
     Range: class { constructor(public start: number, public column: number, public end: number, public endColumn: number) {} },
-    ViewColumn: { One: 1 }, Uri: { parse: (value: string) => ({ toString: () => value, path: value }) },
+    ViewColumn: { One: 1 }, Uri: { parse: (value: string) => ({ toString: () => value, path: value }), joinPath: (_base: unknown, file: string) => file },
     workspace: { getConfiguration: () => ({ get: (key: string, fallback: unknown) => config.get(key) ?? fallback }),
-      onDidChangeConfiguration: settings.event, asRelativePath: (value: unknown) => String(value) },
+      onDidChangeConfiguration: settings.event, asRelativePath: (value: unknown) => String(value),
+      openTextDocument: async (document: { toString(): string }) => ({ getText: (range?: { start: number; column: number; endColumn: number }) => {
+        const key = document.toString(), text = liveText.get(key) ?? index.fileAt(key)?.text ?? '';
+        return range ? text.split(/\r?\n/)[range.start]?.slice(range.column, range.endColumn) : text;
+      } }) },
     window: { state: { focused: true }, get activeTextEditor() { return activeEditor; }, showTextDocument: async (document: any, options: any) => {
       opened.push({ uri: document.toString(), options }); await opening?.(); return { document: { uri: document } };
     },
@@ -42,23 +48,357 @@ async function harness(saved = new Map<string, unknown>()) {
   const module = { exports: {} as any };
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, setTimeout, clearTimeout,
     require: (name: string) => name === 'vscode' ? vscode : require(name) });
-  const workspace = { foreground: true, index, indexFor: () => index, changed, diagnosticsChanged, failures: new Map(), skipInactive: true,
+  const workspace = { foreground: true, setForeground(active: boolean) { this.foreground = active; },
+    index, basicIndex: index, indexFor: (_uri: string) => index, changed, diagnosticsChanged, failures: new Map(), skipInactive: true,
     analyzeCallbacks: true, status: 'Index ready', buildMembership: () => 'included', buildProfile: undefined as any,
     navigate: async <Q extends NavigationQuery>(target: RelationIndex, query: Q) => ({ value: runNavigation(target, query) }) };
   const view = new module.exports.RelationView(workspace, {}, undefined, storage);
-  view.webview = { webview: { postMessage: async (message: any) => { messages.push(message); } } };
+  view.webview = { visible: true, webview: { postMessage: async (message: any) => { messages.push(message); } } };
   view.state.mode = 'callees';
   const root = (name = 'A') => view.setRoot(index.symbols().find(s => s.name === name && s.definition));
   await root();
   const node = (name: string, direction?: string) => [...view.nodes.values()].find((n: any) => n.name === name && (!direction || n.direction === direction)) as any;
   const update = (text: string) => { index.update(analyzer.analyze(uri, text)); return view.refresh(); };
-  return { view, workspace, index, root, node, opened, notices, messages, saved, update,
+  return { view, workspace, index, root, node, opened, notices, messages, saved, update, liveText,
     activateEditor: (editor: unknown) => { activeEditor = editor; },
     writing: (action?: () => Promise<void>) => { writing = action; }, notifying: (action?: () => Promise<void>) => { notifying = action; }, input: (value?: string) => { input = value; },
     opening: (action?: () => Promise<void>) => { opening = action; },
     preference: (key: string, value: unknown) => { config.set(key, value); settings.fire({ affectsConfiguration: (name: string) => name === 'dynsight.' + key }); } };
 }
 const graph = (view: any) => JSON.stringify(view.state.graph);
+
+async function openPanel() {
+  const h = await harness(), incoming = new Emitter(), visibility = new Emitter(), disposed = new Emitter();
+  const panel = h.view.webview;
+  Object.assign(panel.webview, { asWebviewUri: (file: string) => file, onDidReceiveMessage: incoming.event });
+  Object.assign(panel, { onDidChangeVisibility: visibility.event, onDidDispose: disposed.event });
+  h.view.resolveWebviewView(panel);
+  const html = (): string => panel.webview.html;
+  const id = () => html().match(/data-panel="(\d+)"/)?.[1];
+  const show = (visible: boolean) => { panel.visible = visible; visibility.fire(); };
+  return { ...h, html, id, incoming, show, close: () => { disposed.fire(); h.view.dispose(); } };
+}
+
+test('an unresponsive panel retries once, rejects late readiness and supports manual recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await openPanel();
+  try {
+    const first = p.html(), old = p.id();
+    t.mock.timers.tick(5000);
+    assert.notEqual(p.html(), first, 'reload a missing startup script');
+    assert.match(p.html(), /webview\.js/);
+    p.incoming.fire({ type: 'ready', panel: old });
+    t.mock.timers.tick(5000);
+    const failed = p.html();
+    assert.match(failed, /Retry/);
+    assert.doesNotMatch(failed, /webview\.js/);
+    t.mock.timers.tick(30000);
+    assert.equal(p.html(), failed, 'no retry loop');
+    p.incoming.fire({ type: 'retryPanel', panel: p.id() });
+    const recovered = p.html();
+    assert.match(recovered, /webview\.js/);
+    p.incoming.fire({ type: 'ready', panel: p.id() });
+    t.mock.timers.tick(15000);
+    assert.equal(p.html(), recovered);
+  } finally { p.close(); }
+});
+
+test('panel recovery suspends while hidden and checks the retained document on each return', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const p = await openPanel();
+  try {
+    const first = p.html();
+    p.show(false);
+    t.mock.timers.tick(15000);
+    assert.equal(p.html(), first);
+    p.show(true);
+    const loaded = p.html();
+    assert.notEqual(loaded, first, 'immediately replace an uninitialized document on return');
+    p.incoming.fire({ type: 'ready', panel: p.id() });
+    p.show(false); p.show(true);
+    const check = p.messages.find(m => m.type === 'checkPanel');
+    assert.ok(check);
+    const reply = { type: 'panelStatus', panel: p.id(), request: check.request };
+    p.incoming.fire(reply);
+    t.mock.timers.tick(15000);
+    assert.equal(p.html(), loaded);
+    p.show(false); p.show(true);
+    p.incoming.fire(reply);
+    t.mock.timers.tick(5000);
+    assert.notEqual(p.html(), loaded, 'an old reply cannot mask a dead panel');
+  } finally { p.close(); }
+});
+
+test('symbol search opens indexed function and variable declarations from the current results', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: '  VAL ' });
+    const values = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 1)?.results;
+    assert.equal(values?.[0]?.name, 'value');
+    assert.equal(values?.[0]?.kind, 'variable');
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: values[0].id });
+    assert.equal(h.opened.at(-1)?.uri, uri);
+    assert.equal(h.opened.at(-1)?.options.selection.column, source.indexOf('value'));
+    assert.equal(h.view.state.graph.root.name, 'value');
+
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 2, query: 'D' });
+    const functions = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 2)?.results;
+    assert.equal(functions?.[0]?.kind, 'function');
+    assert.equal(functions?.[0]?.name, 'D');
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: functions[0].id });
+    assert.equal(h.opened.length, 1, 'an older search cannot open a result');
+    h.view.state.locked = true;
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 2, id: functions[0].id });
+    assert.equal(h.opened.at(-1)?.options.selection.column, source.indexOf('D(void)'));
+    assert.equal(h.view.state.graph.root.name, 'value', 'explicit source navigation preserves a pinned relation');
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search distinguishes prototypes and opens their source while showing both sides of the definition', async () => {
+  const h = await harness();
+  try {
+    await h.update('int A(void);\nint B(void){return 2;}\nint A(void){return B();}\nint Caller(void){return A();}');
+    h.view.state.mode = 'both';
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'A' });
+    const results = h.messages.find(m => m.type === 'symbolSearchResults').results;
+    const declaration = results.find((s: any) => s.line === 0), definition = results.find((s: any) => s.line === 2);
+    assert.equal(declaration.definition, false);
+    assert.equal(definition.definition, true);
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: declaration.id });
+    assert.equal(h.opened.at(-1).options.selection.start, 0);
+    assert.equal(h.view.state.graph.root.symbolId, definition.id);
+    assert.equal(h.view.state.graph.callers[0].symbolId, h.index.symbolsNamed('Caller')[0].id);
+    assert.equal(h.view.state.graph.root.children[0].symbolId, h.index.symbolsNamed('B')[0].id);
+  } finally { h.view.dispose(); }
+});
+
+test('searching an extern opens the header and shows references at the variable definition', async () => {
+  const h = await harness(), header = 'file:///state.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'extern int value;'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.opened.at(-1).uri, header);
+    assert.equal(h.view.state.graph.root.symbolId, h.index.symbolsNamed('value').find(s => s.definition)!.id);
+    assert.equal(h.view.state.graph.root.children[0].sites[0].access, 'readwrite');
+  } finally { h.view.dispose(); }
+});
+
+test('searching an ambiguous prototype preserves a pin or offers the actual definitions when following', async () => {
+  const h = await harness(), header = 'file:///api.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'void D(void);'));
+    h.index.update(analyzer.analyze('file:///other.c', 'void D(void){}'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    const ids = h.index.symbolsNamed('D').filter(s => s.definition).map(s => s.id);
+    const open = async (requestId: number) => {
+      await h.view.handleMessage({ type: 'searchSymbols', requestId, query: 'D' });
+      await h.view.handleMessage({ type: 'openSearchSymbol', requestId, id: decl.id });
+    };
+    h.view.state.locked = true;
+    await open(1);
+    assert.equal(h.opened.at(-1).uri, header);
+    assert.equal(h.view.state.graph.root.name, 'A');
+    assert.equal(h.view.state.candidates.length, 0);
+    h.view.state.locked = false;
+    await open(2);
+    assert.equal(h.view.state.graph, undefined);
+    assert.deepEqual(Array.from(h.view.state.candidates, (s: any) => s.id).sort(), ids.sort());
+    await h.view.handleMessage({ type: 'choose', id: ids[1] });
+    assert.equal(h.view.state.graph.root.symbolId, ids[1]);
+    assert.equal(h.opened.at(-1).uri, header);
+  } finally { h.view.dispose(); }
+});
+
+test('a search candidate replaced at the same offset cannot select a different symbol kind', async () => {
+  const h = await harness(), header = 'file:///api.h', other = 'file:///other.c';
+  try {
+    h.index.update(analyzer.analyze(header, 'void D(void);'));
+    h.index.update(analyzer.analyze(other, 'void D(void){}'));
+    const decl = h.index.fileAt(header)!.symbols[0], old = h.index.fileAt(other)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'D' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    h.index.update(analyzer.analyze(other, 'int  D;'));
+    assert.equal(h.index.fileAt(other)!.symbols[0].id, old.id);
+    await h.view.handleMessage({ type: 'choose', id: old.id });
+    assert.equal(h.view.state.graph, undefined);
+    assert.equal(h.view.state.candidates.length, 1);
+    assert.equal(h.view.state.candidates[0].location.uri, uri);
+  } finally { h.view.dispose(); }
+});
+
+test('a static prototype with an implementation in only one including file still needs a choice', async () => {
+  const h = await harness(), header = 'file:///api.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'static void local(void);'));
+    h.index.update(analyzer.analyze('file:///one.c', '#include "api.h"\nstatic void local(void){}'));
+    h.index.update(analyzer.analyze('file:///two.c', '#include "api.h"\n'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'local' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph, undefined);
+    assert.deepEqual(Array.from(h.view.state.candidates, (s: any) => s.location.uri).sort(), [header, 'file:///one.c']);
+  } finally { h.view.dispose(); }
+});
+
+test('search keeps the selected declaration when no matching definition exists', async () => {
+  const h = await harness(), header = 'file:///missing.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'int missing(void);\nint missing(void);'));
+    const decl = h.index.fileAt(header)!.symbols[1];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'missing' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph.root.symbolId, decl.id);
+    assert.equal(h.view.state.candidates.length, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('a declaration replaced while opening the editor cannot redirect the relation', async () => {
+  const h = await harness(), header = 'file:///api.h';
+  try {
+    h.index.update(analyzer.analyze(header, 'void D(void);'));
+    const decl = h.index.fileAt(header)!.symbols[0];
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'D' });
+    h.opening(async () => { h.index.update(analyzer.analyze(header, 'void B(void);')); });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph?.root.name, 'A');
+  } finally { h.view.dispose(); }
+});
+
+test('search resolves a prototype in the selected paged build context', async () => {
+  const h = await harness(), build = new RelationIndex('paged');
+  try {
+    const text = 'static int f(void);\nstatic int f(void){return 0;}';
+    h.liveText.set(uri, text);
+    for (const key of ['first', 'second']) build.update(contextualizeFacts(analyzer.analyze(uri, text),
+      { profileId: 'p', unitId: key, key, prepared: { resolvedIncludes: [] } as any }));
+    h.workspace.index = build;
+    h.workspace.indexFor = () => build;
+    const [decl, definition] = build.fileAt(uri, 'second')!.symbols;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'f' });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: decl.id });
+    assert.equal(h.view.state.graph?.root.symbolId, definition.id);
+    assert.equal(h.opened.at(-1).options.selection.start, 0);
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('symbol search refuses stale editor coordinates and opens the refreshed symbol', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    const edited = '// a line inserted before the declaration\n' + source;
+    h.liveText.set(uri, edited);
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.length, 0, 'the index can lag an unsaved edit');
+
+    h.index.update(analyzer.analyze(uri, edited));
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 2, query: 'value' });
+    const refreshed = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 2)!.results[0];
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 2, id: refreshed.id });
+    assert.equal(h.opened.at(-1)?.options.selection.start, 1);
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search can open a result after an unrelated file changes the index revision', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    h.index.update(analyzer.analyze('file:///unrelated.c', 'int changed;'));
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.at(-1)?.uri, uri);
+    assert.equal(h.opened.at(-1)?.options.selection.column, source.indexOf('value'));
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search revalidates a build result in the basic index after an unrelated save', async () => {
+  const h = await harness(), build = new RelationIndex();
+  try {
+    build.update(contextualizeFacts(analyzer.analyze(uri, source), { profileId: 'p', unitId: 'unit', key: 'context-key', prepared: {} as any }));
+    h.workspace.index = build;
+    h.workspace.indexFor = () => h.workspace.index;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    assert.match(result.id, /^context-key#/);
+    h.index.update(analyzer.analyze('file:///unrelated.c', 'int changed;'));
+    h.workspace.index = h.index;
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.at(-1)?.uri, uri);
+    assert.equal(h.view.state.graph.root.name, 'value');
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('symbol search acknowledges a valid request sent as the extension loses foreground', async () => {
+  const h = await harness();
+  try {
+    h.workspace.foreground = false;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'value' });
+    const reply = h.messages.find(m => m.type === 'symbolSearchResults' && m.requestId === 1);
+    assert.equal(reply?.unavailable, true);
+    assert.equal(reply?.results.length, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search receives an index update and foreground transitions without duplicate notifications', async () => {
+  const h = await harness();
+  try {
+    h.view.setWindowFocused(false);
+    h.view.setWindowFocused(true);
+    h.workspace.changed.fire();
+    h.index.update(analyzer.analyze('file:///fresh.c', 'int newly_indexed;'));
+    h.workspace.changed.fire();
+    assert.deepEqual(h.messages.filter(m => m.type === 'symbolSearchIndex').map(m => m.active), [false, true, true]);
+  } finally { h.view.dispose(); }
+});
+
+test('symbol search includes source-only files and keeps the build projection for covered files', async () => {
+  const h = await harness(), uncovered = 'file:///outside-build.c', build = new RelationIndex();
+  try {
+    h.index.update(analyzer.analyze(uncovered, 'int candidate;'));
+    h.index.update(analyzer.analyze(uri, 'int candidate_inactive;\n' +
+      Array.from({ length: 35 }, (_, n) => `int candidate_covered_${n};`).join('\n')));
+    build.update(analyzer.analyze(uri, 'int candidate_built;'));
+    h.workspace.index = build;
+    h.workspace.indexFor = target => target === uri ? build : h.index;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'candidate' });
+    const results = h.messages.find(m => m.type === 'symbolSearchResults')!.results;
+    assert.deepEqual(Array.from(results, (result: { name: string }) => result.name), ['candidate', 'candidate_built']);
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: results[0].id });
+    assert.equal(h.opened.at(-1)?.uri, uncovered);
+    assert.equal(h.view.state.graph.root.name, 'candidate');
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('symbol search refuses a symbol disabled by a refreshed build configuration', async () => {
+  const h = await harness(), build = new RelationIndex();
+  const buildSource = '#if MODE\nint candidate;\n#endif\nint always;';
+  try {
+    const file = analyzer.analyze(uri, buildSource);
+    h.index.update(file); build.update(file);
+    h.workspace.index = build;
+    h.workspace.indexFor = () => build;
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'candidate' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    build.update({ ...file, symbols: file.symbols.filter(symbol => symbol.name !== 'candidate') });
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.length, 0, 'an updated build can exclude a symbol without editing its source');
+  } finally { h.view.dispose(); build.dispose(); }
+});
+
+test('symbol search adjusts the first line when VS Code decodes a source BOM', async () => {
+  const h = await harness();
+  try {
+    h.index.update(analyzer.analyze(uri, '\uFEFFint candidate;\r\nint always;\n'));
+    h.liveText.set(uri, 'int candidate;\nint always;\n');
+    await h.view.handleMessage({ type: 'searchSymbols', requestId: 1, query: 'candidate' });
+    const result = h.messages.find(m => m.type === 'symbolSearchResults')!.results[0];
+    await h.view.handleMessage({ type: 'openSearchSymbol', requestId: 1, id: result.id });
+    assert.equal(h.opened.at(-1)?.options.selection.column, 4);
+    assert.equal(h.opened.at(-1)?.options.selection.endColumn, 13);
+  } finally { h.view.dispose(); }
+});
 
 test('a late engine selection cannot replace the latest cursor result', async () => {
   const h = await harness(), calls: number[] = [];
@@ -743,4 +1083,39 @@ test('a slot recall waiting for a write cannot replace a newer cursor selection'
     assert.equal(h.view.state.slots[1].name, 'Top', 'the original slot write still succeeds');
     assert.equal(h.opened.length, 0);
   } finally { release(); await Promise.allSettled([writing, recall]); h.view.dispose(); }
+});
+
+test('changing MAP evidence rechecks an open definition chooser and removes a stale match', async () => {
+  const h = await harness();
+  const caller = 'file:///p/task.c', text = 'void run(void){report();}', offset = text.indexOf('report');
+  const editor = { document: { uri: { path: '/p/task.c', toString: () => caller },
+    getWordRangeAtPosition: () => ({ start: offset }), offsetAt: () => offset }, selection: { isEmpty: true, active: offset } };
+  try {
+    h.index.update(analyzer.analyze(caller, text));
+    for (const dir of ['a53','m7','mock','unit']) h.index.update(analyzer.analyze('file:///p/'+dir+'/service.c', 'void report(void){}'));
+    const matches = h.index.resolveAt(caller,offset);
+    assert.equal(matches.length,4);
+    const maps = h.view.linkMaps = {status:{files:[],mode:'auto'}, match: async()=>maps.status.active
+      ? {symbol:matches[1],message:'app.map · 4 definitions → 1 linked'} : undefined} as any;
+    await h.view.track(editor,true);
+    assert.equal(h.view.state.candidates.length,4);
+    maps.status={...maps.status,active:'file:///p/app.map'};
+    h.workspace.changed.fire();
+    await new Promise(resolve=>setTimeout(resolve,130));
+    assert.equal(h.view.state.graph?.root.location.uri,matches[1].location.uri);
+    assert.match(h.view.state.buildMatch,/4 definitions/);
+    const verify = maps.match;
+    maps.match = async () => ({ message:'Stale MAP' });
+    h.index.update(analyzer.analyze(matches[1].location.uri, 'void report(void){ /* edit */ }'));
+    h.workspace.changed.fire();
+    await new Promise(resolve=>setTimeout(resolve,130));
+    assert.equal(h.view.state.candidates.length,4,'recheck an existing MAP match after edits');
+    maps.match = verify;
+    await h.view.track(editor,true);
+    maps.status={files:[],mode:'auto'};
+    h.workspace.changed.fire();
+    await new Promise(resolve=>setTimeout(resolve,130));
+    assert.equal(h.view.state.candidates.length,4);
+    assert.equal(h.view.state.buildMatch,undefined);
+  } finally { h.view.dispose(); }
 });

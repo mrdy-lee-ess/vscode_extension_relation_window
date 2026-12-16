@@ -39,5 +39,5 @@ test('work-limit notices identify both phases, thresholds and an action before r
   assert.match(text,/macro=99\/300.*propagation=2\/40.*total=101\/340/);
   assert.match(text,/function limit=100.*project limit=1000/);
   assert.match(text,/cache misses: first-run=1, callees=1/);
-  assert.match(text,/Narrow Smart Analysis Include\/Exclude.*Retry local/);
+  assert.match(text,/Narrow Include\/Exclude.*Retry local/);
 });
