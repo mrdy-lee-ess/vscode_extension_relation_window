@@ -1556,7 +1556,55 @@ test('call site preview uses the selected build context and bounds long source l
   } finally { h.view.dispose(); build.dispose(); }
 });
 
-test('call site preview rejects unrelated sites, non-calls and stale snapshots', async () => {
+test('function popup starts at the root or child definition and shifts back at EOF', async () => {
+  const h = await harness();
+  try {
+    const lines = ['void B(void);', '', '// entry', 'void A(void) {', '  B();', '  B();', '  B();', '  B();', '  B();', '}', '', 'void B(void) {}'];
+    await h.update(lines.join('\r\n')); await h.root();
+    const rootId = h.node('A').symbolId, state = JSON.stringify(h.view.state);
+    for (const [node, firstLine] of [[h.node('A'), 3], [h.node('B'), 5]] as const) {
+      await h.view.handleMessage({ type: 'requestCallSite', requestId: 1, rootId, key: node.key, id: node.symbolId });
+      assert.deepEqual({ ...h.messages.at(-1).preview }, { firstLine, line: node.location.line, column: 5,
+        text: lines.slice(firstLine, firstLine + 7).join('\n') });
+    }
+    assert.equal(JSON.stringify(h.view.state), state);
+    assert.equal(h.opened.length, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('function popup shows the exact declaration, reference, callback argument or registration', async () => {
+  const h = await harness();
+  try {
+    const lines = ['typedef void (*CB)(void);', 'void bind(CB callback);', '', 'void A(void);', 'void A(void) {}', '',
+      'void setup(void){', '  bind(A);', '}', '', 'CB hook;', 'void store(void) {', '  hook = A;', '}'];
+    analyzer.derive([analyzer.analyze(uri, lines.join('\n'))]).forEach(file => h.index.update(file));
+    h.view.state.includeFunctionArguments = true;
+    for (const mode of ['references', 'callers']) {
+      h.view.state.mode = mode; await h.root();
+      const root = h.view.state.graph.root;
+      assert.equal(root.children.length, mode === 'references' ? 3 : 2);
+      for (const node of root.children) {
+        const site = node.sites[0], { line, column } = site.location;
+        const firstLine = Math.min(line - 3, lines.length - 7);
+        await h.view.handleMessage({ type: 'requestCallSite', requestId: 2, rootId: root.symbolId, key: node.key, id: site.id });
+        assert.deepEqual({ ...h.messages.at(-1).preview }, { firstLine, line, column, text: lines.slice(firstLine, firstLine + 7).join('\n') });
+      }
+    }
+  } finally { h.view.dispose(); }
+});
+
+test('function popup resolves a grouped definition from the requested file only', async () => {
+  const h = await harness();
+  try {
+    for (const file of ['a', 'b']) h.index.update(analyzer.analyze('file:///' + file + '.c', 'static void apply(void){ D(); /* ' + file + ' */ }'));
+    h.view.state.mode = 'callers'; await h.root('D');
+    const group = h.node('apply'), candidate = group.definitionCandidates[1];
+    await h.view.handleMessage({ type: 'requestCallSite', requestId: 3, rootId: h.node('D').symbolId, key: group.key, id: candidate.id });
+    assert.equal(h.messages.at(-1).preview?.text, 'static void apply(void){ D(); /* b */ }');
+  } finally { h.view.dispose(); }
+});
+
+test('call site preview rejects unrelated sites, variable uses and stale snapshots', async () => {
   const h = await harness();
   try {
     const node = h.node('B');
@@ -1570,10 +1618,13 @@ test('call site preview rejects unrelated sites, non-calls and stale snapshots',
     };
     await unavailable({ rootId: node.symbolId });
     await unavailable({ key: h.node('Side').key });
+    await unavailable({ id: h.node('Side').symbolId });
     h.index.update(analyzer.analyze(uri, '\n' + source));
     await unavailable();
+    await unavailable({ id: node.symbolId });
     h.view.state.mode = 'references';
     await h.root('value');
+    await unavailable({ rootId: h.node('value').symbolId, key: 'root', id: h.node('value').symbolId });
     const reference = h.view.state.graph.root.children[0];
     await unavailable({ rootId: h.view.state.graph.root.symbolId, key: reference.key, id: reference.sites[0].id });
   } finally { h.view.dispose(); }

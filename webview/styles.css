@@ -246,12 +246,24 @@ body.vscode-light .symbol-icon[data-form=definition], body.vscode-high-contrast-
 .detail-label { display: block; font-size: 12px; margin: 12px 0 5px; font-weight: 600; }
 .node-details .condition { padding: 4px 0; white-space: pre-wrap; font-size: 12px; line-height: 1.45; }
 .node-details .site { white-space: normal; overflow-wrap: anywhere; }
-.node-details:has(.site-preview) { width: 444px; }
-.node-details.sticky-preview { scroll-padding-top: 146px; }
-.sticky-preview .site-preview { position: sticky; top: 0; z-index: 1; }
-.site-preview { position: relative; overflow: auto; height: 138px; padding-block: 5px; margin: 9px 0;
+.node-details:has(.site-preview) { width: clamp(444px, 40vw, 580px); }
+.node-details.sticky-preview { scroll-padding-top: 174px; }
+.source-preview { margin: 8px 0; background: var(--vscode-editorHoverWidget-background, var(--surface)); }
+.sticky-preview .source-preview { position: sticky; top: 0; z-index: 1; }
+.preview-bar { display: flex; align-items: center; gap: 4px; padding-bottom: 5px; }
+.preview-bar button { border: 0; border-radius: 0; background: transparent; color: var(--muted); white-space: nowrap; }
+.preview-bar button:hover { background: var(--selection); }
+.preview-bar button[aria-pressed=true] { color: var(--fg); box-shadow: inset 0 -2px var(--journey); }
+.source-location { margin-left: auto; font: 11px var(--vscode-editor-font-family, Menlo, Consolas, monospace); color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-preview { position: relative; overflow: auto; height: 138px; padding-block: 5px;
   border: 1px solid var(--border); border-radius: 5px; background: var(--bg); color: var(--fg);
   font: 12px/18px var(--vscode-editor-font-family, Menlo, Consolas, monospace); tab-size: 4; }
+.node-details.compact-preview { padding: 5px 8px; }
+.compact-preview :is(.detail-name, .detail-meta) { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; line-height: 17px; margin-bottom: 0; }
+.compact-preview .source-preview { margin-top: 2px; }
+.compact-preview .preview-bar { padding-bottom: 2px; }
+.compact-preview .site-preview { padding-block: 2px; height: 118px; line-height: 16px; }
 .site-status { display: block; padding: 4px 10px; color: var(--muted); }
 .site-line { white-space: pre; min-width: 100%; width: max-content; padding-right: 12px; }
 .site-number { display: inline-block; position: sticky; left: 0; min-width: 5ch; text-align: right; padding: 0 10px 0 6px;

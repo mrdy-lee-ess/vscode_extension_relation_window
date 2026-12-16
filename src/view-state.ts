@@ -7,6 +7,9 @@ import type { LinkMapStatus } from './link-map';
 export function isCallSite(site: GraphNode['sites'][number]) {
   return site.kind === 'call' && !site.argument && !site.access;
 }
+export function canPreviewSite(node: GraphNode, site: GraphNode['sites'][number]) {
+  return isCallSite(site) || (node.kind === 'function' && !site.access);
+}
 export function nodePreviewId(node: GraphNode): string | undefined {
   if (node.kind === 'function' && node.definitionCandidates?.length) return node.sites[0]?.id;
   if (['ai-candidate','user-confirmed'].includes(node.callKind??'') && node.symbolId) return node.symbolId;

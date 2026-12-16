@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import type { WorkspaceIndex } from './workspace';
 import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
-import { ViewState, nodePreviewId, canExpandNode, isCallSite, type JourneyStep, type SalguItem, type SymbolSearchResult } from './view-state';
+import { ViewState, nodePreviewId, canExpandNode, canPreviewSite, type JourneyStep, type SalguItem, type SymbolSearchResult } from './view-state';
 import { analysisNotices } from './analysis-notices';
 import type { CallbackActions } from './copilot-service';
 import { highlightC, SyntaxToken } from './syntax';
@@ -16,7 +16,7 @@ type SymbolSearchMatch = { symbol: SymbolRecord; index: WorkspaceIndex['index'];
 const represents = (node: GraphNode, id: string) => node.symbolId === id ||
   (node.kind === 'function' && node.definitionCandidates?.some(candidate => candidate.id === id));
 
-function callSitePreview(text: string, { start, line, column }: Location) {
+function sourcePreview(text: string, { start, line, column }: Location, definition = false) {
   // Walk from the indexed offset so hovering never splits a whole source file.
   const lineStart = start - column, lines: string[] = [];
   const width = 512, skip = Math.max(0, column - width / 2);
@@ -26,7 +26,8 @@ function callSitePreview(text: string, { start, line, column }: Location) {
     return (trim ? '…' : '') + text.slice(from + trim, to) + (to < end ? '…' : '');
   };
   let next = lineStart;
-  while (next < text.length && lines.length < 7 - Math.min(3, line)) {
+  const before = definition ? 0 : Math.min(3, line);
+  while (next < text.length && lines.length < 7 - before) {
     const newline = text.indexOf('\n', next);
     lines.push(read(next, newline < 0 ? text.length : newline, next === lineStart ? skip : 0));
     if (newline < 0) break;
@@ -812,10 +813,13 @@ export class RelationView implements vscode.Disposable {
         const { requestId, rootId, key, id } = m;
         if (!Number.isSafeInteger(requestId) || typeof rootId !== 'string' || typeof key !== 'string' || typeof id !== 'string') return;
         const snapshot = this.currentGraph();
-        const site = this.workspace.foreground && snapshot?.graph?.root.symbolId === rootId &&
-          this.nodes.get(key)?.sites.find(s => s.id === id && isCallSite(s));
-        const file = site && snapshot.index.fileAt(site.location.uri, site.location.context);
-        const preview = file && site ? callSitePreview(file.text, site.location) : undefined;
+        const node = this.workspace.foreground && snapshot?.graph?.root.symbolId === rootId ? this.nodes.get(key) : undefined;
+        const symbol = node?.kind === 'function'
+          ? node.symbolId === id ? node : node.definitionCandidates?.find(candidate => candidate.id === id)
+          : undefined;
+        const location = symbol?.location ?? node?.sites.find(site => site.id === id && canPreviewSite(node, site))?.location;
+        const file = location && snapshot?.index.fileAt(location.uri, location.context);
+        const preview = file && location ? sourcePreview(file.text, location, symbol?.definition) : undefined;
         await this.webview?.webview.postMessage({ type: 'callSitePreview', requestId, preview });
         break;
       }

@@ -426,7 +426,7 @@ try {
   await post({ ...settings, enabled: false, available: false });
   assert.ok(await ask.isVisible() && await guide.isHidden(), 'losing focus closes the guide while keeping its button');
   assert.ok(await mascotPage.evaluate(() => window.sent.every(m =>
-    ['ready', 'preview', 'selectNode', 'salguQuery', 'salguOpen', 'open', 'choose'].includes(m.type))), 'no AI or graph mode messages');
+    ['ready', 'preview', 'requestCallSite', 'selectNode', 'salguQuery', 'salguOpen', 'open', 'choose'].includes(m.type))), 'no AI or graph mode messages');
   await mascotPage.goto(`${url}/context`);
   assert.equal(await mascot.count(), 0, 'the separate Context view does not create a second mascot');
   await mascotPage.close();
@@ -435,8 +435,14 @@ try {
   const errors = [];
   page.on('pageerror', error => errors.push(String(error)));
   const items = new Map();
+  const definitions = new Set();
   function collect(node) {
     if (node.symbolId) items.set(node.symbolId, node.location);
+    if (node.symbolId && node.definition) definitions.add(node.symbolId);
+    for (const candidate of node.definitionCandidates ?? []) {
+      items.set(candidate.id, candidate.location);
+      if (candidate.definition) definitions.add(candidate.id);
+    }
     for (const site of node.sites) {
       items.set(site.id, site.location);
       site.inference?.evidence.forEach((frame, i) => items.set(site.id + ':evidence:' + i, frame.location));
@@ -456,6 +462,7 @@ try {
   collect(fixture.aiGraph.root);
   collect(fixture.aiUnresolvedGraph.root);
   collect(fixture.registrationGraph.root);
+  collect(fixture.evaluationGraph.root);
   collect(fixture.argumentGraph.root);
   collect(fixture.argumentBothGraph.root); fixture.argumentBothGraph.callers.forEach(collect);
   collect(fixture.navigation.both.root);
@@ -473,9 +480,10 @@ try {
     if (message.type === 'requestCallSite') {
       const location = items.get(message.id);
       const file = fixture.files.find(f => f.uri === location?.uri);
-      const firstLine = Math.max(0, (location?.line ?? 0) - 3);
+      const lines = file?.text.trimEnd().split('\n') ?? [];
+      const firstLine = Math.max(0, Math.min(lines.length - 7, (location?.line ?? 0) - (definitions.has(message.id) ? 0 : 3)));
       const preview = file && { firstLine, line: location.line, column: location.column,
-        text: file.text.split('\n').slice(firstLine, firstLine + 7).join('\n') };
+        text: lines.slice(firstLine, firstLine + 7).join('\n') };
       await page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })),
         { type: 'callSitePreview', requestId: message.requestId, preview });
       return;
@@ -531,6 +539,19 @@ try {
   });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('[data-node-name="check_fault"]').waitFor({ timeout: 3000 });
+  const sourcePopup = page.locator('.node-details');
+  const sourceLines = sourcePopup.locator('.site-line');
+  const sourceTarget = sourcePopup.locator('.call-line');
+  await page.locator('.graph > .branch > .node > .node-title').hover();
+  await sourcePopup.waitFor({ state: 'visible', timeout: 2000 });
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await sourceLines.count(), 7, 'root function hover shows seven lines without any call sites');
+  assert.match(await sourceTarget.textContent(), /void check_fault\(int value\)/);
+  await page.keyboard.press('Escape');
+  await page.locator('.node-title[data-kind=function] .symbol-icon[data-form=declaration]').first().locator('..').press('Space');
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await sourceTarget.textContent(), /check_fault\(int value\);/, 'a declaration previews its own source');
+  await page.keyboard.press('Escape');
   await configure({ graph: fixture.grouped.initial, mode: 'callers' });
   const connector = node => node.evaluate(card => {
     const tip = getComputedStyle(card, '::before'), line = getComputedStyle(card.parentElement, '::after');
@@ -592,6 +613,15 @@ try {
   assert.match(await locations.last().textContent(), /copy\/data.c:2:5/);
   assert.equal(await locations.last().locator('.detail-path').textContent(), 'copy/data.c');
   assert.equal(await locations.last().getAttribute('title'), 'file:///demo/copy/data.c');
+  await locations.last().hover();
+  await groupedDetails.getByRole('button', { name: 'Definition', exact: true }).click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await sourcePopup.locator('.site-preview').textContent(), /copy/, 'Definition follows the hovered caller');
+  assert.equal(await sourcePopup.locator('.source-location').textContent(), 'copy/data.c:1');
+  await groupedDetails.getByRole('button', { name: 'product/data.c:1', exact: true }).hover();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await sourceTarget.textContent(), /static void apply/);
+  assert.match(await sourcePopup.locator('.site-preview').textContent(), /product/, 'hover previews the exact grouped definition');
   await locations.last().click();
   await page.waitForFunction(() => window.pendingBridge === 0);
   assert.match(await page.locator('.code-line.highlight').textContent(), /copy/);
@@ -613,6 +643,10 @@ try {
   await locations.last().click();
   await page.waitForFunction(() => window.pendingBridge === 0);
   assert.equal(state.context.location.context, 'unit2');
+  await groupedDetails.getByRole('button', { name: 'Definition', exact: true }).click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'requestCallSite').at(-1).id),
+    fixture.grouped.contexts.root.children[0].definitionCandidates.find(c => c.location.context === 'unit2').id);
   assert.equal(await groupedDetails.locator('.site.selected').count(), 1, 'the clicked context is highlighted');
   assert.ok(await locations.last().evaluate(n => n.classList.contains('selected')));
   await page.keyboard.press('Escape');
@@ -812,6 +846,12 @@ try {
   const detailBox = await groupedDetails.boundingBox(), anchorBox = await narrowNode.boundingBox();
   assert.ok(detailBox.x >= 0 && detailBox.x + detailBox.width <= 320 && detailBox.y >= 0 && detailBox.y + detailBox.height <= 240);
   assert.ok(detailBox.y + detailBox.height < anchorBox.y || detailBox.y > anchorBox.y + anchorBox.height, 'the bubble leaves the selected symbol visible');
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  const visibleLines = await sourceLines.evaluateAll(lines => lines.filter(line => {
+    const box = line.getBoundingClientRect(), popup = line.closest('.node-details').getBoundingClientRect();
+    return box.top >= popup.top && box.bottom <= popup.bottom;
+  }).length);
+  assert.ok(visibleLines >= 5, `the short panel shows at least five full lines, got ${visibleLines}`);
   await page.screenshot({ path: 'output/playwright/narrow-details.png' });
   await page.locator('.graph').evaluate(graph => { graph.scrollTop = 0; });
   await groupedDetails.waitFor({ state: 'hidden', timeout: 1500 });
@@ -1095,6 +1135,14 @@ try {
   } })), firstRequest.requestId);
   assert.match(await callLine.textContent(), /check_fault\(2\)/);
   assert.equal(await page.locator('.context').innerText(), oldContext);
+  await popup.getByRole('button', { name: 'Definition', exact: true }).click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await sourceLines.count(), 7);
+  assert.match(await sourceLines.first().textContent(), /void control_task\(void\)/);
+  await popup.getByRole('button', { name: 'Call site', exact: true }).click();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await callLine.textContent(), /check_fault\(2\)/, 'return to the previously hovered call');
+  assert.equal(await page.locator('.context').innerText(), oldContext);
   const hoveredFile = fixture.files.find(file => file.uri === control.sites[1].location.uri);
   const originalText = hoveredFile.text;
   hoveredFile.text = originalText.replace('check_fault(2)', 'check_fault(3)');
@@ -1296,6 +1344,9 @@ try {
   assert.equal((await connector(unevaluated)).direction, 0, 'sizeof only references the function');
   await unevaluated.locator('.node-title').press('Space');
   assert.equal(await popup.locator('.site-kind').textContent(), 'Reference');
+  await popup.locator('.site[data-site]').focus();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.equal(await sourceTarget.locator('.call-token').textContent(), 'compute');
   await page.keyboard.press('Escape');
   const compute = fixture.evaluationGraph.root;
   const referenceSteps = [compute, compute.children.find(n => n.name === 'unevaluated')]
@@ -1433,6 +1484,11 @@ try {
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('arg_svc(arg_target)'));
   await argumentTarget.focus(); await argumentTarget.press('Space');
   assert.ok((await popup.textContent()).includes('Function argument #1 · via arg_svc'));
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await sourceTarget.textContent(), /void arg_target\(void\)/);
+  await popup.locator('.site[data-site]').hover();
+  await page.waitForFunction(() => window.pendingBridge === 0);
+  assert.match(await sourceTarget.textContent(), /arg_svc\(arg_target\)/);
   assert.ok((await popup.textContent()).includes('does not prove'));
   assert.equal(await popup.locator('.site-kind[data-kind="argument"]').count(), 1);
   await page.screenshot({ path: 'output/playwright/function-arguments.png', fullPage: true });

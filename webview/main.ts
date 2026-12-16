@@ -1,7 +1,7 @@
 import type { Access, GraphNode, Kind } from '../src/model';
 import { locationKey } from '../src/model';
 import type { SymbolSearchResult, ViewState } from '../src/view-state';
-import { nodePreviewId, canExpandNode, isCallSite } from '../src/view-state';
+import { nodePreviewId, canExpandNode, canPreviewSite, isCallSite } from '../src/view-state';
 import type { Diagnostics } from '../src/diagnostics';
 import type { SlotSummary } from '../src/relation-slots';
 import { copilotWaitMessage } from '../src/diagnostics';
@@ -215,13 +215,11 @@ const sitePreview = el('div', 'site-preview');
 sitePreview.setAttribute('role', 'region');
 let siteRequest = 0;
 let sourceRevision: number | undefined;
-function requestSite(row: HTMLButtonElement, refresh = false) {
-  if (!refresh && row.classList.contains('previewing')) return;
-  popup.querySelector('.previewing')?.classList.remove('previewing');
-  row.classList.add('previewing');
-  sitePreview.setAttribute('aria-label', `Call site at ${row.title.split('\n')[0]}`);
+let previewId: string | undefined;
+function requestSite(id: string) {
+  previewId = id;
   sitePreview.replaceChildren(el('span', 'site-status', 'Loading source…'));
-  send('requestCallSite', { requestId: ++siteRequest, rootId: rootKey, key: popupKey, id: row.dataset.site });
+  send('requestCallSite', { requestId: ++siteRequest, rootId: rootKey, key: popupKey, id });
 }
 function showSitePreview(requestId: number, preview?: { firstLine: number; line: number; column: number; text: string }) {
   if (requestId !== siteRequest || popup.hidden || !sitePreview.isConnected) return;
@@ -256,7 +254,7 @@ let restoringFocus = false;
 function hideDetails(restoreFocus = false) {
   if(!restoreFocus&&popup.querySelector('.callback-actions[data-active="true"]'))return;
   clearTimeout(hoverTimer); clearTimeout(closeTimer); popup.hidden = true; popupKey = undefined; clickedDetails = false;
-  siteRequest++;
+  siteRequest++; previewId = undefined;
   for(const element of Array.from(popup.querySelectorAll<HTMLElement>('.callback-actions')))element.dataset.active='false';
   popupAnchor?.setAttribute('aria-expanded', 'false');
   if (restoreFocus && popupAnchor?.isConnected) { restoringFocus = true; popupAnchor.focus(); restoringFocus = false; }
@@ -420,9 +418,39 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
   if (functions) meta.append(el('span', 'detail-kind syntax-function', `${functions.length} ${outgoing ? 'callee' : 'caller'} ${form}s`));
   else meta.append(el('span', `detail-kind syntax-${node.kind}`, kindLabel(node)), document.createTextNode(' · '),
     el('span', 'detail-path', decodeURIComponent(node.location.uri)), el('span', 'detail-location', `:${node.location.line + 1}`));
+  meta.title = meta.textContent ?? '';
   popup.append(meta);
   const firstCall = node.sites.find(isCallSite);
-  if (firstCall) popup.append(sitePreview);
+  let occurrence = firstCall ?? node.sites.find(site => canPreviewSite(node, site));
+  let symbol = node.kind === 'function' && !node.sites[0]?.access && node.symbolId
+    ? functions?.[0] ?? { id: node.symbolId, location: node.location, definition: node.definition } : undefined;
+  const occurrenceButton = button('', () => showSource(occurrence));
+  const symbolButton = button(symbol?.definition ? 'Definition' : 'Declaration', () => showSource(symbol));
+  const sourceLocation = el('span', 'source-location');
+  function showSource(target?: { id: string; location: GraphNode['location'] }) {
+    if (!target || previewId === target.id) return;
+    const { id, location } = target;
+    const atSite = target === occurrence;
+    if (atSite && functions) symbol = functions.find(candidate => candidate.id === occurrence?.ownerId) ?? symbol;
+    occurrenceButton.textContent = occurrence && isCallSite(occurrence) ? 'Call site' : 'Reference';
+    occurrenceButton.setAttribute('aria-pressed', String(atSite));
+    symbolButton.setAttribute('aria-pressed', String(!atSite));
+    sourceLocation.textContent = `${functions ? pathLabel(location) : filename(location.uri)}:${location.line + 1}`;
+    sourceLocation.title = decodeURIComponent(location.uri);
+    sitePreview.setAttribute('aria-label', `Source at ${sourceLocation.textContent}`);
+    popup.querySelectorAll<HTMLButtonElement>('.site').forEach(row =>
+      row.classList.toggle('previewing', (row.dataset.site ?? row.dataset.definition) === id));
+    requestSite(id);
+  }
+  if (occurrence || symbol) {
+    const panel = el('div', 'source-preview');
+    if (occurrence && symbol) {
+      const bar = el('div', 'preview-bar');
+      bar.append(occurrenceButton, symbolButton, sourceLocation);
+      panel.append(bar);
+    }
+    panel.append(sitePreview); popup.append(panel);
+  }
   if (node.cycle) popup.append(el('div', 'condition detail-warning', 'Recursion: further expansion stopped on this path.'));
   if (node.ambiguous) popup.append(el('div', 'condition detail-warning', form === 'declaration'
     ? 'Only declarations were found for this call.'
@@ -439,6 +467,10 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
       const definition = button(label, () => { hideDetails(); send('open', { id: candidate.id, key: node.key }); },
         functions ? decodeURIComponent(candidate.location.uri) : `Open macro definition: ${decodeURIComponent(candidate.location.uri)}`);
       definition.className = 'site'; popup.append(definition);
+      if (functions && symbol) {
+        definition.dataset.definition = candidate.id;
+        definition.onmouseenter = definition.onfocus = () => { symbol = candidate; showSource(candidate); };
+      }
       if (candidate.cycle && !node.cycle) popup.append(condition('Recursive · this branch stops here'));
       if (functions && candidate.conditions.length) popup.append(condition(candidate.conditions.join(' · ')));
     }
@@ -488,12 +520,11 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
     b.ondblclick = () => send('open', { id: site.id });
     b.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); send('open', { id: site.id }); } };
     popup.append(b);
-    if (isCallSite(site)) {
-      b.onmouseenter = b.onfocus = () => requestSite(b);
-      if (site === firstCall) requestSite(b);
-    }
+    if (canPreviewSite(node, site))
+      b.onmouseenter = b.onfocus = () => { occurrence = site; showSource(site); };
   }
   if (functions) showDefinitions(functions);
+  showSource(firstCall ?? symbol ?? occurrence);
   if (canExpandNode(node)) {
     const actions = el('div', 'node-actions');
     actions.append(button(node.expanded ? '− Collapse' : '+ Expand', () => send(node.expanded ? 'collapse' : 'expand', { key: node.key })),
@@ -505,10 +536,18 @@ function showDetails(node: GraphNode, anchor: HTMLButtonElement, clicked = false
   positionDetails(anchor);
 }
 function positionDetails(anchor: HTMLButtonElement) {
-  const rect = anchor.getBoundingClientRect(), width = popup.offsetWidth;
+  const rect = anchor.getBoundingClientRect();
   const right = rect.right + 10, left = rect.left - 10;
+  const sideSpace = Math.floor(Math.max(left, innerWidth - right) - 8);
+  const verticalSpace = Math.max(rect.top, innerHeight - rect.bottom) - 18;
+  // Fit beside the node when neither vertical gap can show the code.
+  popup.style.maxWidth = sitePreview.isConnected && sideSpace >= 270 && verticalSpace < 260
+    ? `${sideSpace}px` : '';
+  const width = popup.offsetWidth;
+  const availableHeight = sideSpace >= width ? innerHeight - 16 : verticalSpace;
+  popup.classList.toggle('compact-preview', sitePreview.isConnected && availableHeight < 260);
   popup.style.maxHeight = ''; popup.style.bottom = '';
-  if (right + width <= innerWidth - 8 || left - width >= 8) {
+  if (sideSpace >= width) {
     const after = right + width <= innerWidth - 8;
     const top = Math.max(8, Math.min(innerHeight - popup.offsetHeight - 8, rect.top - 6));
     popup.dataset.side = after ? 'right' : 'left';
@@ -907,8 +946,7 @@ function render(state: ViewState, revealContext: boolean) {
   if (sourceRevision !== state.sourceRevision) {
     sourceRevision = state.sourceRevision;
     // Edits to arguments or surrounding lines can leave the graph unchanged.
-    const row = !popup.hidden && !graphChanged && popup.querySelector<HTMLButtonElement>('.site.previewing');
-    if (row) requestSite(row, true);
+    if (!popup.hidden && !graphChanged && previewId) requestSite(previewId);
   }
   const key = graphChanged ? (document.activeElement as HTMLElement)?.dataset.key : undefined;
   const restoreSites = clickedDetails && key === popupKey && !rootChanged;
