@@ -9,16 +9,20 @@ export function createSalguGuide(send: (type: string, data: object) => void) {
     item.type = 'button'; item.textContent = label; if (action) item.onclick = action;
     return item;
   };
-  const trigger = button('Salgu');
+  const guideLabel = 'Code Guide';
+  const trigger = button(guideLabel);
   trigger.className = 'salgu-trigger';
   trigger.hidden = true;
-  trigger.title = 'Ask Salgu';
-  trigger.setAttribute('aria-label', trigger.title);
+  trigger.title = 'Explore calls, references, and definitions';
   trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.insertAdjacentHTML('afterbegin', `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+    <path d="M5 8h3V4h3M8 8v4h3"/>
+    <circle cx="3.5" cy="8" r="1.5"/><circle cx="12.5" cy="4" r="1.5"/><circle cx="12.5" cy="12" r="1.5"/>
+  </svg>`);
 
   const panel = document.createElement('section');
   panel.className = 'salgu-guide'; panel.popover = 'auto'; panel.lang = 'en';
-  panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', 'Salgu code guide');
+  panel.setAttribute('role', 'dialog'); panel.setAttribute('aria-label', guideLabel);
   const heading = document.createElement('header');
   const subject = document.createElement('strong');
   const prompt = document.createElement('div');
@@ -60,7 +64,7 @@ export function createSalguGuide(send: (type: string, data: object) => void) {
     requestId++;
     const { graph, callback, candidates } = state;
     const root = graph?.root;
-    subject.textContent = root?.name ?? callback?.expression ?? 'Salgu';
+    subject.textContent = root?.name ?? callback?.expression ?? guideLabel;
     subject.title = subject.textContent;
     const actions: HTMLButtonElement[] = [];
     if (root?.symbolId) {

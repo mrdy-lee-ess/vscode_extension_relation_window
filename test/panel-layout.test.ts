@@ -48,7 +48,7 @@ test('Salgu visibility and automatic appearances update independently in the ope
     h.view.webview.visible = false;
     h.set('salgu.enabled', true);
     assert.deepEqual(states, [[true, true, true, true], [true, true, false, true], [true, true, false, false],
-      [false, false, false, false], [false, true, false, false]]);
+      [true, false, false, false], [false, true, false, false]]);
   } finally { h.view.dispose(); }
 });
 
@@ -69,6 +69,20 @@ async function salguHarness() {
   h.index.update(file);
   return { ...h, file, symbol, query, open, opened, replies };
 }
+
+test('Code Guide can find and open source locations with the Salgu animation disabled', async () => {
+  const h = await salguHarness();
+  try {
+    await h.view.setRoot(h.symbol('run'));
+    await h.query('callees', 1);
+    h.set('salgu.enabled', false);
+    await h.open(1);
+    const reply = await h.query('callees', 2);
+    assert.deepEqual(reply.items[0], { name: 'leaf', path: h.file.uri, line: 4, candidate: false });
+    await h.open(2);
+    assert.deepEqual(h.opened, [3, 3]);
+  } finally { h.view.dispose(); }
+});
 
 test('Salgu answers from direct sites and local candidates without changing the displayed graph', async () => {
   const h = await salguHarness();
@@ -181,7 +195,7 @@ test('Salgu opens only the latest validated locations and drops stale responses'
     assert.deepEqual(h.opened, [3]);
     await h.query('callers', 3); await h.open(2);
     await h.query('callees', 4);
-    h.set('salgu.enabled', false); h.set('salgu.enabled', true); await h.open(4);
+    h.set('salgu.codeGuide', false); h.set('salgu.codeGuide', true); await h.open(4);
     await h.query('callees', 5);
     await h.view.handleMessage({ type: 'depth', value: 2 }); await h.open(5);
     await h.query('callees', 6);

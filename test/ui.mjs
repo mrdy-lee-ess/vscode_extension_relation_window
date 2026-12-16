@@ -29,7 +29,7 @@ try {
     Math.random = () => values[Math.min(index++, values.length - 1)];
   }, values);
   const setAvailable = available => mascotPage.evaluate(available => {
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'mascotAvailability', available } }));
+    window.dispatchEvent(new MessageEvent('message', { data: { type: 'mascotAvailability', available, enabled: true } }));
   }, available);
   const showGraph = graph => mascotPage.evaluate(state => {
     window.dispatchEvent(new MessageEvent('message', { data: { type: 'state', state } }));
@@ -347,8 +347,8 @@ try {
   await startScene(0);
   assert.ok(await mascot.isHidden(), 'reduced motion suppresses the stroll');
   const post = data => mascotPage.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), data);
-  const ask = mascotPage.getByRole('button', { name: 'Ask Salgu' });
-  const guide = mascotPage.getByRole('dialog', { name: 'Salgu code guide' });
+  const ask = mascotPage.getByRole('button', { name: 'Code Guide', exact: true });
+  const guide = mascotPage.getByRole('dialog', { name: 'Code Guide', exact: true });
   const clickQuestion = name => guide.getByRole('button', { name }).click({ timeout: 2000 });
   const lastMessage = () => mascotPage.evaluate(() => window.sent.at(-1));
   const settings = { type: 'mascotAvailability', enabled: true, available: true, automatic: false, guide: true };
@@ -357,10 +357,14 @@ try {
   await mascotPage.emulateMedia({ reducedMotion: 'no-preference' });
   await mascotPage.clock.fastForward(420_000);
   assert.ok(await mascot.isHidden(), 'on-demand mode waits for the user');
+  await showGraph({ ...fixture.graph, root: { ...fixture.graph.root, name: 'long_symbol_name_'.repeat(8) } });
+  assert.ok(await ask.evaluate(button => button.getBoundingClientRect().right <= button.parentElement.getBoundingClientRect().right),
+    'a long symbol name does not push Code Guide out of the header');
   await showGraph(fixture.graph);
   await ask.press('Enter');
   assert.ok(await guide.isVisible());
-  assert.equal(await ask.innerText(), 'Salgu');
+  assert.equal(await ask.innerText(), 'Code Guide');
+  assert.ok(await ask.locator('svg[aria-hidden="true"]').isVisible(), 'the guide button displays a relation icon');
   assert.equal(await guide.getAttribute('lang'), 'en');
   assert.ok(await guide.getByRole('button', { name: 'Close' }).isVisible());
   assert.match(await guide.innerText(), /What would you like to know/);
@@ -415,9 +419,12 @@ try {
   await mascotPage.clock.fastForward(180_000);
   await cat.press('Enter');
   assert.ok(await heart.isVisible() && await guide.isVisible(), 'the animated cat opens the same code guide when enabled');
+  await post({ ...settings, enabled: false, automatic: true });
+  assert.ok(await ask.isVisible() && await guide.isVisible(), 'disabling Salgu keeps the Code Guide available and open');
+  await mascotPage.clock.fastForward(420_000);
+  assert.ok(await mascot.isHidden(), 'disabled Salgu does not return on the automatic schedule');
   await post({ ...settings, enabled: false, available: false });
-  assert.ok(await guide.isHidden() && await mascot.isHidden());
-  assert.ok(await ask.isHidden());
+  assert.ok(await ask.isVisible() && await guide.isHidden(), 'losing focus closes the guide while keeping its button');
   assert.ok(await mascotPage.evaluate(() => window.sent.every(m =>
     ['ready', 'preview', 'selectNode', 'salguQuery', 'salguOpen', 'open', 'choose'].includes(m.type))), 'no AI or graph mode messages');
   await mascotPage.goto(`${url}/context`);

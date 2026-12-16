@@ -102,9 +102,9 @@ Names below match the English Settings screen; exact keys work in any VS Code la
 | --- | --- |
 | Context Layout · `dynsight.contextLayout` | **`combined`** — Places Context with Relation or in a separate view. |
 | Call Graph Direction · `dynsight.callGraphDirection` | **`callers-left`** — Places incoming/outgoing branches in **Callers & Callees**. |
-| Salgu: Enabled · `dynsight.salgu.enabled` | **On** — Turn off to hide Salgu and the code guide. |
-| Salgu: Automatic · `dynsight.salgu.automatic` | **On** — Visits every 3–7 minutes while Relation is visible and VS Code is active. Turn off to use the header button on demand. |
-| Salgu: Code Guide · `dynsight.salgu.codeGuide` | **On** — Click **Salgu** in the Relation header or click the animated cat to ask about the root symbol. Explore callers, callees, references, variable reads and writes, definitions, declarations or index status. Select a result to open its source line. The guide uses the local index and sends no AI requests. |
+| Salgu: Enabled · `dynsight.salgu.enabled` | **On** — Show the animated Salgu character in Relation. |
+| Salgu: Automatic · `dynsight.salgu.automatic` | **On** — Visits every 3–7 minutes while Relation is visible and VS Code is active. The **Code Guide** button is available in either mode. |
+| Salgu: Code Guide · `dynsight.salgu.codeGuide` | **On** — Click **Code Guide** in the Relation header or click the animated cat to ask about the root symbol. Explore callers, callees, references, variable reads and writes, definitions, declarations or index status. Select a result to open its source line. The guide uses the local index and sends no AI requests. |
 | Include · `dynsight.include` | **`[]`** — Selects C/H files for indexing, file watching, Macro and AI. Empty means all subject to exclusions and limits. |
 | Exclude · `dynsight.exclude` | **Built-in list** — Overrides Include and skips test/mock, third-party and build/tool output folders. A saved list replaces the defaults. Use `[]` to disable the configurable defaults. |
 | Smart Analysis: Macro · `dynsight.smartAnalysis.macro` | **On** — Expands macros and propagates local callback targets across indexed files. |

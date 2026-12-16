@@ -241,13 +241,13 @@ export class RelationView implements vscode.Disposable {
   publishMascotAvailability() {
     const view = this.webview;
     const { enabled, automatic, guide } = this.salguSettings();
-    const available = enabled && !!view?.visible && this.windowFocused;
+    const available = !!view?.visible && this.windowFocused;
     if (!available || !guide) this.salguRequest = undefined;
     void view?.webview.postMessage({ type: 'mascotAvailability', available, enabled, automatic, guide });
   }
   private currentSalguRoot(request: NonNullable<RelationView['salguRequest']>) {
-    const { rootId, snapshot } = request, { enabled, guide } = this.salguSettings();
-    if (!enabled || !guide || this.disposed || !this.workspace.foreground || !this.webview?.visible || !this.windowFocused ||
+    const { rootId, snapshot } = request, { guide } = this.salguSettings();
+    if (!guide || this.disposed || !this.workspace.foreground || !this.webview?.visible || !this.windowFocused ||
         !snapshot?.graph || snapshot !== this.graphSnapshot || snapshot.graph !== this.state.graph ||
         snapshot.index !== this.index || snapshot.version !== snapshot.index.version ||
         snapshot.graph.root.symbolId !== rootId || this.root?.id !== rootId) return;
