@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.125
+
+- **Journey** now highlights the whole path to the selected function, including callback references and function declarations. Only calls get arrowheads.
+- Hover over a function in Relation to preview up to seven lines of source, including for the root function. Switch between a call or reference and its definition or declaration. For callers with the same name, the preview follows the selected file and build context.
+
 ## 0.1.124
 
 - Reopening an unchanged project now reuses saved analysis when a fixed work limit was reached. Analysis notices stay visible, and you can still rerun the analysis manually.
