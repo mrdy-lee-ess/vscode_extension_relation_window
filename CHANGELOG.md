@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.124
+
+- Reopening an unchanged project now reuses saved analysis when a fixed work limit was reached. Analysis notices stay visible, and you can still rerun the analysis manually.
+- Dynsight now finishes processing edits made during startup or a rebuild before marking the index ready.
+- Use **Journey** in Relation to revisit calls and hover over call sites to preview their source. **Code Guide** stays available when the Salgu animation is off.
+- Member references in shared headers now include uses across build translation units.
+
 ## 0.1.123
 
 - **Callers** and **Callees** now show the linked implementation of direct calls at each level when the selected GNU ld MAP and GCC dependency files identify it.
