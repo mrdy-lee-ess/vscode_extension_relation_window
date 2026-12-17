@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSync } from 'esbuild';
 import { createRequire } from 'node:module';
@@ -65,7 +65,7 @@ test('Salgu visibility and automatic appearances update independently in the ope
   } finally { h.view.dispose(); }
 });
 
-test('Context Git binds call sites to the enclosing function and only answers the current pane and preview', async t => {
+async function contextGitFixture(t: TestContext) {
   const cwd = mkdtempSync(path.join(tmpdir(), 'dynsight-panel-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const source = '\n'.repeat(90) + 'void leaf(void) {}\nvoid\nrun(void) {\n  int n = 2;\n  leaf();\n}\n';
@@ -79,9 +79,43 @@ test('Context Git binds call sites to the enclosing function and only answers th
   const added = source.replace('n = 2', 'n = 1');
   commit(added.replace('  leaf();\n', ''), 'Kim', 'Add run');
   commit(added, 'Lee', 'Call leaf');
-  commit(source, 'Park', 'Adjust count');
   const parser = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm'));
   const file = parser.analyze(pathToFileURL(name).href, source);
+  return { file, commitEdit: () => commit(source, 'Park', 'Adjust count') };
+}
+
+test('reselecting a Context preview after committing refreshes Git without an index change', async t => {
+  const { file, commitEdit } = await contextGitFixture(t);
+  const { view, index } = harness();
+  const replies: any[] = [];
+  view.webview = { visible: true, webview: { postMessage: (m: any) => {
+    if (m.type === 'contextGitResult') replies.push(m);
+  } } };
+  try {
+    index.update(file);
+    const fn = file.symbols.find(s => s.name === 'run')!;
+    view.locations.set(fn.id, { label: fn.name, location: fn.location });
+    const select = () => view.handleMessage({ type: 'preview', id: fn.id });
+    const summary = (gitId: number) => view.handleMessage({ type: 'contextGit', gitId, action: 'summary' });
+    await select();
+    const before = view.state.context.gitId;
+    await summary(before);
+    assert.equal(replies[0].status, 'changed');
+    commitEdit();
+    view.preview(fn.id);
+    assert.equal(view.state.context.gitId, before, 'background refresh keeps the snapshot');
+    await select();
+    assert.notEqual(view.state.context.gitId, before, 'explicit selection starts a new Git snapshot');
+    await summary(before);
+    await summary(view.state.context.gitId);
+    assert.equal(replies.length, 2);
+    assert.equal(replies[1].commit.subject, 'Adjust count');
+  } finally { view.dispose(); }
+});
+
+test('Context Git binds call sites to the enclosing function and only answers the current pane and preview', async t => {
+  const { file, commitEdit } = await contextGitFixture(t);
+  commitEdit();
   for (const layout of ['combined', 'separate']) {
     const { view, index } = harness(layout);
     const replies: any[] = [], other: any[] = [];
@@ -127,6 +161,12 @@ test('Context Git binds call sites to the enclosing function and only answers th
       await ask('summary');
       assert.equal(replies.length, 4);
       assert.equal(other.length, 0);
+      const pending = ask('summary', { gitId: view.state.context.gitId });
+      const signal = view.contextGit.controller.signal;
+      view.preview('missing');
+      await pending;
+      assert.ok(signal.aborted, 'clearing the preview cancels its Git work');
+      assert.equal(replies.length, 4);
     } finally { view.dispose(); }
   }
 });

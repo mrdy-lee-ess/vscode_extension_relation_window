@@ -44,6 +44,12 @@
 - [x] Verify the first commit of a function with `node --import tsx --test test/context-git.test.ts test/panel-layout.test.ts` before and after passing the baseline hash and name row through `src/context-git.ts` and `src/view.ts`.
 - [x] Run `npm run build && node test/context-git-ui.mjs` before and after grouping changes in `webview/context-git.ts` and adding the gutter marker in `webview/styles.css`. Check a new function, consecutive edits, distinct neighboring commits and separated edits from the same commit.
 
+### 7. Review Git refresh and cancellation
+
+- [x] Reproduce stale Git details by committing the indexed source and selecting the same function again. Verify a new snapshot on selection, reuse on background refresh, and cancellation when the preview clears.
+- [x] Select two previews with the pane collapsed. Verify that reopening it requests the summary and blame only for the last selection in both layouts.
+- [x] Repeat the same-function test in isolated VS Code profiles. The previous VSIX retained the old snapshot. The revised VSIX loaded the new commit and preserved the editor cursor.
+
 ## Verification on macOS
 
-Node 22 type checks, builds and browser tests passed in both trees. The working branch passed 1,188 tests. Local main at 66fe6a3 with the feature applied passed 1,471 tests with three existing skips. An isolated VS Code host with two local Git commits verified automatic summaries in both layouts, automatic line blame for both layouts, history, a selected patch and an unchanged editor cursor.
+Node 22 type checks, builds and browser tests passed in both trees. The working branch passed 1,189 tests. The feature branch based on 66fe6a3 passed 1,472 unit tests and 285 worker tests. Three large data tests and two Linux tests were skipped. VS Code integration checks passed, including both Context layouts, history and a selected patch.

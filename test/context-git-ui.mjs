@@ -167,6 +167,17 @@ try {
       await show(6);
       await page.waitForFunction(() => window.sent.some(m => m.gitId === 6 && m.action === 'summary'));
     }
+    const hide = hidden => page.locator('#app').evaluate((app, value) => { app.hidden = value; }, hidden);
+    await hide(true);
+    await show(10);
+    await page.waitForTimeout(180);
+    await show(11);
+    await page.waitForTimeout(180);
+    assert.ok(!(await requests()).some(m => m.gitId >= 10), 'no Git work while collapsed');
+    await hide(false);
+    await page.waitForFunction(() => window.sent.some(m => m.gitId === 11 && m.action === 'blame'));
+    assert.deepEqual((await requests()).filter(m => m.gitId >= 10).map(m => [m.gitId, m.action]),
+      [[11, 'summary'], [11, 'blame']], 'revealing a collapsed Context loads only the latest preview');
     assert.deepEqual(errors, []);
     await page.close();
     console.log('Context Git passed in ' + (separate ? 'Separate' : 'Combined'));

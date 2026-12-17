@@ -66,12 +66,14 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
     list.append(row);
   };
 
-  // One blame walk covers the entire preview, including lines outside the selected function.
-  setTimeout(() => {
+  // An initially collapsed pane may become visible without another preview message.
+  const visible = new ResizeObserver(() => {
     if (!code.isConnected || !code.clientWidth) return;
+    visible.disconnect();
     request('summary');
     request('blame');
-  }, 120);
+  });
+  const timer = setTimeout(() => visible.observe(code), 120);
   const annotate = (line: HTMLElement, commit: ContextCommit, mode: 'name' | 'change' | 'hover' | 'title') => {
     const { title, inline } = details(commit);
     if (mode === 'name') line.dataset.functionTitle = title;
@@ -82,7 +84,7 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
     line.title = functionTitle && lineTitle && functionTitle !== lineTitle
       ? 'Function · ' + functionTitle + '\nLine · ' + lineTitle : functionTitle ?? title;
   };
-  return (result: GitResult) => {
+  const receive = (result: GitResult) => {
     if (result.gitId !== gitId) return;
     if (result.action === 'summary') {
       if (result.status === 'changed') bar.replaceChildren(element('div', 'git-note muted', 'Uncommitted changes or outdated preview'));
@@ -142,4 +144,5 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
       selected.scrollIntoView({ block: 'nearest' });
     }
   };
+  return { receive, dispose() { clearTimeout(timer); visible.disconnect(); } };
 }

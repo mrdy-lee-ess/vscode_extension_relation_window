@@ -387,7 +387,7 @@ export class RelationView implements vscode.Disposable {
     this.state.buildMatch = evidence;
     this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
     this.callbackFocus = undefined; this.state.callback = undefined;
-    this.state.graph = undefined; this.state.context = undefined;
+    this.state.graph = undefined; this.clearContext();
     this.state.candidates = candidates; return this.refresh();
   }
   private setRoot(symbol: SymbolRecord, evidence?: string) {
@@ -448,7 +448,7 @@ export class RelationView implements vscode.Disposable {
         this.state.graph = graph;
         this.graphSnapshot = reply && { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), index, version, graph, maps,
           options, expanded: operation.expanded };
-        if (!symbol) this.state.context = undefined;
+        if (!symbol) this.clearContext();
       }
     } else this.graphSnapshot = undefined;
     this.state.linkMaps = maps;
@@ -493,7 +493,7 @@ export class RelationView implements vscode.Disposable {
     if (this.selection && this.locations.has(this.selection)) this.preview(this.selection);
     else if (!sameContext || !this.state.context || !this.state.graph) {
       if (this.state.graph?.root.symbolId) { this.selection = this.state.graph.root.symbolId; this.preview(this.selection); }
-      else this.state.context = undefined;
+      else this.clearContext();
     }
     if (publish) this.publish();
   }
@@ -522,21 +522,22 @@ export class RelationView implements vscode.Disposable {
     this.state.journey = journey.concat(path).slice(-100);
     this.state.journeyIndex = this.state.journey.length - 1;
   }
+  private clearContext() {
+    this.contextGit?.controller.abort();
+    this.contextGit = undefined;
+    this.state.context = undefined;
+  }
   private preview(id: string, selected = this.locations.get(id)) {
     const file = selected && this.index.fileAt(selected.location.uri, selected.location.context);
-    if (!selected || !file) { this.state.context = undefined; return; }
+    if (!selected || !file) { this.clearContext(); return; }
     const lines = file.text.split('\n');
     const firstLine = Math.max(0, selected.location.line - 80);
     const previous = this.state.context?.location;
-    if (this.syntaxCache?.text !== file.text || previous?.uri !== selected.location.uri ||
-        previous.context !== selected.location.context || previous.start !== selected.location.start) {
-      this.contextGit?.controller.abort();
-      this.contextGit = undefined;
-      this.gitId++;
-    }
+    if (previous && (this.syntaxCache?.text !== file.text || previous.uri !== selected.location.uri ||
+        previous.context !== selected.location.context || previous.start !== selected.location.start)) this.clearContext();
     if (this.syntaxCache?.text !== file.text) this.syntaxCache = { text: file.text, tokens: highlightC(file.text) };
     this.selection = id;
-    this.state.context = { ...selected, gitId: this.gitId, text: lines.slice(firstLine, selected.location.line + 121).join('\n'), firstLine,
+    this.state.context = { ...selected, gitId: this.state.context?.gitId ?? ++this.gitId, text: lines.slice(firstLine, selected.location.line + 121).join('\n'), firstLine,
       tokens: this.syntaxCache.tokens.slice(firstLine, selected.location.line + 121),
       path: vscode.workspace.asRelativePath(vscode.Uri.parse(selected.location.uri)) };
   }
@@ -976,6 +977,7 @@ export class RelationView implements vscode.Disposable {
         if (!step || step.key !== m.key || step.id !== m.id) return;
         this.state.journeyIndex = index;
         this.selectedNodeKey = this.nodes.has(step.key) ? step.key : undefined;
+        this.clearContext();
         this.preview(step.id, { location: step.location, label: step.name });
         this.publish(true);
         if (this.state.contextLayout === 'separate' && !this.contextView?.visible)
@@ -989,6 +991,7 @@ export class RelationView implements vscode.Disposable {
           this.selectedNodeKey = node.key;
           this.recordJourney(node, m.id);
         }
+        this.clearContext();
         this.preview(m.id); this.publish();
         break;
       }
@@ -1008,6 +1011,7 @@ export class RelationView implements vscode.Disposable {
         await this.changeExpansion(m.key, node => {
           this.selectedNodeKey = node.key;
           this.selection = nodePreviewId(node);
+          if (this.selection) this.clearContext();
           this.recordJourney(node);
           if (canExpandNode(node)) this.expanded[node.key] = Math.max(this.effectiveLevels(node.key), this.state.depth);
         });

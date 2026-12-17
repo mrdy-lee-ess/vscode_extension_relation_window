@@ -779,7 +779,7 @@ function renderContext(preview: ViewState['context'], reveal: boolean) {
   const changed = previewNext !== previewSignature;
   if (changed) {
     previewSignature = previewNext; context.replaceChildren();
-    contextGit = undefined;
+    contextGit?.dispose(); contextGit = undefined;
     const heading = el('div', 'pane-heading'); heading.append(el('strong', '', `Context v${__EXTENSION_VERSION__}`), el('span', 'muted', preview ? `${preview.path}:${preview.location.line + 1}` : 'Code preview'));
     context.append(heading);
     if (preview) {
@@ -867,7 +867,7 @@ function render(state: ViewState, revealContext: boolean) {
   });
   canGoBack = state.canGoBack ?? false;
   const separate = state.contextLayout === 'separate';
-  if (separate && contextGit) { contextGit = undefined; previewSignature = ''; }
+  if (separate && contextGit) { contextGit.dispose(); contextGit = undefined; previewSignature = ''; }
   panes.classList.toggle('separate', separate); context.hidden = divider.hidden = separate;
   const variable = state.graph?.root.kind === 'variable';
   if (variable !== variableMode) {
@@ -1030,7 +1030,7 @@ function render(state: ViewState, revealContext: boolean) {
   }
 }
 window.addEventListener('message', event => {
-  if (event.data?.type === 'contextGitResult') contextGit?.(event.data);
+  if (event.data?.type === 'contextGitResult') contextGit?.receive(event.data);
   if (event.data?.type === 'checkPanel' && !contextOnly && toolbar.isConnected && graph.isConnected) {
     send('panelStatus', { panel: document.body.dataset.panel, request: event.data.request,
       root: graph.querySelector(':scope > .branch > .node > .node-title .symbol-name')?.textContent });
