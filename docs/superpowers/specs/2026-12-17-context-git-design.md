@@ -2,13 +2,13 @@
 
 ## Scope
 
-Keep Git annotations inside the shared Context pane in both layouts. Leave Relation, popups, Journey and editor commands alone. Show code immediately. A compact row below the path names the enclosing function and displays the latest commit's date, author and subject. Prefer the function definition extent containing the preview offset. At a call this is the caller. Outside a definition, keep line hover only. Do not infer a range from the 201 displayed lines.
+Keep Git annotations inside the shared Context pane in both layouts. Leave Relation, popups, Journey and editor commands alone. Show code immediately. A compact row below the path names the enclosing function and displays the latest commit's short hash, author, date and subject in Git log order. Prefer the function definition extent containing the preview offset. At a call this is the caller. Outside a definition, keep line hover only. Do not infer a range from the 201 displayed lines.
 
 ## Interaction
 
-Always show the function's latest commit beside its name. Use the analyzer's name line even for multiline definitions and selections inside the body. Keep the summary above the code when the function name is outside the preview. In the body, omit lines from the earliest commit in the local range history, blank lines and standalone braces. Consecutive edits with the same hash share one label on the first visible code line and a thin gutter marker. Split runs when the hash changes. Keep author, subject, date and short hash at 55% opacity except in high contrast. Hover for the exact line commit. Adjacent functions keep hover only.
+Always show the function's latest commit beside its name. Use the analyzer's name line even for multiline definitions and selections inside the body. Keep the summary above the code when the function name is outside the preview. In the body, omit lines from the earliest commit in the local range history, blank lines and standalone braces. Consecutive edits with the same hash share one label on the first visible code line and a thin gutter marker. Split runs when the hash changes. Keep the same field order for inline labels and tooltips. Use 55% opacity for inline labels except in high contrast. Hover for the exact line commit. Adjacent functions keep hover only.
 
-Keep source selection, copying, horizontal scrolling and click navigation intact. History expands a scrollable list in Context with commit dates, authors, subjects and short IDs. Load older pages on demand. Selecting a commit expands the function's unified diff inside Context. Preserve source scroll, use native buttons and text, label controls and support both VS Code themes.
+Keep source selection, copying, horizontal scrolling and click navigation intact. History expands a scrollable list in Context with the same four fields in Git log order. Load older pages on demand. Selecting a commit expands the function's unified diff inside Context. Preserve source scroll, use native buttons and text, label controls and support both VS Code themes.
 
 ## Data and limits
 

@@ -16,9 +16,16 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: strin
 function details(commit: ContextCommit) {
   const date = new Date(commit.time * 1000);
   const short = date.toLocaleDateString('sv-SE');
-  const title = [commit.author, date.toLocaleString(), commit.hash.slice(0, 8), commit.subject].join(' · ');
-  const inline = [commit.author, commit.subject, short, commit.hash.slice(0, 8)].join(' · ');
-  return { short, title, inline };
+  const id = commit.hash.slice(0, 8);
+  const format = (when: string) => [id, commit.author, when, commit.subject].join(' · ');
+  return { id, short, title: format(date.toLocaleString()), inline: format(short) };
+}
+
+function appendCommit(row: HTMLElement, commit: ContextCommit) {
+  const { id, short, title } = details(commit);
+  row.title = title;
+  row.append(element('span', 'git-id muted', id), element('span', 'git-author muted', commit.author),
+    element('span', 'git-date muted', short), element('span', 'git-subject', commit.subject));
 }
 
 export function createContextGit(gitId: number, code: HTMLElement, send: (type: string, data: object) => void) {
@@ -43,11 +50,8 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
   const diff = element('pre', 'git-diff');
   const addCommit = (commit: ContextCommit, offset: number) => {
     const row = element('button', 'git-commit');
-    const { short, title } = details(commit);
-    row.title = title;
     row.dataset.hash = commit.hash;
-    row.append(element('span', 'git-date muted', short), element('span', 'git-subject', commit.subject),
-      element('span', 'git-id muted', commit.hash.slice(0, 8)), element('span', 'muted', commit.author));
+    appendCommit(row, commit);
     row.setAttribute('aria-expanded', 'false');
     row.onclick = () => {
       selected?.setAttribute('aria-expanded', 'false');
@@ -85,12 +89,9 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
       if (!result.commit) return;
       const nameLine = result.nameRow !== undefined && code.children[result.nameRow];
       if (nameLine instanceof HTMLElement) annotate(nameLine, result.commit, 'name');
-      const { author, subject } = result.commit;
-      const { short, title } = details(result.commit);
       const summary = element('div', 'git-summary');
-      summary.title = title;
-      summary.append(element('strong', 'git-function', result.name), element('span', 'git-author muted', author),
-        element('span', 'git-date muted', short), element('span', 'git-subject', subject), toggle);
+      summary.append(element('strong', 'git-function', result.name), toggle);
+      appendCommit(summary, result.commit);
       bar.replaceChildren(summary, list);
     } else if (result.action === 'blame') {
       const { firstRow, lastRow, lines, initialHash, nameRow } = result;

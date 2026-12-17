@@ -43,11 +43,14 @@ try {
     await result('summary', { name: 'check_fault', nameRow: 0, commit });
     if (!separate) await result('blame', blame);
     const summary = page.locator('.context .git-summary');
-    assert.match(await summary.textContent(), /check_fault.*J Lee.*2026.*Adjust current limit <trace>/);
+    const gitOrder = /ab872b3c.*J Lee.*2026.*Adjust current limit <trace>/;
+    assert.equal(await summary.locator('.git-function').textContent(), 'check_fault');
+    assert.match(await summary.textContent(), gitOrder);
+    assert.match(await summary.getAttribute('title'), gitOrder);
     assert.equal(await page.locator('.relation .git-summary, .context trace').count(), 0);
     await page.mouse.move(4, 4);
-    assert.match(await inline(0), /J Lee.*Adjust current.*2026.*ab872b3c/);
-    assert.match(await inline(2), /J Lee.*Adjust current.*2026.*ab872b3c/);
+    assert.match(await inline(0), gitOrder);
+    assert.match(await inline(2), gitOrder);
     assert.equal(await inline(3), 'none', 'one annotation per contiguous edit');
     assert.equal(await inline(4), 'none');
     assert.match(await inline(6), /J Lee.*Adjust current/, 'same commit starts another group after unchanged code');
@@ -63,15 +66,17 @@ try {
     assert.equal(await inline(1), 'none');
     assert.equal(await inline(8), 'none');
     assert.equal(await inline(10), 'none');
-    assert.match(await rows.first().getAttribute('title'), /J Lee.*Adjust current[\s\S]*Kim.*Add fault check/);
+    assert.match(await rows.first().getAttribute('title'), /ab872b3c.*J Lee.*2026.*Adjust current.*\nLine · b50c2a24.*Kim.*2026.*Add fault check/);
     const line = rows.nth(2);
     assert.ok(await line.evaluate(e => parseFloat(getComputedStyle(e, '::after').width) > 0 && e.scrollWidth <= e.clientWidth));
+    assert.ok(await line.evaluate(e => parseFloat(getComputedStyle(e, '::after').width) >= 240),
+      'leave room for the subject after the hash, author and date');
     await page.locator('.context').screenshot({ path: 'output/playwright/context-git-inline-' + (separate ? 'separate' : 'combined') + '.png' });
     await rows.first().hover();
     assert.match(await inline(0), /J Lee.*Adjust current/);
     await rows.nth(3).hover();
     assert.equal(await inline(3), 'none');
-    assert.match(await rows.nth(3).getAttribute('title'), /J Lee.*Adjust current/);
+    assert.match(await rows.nth(3).getAttribute('title'), gitOrder);
     await rows.nth(5).hover();
     assert.equal(await inline(5), 'none');
     assert.match(await rows.nth(5).getAttribute('title'), /Kim.*Add fault/);
@@ -85,6 +90,9 @@ try {
     await history.click();
     assert.equal((await requests()).at(-1).action, 'history');
     await result('history', { offset: 0, commits: [commit], more: true });
+    const latest = page.locator('.git-commit').first();
+    assert.match(await latest.textContent(), gitOrder);
+    assert.match(await latest.getAttribute('title'), gitOrder);
     await page.getByRole('button', { name: 'Load older commits' }).click();
     assert.equal((await requests()).at(-1).offset, 1);
     await result('history', { offset: 1, commits: [previous], more: false });
