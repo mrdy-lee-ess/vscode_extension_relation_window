@@ -142,6 +142,8 @@ button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .code-line.git-inline::after { min-width: min(100%, 240px); }
 .git-changed .line-number::after { content: ''; position: absolute; inset: 0 5px 0 auto; width: 2px; background: var(--muted); }
 .git-changed.git-inline .line-number::after { top: 3px; }
+/* Bridge a wrapped label only when the next line continues the same commit. */
+.git-changed.git-inline:has(+ .git-changed:not(.git-inline)) .line-number::after { bottom: -1lh; }
 body:not(.vscode-high-contrast, .vscode-high-contrast-light) :is(.code-line.git-inline, .git-changed .line-number)::after { opacity: .55; }
 .pane-heading strong { font-size: 12px; font-weight: 600; }
 .relation-summary { display: flex; align-items: center; gap: 9px; min-width: 0; }

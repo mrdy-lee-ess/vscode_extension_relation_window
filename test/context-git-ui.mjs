@@ -57,6 +57,13 @@ try {
     assert.match(await inline(7), /Park.*Compare with limit/, 'adjacent commits keep distinct annotations');
     assert.deepEqual(await page.locator('.git-changed .line-number').allTextContents(), ['120', '121', '122', '124', '125']);
     assert.equal(await rows.nth(3).locator('.line-number').evaluate(e => getComputedStyle(e, '::after').width), '2px');
+    const markerGap = i => rows.nth(i).evaluate(row => {
+      const number = row.querySelector('.line-number');
+      const bottom = number.getBoundingClientRect().bottom - parseFloat(getComputedStyle(number, '::after').bottom);
+      return row.nextElementSibling.getBoundingClientRect().top - bottom;
+    });
+    assert.ok(await markerGap(2) <= 0, 'the marker spans a wrapped label within one commit');
+    assert.ok(await markerGap(6) >= 0, 'the marker does not extend into a different commit');
     for (const index of [0, 2]) {
       const opacity = await rows.nth(index).evaluate(e => Number(getComputedStyle(e, '::after').opacity));
       assert.ok(opacity > 0 && opacity < 1, 'only the inline Git text is faded');
@@ -93,6 +100,12 @@ try {
     const latest = page.locator('.git-commit').first();
     assert.match(await latest.textContent(), gitOrder);
     assert.match(await latest.getAttribute('title'), gitOrder);
+    for (const row of [summary, latest]) {
+      const [id, author, date, subject] = await row.locator('span').evaluateAll(fields =>
+        fields.map(field => field.getBoundingClientRect().toJSON()));
+      assert.ok(id.right <= author.left && author.right <= date.left);
+      assert.ok(separate ? subject.top >= date.bottom : date.right <= subject.left);
+    }
     await page.getByRole('button', { name: 'Load older commits' }).click();
     assert.equal((await requests()).at(-1).offset, 1);
     await result('history', { offset: 1, commits: [previous], more: false });
