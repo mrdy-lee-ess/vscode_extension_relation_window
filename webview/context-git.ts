@@ -1,0 +1,144 @@
+import type { ContextCommit } from '../src/context-git';
+
+interface GitResult {
+  gitId: number; action: string; status?: string; name?: string; commit?: ContextCommit;
+  nameRow?: number; firstRow?: number; lastRow?: number; initialHash?: string;
+  lines?: ContextCommit[]; commits?: ContextCommit[]; offset?: number; more?: boolean; hash?: string; patch?: string;
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = '') {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+}
+
+function details(commit: ContextCommit) {
+  const date = new Date(commit.time * 1000);
+  const short = date.toLocaleDateString('sv-SE');
+  const title = [commit.author, date.toLocaleString(), commit.hash.slice(0, 8), commit.subject].join(' · ');
+  const inline = [commit.author, commit.subject, short, commit.hash.slice(0, 8)].join(' · ');
+  return { short, title, inline };
+}
+
+export function createContextGit(gitId: number, code: HTMLElement, send: (type: string, data: object) => void) {
+  const request = (action: string, data = {}) => send('contextGit', { gitId, action, ...data });
+  const bar = element('div', 'context-git');
+  code.before(bar);
+  const list = element('div', 'git-history');
+  const toggle = element('button', 'git-toggle', 'History');
+  list.hidden = true;
+  toggle.setAttribute('aria-label', 'History');
+  toggle.setAttribute('aria-expanded', 'false');
+  const load = (offset: number) => {
+    list.append(element('div', 'git-note muted', 'Loading history…'));
+    request('history', { offset });
+  };
+  toggle.onclick = () => {
+    list.hidden = !list.hidden;
+    toggle.setAttribute('aria-expanded', String(!list.hidden));
+    if (!list.hidden && !list.childElementCount) load(0);
+  };
+  let selected: HTMLButtonElement | undefined;
+  const diff = element('pre', 'git-diff');
+  const addCommit = (commit: ContextCommit, offset: number) => {
+    const row = element('button', 'git-commit');
+    const { short, title } = details(commit);
+    row.title = title;
+    row.dataset.hash = commit.hash;
+    row.append(element('span', 'git-date muted', short), element('span', 'git-subject', commit.subject),
+      element('span', 'git-id muted', commit.hash.slice(0, 8)), element('span', 'muted', commit.author));
+    row.setAttribute('aria-expanded', 'false');
+    row.onclick = () => {
+      selected?.setAttribute('aria-expanded', 'false');
+      diff.remove();
+      if (selected === row) { selected = undefined; return; }
+      selected = row;
+      row.setAttribute('aria-expanded', 'true');
+      diff.textContent = 'Loading changes…';
+      row.after(diff);
+      request('diff', { offset, hash: commit.hash });
+    };
+    list.append(row);
+  };
+
+  // One blame walk covers the entire preview, including lines outside the selected function.
+  setTimeout(() => {
+    if (!code.isConnected || !code.clientWidth) return;
+    request('summary');
+    request('blame');
+  }, 120);
+  const annotate = (line: HTMLElement, commit: ContextCommit, mode: 'name' | 'change' | 'hover' | 'title') => {
+    const { title, inline } = details(commit);
+    if (mode === 'name') line.dataset.functionTitle = title;
+    else line.dataset.lineTitle = title;
+    if (mode !== 'title') line.dataset.blame = inline;
+    if (mode === 'name' || mode === 'change') line.classList.add('git-inline');
+    const { functionTitle, lineTitle } = line.dataset;
+    line.title = functionTitle && lineTitle && functionTitle !== lineTitle
+      ? 'Function · ' + functionTitle + '\nLine · ' + lineTitle : functionTitle ?? title;
+  };
+  return (result: GitResult) => {
+    if (result.gitId !== gitId) return;
+    if (result.action === 'summary') {
+      if (result.status === 'changed') bar.replaceChildren(element('div', 'git-note muted', 'Uncommitted changes or outdated preview'));
+      if (!result.commit) return;
+      const nameLine = result.nameRow !== undefined && code.children[result.nameRow];
+      if (nameLine instanceof HTMLElement) annotate(nameLine, result.commit, 'name');
+      const { author, subject } = result.commit;
+      const { short, title } = details(result.commit);
+      const summary = element('div', 'git-summary');
+      summary.title = title;
+      summary.append(element('strong', 'git-function', result.name), element('span', 'git-author muted', author),
+        element('span', 'git-date muted', short), element('span', 'git-subject', subject), toggle);
+      bar.replaceChildren(summary, list);
+    } else if (result.action === 'blame') {
+      const { firstRow, lastRow, lines, initialHash, nameRow } = result;
+      if (!lines) return;
+      // Wrapped annotations can double row heights. Keep the reader's place when Git responds.
+      const viewport = code.getBoundingClientRect();
+      const selectedLine = code.querySelector('.highlight');
+      const position = selectedLine?.getBoundingClientRect();
+      const anchor = position && position.top >= viewport.top && position.bottom <= viewport.bottom
+        ? selectedLine : Array.from(code.children).find(row => row.getBoundingClientRect().bottom > viewport.top);
+      const top = anchor?.getBoundingClientRect().top;
+      let group: string | undefined;
+      lines.forEach((commit, i) => {
+        const line = code.children[i] as HTMLElement;
+        const source = line?.querySelector('.source')?.textContent?.trim();
+        if (commit.hash !== group) group = undefined;
+        if (!source) return;
+        if (firstRow === undefined || lastRow === undefined || i < firstRow || i > lastRow) {
+          annotate(line, commit, 'hover');
+          return;
+        }
+        if (!initialHash || commit.hash === initialHash || nameRow === undefined || i <= nameRow || /^[{};]+$/.test(source)) {
+          annotate(line, commit, 'title');
+          return;
+        }
+        line.classList.add('git-changed');
+        annotate(line, commit, group ? 'title' : 'change');
+        group = commit.hash;
+      });
+      if (anchor && top !== undefined) code.scrollTop += anchor.getBoundingClientRect().top - top;
+    } else if (result.action === 'history') {
+      const loading = list.querySelector('.git-note');
+      if (!result.commits) { if (loading) loading.textContent = 'History unavailable'; return; }
+      loading?.remove();
+      const offset = result.offset ?? 0, next = offset + result.commits.length;
+      result.commits.forEach((commit, i) => addCommit(commit, offset + i));
+      if (result.more) {
+        const more = element('button', 'git-more', 'Load older commits');
+        more.onclick = () => { more.remove(); load(next); };
+        list.append(more);
+      }
+    } else if (result.action === 'diff' && selected && result.hash === selected.dataset.hash) {
+      diff.replaceChildren();
+      for (const line of (result.patch || 'Changes unavailable').split('\n')) {
+        const kind = line.startsWith('+') ? 'git-added' : line.startsWith('-') ? 'git-removed' : line.startsWith('@@') ? 'muted' : '';
+        diff.append(element('span', kind, line + '\n'));
+      }
+      selected.scrollIntoView({ block: 'nearest' });
+    }
+  };
+}

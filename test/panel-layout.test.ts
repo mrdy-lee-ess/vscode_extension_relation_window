@@ -4,6 +4,10 @@ import { buildSync } from 'esbuild';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
 import { runNavigation, type NavigationQuery } from '../src/navigation-query';
@@ -22,12 +26,13 @@ function harness(layout = 'combined') {
   const copied:string[]=[];
   let pause: (() => Promise<void>) | undefined;
   const vscode = { EventEmitter: Emitter,env:{clipboard:{writeText:async(value:string)=>{copied.push(value);}}},
-    workspace: { getConfiguration: () => ({ get: (key: string, fallback: unknown) => config.get(key) ?? fallback }), onDidChangeConfiguration: settings.event,
-      asRelativePath: (value: unknown) => String(value) }, Uri: { parse: (value: string) => ({ toString: () => value }) },
+    workspace: { isTrusted: true, getConfiguration: () => ({ get: (key: string, fallback: unknown) => config.get(key) ?? fallback }), onDidChangeConfiguration: settings.event,
+      asRelativePath: (value: unknown) => String(value) }, Uri: { parse: (value: string) => ({ toString: () => value,
+        scheme: value.split(':')[0], fsPath: value.startsWith('file:') ? fileURLToPath(value) : '' }) },
     commands: { executeCommand: async (name: string) => { commands.push(name); if (name.endsWith('positionPanelBottom')) await pause?.(); } },
     window: { state: { focused: true }, showErrorMessage: (message: string) => { errors.push(message); } } };
   const module = { exports: {} as any };
-  runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, setTimeout, clearTimeout, require: (name: string) => name === 'vscode' ? vscode : require(name) });
+  runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, AbortController, setTimeout, clearTimeout, require: (name: string) => name === 'vscode' ? vscode : require(name) });
   const index = new RelationIndex();
   const view = new module.exports.RelationView({ foreground: true, index, indexFor: () => index, navigate: async (target: RelationIndex, query: NavigationQuery) => ({ value: runNavigation(target, query) }), changed: new Emitter(), diagnosticsChanged: new Emitter(), failures: new Map(), skipInactive: true, status: 'Index ready' }, {});
   const set = (key: string, value: unknown) => { config.set(key, value); settings.fire({ affectsConfiguration: (name: string) => name === `dynsight.${key}` }); };
@@ -58,6 +63,72 @@ test('Salgu visibility and automatic appearances update independently in the ope
     assert.deepEqual(states, [[true, true, true, true], [true, true, false, true], [true, true, false, false],
       [true, false, false, false], [false, true, false, false]]);
   } finally { h.view.dispose(); }
+});
+
+test('Context Git binds call sites to the enclosing function and only answers the current pane and preview', async t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), 'dynsight-panel-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const source = '\n'.repeat(90) + 'void leaf(void) {}\nvoid\nrun(void) {\n  int n = 2;\n  leaf();\n}\n';
+  const name = path.join(cwd, 'a.c');
+  execFileSync('git', ['init', '-q'], { cwd });
+  const commit = (text: string, author: string, subject: string) => {
+    writeFileSync(name, text);
+    execFileSync('git', ['add', 'a.c'], { cwd });
+    execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=' + author, '-c', 'commit.gpgsign=false', 'commit', '-qm', subject], { cwd });
+  };
+  const added = source.replace('n = 2', 'n = 1');
+  commit(added.replace('  leaf();\n', ''), 'Kim', 'Add run');
+  commit(added, 'Lee', 'Call leaf');
+  commit(source, 'Park', 'Adjust count');
+  const parser = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm'));
+  const file = parser.analyze(pathToFileURL(name).href, source);
+  for (const layout of ['combined', 'separate']) {
+    const { view, index } = harness(layout);
+    const replies: any[] = [], other: any[] = [];
+    const pane = (messages: any[]) => ({ visible: true, webview: { postMessage: (message: any) => messages.push(message) } });
+    view.webview = pane(layout === 'combined' ? replies : other);
+    view.contextView = pane(layout === 'separate' ? replies : other);
+    try {
+      index.update(file);
+      const site = file.references.find(r => r.kind === 'call')!;
+      view.locations.set(site.id, { label: site.name, location: site.location });
+      view.preview(site.id);
+      const gitId = view.state.context.gitId;
+      assert.ok(Number.isSafeInteger(gitId));
+      const ask = (action: string, extra = {}) => view.handleMessage({ type: 'contextGit', action, gitId, ...extra });
+      await ask('summary', { path: '../other.c' });
+      assert.equal(replies[0].name, 'run');
+      assert.ok(view.state.context.firstLine > 0);
+      assert.equal(replies[0].nameRow, 92 - view.state.context.firstLine);
+      assert.equal(replies[0].commit.subject, 'Adjust count');
+      assert.equal(replies[0].commit.author, 'Park');
+      await ask('blame');
+      assert.equal(replies[1].firstRow, 91 - view.state.context.firstLine);
+      assert.equal(replies[1].lastRow, 95 - view.state.context.firstLine);
+      const lines = replies[1].lines.slice(replies[0].nameRow);
+      assert.equal(lines.length, 4);
+      assert.equal(lines[0].author, 'Kim');
+      assert.equal(lines[1].subject, 'Adjust count');
+      assert.equal(lines[2].author, 'Lee');
+      assert.equal(lines[2].subject, 'Call leaf');
+      assert.equal(replies[1].initialHash, lines[0].hash);
+      assert.equal(replies[1].nameRow, replies[0].nameRow);
+      await ask('history', { offset: 0 });
+      assert.equal(replies[2].commits.length, 3);
+      await ask('diff', { offset: 1, hash: replies[2].commits[1].hash });
+      assert.match(replies[3].patch, /\+  leaf\(\);/);
+      assert.doesNotMatch(replies[3].patch, /void leaf/);
+      await ask('history', { offset: -1 });
+      const stale = ask('summary');
+      const leaf = file.symbols.find(s => s.name === 'leaf')!;
+      view.locations.set(leaf.id, { label: leaf.name, location: leaf.location });
+      view.preview(leaf.id);
+      await stale;
+      await ask('summary');
+      assert.equal(replies.length, 4);
+      assert.equal(other.length, 0);
+    } finally { view.dispose(); }
+  }
 });
 
 async function salguHarness() {

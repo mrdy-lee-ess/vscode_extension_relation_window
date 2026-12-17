@@ -9,6 +9,7 @@ import { highlightC } from '../src/syntax';
 import { createDiagnostics } from './diagnostics';
 import { createLocalProgress } from './local-progress';
 import { createCallbackActions } from './callback-actions';
+import { createContextGit } from './context-git';
 import { createIdleMascot } from './idle-mascot';
 import { createSalguGuide } from './salgu-guide';
 declare const __EXTENSION_VERSION__: string;
@@ -772,11 +773,13 @@ controls.append(mode, depth, lock, symbolSlots, goToPin, skipLabel, toolbarActio
 toolbar.append(brand, symbolSearch, controls);
 let variableMode: boolean | undefined;
 let candidateSignature: string | undefined;
+let contextGit: ReturnType<typeof createContextGit> | undefined;
 function renderContext(preview: ViewState['context'], reveal: boolean) {
   const previewNext = JSON.stringify(preview);
   const changed = previewNext !== previewSignature;
   if (changed) {
     previewSignature = previewNext; context.replaceChildren();
+    contextGit = undefined;
     const heading = el('div', 'pane-heading'); heading.append(el('strong', '', `Context v${__EXTENSION_VERSION__}`), el('span', 'muted', preview ? `${preview.path}:${preview.location.line + 1}` : 'Code preview'));
     context.append(heading);
     if (preview) {
@@ -800,6 +803,7 @@ function renderContext(preview: ViewState['context'], reveal: boolean) {
         line.append(source); code.append(line);
       });
       context.append(code);
+      if (preview.gitId !== undefined) contextGit = createContextGit(preview.gitId, code, send);
     } else context.append(el('div', 'empty', 'Select a symbol or call site in Relation.'));
   }
   if (changed || reveal) context.querySelector('.highlight')?.scrollIntoView({ block: 'center' });
@@ -863,6 +867,7 @@ function render(state: ViewState, revealContext: boolean) {
   });
   canGoBack = state.canGoBack ?? false;
   const separate = state.contextLayout === 'separate';
+  if (separate && contextGit) { contextGit = undefined; previewSignature = ''; }
   panes.classList.toggle('separate', separate); context.hidden = divider.hidden = separate;
   const variable = state.graph?.root.kind === 'variable';
   if (variable !== variableMode) {
@@ -1025,6 +1030,7 @@ function render(state: ViewState, revealContext: boolean) {
   }
 }
 window.addEventListener('message', event => {
+  if (event.data?.type === 'contextGitResult') contextGit?.(event.data);
   if (event.data?.type === 'checkPanel' && !contextOnly && toolbar.isConnected && graph.isConnected) {
     send('panelStatus', { panel: document.body.dataset.panel, request: event.data.request,
       root: graph.querySelector(':scope > .branch > .node > .node-title .symbol-name')?.textContent });

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
+import { openContextGit } from './context-git';
 import type { WorkspaceIndex } from './workspace';
 import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
 import { ViewState, nodePreviewId, canExpandNode, canPreviewSite, type JourneyStep, type SalguItem, type SymbolSearchResult } from './view-state';
@@ -75,6 +76,8 @@ export class RelationView implements vscode.Disposable {
   private lastEditor?: vscode.TextEditor;
   private pendingTrack = false;
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
+  private gitId = 0;
+  private contextGit?: { controller: AbortController; source: ReturnType<typeof openContextGit> };
   private panelLayout = Promise.resolve();
   private graphSnapshot?: {
     key: string; index: WorkspaceIndex['index']; version: number; graph?: GraphData; maps?: ViewState['linkMaps'];
@@ -524,9 +527,16 @@ export class RelationView implements vscode.Disposable {
     if (!selected || !file) { this.state.context = undefined; return; }
     const lines = file.text.split('\n');
     const firstLine = Math.max(0, selected.location.line - 80);
+    const previous = this.state.context?.location;
+    if (this.syntaxCache?.text !== file.text || previous?.uri !== selected.location.uri ||
+        previous.context !== selected.location.context || previous.start !== selected.location.start) {
+      this.contextGit?.controller.abort();
+      this.contextGit = undefined;
+      this.gitId++;
+    }
     if (this.syntaxCache?.text !== file.text) this.syntaxCache = { text: file.text, tokens: highlightC(file.text) };
     this.selection = id;
-    this.state.context = { ...selected, text: lines.slice(firstLine, selected.location.line + 121).join('\n'), firstLine,
+    this.state.context = { ...selected, gitId: this.gitId, text: lines.slice(firstLine, selected.location.line + 121).join('\n'), firstLine,
       tokens: this.syntaxCache.tokens.slice(firstLine, selected.location.line + 121),
       path: vscode.workspace.asRelativePath(vscode.Uri.parse(selected.location.uri)) };
   }
@@ -777,9 +787,58 @@ export class RelationView implements vscode.Disposable {
       return true;
     } finally { setTimeout(() => { if (this.openingSource === opening) this.openingSource = undefined; }, 150); }
   }
+  private async contextGitMessage(m: Record<string, unknown>) {
+    const preview = this.state.context, { gitId, action, offset, hash } = m;
+    const pane = this.state.contextLayout === 'separate' ? this.contextView : this.webview;
+    if (!preview || !pane?.visible || this.disposed || !vscode.workspace.isTrusted ||
+        typeof gitId !== 'number' || gitId !== preview.gitId || typeof action !== 'string' ||
+        !['summary', 'blame', 'history', 'diff'].includes(action)) return;
+    const location = preview.location, uri = vscode.Uri.parse(location.uri);
+    const file = this.index.fileAt(location.uri, location.context);
+    const syntax = this.syntaxCache;
+    if (uri.scheme !== 'file' || !file || !syntax || file.text !== syntax.text) return;
+    if (!this.contextGit) {
+      const controller = new AbortController();
+      const encoding = vscode.workspace.getConfiguration('files', uri).get<string>('encoding', 'utf8');
+      this.contextGit = { controller, source: openContextGit(uri.fsPath, file.text, encoding, controller.signal) };
+    }
+    const session = this.contextGit;
+    const reply = (result: object) => {
+      if (!this.disposed && session === this.contextGit && this.state.context?.gitId === gitId &&
+          pane === (this.state.contextLayout === 'separate' ? this.contextView : this.webview))
+        return pane.webview.postMessage({ type: 'contextGitResult', action, gitId, ...result });
+    };
+    try {
+      const git = await session.source;
+      if (!git || git === 'changed') return reply({ status: git ?? 'missing' });
+      const fn = file.symbols.find(s => s.kind === 'function' && s.definition &&
+        s.extent.start <= location.start && location.start < s.extent.end);
+      if (action === 'blame') {
+        const last = Math.min(preview.firstLine + preview.tokens.length, syntax.tokens.length - Number(file.text.endsWith('\n')));
+        const [lines, initialHash] = await Promise.all([
+          git.blame(preview.firstLine + 1, last),
+          fn && git.initialHash(fn.extent.line + 1, fn.extent.endLine + 1).catch(() => undefined)
+        ]);
+        return reply({ lines, initialHash, nameRow: fn && fn.location.line - preview.firstLine,
+          firstRow: fn && fn.extent.line - preview.firstLine, lastRow: fn && fn.extent.endLine - preview.firstLine });
+      }
+      if (!fn) return reply({});
+      const first = fn.extent.line + 1, last = fn.extent.endLine + 1;
+      if (action === 'summary') return reply({ name: fn.name, nameRow: fn.location.line - preview.firstLine,
+        commit: (await git.history(first, last, 0, 1))[0] });
+      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) return;
+      if (action === 'history') {
+        const commits = await git.history(first, last, offset, 21);
+        return reply({ offset, commits: commits.slice(0, 20), more: commits.length > 20 });
+      }
+      if (typeof hash === 'string' && /^[\da-f]{40,64}$/.test(hash))
+        return reply({ hash, patch: await git.diff(first, last, offset, hash) });
+    } catch { return reply({ status: 'unavailable', hash }); }
+  }
   async handleMessage(message: unknown) {
     if (!message || typeof message !== 'object') return;
     const m = message as Record<string, unknown>;
+    if (m.type === 'contextGit') return this.contextGitMessage(m);
     if (typeof m.type === 'string' && ['saveSlot', 'recallSlot', 'lockSlot', 'clearSlot'].includes(m.type)) return this.slotAction(m);
     if (m.type === 'selectBuildConfiguration') { await vscode.commands.executeCommand('dynsight.selectBuildConfiguration'); return; }
     if (m.type === 'rescanLinkMaps') { await this.linkMaps?.scan(); return; }
@@ -1041,5 +1100,5 @@ export class RelationView implements vscode.Disposable {
       }
     }
   }
-  dispose() { this.disposed = true; this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
+  dispose() { this.disposed = true; this.contextGit?.controller.abort(); this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
 }

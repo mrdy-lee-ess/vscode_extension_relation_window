@@ -19,7 +19,7 @@ export function nodePreviewId(node: GraphNode): string | undefined {
 export function canExpandNode(node: GraphNode): boolean {
   return !!node.symbolId && !node.cycle && (!node.callKind || ['direct', 'expanded', 'inferred', 'ai-candidate', 'user-confirmed'].includes(node.callKind));
 }
-export interface Preview { location: Location; text: string; tokens: SyntaxToken[][]; firstLine: number; path: string; label: string }
+export interface Preview { location: Location; text: string; tokens: SyntaxToken[][]; firstLine: number; path: string; label: string; gitId?: number }
 export interface JourneyStep { key: string; name: string; id: string; location: Location }
 export type SymbolSearchResult = Pick<SymbolRecord, 'id' | 'name' | 'kind' | 'definition'> & { path: string; line: number };
 export type SalguItem = { name: string; path: string; line: number; candidate: boolean };
