@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.126
+
+- **Context** shows the latest commit beside the function name. Lines changed together share one label with the short hash, author, date and subject. Open **History** to review the function’s commits and diffs.
+- **Build** shows verified MAP links and distinguishes extracted commands from usable compiler options. You can select saved single-directory Make output in a .log or .txt file.
+- Improved Make path handling and conditional header analysis. Analysis notices identify which macro limit was reached. Run **Dynsight: Rebuild Index** once for indexes created with cache versions earlier than 33.
+
 ## 0.1.125
 
 - **Journey** now highlights the whole path to the selected function, including callback references and function declarations. Only calls get arrowheads.
