@@ -153,6 +153,13 @@ try {
     assert.equal(await history.count(), 0);
     assert.equal(await inline(0), '"Uncommitted"');
     assert.equal(await page.locator('.git-inline').count(), 1);
+    const signature = source.splice(0, 2, 'int', 'check_fault(int current) {');
+    await show(15);
+    await result('summary', { gitId: 15, name: 'check_fault', nameRow: 1, nameChanged: true });
+    await result('blame', { ...blame, gitId: 15, nameRow: 1, lines: source.map(() => 'uncommitted'), initialHash: undefined });
+    assert.equal(await page.locator('.git-inline').count(), 1, 'group a new multiline signature with its body');
+    assert.equal(await inline(1), '"Uncommitted"');
+    source.splice(0, 2, ...signature);
     await show(14);
     await result('summary', { gitId: 14, status: 'changed' });
     assert.match(await page.locator('.context').textContent(), /comparison unavailable/i);

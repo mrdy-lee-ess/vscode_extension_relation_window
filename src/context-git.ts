@@ -10,7 +10,8 @@ export type ContextLine = ContextCommit | 'uncommitted';
 
 const run = promisify(execFile);
 
-// One-based preview -> HEAD coordinates. Zero denotes an inserted or replaced row.
+// Map preview lines to one-based HEAD coordinates. Insertions and replacements
+// have no blame. A retained signature can still anchor a one-line function's log.
 function mapLines(head: string, preview: string) {
   const limit = 250_000;
   const before = head.split('\n', limit + 1), after = preview.split('\n', limit + 1);
@@ -20,13 +21,35 @@ function mapLines(head: string, preview: string) {
   const changes = diffArrays(before, after, { timeout: 80, maxEditLength: 4096 });
   if (!changes) return;
   const rows = new Uint32Array(after.length + 1);
+  const signatures = new Map<number, number>();
   let oldLine = 1, newLine = 1;
-  for (const change of changes) {
-    if (change.removed) oldLine += change.count;
-    else if (change.added) newLine += change.count;
-    else for (let i = 0; i < change.count; i++) rows[newLine++] = oldLine++;
+  for (const [index, change] of changes.entries()) {
+    if (!change.added && !change.removed) {
+      for (let i = 0; i < change.count; i++) rows[newLine++] = oldLine++;
+      continue;
+    }
+    const next = changes[index + 1];
+    if (change.removed && next?.added && next.count === change.count) {
+      for (const [i, line] of change.value.entries()) {
+        const signature = line.slice(0, line.indexOf('{') + 1);
+        if (signature.includes(')') && next.value[i].startsWith(signature)) signatures.set(newLine + i, oldLine + i);
+      }
+    }
+    // A repeated return type can align with a newly inserted definition.
+    // Keep it with the unchanged name immediately after the edit.
+    const preceding = newLine - 1;
+    if (change.added) newLine += change.count;
+    else oldLine += change.count;
+    const last = change.value[change.count - 1];
+    if (rows[preceding] && next && !next.added && !next.removed && last === after[preceding - 1] &&
+        /^[\w \t*]+$/.test(last) && /^\s*\w+\s*\(/.test(next.value[0])) {
+      if (change.added) {
+        rows[newLine - 1] = rows[preceding];
+        rows[preceding] = 0;
+      } else rows[preceding] = oldLine - 1;
+    }
   }
-  return rows;
+  return { rows, signatures };
 }
 
 export async function openContextGit(file: string, text: string, encoding: string, signal: AbortSignal) {
@@ -43,25 +66,26 @@ export async function openContextGit(file: string, text: string, encoding: strin
     const decoder = sourceDecoder(bytes, encoding);
     return decoder.write(bytes) + (decoder.end() ?? '');
   };
-  let head: string, rows: Uint32Array | undefined;
+  let head: string, mapping: ReturnType<typeof mapLines>;
   try {
     head = (await git('rev-parse', '--verify', 'HEAD')).toString().trim();
     const source = await git('cat-file', 'blob', head + ':./' + name);
     const original = decode(source).replace(/\r\n/g, '\n'), preview = text.replace(/\r\n/g, '\n');
     if (original !== preview) {
-      rows = mapLines(original, preview);
-      if (!rows) return 'changed' as const;
+      mapping = mapLines(original, preview);
+      if (!mapping) return 'changed' as const;
     }
   } catch { return undefined; }
 
   // Follow the same range from a pinned revision, even if a later commit moved the function.
-  const headLine = (line: number) => rows ? rows[line] : line;
+  const headLine = (line: number) => mapping ? mapping.rows[line] : line;
+  const historyLine = (line: number) => headLine(line) || mapping?.signatures.get(line);
   const log = async (first: number, last: number, ...format: string[]) => {
-    while (first <= last && !headLine(first)) first++;
-    while (last >= first && !headLine(last)) last--;
+    while (first <= last && !historyLine(first)) first++;
+    while (last >= first && !historyLine(last)) last--;
     if (first > last) return Buffer.alloc(0);
     return git('log', '--no-color', '--no-ext-diff', '--no-textconv', '--no-show-signature', '-L',
-      headLine(first) + ',' + headLine(last) + ':' + name, ...format, head);
+      historyLine(first) + ',' + historyLine(last) + ':' + name, ...format, head);
   };
   return {
     isUncommitted: (line: number) => headLine(line) === 0,

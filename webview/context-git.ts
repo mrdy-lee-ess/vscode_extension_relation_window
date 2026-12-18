@@ -127,7 +127,10 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
           return;
         }
         line.classList.add('git-changed');
-        annotate(line, commit, group ? 'title' : 'change');
+        // Keep a multiline edit's single label on the function name when it includes that row.
+        const reachesName = !group && nameRow !== undefined && i < nameRow && lines[nameRow] === 'uncommitted' &&
+          lines.slice(i, nameRow).every(item => item === 'uncommitted');
+        annotate(line, commit, i === nameRow || (!group && !reachesName) ? 'change' : 'title');
         group = key;
       });
       if (anchor && top !== undefined) code.scrollTop += anchor.getBoundingClientRect().top - top;

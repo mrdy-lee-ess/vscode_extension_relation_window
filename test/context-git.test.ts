@@ -27,7 +27,7 @@ function fixture(t: TestContext) {
   const deletion = commit(shorter, 'Remove debug <trace>');
   const text = shorter.replace('return 0', 'return 3');
   commit(text, 'Unrelated edit');
-  return { file, text, first, edit, deletion, run, at: Number(run('show', '-s', '--format=%ct', deletion)) };
+  return { file, text, first, edit, deletion, run, commit, at: Number(run('show', '-s', '--format=%ct', deletion)) };
 }
 
 test('Context history follows the whole function, including a deletion, without the adjacent edit', async t => {
@@ -81,6 +81,7 @@ test('Context compares the preview with HEAD including staged edits, unsaved rep
   const staged = f.text.replace('return 2;', 'return 4;');
   writeFileSync(f.file, staged);
   f.run('add', '.');
+  const stagedBefore = f.run('diff', '--cached');
   const changes = staged.replace('return 3;', 'return 5;');
   const git = await openContextGit(f.file, changes, 'utf8', t.signal);
   assert.ok(git && git !== 'changed');
@@ -92,7 +93,7 @@ test('Context compares the preview with HEAD including staged edits, unsaved rep
   const after = await removed.blame(2, 4);
   assert.deepEqual(after.map(c => c === 'uncommitted' ? c : c.subject), ['Create task', 'Create task', 'Unrelated edit']);
   assert.equal((await removed.history(1, 3, 0, 1))[0].hash, f.deletion);
-  assert.equal(f.run('diff', '--cached', '--name-only'), f.run('ls-files'));
+  assert.equal(f.run('diff', '--cached'), stagedBefore);
   assert.equal(f.run('diff'), '');
 });
 
@@ -119,4 +120,65 @@ test('Context still reads Git when Electron drops an empty Git configuration val
     assert.equal((await git.history(1, 4, 0, 1))[0].hash, f.deletion);
     assert.equal(process.env.GIT_CONFIG_VALUE_0, undefined);
   } finally { process.env = original; }
+});
+
+test('Editing the body of a one-line function retains its own history without attributing a replacement function', async t => {
+  const f = fixture(t);
+  const text = f.text.replace('return 3;', 'return 5;');
+  const git = await openContextGit(f.file, text, 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  assert.deepEqual(await git.blame(5, 5), ['uncommitted']);
+  assert.equal((await git.history(5, 5, 0, 1))[0]?.subject, 'Unrelated edit');
+  assert.equal(await git.initialHash(5, 5), f.first);
+  const replaced = await openContextGit(f.file, text.replace('other(void)', 'added(void)'), 'utf8', t.signal);
+  assert.ok(replaced && replaced !== 'changed');
+  assert.deepEqual(await replaced.history(5, 5, 0, 1), []);
+});
+
+test('Context treats a repeated line after a local insertion as a single edit and keeps the suffix', async t => {
+  const f = fixture(t);
+  const git = await openContextGit(f.file, f.text.replace('  return 2;', '  return 2;\n  return 2;'), 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  const lines = await git.blame(3, 6);
+  assert.deepEqual(lines.map(c => c === 'uncommitted' ? c : c.subject), ['값 변경', 'uncommitted', 'Create task', 'Unrelated edit']);
+});
+
+test('A new multiline function does not borrow an adjacent identical return type or its history', async t => {
+  const f = fixture(t);
+  const existing = 'static void\nexisting(void)\n{\n  task();\n}\n';
+  const added = 'static void\nadded(void)\n{\n  other();\n}\n';
+  const prior = f.commit(existing + f.text, 'Create existing');
+  const git = await openContextGit(f.file, added + existing + f.text, 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  assert.deepEqual(await git.history(1, 5, 0, 1), []);
+  assert.deepEqual(await git.blame(1, 5), Array(5).fill('uncommitted'));
+  const kept = await git.blame(6, 10);
+  assert.ok(kept.every(c => c !== 'uncommitted' && c.hash === prior));
+  f.commit(added + existing + f.text, 'Prepend added');
+  const removed = await openContextGit(f.file, existing + f.text, 'utf8', t.signal);
+  assert.ok(removed && removed !== 'changed');
+  const fresh = await openContextGit(f.file, added + existing + f.text, 'utf8', t.signal);
+  assert.ok(fresh && fresh !== 'changed');
+  assert.deepEqual(await removed.history(1, 5, 0, 2), await fresh.history(6, 10, 0, 2));
+  assert.deepEqual(await removed.blame(1, 5), await fresh.blame(6, 10));
+  assert.equal((await git.history(6, 10, 0, 1))[0].hash, prior, 'the previous session stays pinned');
+});
+
+test('Context withholds uncertain attribution if a comparison exceeds the edit budget', async t => {
+  const f = fixture(t);
+  const large = f.text + 'added();\n'.repeat(4100);
+  assert.equal(await openContextGit(f.file, large, 'utf8', t.signal), 'changed');
+});
+
+test('A moved return type never takes the blame of an intervening removed comment', async t => {
+  const f = fixture(t);
+  const existing = 'static void\nexisting(void)\n{\n  task();\n}\n';
+  const prior = f.commit(existing + f.text, 'Create existing');
+  f.commit(existing.replace('existing(void)', '/* old comment */\nexisting(void)') + f.text, 'Add comment');
+  const preview = 'static void\nadded(void)\n{\n  other();\n}\n' + existing + f.text;
+  const git = await openContextGit(f.file, preview, 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  const [type] = await git.blame(6, 6);
+  assert.ok(type !== 'uncommitted');
+  assert.equal(type.hash, prior);
 });
