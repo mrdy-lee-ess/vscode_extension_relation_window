@@ -841,7 +841,7 @@ export class RelationView implements vscode.Disposable {
       if (!fn) return reply({});
       const first = fn.extent.line + 1, last = fn.extent.endLine + 1;
       if (action === 'summary') return reply({ name: fn.name, nameRow: fn.location.line - preview.firstLine,
-        commit: (await git.history(first, last, 0, 1))[0] });
+        nameChanged: git.isUncommitted(fn.location.line + 1), commit: (await git.history(first, last, 0, 1))[0] });
       if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) return;
       if (action === 'history') {
         const commits = await git.history(first, last, offset, 21);

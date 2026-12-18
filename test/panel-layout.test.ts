@@ -100,7 +100,18 @@ test('reselecting a Context preview after committing refreshes Git without an in
     await select();
     const before = view.state.context.gitId;
     await summary(before);
-    assert.equal(replies[0].status, 'changed');
+    assert.equal(replies[0].commit?.subject, 'Call leaf');
+    const ask = (action: string, extra = {}) => view.handleMessage({ type: 'contextGit', gitId: before, action, ...extra });
+    await ask('blame');
+    const rows = replies[1].lines.slice(replies[0].nameRow);
+    assert.equal(rows[0].author, 'Kim');
+    assert.equal(rows[1], 'uncommitted');
+    assert.equal(rows[2].author, 'Lee');
+    await ask('history', { offset: 0 });
+    assert.deepEqual(Array.from(replies[2].commits, (c: any) => c.subject), ['Call leaf', 'Add run']);
+    await ask('diff', { offset: 0, hash: replies[0].commit.hash });
+    assert.match(replies[3].patch, /\+  leaf\(\);/);
+    replies.length = 0;
     commitEdit();
     view.preview(fn.id);
     assert.equal(view.state.context.gitId, before, 'background refresh keeps the snapshot');
@@ -108,8 +119,8 @@ test('reselecting a Context preview after committing refreshes Git without an in
     assert.notEqual(view.state.context.gitId, before, 'explicit selection starts a new Git snapshot');
     await summary(before);
     await summary(view.state.context.gitId);
-    assert.equal(replies.length, 2);
-    assert.equal(replies[1].commit.subject, 'Adjust count');
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].commit.subject, 'Adjust count');
   } finally { view.dispose(); }
 });
 

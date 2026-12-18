@@ -1,9 +1,9 @@
-import type { ContextCommit } from '../src/context-git';
+import type { ContextCommit, ContextLine } from '../src/context-git';
 
 interface GitResult {
   gitId: number; action: string; status?: string; name?: string; commit?: ContextCommit;
-  nameRow?: number; firstRow?: number; lastRow?: number; initialHash?: string;
-  lines?: ContextCommit[]; commits?: ContextCommit[]; offset?: number; more?: boolean; hash?: string; patch?: string;
+  nameRow?: number; nameChanged?: boolean; firstRow?: number; lastRow?: number; initialHash?: string;
+  lines?: ContextLine[]; commits?: ContextCommit[]; offset?: number; more?: boolean; hash?: string; patch?: string;
 }
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = '') {
@@ -74,8 +74,8 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
     request('blame');
   });
   const timer = setTimeout(() => visible.observe(code), 120);
-  const annotate = (line: HTMLElement, commit: ContextCommit, mode: 'name' | 'change' | 'hover' | 'title') => {
-    const { title, inline } = details(commit);
+  const annotate = (line: HTMLElement, commit: ContextLine, mode: 'name' | 'change' | 'hover' | 'title') => {
+    const { title, inline } = commit === 'uncommitted' ? { title: 'Uncommitted', inline: 'Uncommitted' } : details(commit);
     if (mode === 'name') line.dataset.functionTitle = title;
     else line.dataset.lineTitle = title;
     if (mode !== 'title') line.dataset.blame = inline;
@@ -87,10 +87,15 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
   const receive = (result: GitResult) => {
     if (result.gitId !== gitId) return;
     if (result.action === 'summary') {
-      if (result.status === 'changed') bar.replaceChildren(element('div', 'git-note muted', 'Uncommitted changes or outdated preview'));
-      if (!result.commit) return;
+      if (result.status === 'changed') bar.replaceChildren(element('div', 'git-note muted', 'Git comparison unavailable for this preview'));
+      const label = result.nameChanged ? 'uncommitted' : result.commit;
+      if (!label) return;
       const nameLine = result.nameRow !== undefined && code.children[result.nameRow];
-      if (nameLine instanceof HTMLElement) annotate(nameLine, result.commit, 'name');
+      if (nameLine instanceof HTMLElement) annotate(nameLine, label, 'name');
+      if (!result.commit) {
+        bar.replaceChildren(element('div', 'git-note muted', result.name + ' · Uncommitted'));
+        return;
+      }
       const summary = element('div', 'git-summary');
       summary.append(element('strong', 'git-function', result.name), toggle);
       appendCommit(summary, result.commit);
@@ -109,19 +114,21 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
       lines.forEach((commit, i) => {
         const line = code.children[i] as HTMLElement;
         const source = line?.querySelector('.source')?.textContent?.trim();
-        if (commit.hash !== group) group = undefined;
+        const key = commit === 'uncommitted' ? commit : commit.hash;
+        if (key !== group) group = undefined;
         if (!source) return;
         if (firstRow === undefined || lastRow === undefined || i < firstRow || i > lastRow) {
           annotate(line, commit, 'hover');
           return;
         }
-        if (!initialHash || commit.hash === initialHash || nameRow === undefined || i <= nameRow || /^[{};]+$/.test(source)) {
+        if (commit !== 'uncommitted' &&
+            (!initialHash || commit.hash === initialHash || nameRow === undefined || i <= nameRow || /^[{};]+$/.test(source))) {
           annotate(line, commit, 'title');
           return;
         }
         line.classList.add('git-changed');
         annotate(line, commit, group ? 'title' : 'change');
-        group = commit.hash;
+        group = key;
       });
       if (anchor && top !== undefined) code.scrollTop += anchor.getBoundingClientRect().top - top;
     } else if (result.action === 'history') {
