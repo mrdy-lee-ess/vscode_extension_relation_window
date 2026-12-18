@@ -27,7 +27,7 @@ function fixture(t: TestContext) {
   const deletion = commit(shorter, 'Remove debug <trace>');
   const text = shorter.replace('return 0', 'return 3');
   commit(text, 'Unrelated edit');
-  return { file, text, first, edit, deletion, at: Number(run('show', '-s', '--format=%ct', deletion)) };
+  return { file, text, first, edit, deletion, run, at: Number(run('show', '-s', '--format=%ct', deletion)) };
 }
 
 test('Context history follows the whole function, including a deletion, without the adjacent edit', async t => {
@@ -56,14 +56,55 @@ test('Context blame identifies each hovered line independently of the latest fun
   const git = await openContextGit(f.file, f.text, 'utf8', t.signal);
   assert.ok(git && git !== 'changed');
   const lines = await git.blame(2, 4);
-  assert.deepEqual(lines.map(c => c.hash), [f.first, f.edit, f.first]);
+  assert.deepEqual(lines.map(c => c === 'uncommitted' ? c : c.hash), [f.first, f.edit, f.first]);
+  assert.ok(lines[1] !== 'uncommitted');
   assert.equal(lines[1].subject, '값 변경');
   assert.equal(lines[1].author, 'J Lee');
 });
 
-test('Context refuses mismatched source offsets and omits controls for untracked files', async t => {
+test('Context maps shifted previews to the committed function and keeps mixed line attribution', async t => {
   const f = fixture(t);
-  assert.equal(await openContextGit(f.file, '\n' + f.text, 'utf8', t.signal), 'changed');
+  const current = ('// local\n\n' + f.text).replace('  return 2;', '  check();\n  return 2;');
+  const git = await openContextGit(f.file, current.replace(/\n/g, '\r\n'), 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  assert.equal((await git.history(3, 7, 0, 1))[0].hash, f.deletion);
+  assert.equal((await git.history(3, 7, 1, 1))[0].hash, f.edit);
+  assert.equal(await git.initialHash(3, 7), f.first);
+  assert.match(await git.diff(3, 7, 0, f.deletion), /^-  debug\(\);/m);
+  const lines = await git.blame(4, 7);
+  assert.deepEqual(lines.map(c => c === 'uncommitted' ? c : c.hash), [f.first, 'uncommitted', f.edit, f.first]);
+  assert.deepEqual(await git.blame(1, 2), ['uncommitted', 'uncommitted']);
+});
+
+test('Context compares the preview with HEAD including staged edits, unsaved replacements and deletions', async t => {
+  const f = fixture(t);
+  const staged = f.text.replace('return 2;', 'return 4;');
+  writeFileSync(f.file, staged);
+  f.run('add', '.');
+  const changes = staged.replace('return 3;', 'return 5;');
+  const git = await openContextGit(f.file, changes, 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  const lines = await git.blame(1, 5);
+  assert.deepEqual(lines.map(c => c === 'uncommitted' ? c : c.hash), [f.first, f.first, 'uncommitted', f.first, 'uncommitted']);
+  assert.equal((await git.history(1, 4, 0, 1))[0].hash, f.deletion);
+  const removed = await openContextGit(f.file, f.text.replace('  return 2;\n', ''), 'utf8', t.signal);
+  assert.ok(removed && removed !== 'changed');
+  const after = await removed.blame(2, 4);
+  assert.deepEqual(after.map(c => c === 'uncommitted' ? c : c.subject), ['Create task', 'Create task', 'Unrelated edit']);
+  assert.equal((await removed.history(1, 3, 0, 1))[0].hash, f.deletion);
+  assert.equal(f.run('diff', '--cached', '--name-only'), f.run('ls-files'));
+  assert.equal(f.run('diff'), '');
+});
+
+test('Context keeps existing history after an adjacent edit and never borrows it for an inserted function', async t => {
+  const f = fixture(t);
+  const current = 'int added(void) { return 8; }\n' + f.text.replace('return 3', 'return 9');
+  const git = await openContextGit(f.file, current, 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  assert.deepEqual(await git.history(1, 1, 0, 1), []);
+  assert.equal(await git.initialHash(1, 1), undefined);
+  assert.deepEqual(await git.blame(1, 1), ['uncommitted']);
+  assert.equal((await git.history(2, 5, 0, 1))[0].hash, f.deletion);
   assert.equal(await openContextGit(f.file + '.new', f.text, 'utf8', t.signal), undefined);
 });
 
