@@ -329,11 +329,32 @@ export class RelationView implements vscode.Disposable {
     try { return await this.workspace.navigate(index, operation); }
     catch (error) { console.warn('Dynsight navigation query failed', error); return undefined; }
   }
+  private updateEditorStatus() {
+    this.state.status = this.workspace.status;
+    const activeUri = this.lastEditor?.document.uri.toString();
+    if (activeUri) {
+      const linked = this.workspace.isLinkedSource?.(activeUri);
+      const membership = this.workspace.buildProfile && this.workspace.buildMembership(activeUri);
+      if (membership === 'unknown' || membership === 'excluded')
+        this.state.status += ' · Basic navigation: build membership ' + membership;
+      else {
+        if (linked) this.state.status += ' · Linked via MAP';
+        if (membership && !this.workspace.skipInactive) this.state.status += ' · All preprocessing branches shown';
+      }
+    }
+  }
   async track(editor: vscode.TextEditor | undefined, explicit = false) {
     const tracking = !this.state.locked && (!this.openingSource || explicit);
     const request = tracking ? ++this.selectionRequest : this.selectionRequest;
     if (this.disposed || !this.workspace.foreground || !editor || !/\.[ch]$/i.test(editor.document.uri.path)) return false;
+    const switched = this.lastEditor?.document.uri.toString() !== editor.document.uri.toString();
     this.lastEditor = editor;
+    // A blank line, a pinned root or an unchanged selection can bypass refresh.
+    if (switched) {
+      const previous = this.state.status;
+      this.updateEditorStatus();
+      if (previous !== this.state.status) this.publish();
+    }
     if (!tracking) return false;
     this.pendingTrack = false;
     const position = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
@@ -408,13 +429,7 @@ export class RelationView implements vscode.Disposable {
     this.state.diagnostics = this.workspace.diagnostics;
     if (this.root || this.callbackFocus || this.state.candidates.length) this.state.unresolvedType = undefined;
     this.state.skipInactive = this.workspace.skipInactive;
-    this.state.status = this.workspace.status;
-    const activeUri=this.lastEditor?.document.uri.toString();
-    if(activeUri&&this.workspace.buildProfile){
-      const membership=this.workspace.buildMembership(activeUri);
-      if(membership==='unknown'||membership==='excluded')this.state.status+=' · Basic navigation: build membership '+membership;
-      else if(!this.workspace.skipInactive)this.state.status+=' · All preprocessing branches shown';
-    }
+    this.updateEditorStatus();
     this.state.buildStatus = this.workspace.buildStatus && { ...this.workspace.buildStatus, selected: !!this.workspace.buildProfile };
     this.state.fileCount = new Set(files.map(file=>file.uri)).size;
     this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);

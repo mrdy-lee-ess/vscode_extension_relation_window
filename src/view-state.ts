@@ -3,6 +3,7 @@ import { SyntaxToken } from './syntax';
 import { Diagnostics } from './diagnostics';
 import type { SlotSummary } from './relation-slots';
 import type { LinkMapStatus } from './link-map';
+import type { BuildStatus } from './workspace';
 
 export function isCallSite(site: GraphNode['sites'][number]) {
   return site.kind === 'call' && !site.argument && !site.access;
@@ -31,7 +32,7 @@ export interface ViewState {
   unresolvedType?: Pick<CType, 'name' | 'tag'>;
   callback?: CallbackTargets;
   callbackDiagnostics?: CallbackDiagnostic[];
-  buildStatus?: {label:string;state:'discovering'|'ready'|'partial'|'error';candidates:number;resolved:number;unresolved:number;selected?:boolean};
+  buildStatus?: BuildStatus & { selected?: boolean };
   linkMaps?: LinkMapStatus;
   buildMatch?: string;
   status: string; fileCount: number; issues: string[]; issueCount?: number;

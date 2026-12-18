@@ -750,6 +750,72 @@ test('ordinary include guards do not create exponential undefined macro alternat
   assert.ok([...index.files.values()].every(file => !file.issues.some(issue => /alternative limit/.test(issue))));
 });
 
+test('negated defined header guards skip the prefix but retain the postlude', () => {
+  for (const directive of ['#if !defined CFG_H', '#if !defined(CFG_H)', '# if (! defined (CFG_H)) /* guard */', '#if !(defined CFG_H)']) {
+    const source = '#include "cfg.h"\n#undef PICK\n#define PICK() replacement()\n#undef TAIL\n#include "cfg.h"\n' +
+      'void run(void){PICK();TAIL();}';
+    const header = directive + '\n#define CFG_H\n#define PICK() original()\n#endif\n#define TAIL() last()\n';
+    const index = project({'main.c': source, 'cfg.h': header});
+    assert.deepEqual(calls(index).map(group => group.name).sort(), ['last', 'replacement'], directive);
+  }
+});
+
+test('only the outer header guard is stripped when a nested condition has the same spelling', () => {
+  const header = '#if !defined H\n#define H\n#define PICK() first()\n#if !defined H\n#define PICK() other()\n#endif\n#endif\n';
+  const index = project({'main.c': '#include "cfg.h"\nvoid run(void){PICK();}', 'cfg.h': header});
+  assert.ok(calls(index).some(g => g.name === 'first'));
+  assert.ok(calls(index).filter(g => g.name === 'other').every(g => g.sites.every(site => site.conditions.length)));
+});
+
+test('compound guard expressions and alternate bodies remain conditional', () => {
+  for (const text of ['#if !defined CFG_H && FEATURE\n#define CFG_H\n#endif',
+    '#if !defined(CFG_H)\n#define CFG_H\n#else\n#define EXTRA\n#endif',
+    '#if !defined(OTHER)\n#define CFG_H\n#endif']) {
+    assert.equal(analyzer.analyze('file:///demo/cfg.h', text).guard, undefined, text);
+  }
+});
+
+test('a guard established on the current branch survives nested repeats without exhausting the event budget', () => {
+  const body = Array.from({length: 96}, (_, n) => `#if OPT_${n}\n#define KEY_${n} 1\n#endif\n`).join('');
+  const source = '#ifdef FEATURE\n#include "cfg.h"\n#undef PICK\n#define PICK() replacement()\n#if INNER\n' +
+    '#include "cfg.h"\n'.repeat(420) + '#endif\n#endif\nvoid run(void){PICK();}';
+  const index = project({'main.c': source, 'cfg.h': '#ifndef CFG_H\n#define CFG_H\n#define PICK() stale()\n' + body + '#endif\n'});
+  const file = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(file.issues.filter(issue => /Macro .*limit/.test(issue)), []);
+  assert.deepEqual(calls(index).map(g => g.name).filter(name => name !== 'PICK'), ['replacement']);
+});
+
+test('a conditional guard does not suppress the other branch or reentry after a nested undef', () => {
+  const header = '#if !defined CFG_H\n#define CFG_H\n#undef PICK\n#define PICK() from_header()\n#endif\n';
+  for (const reset of ['#else', '#include "reset.h"']) {
+    const source = '#ifdef FEATURE\n#include "cfg.h"\n#undef PICK\n#define PICK() local()\n' + reset +
+      '\n#include "cfg.h"\n#endif\nvoid run(void){PICK();}';
+    const index = project({'main.c': source, 'cfg.h': header, 'reset.h': '#if RESET\n# undef CFG_H // reopen\n#endif\n'});
+    assert.deepEqual(calls(index).map(g => g.name).filter(name => name !== 'PICK').sort(), ['from_header', 'local'], reset);
+  }
+});
+
+test('guard proofs distinguish conditions that differ after a line continuation', () => {
+  for (const newline of ['\n', '\r\n']) {
+    const include = (flag: string) => '#if FEATURE && \\' + newline + flag + '\n#include "cfg.h"\n#endif\n';
+    const source = include('A') + '#undef PICK\n#define PICK() local()\n' + include('B') + 'void run(void){PICK();}';
+    const header = '#if !defined \\' + newline + '(CFG_H)\n#define CFG_H\n#undef PICK\n#define PICK() from_header()\n#endif\n';
+    const index = project({'main.c': source, 'cfg.h': header});
+    assert.deepEqual(calls(index).map(g => g.name).sort(), ['from_header', 'local']);
+  }
+});
+
+test('joined header candidates preserve a defined guard unless a candidate can undefine it', () => {
+  const filler = Array.from({length: 1025}, (_, n) => `#define FILL_${n} 1\n`).join('');
+  const source = '#include "cfg.h"\n#include <board.h>\n#undef PICK\n#define PICK() local()\n#include "cfg.h"\nvoid run(void){PICK();}';
+  for (const reset of [false, true]) {
+    const index = project({'main.c': source, 'cfg.h': '#ifndef CFG_H\n#define CFG_H\n#define PICK() from_header()\n#endif\n',
+      'a/board.h': filler + '#include "../cfg.h"\n', 'b/board.h': reset ? '#undef CFG_H\n' : ''});
+    assert.deepEqual(calls(index).map(g => g.name).filter(name => name !== 'PICK').sort(),
+      reset ? ['from_header', 'local'] : ['local']);
+  }
+});
+
 test('a guarded header prefix is included once while its unguarded postlude runs again', () => {
   const header = '#ifndef CFG_H\n#define CFG_H\n#if BOARD\n#define PICK() first()\n#else\n#define PICK() second()\n#endif\n#endif\n#undef TAIL\n#define TAIL() last()\n';
   const source = '#include "cfg.h"\n' + '#include "cfg.h"\n'.repeat(12) +
@@ -771,6 +837,8 @@ test('a matching guard condition in the postlude is not stripped with the guarde
 for(const [label,reset,expected] of [
   ['conditional reset','#if RESET\n#undef CFG_H\n#endif\n',['first','second']],
   ['unconditional reset','#undef CFG_H\n',['first']],
+  ['spaced reset with line comment','# undef CFG_H // reopen\n',['first']],
+  ['continued reset with line comment','# undef CFG_\\\r\nH // reopen\r\n',['first']],
   ['reset then unconditional definition','#if RESET\n#undef CFG_H\n#endif\n#define CFG_H\n',['second']],
   ['definition of an already active guard','#if RESET\n#define CFG_H\n#endif\n',['second']],
   ['no reset','',['second']]
@@ -879,6 +947,37 @@ test('guarded register blocks do not tokenize unused bodies for each translation
   for (const file of analyzer.expand([device, ...files]).slice(1))
     assert.ok(file.references.some(r => r.name === 'hit' && r.callKind === 'expanded'));
   assert.equal(reads, 0);
+});
+
+test('repeated unguarded conditional tables preserve ordered writes, token pasting and branch pairs', () => {
+  const table = '#include "config.h"\n' +
+    Array.from({length: 4096}, (_, n) => `#if OPT_${n}\n#define KEY_${n} 1\n#endif\n`).join('') +
+    '#undef A\n#undef B\n#if MODE\n#define A a\n#define B 1\n#else\n#define A b\n#define B 2\n#endif\n';
+  const source = '#include <external.h>\n#define PASTE_(a,b) a##b\n#define PASTE(a,b) PASTE_(a,b)\n' +
+    '#include "table.h"\n'.repeat(10) + '#undef A\n#define A local\nvoid first(void){PASTE(A,B)();}\n' +
+    '#include "table.h"\nvoid run(void){PASTE(A,B)();}';
+  const index = project({'main.c': source, 'table.h': table, 'config.h': '#pragma once\n'});
+  const file = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(file.issues.filter(issue => /Macro .*limit/.test(issue)), []);
+  assert.deepEqual(calls(index, 'first').map(g => g.name).sort(), ['local1', 'local2']);
+  assert.deepEqual(calls(index).map(g => g.name).sort(), ['a1', 'b2']);
+});
+
+test('a conditional table tail cannot re-enable an arm excluded before the last include', () => {
+  const table = '#if FEATURE\n#include <external.h>\n#else\n#define PICK() impossible()\n#endif\n' +
+    Array.from({length: 1024}, (_, n) => `#define KEY_${n} 1\n`).join('');
+  const source = '#define PICK() right()\n#if FEATURE\n#include "table.h"\n#endif\nvoid run(void){PICK();}';
+  assert.deepEqual(calls(project({'main.c': source, 'table.h': table})).map(g => g.name), ['right']);
+});
+
+test('deferred conditional tables still bound replay of a heavily written name', () => {
+  const source = '#include <external.h>\n' + '#include "table.h"\n'.repeat(40) + 'void run(void){PICK();}';
+  const table = '#if OPT\n' + '#undef PICK\n#define PICK() stale()\n'.repeat(512) + '#endif\n';
+  const main = analyzer.analyze('file:///demo/main.c', source);
+  const [result] = analyzer.expand([main, analyzer.analyze('file:///demo/table.h', table)]);
+  assert.ok(result.issues.some(issue => /Macro .*limit/.test(issue)));
+  assert.ok(result.references.some(r => r.kind === 'call' && r.name === 'PICK' && r.inference?.incomplete));
+  assert.ok(result.references.every(r => r.name !== 'stale'));
 });
 
 test('a large register block keeps later definitions and token-pasted callees', async () => {

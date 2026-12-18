@@ -59,7 +59,7 @@ test('indexed lookup bounds replay per name and discards an incomplete prefix', 
   const lookup = environment(events, issues);
   assert.deepEqual(lookup('ID', 8), []);
   assert.deepEqual(lookup('ID', 8), []);
-  assert.deepEqual([...issues], ['Macro include/event limit reached']);
+  assert.deepEqual([...issues], ['Macro definition candidate limit reached (40,000 events per name)']);
   assert.equal(reads, 5);
 });
 
@@ -89,7 +89,7 @@ test('repeated candidate headers cannot hide excess writes to a token-pasted nam
   const raw = parser.analyze('file:///demo/main.c', '#include <board.h>\n'.repeat(626) +
     '#define MAKE(a,b) a##b\nvoid run(void){ MAKE(PI,CK)(); }');
   const [result] = parser.expand([raw, header('first'), header('second')]);
-  assert.ok(result.issues.includes('Macro include/event limit reached'));
+  assert.ok(result.issues.includes('Macro definition candidate limit reached (40,000 events per name)'));
   assert.ok(result.references.some(ref => ref.kind === 'call' && ref.inference?.incomplete));
   assert.ok(!result.references.some(ref => ref.callKind === 'expanded'));
 });
@@ -314,6 +314,23 @@ test('indexed macro lookup visits only the header ranges that actually write the
   assert.equal(reads, 1);
 });
 
+test('repeated header ranges reach the replay limit without comparing every write to every inclusion', async () => {
+  const { environment } = await import('../src/project-analysis');
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const file = parser.analyze('file:///table.h', '#undef PICK\n'.repeat(1024));
+  const directives = file.preprocessor!;
+  let reads = 0;
+  const writes = directives.map((directive, position) => ({ file, directive, get position() { reads++; return position; } }));
+  const events = Array.from({length: 256}, (_, offset) => ({
+    offset, value: directives[0], block: {file, start: 0, end: directives.length}, lookup: () => directives
+  }));
+  const issues = new Set<string>();
+  const lookup = environment(events, issues, false, new Map([['PICK', writes]]));
+  assert.deepEqual(lookup('PICK', events.length), []);
+  assert.ok([...issues].some(issue => issue.includes('candidate limit')));
+  assert.ok(reads < 16 * (events.length + writes.length), 'read ' + reads + ' write positions');
+});
+
 test('argument scanning keeps used formals while leaving unrelated function bodies paged out', async t => {
   const { WorkerReferences } = await import('../src/worker-references');
   const { FunctionArguments } = await import('../src/function-arguments');
@@ -515,4 +532,16 @@ test('a macro between for-loop semicolons stays a value expression', async () =>
   const [file] = parser.expand([caller, ...headers]);
   const names = file.references.filter(ref => ref.kind === 'call').map(ref => ref.name).sort();
   assert.deepEqual(names, ['advance', 'left', 'right', 'setup']);
+});
+
+test('macro expansion identifies the exhausted token budget independently of nesting', async () => {
+  const { MacroExpander } = await import('../src/macro-expansion');
+  const { tokenizeC, locationIn } = await import('../src/c-tokens');
+  const token = tokenizeC('a',locationIn('a','file:///unit.c'))[0];
+  const expander = new MacroExpander(() => []);
+  expander.expand(Array(40_001).fill(token));
+  assert.deepEqual([...expander.issues],['Macro expansion limit: 40,000 tokens']);
+  const nested = new MacroExpander(() => []);
+  nested.expand([token],32);
+  assert.deepEqual([...nested.issues],['Macro expansion limit: 32 nested expansions']);
 });

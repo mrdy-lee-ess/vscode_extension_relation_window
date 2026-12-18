@@ -90,7 +90,7 @@ export class MacroExpander {
       this.issues.add(macroMemoryLimit); return [{ tokens: input, changed: false, conditions: [], branches }];
     }
     if (nesting >= 32 || input.length > 40_000) {
-      this.issues.add('Macro expansion limit: 32 nested expansions or 40,000 tokens');
+      this.issues.add(nesting >= 32 ? 'Macro expansion limit: 32 nested expansions' : 'Macro expansion limit: 40,000 tokens');
       return [{ tokens: input.map(token => ({ ...token, unexpanded: true })), changed: false, conditions: [], branches }];
     }
     // No macro invocation spans a semicolon outside parentheses. Bound
@@ -138,7 +138,8 @@ export class MacroExpander {
         this.scans++;
         if (!passive) this.operations++;
         if (this.operations > 80_000 || variant.tokens.length > 40_000) {
-          this.issues.add('Macro expansion work/token limit reached; some calls remain unexpanded');
+          this.issues.add(variant.tokens.length > 40_000 ? 'Macro expansion limit: 40,000 tokens' :
+            'Macro expansion work limit reached (80,000 operations)');
           variant.tokens = variant.tokens.map((token, i) => i >= variant.index ? { ...token, unexpanded: true } : token); break;
         }
         if ((this.scans & 255) === 0 && this.shouldCancel?.()) {

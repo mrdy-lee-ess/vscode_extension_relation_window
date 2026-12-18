@@ -542,6 +542,36 @@ test('later, conditional and ambiguous headers cannot turn variables into functi
     assert.equal(analyzer.basic([file, header, other])[0].symbols.find(s => s.name === 'target')?.kind, 'variable');
   }
 });
+for (const placement of ['nested', 'postlude']) {
+  const guard = '#if !defined CFG_H\n#define CFG_H\n';
+  const repeat = (body: string) => {
+    const conditional = '#if !defined CFG_H\n' + body + '\n#endif\n';
+    return guard + (placement === 'nested' ? conditional + '#endif\n' : '#endif\n' + conditional);
+  };
+  test(`a ${placement} guard lookalike cannot make a public definition private`, () => {
+    const caller = parse('void target(void); void run(void){target();}');
+    const definition = parse('#include "cfg.h"\nvoid target(void){}', 'file:///demo/b.c');
+    for (const indirect of [false, true]) {
+      const prototype = 'static void target(void);';
+      const header = parse(repeat(indirect ? '#include "private.h"' : prototype), 'file:///demo/cfg.h');
+      const files = [caller, definition, header];
+      if (indirect) files.push(parse(prototype, 'file:///demo/private.h'));
+      const index = new RelationIndex();
+      analyzer.derive(files).forEach(file => index.update(file));
+      const run = index.symbolsNamed('run')[0];
+      assert.deepEqual(index.relations(run.id, 'callees').map(g => g.symbol?.id), [definition.symbols[0].id]);
+    }
+  });
+  test(`a ${placement} guard lookalike keeps direct and included typedefs conditional`, () => {
+    const caller = parse('#include "cfg.h"\nFn first; Other second;');
+    const header = parse(repeat('typedef void Fn(void);\n#include "types.h"'), 'file:///demo/cfg.h');
+    const types = parse('typedef void Other(void);', 'file:///demo/types.h');
+    for (const analyze of [analyzer.basic, analyzer.derive]) {
+      const [file] = analyze([caller, header, types]);
+      assert.deepEqual(file.symbols.map(s => s.kind), ['variable', 'variable']);
+    }
+  });
+}
 for (const selfContained of [true, false]) {
   test(`function typedef aliases follow ${selfContained ? 'nested' : 'preceding'} includes`, () => {
     const source = (selfContained ? '' : '#include "types.h"\n') + '#include "aliases.h"\n' +

@@ -94,7 +94,7 @@ export async function discoverBuildEntries(fs: BuildFileSystem, request: { rootU
     const name = decodeURIComponent(uri.split('/').pop()!);
     if (!explicit && !/^(?:GNUmakefile|[Mm]akefile|compile_commands\.json)$|\.(?:sh|bat|cmd)$/i.test(name)) return;
     const dialect = buildEntryDialect(uri);
-    result.entries.push({ id: fingerprintBuildInput([root, uri]), rootUri: root, entryUri: uri, cwdUri: dialect === 'make' || dialect === 'compilation-database' ? buildDirectory(uri) : root, dialect, args: [], evidence: [] });
+    result.entries.push({ id: fingerprintBuildInput([root, uri]), rootUri: root, entryUri: uri, cwdUri: dialect === 'make' || dialect === 'compilation-database' || dialect === 'make-output' ? buildDirectory(uri) : root, dialect, args: [], evidence: [] });
   };
   for (const directory of directories) {
     if (shouldCancel?.()) { result.issues.push({ code: 'cancelled', message: 'Build discovery cancelled' }); break; }

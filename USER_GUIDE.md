@@ -906,7 +906,13 @@ Open **Build** in the Relation footer to see the current linker MAP and optional
 - A MAP alone cannot identify a function pointer’s runtime target. If a graph check exceeds 2,048 objects or 16 MiB of dependency files in total, the graph keeps source-based candidates.
 - Unsaved or newer sources, ambiguous paths and missing evidence keep the file chooser available. Rebuild the project and use **Rescan**. Dynsight rechecks the match when the MAP or either dependency file changes. **Disable MAP** suspends matching and **Use automatic selection** restores it.
 
+**Linked via MAP** identifies a C file verified against the active MAP. **Build** shows verified source and linked symbol counts. A missing entry cannot prove exclusion. MAP evidence supplies no compiler flags and leaves confirmed exclusions from a complete compiler configuration in place. Check that both inputs describe the same build.
+
 You can also select an existing **compile_commands.json** using **Dynsight: Select Build Configuration**. Databases are discovered in the indexed sources' parent directories; choose a file manually for a separate build directory. Recorded C compile commands establish membership even if some preprocessing options remain unsupported. The database is read without running its commands. An incremental or stale database can omit files: absent files remain **build membership unknown**, not excluded. Select a current database produced for the same workspace and configuration; paths from another machine or project copy are not guessed or remapped. File changes and response-file changes invalidate the metadata cache. The supported format follows the [Clang compilation database specification](https://clang.llvm.org/docs/JSONCompilationDatabase.html).
+
+If static analysis stops at a dynamic shell expression or Make recipe, compare **extracted** commands with **usable** commands in **Build**. Usable commands match indexed sources and have explicit settings Dynsight can apply. Enable **Skip inactive branches** to apply them. A valid GCC `-fmacro-prefix-map=old=new` no longer blocks explicit options. Compiler defaults and final link coverage may remain uncertain.
+
+To use previously captured GNU Make output, save it as a UTF-8 `.log` or `.txt` in the compiler working directory. Select it explicitly through **Build → Choose compiler settings… → Choose build entry file…**. This replaces the current compiler selection. Dynsight reads single-line GCC or Diab commands with `-c` and one C source without executing them. Use a current compilation database for recursive builds, mixed working directories, shell expansions or response files.
 
 In **Diagnostics**, **Source parsing** covers source input and **Build preprocessing** covers headers and conditional macros for the selected compile commands. **Failed** counts source failures. If a later relation update fails, check **First budget hit** for the affected stage. Returning focus to VS Code leaves the failed update idle. Use **Update now**, change the source or rebuild to retry.
 
@@ -922,7 +928,9 @@ In WSL the pinned Linux engine limits the analysis worker’s JavaScript heap to
 
 On large projects, **Callback target limit** means that copying wide sets of possible targets across variables exhausted the graph's shared storage for extra candidates. Each value still has room for 64 candidates. Direct function arguments remain available. Inferred calls may omit targets and are marked as uncertain.
 
-If the saved analysis cache predates version 32, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
+**Analysis notices** distinguish header traversal limits, definition candidates per macro name and expanded token counts. Repeated headers with a proven guard can reuse the earlier visit. Conditional guard removal and repeated section mapping headers retain their individual conditions and order.
+
+If the saved analysis cache predates version 33, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
 
 **No usable C commands** means the chosen build provides no usable C command in the current scope. Dynsight suggests a compilation database discovered in the same workspace folder and waits for you to select it. Other JSON files do not enter the C/H index. When the only unknown options are GCC `nano.specs` or `nosys.specs`, Dynsight uses the explicit defines and include paths and marks the command as partial because driver defaults are unknown.
 

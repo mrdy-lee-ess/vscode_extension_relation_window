@@ -75,7 +75,7 @@ export async function activate(context: vscode.ExtensionContext) {
       clearTimeout(timer);
       if (workspace.foreground) timer = setTimeout(() => { void view.track(event.textEditor); }, 80);
     }),
-    vscode.window.onDidChangeActiveTextEditor(editor => { void view.track(editor); }),
+    vscode.window.onDidChangeActiveTextEditor(editor => { clearTimeout(timer); void view.track(editor); }),
     vscode.window.onDidChangeWindowState(state => view.setWindowFocused(state.focused)),
     { dispose: () => { clearTimeout(timer); clearTimeout(progressTimer); } });
   void workspace.ready.then(() => view.track(vscode.window.activeTextEditor));

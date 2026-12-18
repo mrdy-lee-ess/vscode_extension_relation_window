@@ -21,8 +21,8 @@ type StoredRecord = CachedAnalysis & {
 };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
-// Version 32 retains unevaluated function references in sizeof(f()).
-export const ANALYSIS_CACHE_VERSION = 32;
+// Version 33 changes conditional include guards and macro definition replay.
+export const ANALYSIS_CACHE_VERSION = 33;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
 export const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);

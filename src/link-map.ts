@@ -4,17 +4,21 @@ import type { GraphLinks, SymbolRecord } from './model';
 import { buildDirectory, canonicalBuildUri, resolveBuildUri } from './build-context';
 
 interface MapFile { uri: string; path: string; detail: string; valid: boolean }
-export interface LinkMapStatus { mode: string; active?: string; files: MapFile[]; scanning?: boolean; message?: string }
+export interface LinkMapStatus {
+  mode: string; active?: string; files: MapFile[]; scanning?: boolean; message?: string;
+  verifying?: boolean; linkedSources?: number; linkedSymbols?: number; verificationIssue?: string;
+}
 interface LinkMap {
   uri: string; root: string; mtime: number; output: string;
   symbols: Map<string, string>; objects: Set<string>; dependencies: Set<string>;
-  rules?: Promise<Rule[] | undefined>; generation?: number; sources?: Promise<Map<string, LinkedSource> | undefined>;
+  // A null result records an exhausted I/O budget until a build artifact changes.
+  rules?: Rule[] | null; generation?: number; sources?: Promise<Map<string, LinkedSource> | undefined>;
 }
 interface Rule { object: string; dep: string; path: string; mtime: number }
 interface LinkedSource { uri: string; rule: Rule; anchor?: LinkedSource }
 const basename = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const normalize = (path: string) => path.replace(/\\/g, '/').replace(/^\.\//, '');
-const mapLimit = 32, pathLimit = 20_000, sizeLimit = 16 * 1024 * 1024;
+const mapLimit = 32, pathLimit = 20_000, sizeLimit = 16 * 1024 * 1024, objectLimit = 2048;
 const ignoredMap = /\/(?:node_modules|\.git|\.vscode-test)\/|\.(?:[cm]?[jt]sx?|css|wasm)\.map$/i;
 
 // GNU ld lists discarded sections and archive references before the live link map.
@@ -47,7 +51,7 @@ function parseMap(text: string, uri: string, root: string, mtime: number): LinkM
 }
 
 // Resolve only sibling build artifacts. Never open source paths supplied by a MAP or .d file.
-async function dependency(map: LinkMap, object: string, budget: { bytes: number }) {
+async function dependency(map: LinkMap, object: string, budget: { bytes: number }, current: () => boolean) {
   const prefix = map.output.slice(0, map.output.lastIndexOf('/') + 1);
   if (!object.startsWith(prefix)) return;
   const relative = object.slice(prefix.length);
@@ -57,7 +61,7 @@ async function dependency(map: LinkMap, object: string, budget: { bytes: number 
   const dep = vscode.Uri.parse(file);
   map.dependencies.add(dep.toString());
   const stat = await vscode.workspace.fs.stat(dep);
-  if (stat.size > 1024 * 1024 || stat.mtime > map.mtime || (budget.bytes += stat.size) > sizeLimit) return;
+  if (!current() || stat.size > 1024 * 1024 || stat.mtime > map.mtime || (budget.bytes += stat.size) > sizeLimit) return;
   const text = Buffer.from(await vscode.workspace.fs.readFile(dep)).toString('utf8').replace(/\\\r?\n/g, ' ');
   const rule = /^(.+?):\s+((?:\\ |[^\s])+)/.exec(text);
   if (!rule || normalize(rule[1].replace(/\\ /g, ' ')) !== object) return;
@@ -66,24 +70,27 @@ async function dependency(map: LinkMap, object: string, budget: { bytes: number 
 }
 
 // Bound concurrent workspace I/O and preserve linker order even if reads finish out of order.
-async function collect<T, R>(items: T[], visit: (item: T) => Promise<R | undefined>) {
+async function collect<T, R>(items: T[], current: () => boolean, visit: (item: T) => Promise<R | undefined>) {
   const values: R[] = [];
   for (let i = 0; i < items.length; i += 16) {
+    if (!current()) return;
     const batch = await Promise.allSettled(items.slice(i, i + 16).map(visit));
     for (const result of batch) if (result.status === 'fulfilled' && result.value !== undefined) values.push(result.value);
   }
   return values;
 }
-async function readRules(map: LinkMap, objects: Set<string>) {
-  if (objects.size > 2048) return;
+async function readRules(map: LinkMap, objects: Set<string>, current: () => boolean) {
+  if (objects.size > objectLimit) return null;
   const budget = { bytes:0 };
-  const rules = await collect([...objects], object => dependency(map, object, budget));
-  if (budget.bytes <= sizeLimit) return rules;
+  const rules = await collect([...objects], current, object => dependency(map, object, budget, current));
+  return budget.bytes <= sizeLimit ? rules : null;
 }
 
-async function linkSources(map: LinkMap, uris: string[], direct?: Set<string>) {
-  const cachedRules = !direct && !!map.rules;
-  const rules = await (direct ? readRules(map, direct) : map.rules ??= readRules(map, map.objects));
+async function linkSources(map: LinkMap, uris: string[], current: () => boolean, direct?: Set<string>) {
+  const cachedRules = direct ? undefined : map.rules;
+  const rules = cachedRules === undefined ? await readRules(map, direct ?? map.objects, current) : cachedRules;
+  if (!current()) return;
+  if (!direct) map.rules = rules;
   if (!rules) return;
   const sources = new Map<string, { uri:string; local:string }[]>();
   for (const uri of uris) {
@@ -130,11 +137,13 @@ async function linkSources(map: LinkMap, uris: string[], direct?: Set<string>) {
     if (matches?.length === 1 && matches[0].local === root.directory + rule.path)
       linked.set(rule.object, { uri:matches[0].uri, rule, anchor:root.anchor });
   }
-  const fresh = new Set(await collect([...linked.values()], async source => {
+  const fresh = new Set(await collect([...linked.values()], current, async source => {
     if ((await vscode.workspace.fs.stat(vscode.Uri.parse(source.uri))).mtime > source.rule.mtime) return;
+    if (!current()) return;
     if (cachedRules && (await vscode.workspace.fs.stat(vscode.Uri.parse(source.rule.dep))).mtime !== source.rule.mtime) return;
     return source;
   }));
+  if (!current()) return;
   for (const [object, source] of linked)
     if (!fresh.has(source) || source.anchor && !fresh.has(source.anchor)) linked.delete(object);
   return linked;
@@ -144,12 +153,16 @@ const storageKey = 'linkMap-v1';
 export function registerLinkMaps(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
   let mode = context.workspaceState.get<string>(storageKey) ?? 'auto';
   let status: LinkMapStatus = { mode, files: [], scanning: true }, active: LinkMap | undefined;
-  let revision = 0, disposed = false, timer: ReturnType<typeof setTimeout> | undefined;
+  let revision = 0, observedGeneration = workspace.generation, disposed = false, timer: ReturnType<typeof setTimeout> | undefined;
+  function clearActive() {
+    clearTimeout(timer);
+    active = undefined;
+    workspace.setLinkedSources?.(new Set());
+  }
   async function scan() {
     if (disposed) return;
-    clearTimeout(timer);
+    clearActive();
     const epoch = ++revision;
-    active = undefined;
     if (mode === 'off') {
       status = { mode, files: [], message: 'MAP matching is off.' }; workspace.changed.fire(); return;
     }
@@ -195,8 +208,10 @@ export function registerLinkMaps(context: vscode.ExtensionContext, workspace: Wo
     } catch (error) { found = undefined; message = `MAP discovery failed. ${String(error)}`; }
     if (disposed || epoch !== revision) return;
     active = found;
-    status = { mode, files, active: active?.uri, message };
+    observedGeneration = workspace.generation;
+    status = { mode, files, active: active?.uri, message, verifying:!!active };
     workspace.changed.fire();
+    if (active) await verifyMembership(active);
   }
   async function select(value: string) {
     if (value === 'browse') {
@@ -207,28 +222,62 @@ export function registerLinkMaps(context: vscode.ExtensionContext, workspace: Wo
       }
       value = file.toString();
     } else if (value !== 'auto' && value !== 'off' && !status.files.some(f => f.valid && f.uri === value)) return;
+    if (disposed) return;
     mode = value;
-    await context.workspaceState.update(storageKey, mode);
-    await scan();
+    await Promise.all([context.workspaceState.update(storageKey, mode), scan()]);
   }
+  // A superseded scan may still be waiting for its current batch. Queue the
+  // next scan behind it so generations and MAP selections share the I/O bound.
+  let reads = Promise.resolve();
   async function verified(map: LinkMap, caller?: string, target?: string) {
     const generation = workspace.generation;
     if (map.generation !== generation) { map.generation = generation; map.sources = undefined; }
-    const pending = map.sources ??= linkSources(map, workspace.buildSourceUris);
+    const isCurrent = (): boolean => !disposed && active === map && pending === map.sources && generation === workspace.generation;
+    function load(direct?: Set<string>) {
+      const next = reads.then(() => isCurrent() ? linkSources(map, workspace.buildSourceUris, isCurrent, direct) : undefined);
+      reads = next.then(() => {}, () => {});
+      return next;
+    }
+    const pending = map.sources ??= load();
     let linked = await pending;
+    if (!isCurrent()) return;
     // Beyond the graph budget, retain the two-object editor lookup with explicit source paths only.
     if (!linked && caller && target) {
       const name = decodeURIComponent(basename(caller)).replace(/\.c$/i, '.o');
       const callers = [...map.objects].filter(path => basename(path) === name);
-      if (callers.length === 1) linked = await linkSources(map, workspace.buildSourceUris, new Set([callers[0], target]));
+      if (callers.length === 1) linked = await load(new Set([callers[0], target]));
     }
-    if (!linked) return;
-    const current = await vscode.workspace.fs.stat(vscode.Uri.parse(map.uri));
-    if (disposed || active !== map || pending !== map.sources || generation !== workspace.generation || current.mtime !== map.mtime) return;
+    if (!linked || !isCurrent()) return;
+    const current = await Promise.resolve(vscode.workspace.fs.stat(vscode.Uri.parse(map.uri))).catch(() => undefined);
+    if (!isCurrent()) return;
+    if (current?.mtime !== map.mtime) {
+      if (status.linkedSources) schedule();
+      return;
+    }
     const dirty = new Set(vscode.workspace.textDocuments.filter(doc => doc.isDirty).map(doc => doc.uri.toString()));
     if (dirty.has(map.uri)) return;
     const clean = (source: LinkedSource) => !dirty.has(source.uri) && !dirty.has(source.rule.dep);
     return new Map([...linked].filter(([,source]) => clean(source) && (!source.anchor || clean(source.anchor))));
+  }
+  // A .text section and its up-to-date .d file are positive evidence only.
+  // Other files may have compiled without contributing a live text section.
+  async function verifyMembership(map: LinkMap) {
+    const before = status;
+    const linked = await verified(map).catch(() => undefined);
+    if (disposed || active !== map || before !== status) return;
+    const sources = new Set<string>();
+    let linkedSymbols = 0;
+    if (linked) {
+      for (const source of linked.values()) sources.add(source.uri);
+      for (const object of map.symbols.values()) if (linked.has(object)) linkedSymbols++;
+    }
+    let verificationIssue: string | undefined;
+    if (map.objects.size > objectLimit) verificationIssue = 'MAP object limit reached.';
+    else if (!linked) verificationIssue = 'MAP verification unavailable. Check for unsaved changes or stale build files.';
+    else if (linked.size < map.objects.size) verificationIssue = `Verified .d and C source matches for ${linked.size} of ${map.objects.size} objects.`;
+    workspace.setLinkedSources?.(sources);
+    status = { ...status, verifying:false, linkedSources:sources.size, linkedSymbols, verificationIssue };
+    workspace.changed.fire();
   }
   async function graphLinks(): Promise<GraphLinks | undefined> {
     const map = active;
@@ -248,8 +297,14 @@ export function registerLinkMaps(context: vscode.ExtensionContext, workspace: Wo
         !candidates.every(s => s.definition && s.kind === 'function' && s.storage === 'global' && s.name === candidates[0].name)) return;
     const object = map.symbols.get(candidates[0].name);
     if (!object) return { message: 'No unique linked object for this call. Select a definition.' };
+    // Publishing verification counts changes the status without changing the evidence.
+    const before = revision;
+    const current = () => active === map && revision === before;
+    function revokeStaleEvidence() {
+      if (current() && (status.linkedSources || status.verifying)) invalidate();
+    }
     try {
-      const before = status, linked = await verified(map, caller, object);
+      const linked = await verified(map, caller, object);
       const from = linked && [...linked.values()].find(source => source.uri === caller), to = linked?.get(object);
       const matches = candidates.filter(s => s.location.uri === to?.uri);
       if (!from || !to || matches.length !== 1) return { message: 'Cannot verify both sources from .d files. MAP may be stale. Select a definition.' };
@@ -258,24 +313,38 @@ export function registerLinkMaps(context: vscode.ExtensionContext, workspace: Wo
         const [file, dep] = await Promise.all([source.uri, source.rule.dep].map(uri => vscode.workspace.fs.stat(vscode.Uri.parse(uri))));
         return dep.mtime === source.rule.mtime && file.mtime <= dep.mtime;
       }));
-      if (!checks.every(Boolean) || status !== before || map.generation !== workspace.generation)
+      if (!checks.every(Boolean) || !current() || map.generation !== workspace.generation) {
+        revokeStaleEvidence();
         return { message: 'MAP may be stale. Save, rebuild the project and rescan.' };
+      }
       const location = vscode.workspace.asRelativePath(vscode.Uri.parse(to.uri));
       return { symbol: matches[0], message: `${decodeURIComponent(basename(map.uri))} · ${candidates.length} definitions → 1 linked · ${location}:${matches[0].location.line + 1}` };
     }
-    catch { return { message: 'MAP or .d files unavailable. Rebuild or select a definition.' }; }
+    catch {
+      revokeStaleEvidence();
+      return { message: 'MAP or .d files unavailable. Rebuild or select a definition.' };
+    }
   }
   function schedule(uri?: vscode.Uri) {
-    if (mode === 'off' || (uri && ignoredMap.test(uri.path))) return;
-    revision++; active = undefined;
+    if (disposed || mode === 'off' || (uri && ignoredMap.test(uri.path))) return;
+    revision++; clearActive();
     if (!status.scanning) { status = { mode, files: [], scanning:true }; workspace.changed.fire(); }
-    clearTimeout(timer); timer = setTimeout(scan, 400);
+    timer = setTimeout(scan, 400);
   }
   const watcher = vscode.workspace.createFileSystemWatcher('**/*.[mM][aA][pP]');
   function invalidate(reason?: string) {
-    if (!active?.sources) return;
-    if (reason !== 'editor-change') active.sources = undefined;
-    status = { ...status }; workspace.changed.fire();
+    const map = active;
+    if (!map) return;
+    revision++;
+    observedGeneration = workspace.generation;
+    if (reason !== 'editor-change') map.sources = undefined;
+    // Clear the old evidence synchronously, coalescing rebuilds and editor bursts.
+    const notify = !status.verifying;
+    status = { mode, active:map.uri, files:status.files, verifying:true };
+    workspace.setLinkedSources?.(new Set());
+    clearTimeout(timer);
+    timer = setTimeout(() => void verifyMembership(map), 150);
+    if (notify) workspace.changed.fire();
   }
   function recheck(uri: vscode.Uri) {
     if (!active?.dependencies.has(uri.toString())) return;
@@ -286,14 +355,31 @@ export function registerLinkMaps(context: vscode.ExtensionContext, workspace: Wo
     watcher, watcher.onDidCreate(schedule), watcher.onDidChange(schedule), watcher.onDidDelete(schedule),
     vscode.workspace.onDidChangeWorkspaceFolders(() => schedule())];
   if (workspace.sourceChanged) subscriptions.push(workspace.sourceChanged.event(invalidate));
-  if (vscode.workspace.onDidChangeTextDocument) subscriptions.push(vscode.workspace.onDidChangeTextDocument(({ document }) => {
+  if (workspace.changed.event) subscriptions.push(workspace.changed.event(() => {
+    if (active && observedGeneration !== workspace.generation) invalidate();
+  }));
+  function editorChanged(document: vscode.TextDocument, edited = false) {
     const uri = document.uri.toString();
     if (active?.uri === uri || (document.isDirty && active?.dependencies.has(uri))) invalidate('editor-change');
+    // A restored editor or a dirty-state change can arrive without the source index's edit event.
+    else if (!edited && active && uri.startsWith(active.root + '/') && /\.c$/i.test(uri)) invalidate(document.isDirty ? 'editor-change' : undefined);
     else if (!document.isDirty) recheck(document.uri);
+  }
+  if (vscode.workspace.onDidChangeTextDocument) subscriptions.push(vscode.workspace.onDidChangeTextDocument(event =>
+    editorChanged(event.document, !!event.contentChanges?.length)));
+  if (vscode.workspace.onDidOpenTextDocument) subscriptions.push(vscode.workspace.onDidOpenTextDocument(document => {
+    if (document.isDirty) editorChanged(document);
   }));
-  if (vscode.workspace.onDidSaveTextDocument) subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => recheck(document.uri)));
+  if (vscode.workspace.onDidSaveTextDocument) subscriptions.push(vscode.workspace.onDidSaveTextDocument(document => {
+    if (active?.uri === document.uri.toString()) schedule();
+    else recheck(document.uri);
+  }));
+  if (vscode.workspace.onDidCloseTextDocument) subscriptions.push(vscode.workspace.onDidCloseTextDocument(document => {
+    if (active?.uri === document.uri.toString()) invalidate();
+    else recheck(document.uri);
+  }));
   const service = { get status() { return status; }, ready:workspace.ready.then(scan), scan, match, graphLinks, select,
-    dispose() { disposed = true; clearTimeout(timer); subscriptions.forEach(s => s.dispose()); } };
+    dispose() { disposed = true; clearActive(); status = { mode, files:[] }; subscriptions.forEach(s => s.dispose()); } };
   context.subscriptions.push(service);
   return service;
 }

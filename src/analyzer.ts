@@ -12,11 +12,24 @@ import { clearPointerCache, inferPointerCalls } from './pointer-targets';
 import { suggestPartialCallbacks } from './partial-callbacks';
 import { suggestExplicitCallbacks } from './explicit-callbacks';
 import { locationIn, maskMacroComments, tokenizeC } from './c-tokens';
+import { hasNonGuardCondition } from './preprocessor-branches';
 import { initializerPreprocessor, InitializerRecovery } from './initializer-preprocessor';
 import { splitStatement, hasUnsupportedSyntax, literalCondition, inactiveSplitHeaders, normalizeGuardedBraces } from './split-statements';
 import { RelationIndex } from './relations';
 import { expandSignatures, Signature, signatureSource } from './signature-macros';
 import { FunctionArguments } from './function-arguments';
+
+function guardIdentifier(node: Node) {
+  if (node.type === 'preproc_ifdef' && node.child(0)?.type === '#ifndef') return node.childForFieldName('name')?.text;
+  if (node.type !== 'preproc_if') return;
+  let condition = node.childForFieldName('condition');
+  if (condition?.hasError) return;
+  while (condition?.type === 'parenthesized_expression') condition = condition.namedChild(0);
+  if (condition?.type !== 'unary_expression' || condition.childForFieldName('operator')?.type !== '!') return;
+  let argument = condition.childForFieldName('argument');
+  while (argument?.type === 'parenthesized_expression') argument = argument.namedChild(0);
+  if (argument?.type === 'preproc_defined') return argument.namedChildren.find(child => child.type === 'identifier')?.text;
+}
 
 export async function createAnalyzer(runtime: string, grammar: string) {
   await Parser.init({ locateFile: () => runtime });
@@ -135,6 +148,12 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     };
     const startOf = (node: Node) => mapped ? location(node).start : node.startIndex;
 
+    function conditionLabel(node: Node, expression = node.childForFieldName('condition') ?? node.childForFieldName('name')) {
+      // Branch identity must include operands on all continued lines.
+      const end = normalized.indexOf('\n', expression?.endIndex ?? node.startIndex);
+      return normalized.slice(node.startIndex, end < 0 ? node.endIndex : end).replace(/\\\r?\n/g, '').trim();
+    }
+
     // Tree-sitter searches from the root to find a parent. Share that lookup within this tree.
     const parents = new Map<number, Node | null>();
     function parentOf(node: Node) {
@@ -217,7 +236,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         const condition = node.childForFieldName('condition') ?? node.childForFieldName('name');
         const alternative = node.childForFieldName('alternative');
         const value = condition && ['preproc_if', 'preproc_elif'].includes(nodeType) ? literalCondition(condition) : undefined;
-        const label = node.text.slice(0, node.text.indexOf('\n')).trim();
+        const label = conditionLabel(node, condition);
         const branch = {key: `${uri}:${startOf(node)}`, value: true, condition: label};
         if (skipInactive && value === false) (file.inactive ??= []).push(range(condition!.endIndex, alternative?.startIndex ?? node.endIndex));
         if (skipInactive && value === true && alternative) (file.inactive ??= []).push(range(alternative.startIndex, split?.embeddedEndif ? split.shared.startIndex : alternative.endIndex));
@@ -260,10 +279,9 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       }
     }
     const top = tree.rootNode.namedChildren.filter(node => node.type !== 'comment');
-    const guard = top[0]?.type === 'preproc_ifdef' && top[0].text.startsWith('#ifndef') ? top[0] : undefined;
-    const guardName = guard?.childForFieldName('name')?.text;
+    const guard = top[0], guardName = guard && guardIdentifier(guard);
     if (guard && guardName && !guard.childForFieldName('alternative') && guard.namedChildren.some(node => node.type === 'preproc_def' && node.childForFieldName('name')?.text === guardName))
-      file.guard = { name: guardName, condition: guard.text.slice(0, guard.text.indexOf('\n')).trim(), ...(top.length > 1 ? {end:location(guard).end} : {}) };
+      file.guard = { name: guardName, condition: conditionLabel(guard), ...(top.length > 1 ? {end:location(guard).end} : {}) };
 
     function aggregateOwner(node: Node) {
       for (let parent = node.parent; parent; parent = parent.parent) {
@@ -327,9 +345,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       if (nodeType === 'preproc_include') {
         const path = node.childForFieldName('path')?.text;
         if (path) {
+          const start = startOf(node);
           file.includes.push(path.slice(1, -1));
-          (file.includeSites ??= []).push({ start: startOf(node), system: path.startsWith('<'),
-            conditional: !!conditions.get(node.id)?.some(c => c !== file.guard?.condition) });
+          (file.includeSites ??= []).push({ start, system: path.startsWith('<'),
+            conditional: hasNonGuardCondition(file.guard, start, conditions.get(node.id) ?? []) });
         }
         if (path?.startsWith('<')) (file.systemIncludes ??= []).push(path.slice(1, -1));
         if (path && /^['"<]/.test(path)) (file.preprocessor ??= []).push({ kind: 'include', location: location(node), conditions: conditions.get(node.id) ?? [], branches: branches.get(node.id), path: path.slice(1, -1), system: path.startsWith('<') });
@@ -345,8 +364,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
             macro: { name: symbol.name, location: symbol.location, body: node.childForFieldName('value')?.text ?? '', parameters, variadic, conditions: symbol.conditions, branches: branches.get(node.id) } });
         }
       }
-      if (nodeType === 'preproc_call' && node.childForFieldName('directive')?.text === '#undef')
-        (file.preprocessor ??= []).push({ kind: 'undef', name: node.childForFieldName('argument')?.text.trim() ?? '', location: location(node), conditions: conditions.get(node.id) ?? [], branches: branches.get(node.id) });
+      if (nodeType === 'preproc_call' && /^#\s*undef$/.test(node.childForFieldName('directive')?.text ?? '')) {
+        const name = node.childForFieldName('argument')?.text.replace(/\\\r?\n/g, '').split('//', 1)[0].trim();
+        if (name) (file.preprocessor ??= []).push({ kind: 'undef', name, location: location(node), conditions: conditions.get(node.id) ?? [], branches: branches.get(node.id) });
+      }
       if (nodeType === 'function_definition') {
         const declaration = node.childForFieldName('declarator');
         const name = declaration && declarator(declaration).name;
@@ -424,7 +445,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const events = context?.prepared.timeline ?? file.preprocessor!.map(value => ({ offset: value.location.start, value }));
       const guard = file.guard && !file.guard.end ? file.guard.condition : undefined;
       const visible = events.map(({offset, value}) => ({offset, value: {...value,
-        branches: value.branches?.filter(b => !b.includeGuard && (context || b.condition !== guard))
+        branches: value.branches?.filter((b, i) => !b.includeGuard && (context || i > 0 || b.condition !== guard))
       }}));
       const expanded = expandSignatures(parser, source, environment(visible, new Set()));
       if (expanded.length) {

@@ -1,12 +1,26 @@
+import { posix, win32 } from 'node:path';
 import { BuildEntry, BuildEvidence, BuildFileSystem, BuildProfile, buildDirectory, canonicalBuildUri, fingerprintBuildInput, normalizeCompileContext, resolveBuildUri, splitBuildWords } from './build-context';
 
 import { expandMake, makePattern, MakeVariable } from './build-make-expression';
 import { MAKE_EXTRACTION_VERSION, MakeStatement, parseMakefile } from './build-make-parser';
+import { compileArguments, readMakeOutput } from './build-output';
 import { readCompilationDatabase } from './build-compilation-database';
 type Variable = MakeVariable;
 interface Rule { targets: string[]; prerequisites: string[]; recipes: { text: string; evidence: BuildEvidence }[] }
 const unknown = '\u0000';
-const compilerValueOptions = new Set(['-D','-U','-I','-o','-x','-iquote','-isystem','-idirafter','-include','-imacros','-MF','-MT','-MQ']);
+const makeDefaults = { MAKE: 'make', CC: 'cc', CXX: 'g++', AR: 'ar', AS: 'as', LD: 'ld', CPP: '$(CC) -E' };
+function makePath(uri: string) {
+  const url = new URL(uri);
+  const host = url.protocol === 'file:' && url.host ? '//' + url.host : '';
+  return host + decodeURIComponent(url.pathname).replace(/^\/([a-z]:)(?:\/|$)/i, '$1/').replace(/\/+/g, '/');
+}
+function makeAbsolute(cwd: string, path: string) {
+  const base = makePath(cwd);
+  if (!/^(?:[a-z]:\/|\/\/)/i.test(base)) return posix.resolve(base, path);
+  // D:foo depends on the process's per-drive working directory.
+  if (/^[a-z]:(?![\\/])/i.test(path)) return;
+  return win32.resolve(base, path).replace(/\\/g, '/');
+}
 function logicalLines(text: string, continuation = '\\') {
   const physical=text.split(/\r?\n/), result:{text:string;line:number}[]=[];
   for(let line=0;line<physical.length;line++) {
@@ -17,6 +31,7 @@ function logicalLines(text: string, continuation = '\\') {
   return result;
 }
 export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: BuildEntry, sourceUris: readonly string[], environment: Record<string, string | undefined>): Promise<BuildProfile> {
+  if (entry.dialect === 'make-output') return readMakeOutput(fs, entry, sourceUris);
   if (entry.dialect === 'compilation-database') return readCompilationDatabase(fs, entry);
   const profile: BuildProfile = { id: entry.id, entry, fingerprint: '', units: [], coverage: 'partial', dependencies: [], relevantEnvironment: [], issues: [] };
   const readCache = new Map<string, string | undefined>(), dependencies = new Map<string, string>(), usedEnvironment = new Set<string>();
@@ -47,6 +62,7 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
   }
   function expand(text: string, variables: Map<string, Variable>, evidence: BuildEvidence, automatic: Record<string, string> = {}, cwd=entry.cwdUri, evaluate?: (text:string)=>Promise<void>): Promise<string> {
     return expandMake(text,variables,automatic,{step:()=>++operations<=20_000,issue:message=>issue(/limit|exceeds/.test(message)?'extraction-limited':'unsupported-expression',message,evidence),read:path=>read(resolveBuildUri(cwd,path),evidence),environment:name=>usedEnvironment.add(name),evaluate,
+      absolute:path=>makeAbsolute(cwd,path),
       wildcard:async pattern=>{
         const slash=pattern.lastIndexOf('/'),directory=pattern.slice(0,slash+1),name=pattern.slice(slash+1);
         if(/[*?[\]]/.test(directory)||/[\[\]]/.test(name)||++operations>20_000)return;
@@ -70,6 +86,8 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
   async function make(args: string[], cwd: string, env: Record<string, string | undefined>, chain: BuildEvidence[], depth: number) {
     if (depth > 32) { issue('extraction-limited', 'Recursive Make depth limit', chain.at(-1)); return; }
     const variables = envVariables(env), filenames: string[] = [], selected: string[] = [];
+    for (const [name, value] of Object.entries(makeDefaults))
+      if (!variables.has(name)) variables.set(name, { value, simple: false, origin: 'default' });
     for (let n = 0; n < args.length; n++) {
       const arg = args[n];
       if (arg === '-C' || arg === '--directory') { const value = args[++n]; if (value) cwd = resolveBuildUri(cwd, value); else issue('missing-option-value', 'Make directory missing', chain.at(-1)); }
@@ -80,6 +98,10 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
       else if (arg.startsWith('-')) { if (!/^(?:-j\d*|-s|--silent|--no-print-directory)$/.test(arg)) issue('unsupported-make-option', `Unresolved Make option ${arg}`, chain.at(-1)); }
       else selected.push(arg);
     }
+    if (selected.length && !variables.has('MAKECMDGOALS'))
+      variables.set('MAKECMDGOALS', { value: selected.join(' '), simple: true, origin: 'default' });
+    if (variables.get('CURDIR')?.origin !== 'command')
+      variables.set('CURDIR', { value: makePath(cwd), simple: true, origin: 'file' });
     for(const name of makeControls)if(variables.get(name)?.value.trim()) {
       if(variables.get(name)?.origin==='environment')usedEnvironment.add(name);
       issue('unsupported-make-environment',`Make control variable is not interpreted: ${name}`,chain.at(-1));
@@ -100,7 +122,12 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
     });
     async function assign(vs:Map<string,Variable>,name:string,operator:string,raw:string,evidence:BuildEvidence,exported=false,literal=false){
       const old=vs.get(name);if(old?.origin==='command'||operator==='?='&&old)return;
-      if(literal&&operator==='+='&&old?.simple&&raw.includes('$'))issue('unsupported-expression','Target-specific append expansion is not resolved',evidence);
+      if (literal && operator === '+=' && old?.simple && raw.includes('$')) {
+        // Preserve the partial command for diagnostics without forwarding raw
+        // Make syntax as if it were a shell substitution.
+        issue('unsupported-expression', 'Target-specific append expansion is not resolved', evidence);
+        return;
+      }
       const simple=(operator===':='||operator==='::=')||operator==='+='&&old?.simple===true;
       const next=simple&&!literal?await expand(raw,vs,evidence,{},cwd):raw;
       if(makeControls.has(name)&&next.trim())issue('unsupported-make-environment',`Make control variable is not interpreted: ${name}`,evidence);
@@ -127,7 +154,7 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
             if (/[\u0000*?]/.test(path)) { issue('unsupported-include', `Unresolved Make include: ${path}`, evidence); continue; }
             const next = resolveBuildUri(cwd, path);
             if (statement.optional && await read(next, evidence, true) === undefined) continue;
-            await parse(next, nesting + 1);
+            await parse(next, nesting + 1, path);
           }
         } else if (statement.kind === 'expression') {
           const value=await expand(statement.value,variables,evidence,{},cwd,async text=>{
@@ -177,18 +204,22 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
         }
       }
     }
-    async function parse(uri: string, nesting: number) {
+    async function parse(uri: string, nesting: number, name: string) {
       if (nesting > 32 || reading.has(uri)) { issue('include-cycle', `Make include cycle/depth at ${uri}`); return; }
       const text = await read(uri);
       if (text === undefined) return;
-      const relative=decodeURIComponent(uri.startsWith(cwd.replace(/\/$/,'')+'/')?uri.slice(cwd.replace(/\/$/,'').length+1):uri);
+      // An include may live outside cwd. Keep the Make spelling in MAKEFILE_LIST.
+      const base = cwd.replace(/\/$/, '') + '/';
+      const filename = name === entry.entryUri
+        ? uri.startsWith(base) ? decodeURIComponent(uri.slice(base.length)) : makePath(uri)
+        : name;
       const prior=variables.get('MAKEFILE_LIST')?.value;
-      variables.set('MAKEFILE_LIST',{value:prior?prior+' '+relative:relative,simple:true,origin:'file'});
+      variables.set('MAKEFILE_LIST',{value:prior?prior+' '+filename:filename,simple:true,origin:'file'});
       reading.add(uri);
       try { await evaluate(await parseMakefile(text, uri), nesting); }
       finally { reading.delete(uri); }
     }
-    for(const filename of filenames)await parse(resolveBuildUri(cwd,filename),0);
+    for(const filename of filenames)await parse(resolveBuildUri(cwd,filename),0,filename);
     const explicitTargets=new Set(rules.flatMap(rule=>rule.targets.filter(name=>!name.includes('%'))));
     const patternRules=rules.flatMap(rule=>rule.recipes.length?[...new Set(rule.targets.filter(pattern=>pattern.includes('%')))].map(pattern=>({rule,pattern})):[]);
     const prerequisiteName=(value:string,stem:string,directory:string)=>value.includes('%')?directory+value.replace(/%/g,stem):value;
@@ -244,16 +275,26 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
         for(const prerequisite of prerequisites.filter(p=>p!=='|'))await target(prerequisite,level+1,vs);
         const normal=prerequisites.slice(0,prerequisites.includes('|')?prerequisites.indexOf('|'):undefined);
         for(const recipe of rule.recipes){
-          const command=await expand(recipe.text.replace(/^[@+-]+/,''),vs,recipe.evidence,{'@':name,'<':normal[0]??'','^':normal.join(' '),'*':stem===undefined?'':patternDirectory+stem,MAKE:'make'},cwd);
+          const command=await expand(recipe.text.replace(/^[@+-]+/,''),vs,recipe.evidence,{'@':name,'<':normal[0]??'','^':normal.join(' '),'*':stem===undefined?'':patternDirectory+stem},cwd);
           if(command.includes(unknown))continue;
-          const argv=words(command,'posix',recipe.evidence);if(!argv.length)continue;
+          // Make passes $$ through to the shell. Only inspect dynamic recipes to
+          // distinguish generated artifacts from commands that supply options.
+          const staticArgs = splitBuildWords(command, 'posix', true);
+          const argv = staticArgs ?? words(command, 'posix', recipe.evidence);
+          if (!argv.length) continue;
           const binary=argv[0].split(/[\\/]/).pop()!.replace(/\.exe$/,'');
-          if(/^(?:g?make)$/.test(binary)){
+          const submake = /^(?:g?make)$/.test(binary);
+          const compiler = /(?:^|-)gcc$|^(?:cc|dcc|clang)$/.test(binary);
+          if (!staticArgs && (submake || compiler)) {
+            issue('unsupported-recipe', 'Shell expansion or operators in build command', recipe.evidence);
+            continue;
+          }
+          if(submake){
             const inherited:Record<string,string>={},overrides:string[]=[];
             for(const [key,v]of vs){if(v.exported||v.origin==='environment')inherited[key]=await expand(v.value,vs,recipe.evidence,{},cwd);if(v.origin==='command')overrides.push(key+'='+await expand(v.value,vs,recipe.evidence,{},cwd));}
             await make([...overrides,...argv.slice(1)],cwd,inherited,[...chain,recipe.evidence],depth+1);continue;
           }
-          if(!/(?:^|-)gcc$|^(?:cc|dcc|clang)$/.test(binary)){
+          if(!compiler){
             // A recipe for a generated artifact does not redefine a known compiler invocation.
             if(/\.(?:h|o|obj|elf|map|srec|bin|txt|dld)$/i.test(name)||/^(?:mkdir|sync)$/.test(binary)){
               if(profile.issues.length<128)profile.issues.push({code:'unresolved-artifact',message:`Generated artifact is not evaluated: ${name}`,evidence:recipe.evidence});
@@ -261,12 +302,7 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
             }else issue('unsupported-recipe',`Recipe cannot be evaluated statically: ${argv[0]}`,recipe.evidence);
             continue;
           }
-          if(argv.some(v=>/[;&|<>`]/.test(v))){issue('unsupported-recipe','Shell operators in compile command',recipe.evidence);continue;}
-          const inputs=new Set<string>();
-          for(let n=1;n<argv.length;n++){
-            const arg=argv[n];if(compilerValueOptions.has(arg)){n++;continue;}
-            if(!/^[-@]/.test(arg)&&/\.[cC]$/.test(arg))inputs.add(arg);
-          }
+          const { inputs } = compileArguments(argv);
           if(!inputs.size){if(argv.includes('-c'))issue('missing-source','Compile command has no resolved source',recipe.evidence);continue;}
           let inputIndex=0;
           for(const source of inputs){
@@ -294,7 +330,11 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
     const substitute=(value:string,evidence:BuildEvidence)=>{
       const variable=(name:string)=>{const key=nameKey(name);if(!(key in local)){issue('unknown-script-variable',`Missing script variable: ${name}`,evidence);return unknown;}usedEnvironment.add(key);return local[key]??'';};
       if(dialect==='cmd')return value.replace(/%~dp0/gi,decodeURIComponent(new URL(buildDirectory(uri)+'/').pathname).replace(/^\/([A-Za-z]:)/,'$1')).replace(/%([A-Za-z_]\w*)%|%([1-9])/g,(_m,name,position)=>name?variable(name):args[Number(position)-1]??(issue('missing-script-argument',`Missing argument ${position}`,evidence),unknown));
-      if(/`|\$\(/.test(value)){issue('unsupported-expression','Dynamic shell expression',evidence);return unknown;}
+      // A shell-only parameter such as $@ must never reach Make as a target variable.
+      if (/`|\$(?!\{[A-Za-z_]\w*\}|[A-Za-z_1-9])/.test(value)) {
+        issue('unsupported-expression', 'Dynamic shell expression', evidence);
+        return unknown;
+      }
       return value.replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)|\$([1-9])/g,(_m,brace,name,position)=>position?args[Number(position)-1]??(issue('missing-script-argument',`Missing argument ${position}`,evidence),unknown):variable(brace??name));
     };
     try {
@@ -317,10 +357,20 @@ export async function extractStaticBuildOptions(fs: BuildFileSystem, entry: Buil
         if(/^endlocal$/i.test(value)){const prior=scopes.pop();if(prior){for(const key of Object.keys(local))delete local[key];Object.assign(local,prior);}else issue('invalid-scope','Unexpected endlocal',evidence);continue;}
         if(dialect==='sh')value=value.replace(/\s+#.*$/,'');
         const assignment=dialect==='cmd'?/^(?:set\s+"?([A-Za-z_]\w*)=(.*?)"?|(?:(PATH)=|path\s+)(.*))$/i.exec(value):/^(?:export\s+)?([A-Za-z_]\w*)=(.*)$/.exec(value);
-        if(assignment){const name=assignment[1]??assignment[3]??'PATH',raw=substitute(assignment[1]?assignment[2]:assignment[4],evidence);
+        if(assignment){
+          const name = assignment[1] ?? assignment[3] ?? 'PATH', rhs = assignment[1] ? assignment[2] : assignment[4];
+          // Interpret only this path idiom. Arbitrary command substitutions remain unknown.
+          const scriptDir = dialect === 'sh' && /^"\$\(cd\s+(?:--\s+)?"\$\(dirname\s+(?:--\s+)?"\$\{BASH_SOURCE\[0\]\}"\)"\s+&&\s+pwd\)"$/.test(rhs);
+          const raw = scriptDir ? makePath(buildDirectory(uri)) : substitute(rhs, evidence);
           // cmd SET preserves spaces, quotes and semicolon-separated PATH values.
-          const wasExported=exported.has(name);set(name,dialect==='cmd'?raw:words(raw,'posix',evidence).join(' '));if(dialect==='sh'&&!/^export\s+/.test(value)&&!wasExported)exported.delete(name);continue;}
+          const wasExported = exported.has(name);
+          set(name, dialect === 'cmd' || scriptDir ? raw : words(raw, 'posix', evidence).join(' '));
+          if(dialect==='sh'&&!/^export\s+/.test(value)&&!wasExported)exported.delete(name);
+          continue;
+        }
         if(dialect==='sh'&&/^export\s+[A-Za-z_]\w*$/.test(value)){exported.add(value.split(/\s+/)[1]);continue;}
+        // A trailing failure propagation clause does not change the make invocation.
+        if (dialect === 'sh' && /^g?make\s/.test(value)) value = value.replace(/\s+\|\|\s+(?:return|exit)\s+\$\?$/, '');
         value=substitute(value,evidence);if(value.includes(unknown))continue;
         const argv=words(value,dialect==='cmd'?'windows':'posix',evidence);if(!argv.length)continue;
         if(argv.some(v=>/[;&|<>`]/.test(v))){issue('unsupported-statement','Compound shell statement',evidence);continue;}

@@ -119,3 +119,66 @@ test('compilation database resolves filesystem percent and question marks litera
   assert.equal(unit.macroActions[0].replacement, '2');
   assert.equal(unit.status, 'resolved');
 });
+
+test('saved Make output is opt-in and resolves each C command against the output folder', async () => {
+  const log = 'app/commands.log', uri = 'file:///p/' + log, sources = ['file:///p/app/main.c'];
+  const f = buildFixture({[log]: [
+    'mkdir -p build',
+    'arm-none-eabi-gcc "-DNAME=two words" -I../inc -fmacro-prefix-map=/p/= -include setup.c -c main.c -o build/main.o',
+    'arm-none-eabi-gcc -DOTHER=1 -c main.c -o main-2.o',
+    'arm-none-eabi-gcc -c absent.c -o build/absent.o',
+    'arm-none-eabi-gcc -c reset.S -o build/reset.o'
+  ].join('\n')});
+  const cache = new BuildMetadataCache(f.fs);
+  const request = {rootUri:entry.rootUri,sourceUris:sources};
+  assert.equal((await cache.discover(request)).entries.length, 0);
+  const [choice] = (await cache.discover({...request,explicitEntryUri:uri})).entries;
+  assert.equal(choice.dialect, 'make-output');
+  assert.equal(choice.cwdUri,'file:///p/app');
+  const p = await cache.profile(choice,sources,{});
+  assert.equal(p.coverage,'partial');
+  assert.equal(p.units.length,2);
+  assert.equal(p.units[0].sourceUri,sources[0]);
+  assert.equal(p.units[0].outputUri,'file:///p/app/build/main.o');
+  assert.equal(p.units[0].macroActions[0].replacement,'two words');
+  assert.equal(p.units[0].includeSearch[0].uri,'file:///p/inc');
+  assert.equal(p.units[0].evidence[0].line,1);
+  assert.ok(p.units.every(canUseCompileOptions));
+  assert.ok(p.issues.some(i=>i.code==='source-outside-scope'));
+  f.texts.set(uri,'gcc -DCHANGED -c main.c');
+  assert.ok(cache.invalidate(uri));
+  const updated = await cache.profile(choice,sources,{});
+  assert.notEqual(updated.fingerprint,p.fingerprint);
+  assert.equal(updated.units[0].macroActions[0].name,'CHANGED');
+});
+
+test('saved Make output rejects nested builds, ambiguous sources and shell effects', async () => {
+  const uri = 'file:///p/commands.txt';
+  const log = {...entry, entryUri:uri, dialect:buildEntryDialect(uri)};
+  for (const input of [
+    "make[1]: Entering directory '/p/other'\ngcc -c main.c",
+    'make -C other --no-print-directory\ngcc -c main.c',
+    'cd other && gcc -c main.c', 'gcc -c main.c && touch trap', 'gcc -c main.c -DTEST=$(bad)',
+    'gcc -c main.c @untrusted.rsp', 'gcc -c main.c other.c', 'echo gcc -c main.c',
+    'gcc -c main.c -o bad.o | cat', 'gcc -c main.c -E', 'gcc -c main.c -DVAL=*',
+    'echo note \\' + '\n gcc -c main.c', 'x'.repeat(65537)+' gcc -c main.c'
+  ]) {
+    const f = buildFixture({'commands.txt':input});
+    const p = await extractStaticBuildOptions(f.fs,log,['file:///p/main.c'],{});
+    assert.equal(p.units.length,0,input.slice(0,70));
+    assert.ok(p.issues.length);
+    assert.deepEqual(f.reads,[uri]);
+  }
+});
+
+test('a log line must have a real compile switch and one explicit input, even with option operands', async () => {
+  const uri = 'file:///p/commands.log';
+  const f = buildFixture({'commands.log': [
+    'gcc -O2 # -c main.c', 'gcc -o -c main.c', 'gcc -c main.c other.o',
+    'gcc -c main.c -DOK -o', 'gcc -c main.c -o main.o -MF file.d',
+    'gcc -c main.c -I include -D OPTION -include defs.h'
+  ].join('\r\n')});
+  const p = await extractStaticBuildOptions(f.fs,{...entry,entryUri:uri,dialect:buildEntryDialect(uri)},['file:///p/main.c'],{});
+  assert.deepEqual(p.units.map(u => u.evidence[0].line), [4,5]);
+  assert.equal(p.issues.length,4);
+});

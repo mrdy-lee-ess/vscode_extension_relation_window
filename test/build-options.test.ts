@@ -35,6 +35,172 @@ test('MAKEFILE_LIST updates before evaluating each included module',async()=>{
   assert.equal(p.units[0].macroActions[0].replacement,'2');
   assert.equal(p.units[0].includeSearch[0].uri,'file:///p/app');
 });
+test('submake paths use the child cwd, including for a module outside that directory', async () => {
+  const f = buildFixture({
+    Makefile: 'SUB := $(MAKE) -C product\nall:\n\t$(SUB)\n',
+    'product/Makefile': 'include ../config/files.mk\nall:\n\tgcc -I$(ROOT) -I$(CONFIG) -I$(lastword $(INCLUDES)) -c app.c\n',
+    'config/files.mk': 'ROOT := $(abspath ..)\nCONFIG := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))\nINCLUDES := $(abspath . ../sdk/./inc/)\n'
+  });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, ['file:///p/product/app.c'], {});
+  assert.deepEqual(p.issues, []);
+  assert.equal(p.units[0].sourceUri, 'file:///p/product/app.c');
+  assert.deepEqual(p.units[0].includeSearch.map(path => path.uri), ['file:///p', 'file:///p/config', 'file:///p/sdk/inc']);
+});
+test('Make origin distinguishes absent, environment, file and command line variables', async () => {
+  const f = buildFixture({
+    Makefile: 'ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))\n' +
+      'ifeq ($(origin DIR),undefined)\nDIR := $(ROOT)/local\nendif\n' +
+      'all:\n\tgcc -I$(DIR) -DSOURCE="$(origin DIR)" -c app.c\n'
+  });
+  for (const [args, env, directory, origin] of [
+    [[], {}, 'local', 'file'], [[], { DIR: 'env' }, 'env', 'environment'],
+    [['DIR=cmd'], { DIR: 'ignored' }, 'cmd', 'command line']
+  ] as const) {
+    const p = await extractStaticBuildOptions(f.fs, { ...makeEntry, args: [...args] }, ['file:///p/app.c'], env);
+    assert.deepEqual(p.issues, []);
+    assert.equal(p.units[0].includeSearch[0].uri, 'file:///p/' + directory);
+    assert.equal(p.units[0].macroActions[0].replacement, origin);
+    assert.deepEqual(p.relevantEnvironment, origin === 'environment' ? ['DIR'] : []);
+  }
+});
+test('a Makefile overriding MAKE does not invoke a guessed submake', async () => {
+  const f = buildFixture({ Makefile: 'MAKE := wrapper\nall:\n\t$(MAKE) -C app\n', 'app/Makefile': 'all:\n\tgcc -c app.c\n' });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.equal(p.units.length, 0);
+  assert.ok(p.issues.some(i => i.code === 'unsupported-recipe'));
+});
+test('Make origin distinguishes GNU defaults and automatic variables from missing project variables', async () => {
+  const f = buildFixture({ Makefile: 'all:\n\tgcc -DCC_SRC=$(origin CC) -DMAKE_SRC=$(origin MAKE) -DTGT_SRC=$(origin @) -DITER_SRC=$(foreach it,val,$(origin it)) -c app.c\n' });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.deepEqual(p.units[0].macroActions.map(a => a.replacement), ['default', 'default', 'automatic', 'automatic']);
+});
+test('GNU tool defaults select the right Make branch and yield to explicit settings', async () => {
+  const f = buildFixture({ Makefile: 'ifeq ($(origin CXX),default)\nFLAGS=-DDEFAULT\nelse\nFLAGS=-DCUSTOM\nendif\n' +
+    'all:\n\tgcc $(FLAGS) -DAR_SRC=$(origin AR) -DCPP_SRC=$(origin CPP) -DTOOL=$(CXX) -c app.c\n' });
+  for (const [env, expected] of [[{}, ['-DDEFAULT', '-DAR_SRC=default', '-DCPP_SRC=default', '-DTOOL=g++']],
+    [{ CXX: 'custom', AR: 'ar' }, ['-DCUSTOM', '-DAR_SRC=environment', '-DCPP_SRC=default', '-DTOOL=custom']]] as const) {
+    const p = await extractStaticBuildOptions(f.fs, makeEntry, [], env);
+    assert.deepEqual(p.issues, []);
+    assert.deepEqual(p.units[0].argv.slice(1, -2), expected);
+  }
+});
+test('Make origin observes explicit goals and the scope of automatic variables', async () => {
+  const f = buildFixture({ Makefile: 'BEFORE := $(origin ?)\n' +
+    'all:\n\tgcc -DGOALS=$(origin MAKECMDGOALS) -DBEFORE=$(BEFORE) -DNEW=$(origin ?) -DDIR=$(origin @D) -DORDER=$(origin |) -c app.c\n' });
+  for (const args of [[], ['all']]) {
+    const p = await extractStaticBuildOptions(f.fs, { ...makeEntry, args }, [], {});
+    assert.deepEqual(p.issues, []);
+    assert.deepEqual(p.units[0].macroActions.map(action => action.replacement),
+      [args.length ? 'default' : 'undefined', 'undefined', 'automatic', 'automatic', 'automatic']);
+  }
+});
+for (const name of ['SHELL', 'MAKEFLAGS', 'MAKELEVEL', 'MAKE_VERSION', '.FEATURES', 'COMPILE.c']) {
+  test(`unsupported GNU Make origin for ${name} cannot select a guessed branch`, async () => {
+    const f = buildFixture({ Makefile: `ifeq ($(origin ${name}),undefined)\nFLAGS=-DWRONG\nendif\nall:\n\tgcc $(FLAGS) -c app.c\n` });
+    const p = await extractStaticBuildOptions(f.fs, makeEntry, [], name === 'SHELL' ? { SHELL: '/bin/zsh' } : {});
+    assert.equal(p.units[0].membership, 'unknown');
+    assert.ok(p.issues.some(issue => issue.code === 'unsupported-expression'));
+  });
+}
+test('Make abspath and lastword preserve literal commas and normalize against the Make cwd', async () => {
+  const f = buildFixture({ Makefile: 'all:\n\tgcc -I$(abspath src,one) -I$(lastword ignore inc,two) -I$(CURDIR)/shared -c app.c\n' });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.deepEqual(p.units[0].includeSearch.map(path => path.uri), ['file:///p/src,one', 'file:///p/inc,two', 'file:///p/shared']);
+});
+test('Make abspath handles filesystem names before interpreting include paths as URIs', async () => {
+  const f = buildFixture({ Makefile: 'all:\n\tgcc -I$(abspath src//../inc) -I$(abspath foo:bar) -I$(abspath //top:level) -c app.c\n' });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.deepEqual(p.units[0].includeSearch.map(path => path.uri), ['file:///p/inc', 'file:///p/foo:bar', 'file:///top:level']);
+});
+test('Make abspath on Windows preserves drive roots and rejects drive-relative guesses', async () => {
+  const entry = { ...makeEntry, entryUri: 'file:///C:/p/Makefile', cwdUri: 'file:///C:/p' };
+  const f = buildFixture({ [entry.entryUri]: 'all:\n\tgcc -I$(abspath ../sdk) -I$(abspath D:/lib/../inc) -c app.c\n\tgcc -I$(abspath D:unknown) -c other.c\n' });
+  const p = await extractStaticBuildOptions(f.fs, entry, [], {});
+  assert.deepEqual(p.units.map(unit => unit.sourceUri), ['file:///C:/p/app.c']);
+  assert.deepEqual(p.units[0].includeSearch.map(path => path.uri), ['file:///C:/sdk', 'file:///D:/inc']);
+  assert.ok(p.issues.some(issue => issue.code === 'unsupported-expression'));
+});
+test('oversized Make absolute path lists remain bounded', async () => {
+  const f = buildFixture({ Makefile: 'FILES := $(abspath ' + 'a '.repeat(16_000) + ')\nall:\n\tgcc -c app.c\n' });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.ok(p.issues.some(i => i.code === 'extraction-limited'));
+  assert.equal(p.units[0].membership, 'unknown');
+});
+test('Bash source directory lookup is a lexical path relative to the script, not its caller', async () => {
+  const f = buildFixture({
+    'tools/build.sh': 'ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\nmake -C "$ROOT/../product" all || exit $?\n',
+    'product/Makefile': 'all:\n\tgcc -DMODE=1 -c app.c\n'
+  });
+  const p = await extractStaticBuildOptions(f.fs, { ...makeEntry, dialect: 'sh', entryUri: 'file:///p/tools/build.sh' },
+    ['file:///p/product/app.c'], {});
+  assert.deepEqual(p.issues, []);
+  assert.equal(p.units[0].sourceUri, 'file:///p/product/app.c');
+  assert.equal(p.units[0].membership, 'included');
+});
+test('unresolved script functions and conditions preserve uncertainty while tracing make inputs', async () => {
+  const f = buildFixture({
+    'build.sh': 'ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\nrun_build() {\nif test -n "$go"; then\nmake -C "$ROOT/product" all || return $?\nfi\n}\nrun_build',
+    'product/Makefile': 'all:\n\tgcc -DMODE=1 -c app.c\n'
+  });
+  const p = await extractStaticBuildOptions(f.fs, { ...makeEntry, dialect: 'sh', entryUri: 'file:///p/build.sh' },
+    ['file:///p/product/app.c'], {});
+  assert.ok(p.issues.some(i => i.code === 'unsupported-statement'));
+  assert.equal(p.units.length, 1);
+  assert.equal(p.units[0].membership, 'unknown');
+  assert.equal(p.units[0].status, 'partial');
+});
+test('more complex shell expressions and compound recipes still block static Make extraction', async () => {
+  for (const script of ['ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && other)"\nmake -C "$ROOT/product" all',
+    'make -C product all || return $? && echo done', 'make -C product all || another-script']) {
+    const f = buildFixture({ 'build.sh': script, 'product/Makefile': 'all:\n\tgcc -c app.c\n' });
+    const p = await extractStaticBuildOptions(f.fs, { ...makeEntry, dialect: 'sh', entryUri: 'file:///p/build.sh' }, [], {});
+    assert.ok(p.issues.length);
+    assert.equal(p.units.length, 0);
+    assert.deepEqual(f.reads, ['file:///p/build.sh']);
+  }
+});
+for (const invocation of ['make -C "$ROOT" MODE="$@" all', 'MODE="$*"\nmake -C "$ROOT" MODE="$MODE" all']) {
+  test(`Bash argument lists cannot be mistaken for Make automatic variables in ${invocation}`, async () => {
+    const f = buildFixture({
+      'build.sh': 'ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"\n' + invocation + ' || exit $?\n',
+      Makefile: 'all:\n\tgcc -DSELECT=$(MODE) -c app.c\n'
+    });
+    const p = await extractStaticBuildOptions(f.fs, { ...makeEntry, dialect: 'sh', entryUri: 'file:///p/build.sh', args: ['prod'] }, [], {});
+    assert.equal(p.units.length, 0);
+    assert.ok(p.issues.some(issue => issue.code === 'unsupported-expression'));
+  });
+}
+for (const flag of ['-DSELECT=$$(cat flags)', '-DSELECT="$$MODE"', '-fmacro-prefix-map=$$ROOT/=']) {
+  test(`Make recipes reject shell expansion in ${flag}`, async () => {
+    const f = buildFixture({ Makefile: `all:\n\tgcc -fmacro-prefix-map=$(CURDIR)/= ${flag} -c app.c\n` });
+    const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+    assert.equal(p.units.length, 0);
+    assert.ok(p.issues.some(issue => issue.code === 'unsupported-recipe'));
+  });
+}
+test('dynamic arguments cannot supply a recursive Make invocation', async () => {
+  const f = buildFixture({
+    Makefile: 'all:\n\t$(MAKE) -C product MODE=$$MODE\n',
+    'product/Makefile': 'all:\n\tgcc -DSELECT=$(MODE) -c app.c\n'
+  });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.equal(p.units.length, 0);
+  assert.ok(p.issues.some(issue => issue.code === 'unsupported-recipe'));
+  assert.deepEqual(f.reads, [makeEntry.entryUri]);
+});
+test('Make read-only transforms cannot turn shell expansion into a known condition', async () => {
+  const f = buildFixture({ Makefile: 'ifeq ($(shell echo $$MODE),debug)\nFLAGS=-DDEBUG\nelse\nFLAGS=-DRELEASE\nendif\nall:\n\tgcc $(FLAGS) -c app.c\n' });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.equal(p.units[0].membership, 'unknown');
+  assert.ok(p.issues.some(issue => issue.code === 'unsupported-expression'));
+});
+test('quoted literal dollars and static Make prefix maps remain usable', async () => {
+  const f = buildFixture({ Makefile: "all:\n\tgcc -DSELECT='$$MODE' -fmacro-prefix-map=$(CURDIR)/= -c app.c\n" });
+  const p = await extractStaticBuildOptions(f.fs, makeEntry, [], {});
+  assert.deepEqual(p.issues, []);
+  assert.equal(p.units[0].status, 'resolved');
+  assert.equal(p.units[0].macroActions[0].replacement, '$MODE');
+});
 test('read-only wildcard source discovery supplies Make object lists',async()=>{
   const f=buildFixture({Makefile:'SOURCES := $(wildcard app/*.c)\nall: $(SOURCES:.c=.o)\n%.o: %.c\n\tgcc -DMODE=1 -c $<', 'app/b.c':'','app/a.c':'','app/ignored.h':''});
   const p=await extractStaticBuildOptions(f.fs,makeEntry,['file:///p/app/a.c','file:///p/app/b.c'],{});

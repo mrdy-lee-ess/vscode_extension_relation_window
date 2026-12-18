@@ -1,4 +1,14 @@
-import { MacroBranch } from './model';
+import { FileAnalysis, MacroBranch } from './model';
+
+export function guardAt(guard: FileAnalysis['guard'], start: number) {
+  return guard?.end === undefined || start < guard.end ? guard : undefined;
+}
+
+// Only the outer directive in the guarded prefix is implicit. Nested and
+// subsequent directives can have exactly the same spelling.
+export function hasNonGuardCondition(guard: FileAnalysis['guard'], start: number, conditions: readonly string[]) {
+  return conditions.length > 1 || conditions.length === 1 && conditions[0] !== guardAt(guard, start)?.condition;
+}
 
 export function combineBranches(left: readonly MacroBranch[], right: readonly MacroBranch[]): MacroBranch[] | undefined {
   if (!left.length) return [...right];

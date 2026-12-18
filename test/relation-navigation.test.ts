@@ -1642,3 +1642,42 @@ test('call site preview keeps the full call at the clipping boundary', async () 
     assert.match(preview.text.split('\n')[1].slice(preview.column), /^EMS_WRITE\(\);/);
   } finally { h.view.dispose(); }
 });
+
+test('editor status identifies a verified MAP source even when the script has no commands', async () => {
+  const h = await harness();
+  try {
+    const workspace: any = h.workspace;
+    h.view.lastEditor = { document: { uri: { toString: () => uri } } };
+    workspace.buildProfile = { units: [] };
+    workspace.buildMembership = () => 'included';
+    workspace.isLinkedSource = (name: string) => name === uri;
+    await h.view.refresh();
+    assert.match(h.view.state.status, /Linked via MAP/);
+    assert.doesNotMatch(h.view.state.status, /membership unknown/);
+    workspace.isLinkedSource = () => false;
+    workspace.buildMembership = () => 'unknown';
+    await h.view.refresh();
+    assert.match(h.view.state.status, /build membership unknown/);
+    assert.doesNotMatch(h.view.state.status, /Linked via MAP/);
+  } finally { h.view.dispose(); }
+});
+
+test('tracking a blank line while locked retires the previous editor MAP status without a graph query', async () => {
+  const h = await harness();
+  try {
+    const w: any = h.workspace;
+    w.buildProfile = {units:[]};
+    w.isLinkedSource = (key: string) => key === uri;
+    w.buildMembership = (key: string) => key === uri ? 'included' : 'unknown';
+    const blank = (path: string) => ({document:{uri:{path,toString:()=>path},getWordRangeAtPosition:()=>undefined},selection:{isEmpty:true}});
+    let queries = 0;
+    w.navigate = () => { queries++; };
+    await h.view.track(blank(uri));
+    assert.match(h.view.state.status,/Linked via MAP/);
+    h.view.state.locked = true;
+    await h.view.track(blank('file:///next.c'));
+    assert.match(h.view.state.status,/membership unknown/);
+    assert.doesNotMatch(h.view.state.status,/Linked via MAP/);
+    assert.equal(queries,0);
+  } finally { h.view.dispose(); }
+});

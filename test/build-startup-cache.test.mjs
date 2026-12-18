@@ -183,7 +183,7 @@ for (const state of ['version', 'settings', 'manifest', 'record']) test('selecte
     await writeFile(path.join(path.dirname(manifest), data.generation, data.entries[0].name), 'damaged');
   }
   const before = await readFile(manifest, 'utf8'), next = s.open(); await next.settle();
-  assert.match(next.workspace.status, state === 'version' ? /14.*32/ : state === 'settings' ? /settings changed/ : /damaged/);
+  assert.match(next.workspace.status, state === 'version' ? /14.*33/ : state === 'settings' ? /settings changed/ : /damaged/);
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   assert.equal(await readFile(manifest, 'utf8'), before, 'restoration must not replace rejected cache data');
@@ -345,16 +345,16 @@ test('partial selected metadata retains warnings and source navigation after res
   assert.deepEqual(targetNames(next.workspace), ['first', 'second']);
 });
 
-for (const version of [21, 23, 25, 26, 27, 28, 29, 30, 31]) test(`unselected startup rejects v${version} analysis without an extra source discovery`, async t => {
+for (const version of [21, 23, 25, 26, 27, 28, 29, 30, 31, 32]) test(`unselected startup rejects v${version} analysis without an extra source discovery`, async t => {
   const s = await scenario(t), first = s.open(); await first.settle(); await first.close();
   await updateManifest(s.base, data => { data.analysisVersion = version; });
   const next = s.open(); await next.settle();
-  assert.match(next.workspace.status, new RegExp(`${version} → 32`));
+  assert.match(next.workspace.status, new RegExp(`${version} → 33`));
   assert.equal(next.discoveries, 0);
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   await next.workspace.reindex(); await next.workspace.whenIdle(); await next.close();
   const reopened = s.open(); await reopened.settle();
-  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 32);
+  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 33);
   assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
   assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
   assert.equal(reopened.workspace.diagnostics.index.relationPasses, 0);
@@ -397,7 +397,7 @@ test('typing cannot replace a rejected selected cache or clear its rebuild requi
   const document = { uri: Uri.parse(root + '/main.c'), isClosed: false, isDirty: true, getText: () => source + '\n' };
   next.adapter.textDocuments = [document]; next.edited.fire({ document, contentChanges: [{}] }); await next.settle();
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
-  assert.match(next.workspace.status, /14.*32/);
+  assert.match(next.workspace.status, /14.*33/);
   assert.equal(await readFile(filename, 'utf8'), before);
 });
 test('discarded unsaved edits do not defer an unchanged selected-build cache after restart', async t => {
@@ -452,4 +452,42 @@ test('a failed build-facts write is visible even when the source cache succeeds'
   await next.settle();
   assert.equal(next.workspace.status, 'Index ready');
   assert.ok(JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8')).entries.length);
+});
+
+test('verified link evidence supplements unknown membership without creating a compiler projection', async t => {
+  const s = await scenario(t);
+  s.files.set(root + '/makefile', 'all:\n\t./build.sh\n');
+  await s.seed();
+  const next = s.open(); await next.settle();
+  const w = next.workspace, main = root + '/main.c', index = w.index, generation = w.generation;
+  w.setLinkedSources(new Set([main]));
+  assert.equal(w.buildMembership(main), 'included');
+  assert.equal(w.buildMembership(root + '/other.c'), 'unknown');
+  assert.equal(w.buildMembershipUnknown, true, 'no compiler commands were recovered');
+  assert.equal(w.buildProjection, undefined);
+  assert.equal(w.index, index);
+  assert.equal(w.generation, generation);
+  assert.deepEqual(targetNames(w), ['first', 'second']);
+  w.setLinkedSources(new Set());
+  assert.equal(w.buildMembership(main), 'unknown');
+});
+
+test('MAP-only evidence covers just verified sources and respects complete build exclusions', async t => {
+  const s = await scenario(t), next = s.open(); await next.settle();
+  const w = next.workspace, main = root + '/main.c';
+  w.setLinkedSources(new Set([main]));
+  assert.equal(w.buildMembership(main), 'included');
+  assert.equal(w.buildMembership(root + '/other.c'), undefined);
+  w.selectedBuild = { coverage:'complete', units:[] };
+  assert.equal(w.buildMembership(main), 'excluded');
+});
+
+test('the build panel distinguishes extraction, usable commands, and unsupported options', async t => {
+  const s = await scenario(t);
+  s.files.set(root + '/makefile', 'all: main.o\n%.o: %.c\n\tgcc -fnot-supported -c $< -o $@\n');
+  await s.seed();
+  const next = s.open(); await next.settle();
+  assert.equal(next.workspace.buildStatus.usable, 0);
+  assert.match(next.workspace.buildStatus.reason, /-fnot-supported/);
+  assert.equal(next.workspace.buildStatus.unresolved, 1);
 });

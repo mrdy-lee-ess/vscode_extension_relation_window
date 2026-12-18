@@ -25,6 +25,11 @@ const relationUpdateDelay = 60 * 60 * 1000;
 
 interface RebuildIntent { reason: RebuildReason; settings?: string[]; started: boolean }
 
+export interface BuildStatus {
+  label: string; state: 'discovering' | 'ready' | 'partial' | 'error';
+  candidates: number; resolved: number; unresolved: number; usable?: number; reason?: string;
+}
+
 export class WorkspaceIndex implements vscode.Disposable {
   private search?: SearchStore;
   private readonly sourceIndex = new RelationIndex('paged');
@@ -35,7 +40,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private selectedBuild?: BuildProfile;
   private contextRevision = 0;
   buildPending = false;
-  buildStatus?: { label: string; state: 'discovering' | 'ready' | 'partial' | 'error'; candidates: number; resolved: number; unresolved: number };
+  buildStatus?: BuildStatus;
   get index() { return this.skipInactive && this.buildCurrent && this.buildIndex && (this.buildIndex.files.size || this.selectedBuild?.coverage === 'complete') ? this.buildIndex : this.sourceIndex; }
   get basicIndex() { return this.sourceIndex; }
   get callbackIndexes() { return this.index===this.sourceIndex?[this.sourceIndex]:[this.sourceIndex,this.index]; }
@@ -52,9 +57,19 @@ export class WorkspaceIndex implements vscode.Disposable {
   private get buildProjection() {
     return this.skipInactive && !this.buildMembershipUnknown ? this.selectedBuild : undefined;
   }
-  buildMembership(uri:string) {
-    if(!this.selectedBuild)return;
-    return this.selectedBuild.units.some(unit=>unit.sourceUri===uri&&unit.membership==='included')||this.buildCurrent&&this.buildIndex?.contextsAt(uri).length?'included':this.selectedBuild.coverage==='complete'?'excluded':'unknown';
+  // Link evidence can change without changing the compiler or the source index.
+  private linkedSources: ReadonlySet<string> = new Set();
+  setLinkedSources(uris: ReadonlySet<string>) { this.linkedSources = uris; }
+  isLinkedSource(uri: string) { return this.linkedSources.has(uri); }
+  buildMembership(uri: string) {
+    const profile = this.selectedBuild;
+    if (profile) {
+      if (profile.units.some(unit => unit.sourceUri === uri && unit.membership === 'included') ||
+          this.buildCurrent && this.buildIndex?.contextsAt(uri).length) return 'included';
+      if (profile.coverage === 'complete') return 'excluded';
+    }
+    if (this.isLinkedSource(uri)) return 'included';
+    return profile ? 'unknown' : undefined;
   }
   indexFor(uri: string) { return this.index.contextsAt(uri).length ? this.index : this.sourceIndex; }
   private get buildEpoch(): BuildEpoch | undefined { return this.selectedBuild ? {profileId:this.selectedBuild.id, fingerprint:this.selectedBuild.fingerprint, contextRevision:this.contextRevision, sourceRevision:this.revision} : undefined; }

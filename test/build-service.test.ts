@@ -89,10 +89,13 @@ async function mapHarness() {
   const folder = { uri:uri('file:///p'), name:'p' }, saved = new Map(), times = new Map<string,number>();
   const disposable = { dispose() {} }, listen = () => disposable;
   const watchers = new Map<string,(file:ReturnType<typeof uri>)=>void>();
-  let edited = (_event:{document:{uri:string;isDirty?:boolean}}) => {}, savedDocument = (_document:{uri:string}) => {};
+  let edited = (_event:{document:{uri:string;isDirty?:boolean}}) => {}, savedDocument = (_document:{uri:string}) => {}, closed = savedDocument;
+  let opened = (_document:{uri:string;isDirty:boolean}) => {};
   const workspace = { workspaceFolders:[folder], textDocuments:[] as any[], onDidChangeWorkspaceFolders:listen,
     onDidChangeTextDocument:(fn:typeof edited)=>{edited=fn;return disposable;},
+    onDidOpenTextDocument:(fn:typeof opened)=>{opened=fn;return disposable;},
     onDidSaveTextDocument:(fn:typeof savedDocument)=>{savedDocument=fn;return disposable;},
+    onDidCloseTextDocument:(fn:typeof closed)=>{closed=fn;return disposable;},
     getWorkspaceFolder: (u:any) => u.toString().startsWith('file:///p/') ? folder : undefined,
     asRelativePath: (u:any) => u.toString().slice('file:///p/'.length),
     findFiles: async (_glob:string, exclude:unknown) => exclude === null ? [...f.texts.keys()].filter(s=>s.endsWith('.map')).map(uri) : [],
@@ -107,15 +110,245 @@ async function mapHarness() {
   runInNewContext(bundle, {module,exports:module.exports,Buffer,URL,process,setTimeout,clearTimeout,
     require:(name:string)=>name==='vscode'?vscode:require(name)});
   const context = {subscriptions:[] as any[],workspaceState:{get:(key:string)=>saved.get(key),update:async(key:string,v:any)=>saved.set(key,v)}};
-  let sourceChanged = () => {};
-  const index = { ready:Promise.resolve(), changed:{fire(){}}, buildSourceUris:sources, generation:1,
-    sourceChanged:{ event(fn:()=>void) { sourceChanged=fn; return disposable; } } };
+  let sourceChanged = (_reason?:string) => {};
+  const listeners = new Set<()=>void>();
+  let included:ReadonlySet<string> = new Set();
+  const index = { ready:Promise.resolve(), buildSourceUris:sources, generation:1,
+    setLinkedSources(uris:ReadonlySet<string>) { included=uris; },
+    changed:{ event(fn:()=>void) { listeners.add(fn); return { dispose:()=>listeners.delete(fn) }; },
+      fire() { for (const fn of listeners) fn(); } },
+    sourceChanged:{ event(fn:typeof sourceChanged) { sourceChanged=fn; return disposable; } } };
   const start = () => module.exports.registerLinkMaps(context,index);
   const service = start();
   await service.ready;
-  return { ...f, candidates, sources, times, workspace, service, start, index, sourceChanged, edited, savedDocument,
+  return { ...f, candidates, sources, times, workspace, service, start, index, sourceChanged, edited, savedDocument, closed, opened,
+    get included() { return [...included].sort(); },
+    async verified() {
+      if (!service.status.verifying && !service.status.scanning) return;
+      await new Promise<void>(resolve=>{
+        const listener=index.changed.event(()=>{ if(!service.status.verifying && !service.status.scanning){listener.dispose();resolve();} });
+      });
+    },
     deleted:(path:string) => watchers.get('**/*.[dD]')?.(uri(path)), match:() => service.match(sources[0],candidates) };
 }
+
+test('MAP publishes only verified .d sources before the first editor or graph query',async()=>{
+  const h=await mapHarness();
+  try {
+    assert.deepEqual(h.included,h.sources.slice(0,2).sort());
+    assert.equal(h.service.status.linkedSources,2);
+    assert.equal(h.service.status.linkedSymbols,2);
+    assert.equal(h.service.status.verificationIssue,undefined);
+    const status=h.service.status;
+    for(let i=0;i<10;i++)h.index.changed.fire();
+    assert.equal(h.service.status,status,'unrelated notifications keep current evidence');
+    h.times.set(h.sources[0],2000);
+    const pending=h.service.scan();
+    assert.deepEqual(h.included,[],'rescan revokes old evidence immediately');
+    await pending;
+    assert.deepEqual(h.included,[h.sources[1]]);
+    assert.equal(h.service.status.linkedSources,1);
+    assert.equal(h.service.status.linkedSymbols,1);
+    assert.match(h.service.status.verificationIssue,/\.d|stale/i);
+    const disabled=h.service.select('off');
+    assert.deepEqual(h.included,[],'disabling MAP need not wait for persisted settings');
+    await disabled;
+    assert.equal(h.service.status.linkedSources,undefined);
+  } finally { h.service.dispose(); }
+});
+
+test('MAP withdraws stale membership and refreshes without a graph query', {timeout:5000}, async()=>{
+  const h=await mapHarness(), dep='file:///p/out/obj/sdk/service.d';
+  try {
+    const dirty={uri:h.sources[0],isDirty:true};
+    h.workspace.textDocuments.push(dirty);
+    h.sourceChanged('editor-change');
+    assert.ok(!h.included.includes(dirty.uri));
+    assert.equal(h.service.status.verifying,true);
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[1]]);
+    dirty.isDirty=false;
+    h.sourceChanged('editor-close');
+    await h.verified();
+    assert.deepEqual(h.included,h.sources.slice(0,2).sort());
+    h.sources.push('file:///p/work/m7/sdk/service.c');
+    h.index.generation++;
+    h.index.changed.fire();
+    assert.ok(!h.included.includes(h.sources[1]));
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[0]],'ambiguous source removed');
+    h.sources.pop();
+    h.index.generation++;
+    h.index.changed.fire();
+    await h.verified();
+    assert.equal(h.service.status.linkedSymbols,2);
+    h.texts.delete(dep);
+    h.deleted(dep);
+    assert.ok(!h.included.includes(h.sources[1]));
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[0]]);
+    assert.equal(h.service.status.linkedSymbols,1);
+  } finally { h.service.dispose(); }
+  assert.deepEqual(h.included,[]);
+  assert.equal(await h.service.graphLinks(),undefined);
+  assert.equal(h.service.status.linkedSources,undefined);
+});
+
+test('a source revision supersedes in-flight .d verification even when the MAP is unchanged', {timeout:5000}, async()=>{
+  const h=await mapHarness();
+  let release!:()=>void, started!:()=>void;
+  const verifying=new Promise<void>(resolve=>{started=resolve;});
+  const blocked=new Promise<void>(resolve=>{release=resolve;});
+  try {
+    const stat=h.workspace.fs.stat;
+    h.workspace.fs.stat=async uri=>{
+      const result=await stat(uri);
+      if(uri.toString()===h.sources[1]){ started(); await blocked; }
+      return result;
+    };
+    const scan=h.service.scan();
+    await verifying;
+    h.times.set(h.sources[1],2000);
+    h.index.generation++;
+    h.index.changed.fire();
+    release(); await scan;
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[0]]);
+    assert.equal(h.service.status.linkedSources,1);
+  } finally { release(); h.service.dispose(); }
+});
+
+test('rapid source revisions share the MAP I/O limit and skip superseded batches', {timeout:5000}, async()=>{
+  const h=await mapHarness();
+  let release!:()=>void, started!:()=>void;
+  const firstBatch=new Promise<void>(resolve=>{started=resolve;});
+  const blocked=new Promise<void>(resolve=>{release=resolve;});
+  try {
+    const sections=Array.from({length:32},(_,i)=>{
+      h.sources.push(`file:///p/lib/x${i}.c`);
+      h.texts.set(`file:///p/out/obj/x${i}.d`,`out/obj/x${i}.o: lib/x${i}.c`);
+      return ` .text 0x3000 0x8 out/obj/x${i}.o\n`;
+    });
+    h.texts.set('file:///p/out/app.map',gnuMap.replace('OUTPUT(',sections.join('')+'OUTPUT('));
+    await h.service.scan();
+    const expected=h.included, stat=h.workspace.fs.stat;
+    assert.equal(expected.length,34);
+    let running=0, peak=0, total=0;
+    h.workspace.fs.stat=async uri=>{
+      if(!uri.toString().endsWith('.c')) return stat(uri);
+      peak=Math.max(peak,++running);
+      if(++total===16) started();
+      await blocked;
+      running--;
+      return stat(uri);
+    };
+    function refresh() {
+      h.index.generation++;
+      h.index.changed.fire();
+      return h.service.graphLinks();
+    }
+    const old=refresh();
+    await firstBatch;
+    const superseded=refresh(), latest=refresh();
+    await new Promise(resolve=>setImmediate(resolve));
+    release();
+    assert.equal(await old,undefined);
+    assert.equal(await superseded,undefined);
+    assert.deepEqual([...(await latest).sources].sort(),expected);
+    await h.verified();
+    assert.deepEqual(h.included,expected);
+    assert.equal(peak,16,'only one batch is active across all revisions');
+    assert.equal(total,16+expected.length,'only the current revision finishes its scan');
+  } finally { release(); h.service.dispose(); }
+});
+
+test('a match started during verification accepts the same evidence and revokes a stale source', async()=>{
+  const h=await mapHarness();
+  try {
+    let pending:ReturnType<typeof h.match> | undefined;
+    const listener=h.index.changed.event(()=>{
+      if(h.service.status.verifying && !pending) pending=h.match();
+    });
+    await h.service.scan();
+    assert.equal((await pending)?.symbol,h.candidates[0],'publishing counts preserves an in-flight editor lookup');
+    pending=undefined;
+    const stat=h.workspace.fs.stat;
+    let calls=0;
+    h.workspace.fs.stat=async uri=>{
+      if(uri.toString()===h.sources[0] && ++calls===2) h.times.set(h.sources[0],2000);
+      return stat(uri);
+    };
+    await h.service.scan();
+    assert.equal((await pending)?.symbol,undefined);
+    listener.dispose();
+    assert.ok(!h.included.includes(h.sources[0]),'the final editor check observed a newer source');
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[1]]);
+  } finally { h.service.dispose(); }
+});
+
+test('dirty MAP and dependency edits revoke membership before their file watchers fire', {timeout:5000}, async()=>{
+  const h=await mapHarness(), dep='file:///p/out/obj/sdk/service.d', map='file:///p/out/app.map';
+  try {
+    const dirty={uri:dep,isDirty:true};
+    h.workspace.textDocuments.push(dirty);
+    h.edited({document:dirty});
+    assert.ok(!h.included.includes(h.sources[1]));
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[0]]);
+    dirty.isDirty=false;
+    h.savedDocument(dirty);
+    await h.verified();
+    assert.equal(h.service.status.linkedSources,2);
+    const changed={uri:map,isDirty:true};
+    h.workspace.textDocuments.push(changed);
+    h.edited({document:changed});
+    assert.deepEqual(h.included,[]);
+    await h.verified();
+    assert.equal(h.service.status.linkedSources,0);
+    assert.match(h.service.status.verificationIssue,/unsaved/i);
+    h.workspace.textDocuments.length=0;
+    h.closed(changed);
+    await h.verified();
+    assert.equal(h.service.status.linkedSources,2,'discarding edits restores the saved MAP');
+    h.texts.set(map,gnuMap.replace(' .text          0x00001000',' .debug_info    0x00001000'));
+    h.times.set(map,2000);
+    h.savedDocument(changed);
+    assert.deepEqual(h.included,[]);
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[1]],'saving a different MAP reloads its sections');
+  } finally { h.service.dispose(); }
+});
+
+test('stale evidence detected by navigation immediately revokes MAP membership', {timeout:5000}, async()=>{
+  const h=await mapHarness();
+  try {
+    h.times.set(h.sources[0],2000);
+    assert.equal((await h.match())?.symbol,undefined);
+    assert.ok(!h.included.includes(h.sources[0]));
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[1]]);
+    h.times.set('file:///p/out/app.map',2000);
+    assert.equal(await h.service.graphLinks(),undefined);
+    assert.deepEqual(h.included,[]);
+  } finally { h.service.dispose(); }
+});
+
+test('restoring an unsaved source after startup invalidates membership even without a content edit', {timeout:5000}, async()=>{
+  const h=await mapHarness();
+  try {
+    const dirty={uri:h.sources[0],isDirty:true};
+    h.workspace.textDocuments.push(dirty);
+    h.opened(dirty);
+    assert.ok(!h.included.includes(dirty.uri));
+    await h.verified();
+    assert.deepEqual(h.included,[h.sources[1]]);
+    dirty.isDirty=false;
+    h.edited({document:dirty});
+    await h.verified();
+    assert.deepEqual(h.included,h.sources.slice(0,2).sort());
+  } finally { h.service.dispose(); }
+});
 
 test('MAP graph shares live translation units with the editor and keeps earlier dependency watches',async()=>{
   const h=await mapHarness(), dep='file:///p/out/obj/task.d';
@@ -123,6 +356,7 @@ test('MAP graph shares live translation units with the editor and keeps earlier 
     h.texts.set('file:///p/out/app.map',gnuMap.replace('0x00001002 run','').replace('OUTPUT(',
       ' .text 0x3000 0x8 out/obj/main.o\n  0x3000 start\nOUTPUT('));
     h.texts.set('file:///p/out/obj/main.d','out/obj/main.o: unit/main.c');
+    const reads=h.reads.length;
     await h.service.scan();
     const links=await h.service.graphLinks();
     assert.ok(links,'the selected MAP supplies graph evidence');
@@ -132,7 +366,7 @@ test('MAP graph shares live translation units with the editor and keeps earlier 
     assert.equal((await h.match()).symbol,h.candidates[0]);
     assert.equal((await h.service.match(h.sources[3],h.candidates)).symbol,h.candidates[0]);
     await h.service.graphLinks();
-    assert.equal(h.reads.filter(uri=>uri===dep).length,1);
+    assert.equal(h.reads.slice(reads).filter(uri=>uri===dep).length,1,'one read per MAP scan');
     assert.ok(!h.reads.some(uri=>uri.endsWith('.c')));
     const status=h.service.status;
     h.texts.delete(dep); h.deleted(dep);
@@ -180,6 +414,7 @@ test('absolute workspace paths in .d files must match exactly, even for a source
     h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/sdk/service.o: /p/m7/sdk/service.c');
     const exact=h.sources[1];
     h.candidates[0].location.uri=h.sources[1]='file:///p/sdk/service.c';
+    await h.service.scan();
     const target=async()=>new Map((await h.service.graphLinks()).symbols).get('report');
     assert.equal(await target(),undefined,'the shorter path is not the source recorded by GCC');
     assert.equal((await h.match()).symbol,undefined);
@@ -219,9 +454,10 @@ test('refreshing the source list rechecks cached dependency times without pollin
     h.workspace.fs.stat=async uri=>{if(uri.toString()===dep) probes++; return stat(uri);};
     assert.equal(await target(),h.sources[1]);
     assert.equal(await target(),h.sources[1]);
-    assert.equal(probes,1);
+    assert.equal(probes,0,'MAP discovery already verified this dependency');
     h.times.set(dep,2000); h.index.generation++;
     assert.equal(await target(),undefined);
+    assert.equal(probes,1);
     assert.equal(h.reads.filter(uri=>uri===dep).length,1);
   } finally { h.service.dispose(); }
 });
@@ -261,9 +497,36 @@ test('very large MAPs bound graph discovery while preserving direct editor match
   try {
     const extra=Array.from({length:2050},(_,i)=>' .text 0x3000 0x8 out/obj/other'+i+'.o\n').join('');
     h.texts.set('file:///p/out/app.map',gnuMap.replace('OUTPUT(',extra+'OUTPUT('));
+    const reads=h.reads.length;
     await h.service.scan();
     assert.equal(await h.service.graphLinks(),undefined);
-    assert.ok(!h.reads.some(uri=>uri.endsWith('.d')));
+    assert.ok(!h.reads.slice(reads).some(uri=>uri.endsWith('.d')));
+    assert.match(h.service.status.verificationIssue,/limit/);
+    assert.deepEqual(h.included,[]);
+    assert.equal((await h.match()).symbol,h.candidates[0]);
+  } finally { h.service.dispose(); }
+});
+
+test('a dependency byte limit remains cached across source revisions', async()=>{
+  const h=await mapHarness();
+  try {
+    const extra=Array.from({length:16},(_,i)=>{
+      h.texts.set(`file:///p/out/obj/other${i}.d`,`out/obj/other${i}.o: lib/other${i}.c`);
+      return ` .text 0x3000 0x8 out/obj/other${i}.o\n`;
+    });
+    h.texts.set('file:///p/out/app.map',gnuMap.replace('OUTPUT(',extra.join('')+'OUTPUT('));
+    const stat=h.workspace.fs.stat;
+    h.workspace.fs.stat=async uri=>{
+      const result=await stat(uri);
+      return uri.toString().endsWith('.d') ? {...result,size:1024*1024} : result;
+    };
+    await h.service.scan();
+    const reads=h.reads.length;
+    assert.equal(await h.service.graphLinks(),undefined);
+    h.index.generation++;
+    h.index.changed.fire();
+    await h.verified();
+    assert.equal(h.reads.length,reads,'source edits do not force another 16 MiB read');
     assert.equal((await h.match()).symbol,h.candidates[0]);
   } finally { h.service.dispose(); }
 });
@@ -295,12 +558,14 @@ test('MAP conflicts, changed output, stale paths and missing evidence preserve t
   await h.service.scan();
   assert.equal((await h.match())?.symbol,undefined);
   h.texts.set(path,gnuMap);
-  await h.service.scan();
   h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/sdk/service.o: sdk/service.c');
+  await h.service.scan();
   assert.equal((await h.match())?.symbol,undefined,'ambiguous relative source');
   h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/other.o: /work/m7/sdk/service.c');
+  await h.service.scan();
   assert.equal((await h.match())?.symbol,undefined,'wrong dependency target');
   h.texts.set('file:///p/out/obj/sdk/service.d','out/obj/sdk/service.o: /work/m7/sdk/service.c');
+  await h.service.scan();
   h.times.set(path,3000);
   assert.equal((await h.match())?.symbol,undefined,'changed on disk after discovery');
   h.service.dispose();
@@ -395,6 +660,7 @@ test('a workspace root filename cannot match a foreign source by basename alone'
   const h=await mapHarness();
   try {
     h.candidates[0].location.uri=h.sources[1]='file:///p/service.c';
+    h.index.generation++;
     assert.equal((await h.match())?.symbol,undefined);
   } finally { h.service.dispose(); }
 });
@@ -461,5 +727,24 @@ test('a local specs file disables explicit GCC options without reading the file'
     assert.match(h.label, /No usable C commands/);
     assert.match(h.previews.at(-1)!, /Local GCC specs .*file:\/\/\/p\/nano\.specs/);
     assert.ok(!h.reads.some(uri => uri.endsWith('/nano.specs')));
+  } finally { h.service.dispose(); }
+});
+
+test('manual Make output selection is read on demand, with the compiler working directory visible', async () => {
+  const uri = 'file:///p/App/dryrun.log';
+  const h = buildService({'App/dryrun.log': 'unused\n'.repeat(155000) + 'gcc -DMODE=1 -c a.c'});
+  try {
+    await h.service.ready;
+    assert.ok(!h.reads.includes(uri));
+    h.vscode.window.showQuickPick = async choices => choices.find(c => c.label === 'Choose build entry file…');
+    Object.assign(h.vscode.window, { showOpenDialog: async () => [{toString:()=>uri}] });
+    Object.assign(h.vscode.workspace, { getWorkspaceFolder: () => h.vscode.workspace.workspaceFolders[0] });
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    assert.equal(h.applied.entry.cwdUri, 'file:///p/App');
+    assert.equal(h.applied.units.length, 1);
+    assert.equal(h.applied.units[0].sourceUri, 'file:///p/App/a.c');
+    assert.match(h.previews.at(-1)!, /cwd: file:\/\/\/p\/App/);
+    assert.match(h.previews.at(-1)!, /dryrun\.log:155001/);
+    assert.match(h.label, /1 C command usable/);
   } finally { h.service.dispose(); }
 });

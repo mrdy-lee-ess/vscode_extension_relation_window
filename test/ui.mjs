@@ -691,9 +691,9 @@ try {
   preview(fixture.graph.root.symbolId);
   await configure({ graph: fixture.graph, mode: 'references' });
   const mapPath = 'file:///p/m7/out/ebsc.map';
-  const mapStatus = { mode:'auto', active:mapPath, files:[{uri:mapPath, path:'m7/out/ebsc.map', detail:'14 linked symbols', valid:true}] };
+  const mapStatus = { mode:'auto', active:mapPath, linkedSources:7, linkedSymbols:12, verificationIssue:'Stale dependency files', files:[{uri:mapPath, path:'m7/out/ebsc.map', detail:'14 linked symbols', valid:true}] };
   await configure({ linkMaps:mapStatus, buildMatch:'ebsc.map · 4 definitions → 1 linked', buildStatus:{
-    label:'build_ebsc.sh',state:'partial',candidates:2,resolved:0,unresolved:0,selected:true } });
+    label:'build_ebsc.sh',state:'partial',candidates:2,resolved:0,unresolved:0,usable:0,reason:'Dynamic shell expression',selected:true } });
   const build = page.locator('footer .build-button');
   assert.equal(await build.count(),1,'build status is visible without hovering');
   assert.match(await build.textContent(),/ebsc.map/);
@@ -702,8 +702,14 @@ try {
   const buildPanel = page.getByRole('dialog',{ name:'Build configuration' });
   assert.ok(await buildPanel.isVisible());
   assert.match(await buildPanel.textContent(),/No compile commands/i);
+  assert.match(await buildPanel.textContent(),/7 verified sources · 12 linked symbols/);
+  assert.match(await buildPanel.textContent(),/Stale dependency files/);
+  assert.match(await buildPanel.textContent(),/Dynamic shell expression/);
   assert.match(await buildPanel.textContent(),/m7\/out\/ebsc.map/);
   assert.equal(await page.evaluate(()=>window.sent.some(m=>m.type==='selectBuildConfiguration')),false);
+  await configure({buildStatus:{label:'commands.log',state:'partial',candidates:2,resolved:1,unresolved:3,usable:3,selected:true}});
+  assert.match(await buildPanel.textContent(),/4 extracted · 3 usable/);
+  assert.doesNotMatch(await buildPanel.textContent(),/Dynamic shell expression/);
   await configure({buildStatus:{label:'No build selected · 22 found',state:'ready',candidates:22,resolved:0,unresolved:0}});
   assert.doesNotMatch(await buildPanel.textContent(),/No build selected/);
   assert.match(await buildPanel.textContent(),/22/);
@@ -1633,6 +1639,7 @@ try {
   assert.equal(await divider.isVisible(), false);
   const combinedRelationBox = await page.locator('.relation').boundingBox();
   assert.ok(combinedRelationBox.width > 1400, 'separate mode gives Relation the full width');
+  assert.ok(await graphArea.isVisible(), 'separate mode retains the Relation graph');
   const contextPage = await browser.newPage({ viewport: { width: 450, height: 600 } });
   contextPage.on('pageerror', error => errors.push(String(error)));
   await contextPage.addInitScript(() => {
@@ -1657,6 +1664,7 @@ try {
     await configure({ contextLayout });
     assert.equal(await page.locator('.context').isVisible(), true);
     assert.equal(await page.locator('.relation').isVisible(), true);
+    assert.ok(await graphArea.isVisible(), 'combined mode restores the Relation graph');
     assert.equal(await divider.isVisible(), true);
   }
   await configure({ contextLayout: 'combined' });

@@ -2,7 +2,27 @@ import * as vscode from 'vscode';
 import type { WorkspaceIndex } from './workspace';
 import { scopePattern } from './analysis-policy';
 import { BuildMetadataCache } from './build-discovery';
-import { BuildEntry, BuildFileSystem, BuildProfile, BuildIssue, buildEntryDialect, countUsableCompileCommands, fingerprintBuildInput, resolveBuildUri, splitBuildWords } from './build-context';
+import { BuildEntry, BuildFileSystem, BuildProfile, BuildIssue, buildEntryDialect, canUseCompileOptions, countUsableCompileCommands, fingerprintBuildInput, resolveBuildUri, splitBuildWords } from './build-context';
+
+// Show the first actionable blocker, without sending the command line to the webview.
+function buildReason(profile: BuildProfile, usable: number) {
+  for (const unit of profile.units) {
+    if (canUseCompileOptions(unit)) continue;
+    const issue = unit.issues.find(item => item.code !== 'gcc-driver-specs');
+    if (!issue) continue;
+    const flag = /(?:^|\s)(--?[\w-]+)/.exec(issue.message)?.[1];
+    if (issue.code === 'unsupported-option' && flag) return 'Unsupported compiler option ' + flag;
+    return 'Cannot apply compiler options (' + issue.code + ')';
+  }
+  if (usable < profile.units.length) return 'Some commands do not match sources in the current analysis scope.';
+  if (usable) return;
+  const issue = profile.issues.find(item => item.code === 'unsupported-recipe') ??
+    profile.issues.find(item => item.code === 'unsupported-expression') ?? profile.issues[0];
+  if (!issue) return;
+  const where = issue.evidence ? ' · ' + decodeURIComponent(issue.evidence.uri.split('/').pop()!) + ':' + (issue.evidence.line + 1) : '';
+  if (issue.code === 'unsupported-recipe') return 'Cannot evaluate a Make recipe statically' + where;
+  return issue.code.replaceAll('-', ' ') + where;
+}
 
 const storageKey = 'buildConfiguration-v1';
 export function registerBuildConfigurations(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
@@ -17,7 +37,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
       if (workspace.analysisRunnable === false && !await workspace.waitForAnalysis()) return;
       try {
         const data = await vscode.workspace.fs.readFile(vscode.Uri.parse(uri));
-        return data.byteLength > (/\/compile_commands\.json$/i.test(uri) ? 16*1024*1024 : 1_048_576) ? undefined : Buffer.from(data).toString('utf8');
+        return data.byteLength > (/(?:\/compile_commands\.json|\.(?:log|txt))$/i.test(uri) ? 16*1024*1024 : 1_048_576) ? undefined : Buffer.from(data).toString('utf8');
       } catch (error) { if (missing(error)) return; throw error; }
     },
     list: async uri => {
@@ -85,7 +105,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
       const label = current
         ? `${decodeURIComponent(current.entry.entryUri.split('/').pop()!)} · ${commandSummary(current)}${suggestedDatabase() ? ' · Try compile_commands.json' : ''}`
         : `No build selected · ${entries.length} found${discoveryIssues.length?' · Discovery incomplete':''}`;
-      workspace.buildStatus = { label,
+      workspace.buildStatus = { label, usable: current ? usable : undefined, reason: current && buildReason(current, usable),
         state: discoveryIssues.length||current && (current.coverage !== 'complete' || current.units.length !== resolved) ? 'partial' : 'ready', candidates: entries.length, resolved, unresolved: (current?.units.length ?? 0) - resolved };
       changed();
     } catch (error) {
@@ -120,12 +140,12 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
     if (!choice || disposed) return;
     let entry = choice.entry;
     if (choice.label === 'Choose build entry file…') {
-      const files = await vscode.window.showOpenDialog({ canSelectMany: false, canSelectFiles: true, canSelectFolders: false, title: 'Select a Makefile, build script or compile_commands.json' });
+      const files = await vscode.window.showOpenDialog({ canSelectMany: false, canSelectFiles: true, canSelectFolders: false, title: 'Select a Makefile, script, compile_commands.json or Make output (.log, .txt)' });
       const file = files?.[0]; if (!file) return;
       const folder = vscode.workspace.getWorkspaceFolder(file); if (!folder) { await vscode.window.showErrorMessage('Choose a build entry inside an open workspace folder.'); return; }
       const rootUri = folder.uri.toString().replace(/\/$/, ''), uri = file.toString();
       const dialect = buildEntryDialect(uri);
-      entry = { id: fingerprintBuildInput([rootUri, uri]), rootUri, entryUri: uri, cwdUri: dialect === 'make' || dialect === 'compilation-database' ? uri.slice(0, uri.lastIndexOf('/')) : rootUri, dialect, args: [], evidence: [] };
+      entry = { id: fingerprintBuildInput([rootUri, uri]), rootUri, entryUri: uri, cwdUri: dialect === 'make' || dialect === 'compilation-database' || dialect === 'make-output' ? uri.slice(0, uri.lastIndexOf('/')) : rootUri, dialect, args: [], evidence: [] };
     }
     if (entry) {
       const preview = await cache.profile(entry, sources(), process.env);

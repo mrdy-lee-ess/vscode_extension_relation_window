@@ -1,7 +1,16 @@
 import { splitBuildWords } from './build-context';
 
 export const unknownBuildValue = '\u0000';
-export interface MakeVariable { value: string; simple: boolean; origin: 'environment' | 'file' | 'command'; exported?: boolean }
+export interface MakeVariable { value: string; simple: boolean; origin: 'environment' | 'file' | 'command' | 'default' | 'automatic'; exported?: boolean }
+// GNU Make defines additional tool defaults and manages some variables itself.
+// Missing entries for those names do not establish an "undefined" origin.
+const unmodeledMakeVariables = new Set([
+  'SHELL', 'MAKE_COMMAND', 'MAKE_HOST', 'MAKE_VERSION', 'MAKELEVEL', 'MAKE_RESTARTS',
+  'MAKEFLAGS', 'GNUMAKEFLAGS', 'MAKEFILES', 'MAKEOVERRIDES', 'MFLAGS', 'MAKE_TERMOUT', 'MAKE_TERMERR',
+  'ARFLAGS', 'CHECKOUT,v', 'CO', 'COFLAGS', 'CTANGLE', 'CWEAVE', 'F77', 'F77FLAGS', 'FC', 'GET',
+  'LEX', 'LINT', 'M2C', 'MAKEINFO', 'OBJC', 'OUTPUT_OPTION', 'PC', 'RM', 'SUFFIXES', 'TANGLE',
+  'TEX', 'TEXI2DVI', 'WEAVE', 'YACC'
+]);
 export function makePattern(pattern: string, value: string): string | undefined {
   const at=pattern.indexOf('%');
   if(at<0)return pattern===value?'':undefined;
@@ -10,13 +19,13 @@ export function makePattern(pattern: string, value: string): string | undefined 
 }
 // Deliberately evaluates data only. There is no shell, compiler or Make execution.
 export async function expandMake(text: string, variables: Map<string, MakeVariable>, automatic: Record<string,string>,
-  control: { step(): boolean; issue(message:string):void; read(path:string):Promise<string|undefined>; environment(name:string):void; evaluate?(text:string):Promise<void>; wildcard?(pattern:string):Promise<string|undefined> }, seen=new Set<string>(), nesting=0): Promise<string> {
+  control: { step(): boolean; issue(message:string):void; read(path:string):Promise<string|undefined>; absolute(path:string):string|undefined; environment(name:string):void; evaluate?(text:string):Promise<void>; wildcard?(pattern:string):Promise<string|undefined> }, seen=new Set<string>(), nesting=0): Promise<string> {
   const fail=(message:string)=>{control.issue(message);return unknownBuildValue;};
   if(!control.step()||seen.size>32||nesting>32||text.length>65_536)return fail('Build variable expansion limit');
   const expand=(value:string)=>expandMake(value,variables,automatic,control,seen,nesting+1);
   const words=(value:string)=>value.trim().split(/\s+/).filter(Boolean);
   async function reference(body:string):Promise<string>{
-    if(body in automatic)return automatic[body];
+    if(Object.hasOwn(automatic,body))return automatic[body];
     const fn=/^([\w-]+)\s+([\s\S]*)$/.exec(body);
     if(fn){
       const parts:string[]=[];let start=0,depth=0;
@@ -30,8 +39,8 @@ export async function expandMake(text: string, variables: Map<string, MakeVariab
       if(fn[1]==='call'){
         const name=(await expand(parts[0]??'')).trim(),variable=variables.get(name);
         if(!variable||seen.has(name))return fail(`Cannot statically evaluate Make call ${name}`);
-        const scoped=new Map(variables);scoped.set('0',{value:name,simple:true,origin:'file'});
-        for(let n=1;n<parts.length;n++)scoped.set(String(n),{value:await expand(parts[n]),simple:true,origin:'file'});
+        const scoped=new Map(variables);scoped.set('0',{value:name,simple:true,origin:'automatic'});
+        for(let n=1;n<parts.length;n++)scoped.set(String(n),{value:await expand(parts[n]),simple:true,origin:'automatic'});
         return expandMake(variable.value,scoped,automatic,{...control,evaluate:undefined},new Set([...seen,name]),nesting+1);
       }
       if(fn[1]==='if'){const condition=await expand(parts[0]);if(condition.includes(unknownBuildValue))return unknownBuildValue;return expand(condition.trim()?parts[1]??'':parts[2]??'');}
@@ -43,7 +52,7 @@ export async function expandMake(text: string, variables: Map<string, MakeVariab
         let result='',first=true;
         for(const word of words(list)){
           if(!control.step())return fail('Make foreach evaluation limit');
-          scoped.set(name,{value:word,simple:true,origin:'file'});
+          scoped.set(name,{value:word,simple:true,origin:'automatic'});
           const item=await expandMake(parts.slice(2).join(','),scoped,automatic,{...control,evaluate:undefined},localSeen,nesting+1);
           if(item.includes(unknownBuildValue))return unknownBuildValue;
           if(result.length+item.length+1>65_536)return fail('Expanded build argument exceeds 64 KiB');
@@ -52,7 +61,10 @@ export async function expandMake(text: string, variables: Map<string, MakeVariab
         return result;
       }
       if(fn[1]==='shell')return shell(await expand(fn[2]));
-      const args:string[]=[];for(const part of parts)args.push(await expand(part));
+      // In a one-argument function all commas are literal.
+      const args: string[] = [];
+      for (const part of ['origin', 'lastword', 'abspath'].includes(fn[1]) ? [fn[2]] : parts)
+        args.push(await expand(part));
       if(args.some(a=>a.includes(unknownBuildValue)))return unknownBuildValue;
       const [a='',b='',c='']=args;
       if(fn[1]==='wildcard') {
@@ -67,6 +79,30 @@ export async function expandMake(text: string, variables: Map<string, MakeVariab
       }
       if(['addprefix','addsuffix'].includes(fn[1])&&words(b).reduce((n,v)=>n+v.length+a.length+1,0)>65_536||fn[1]==='subst'&&a&&c.length+(c.split(a).length-1)*(b.length-a.length)>65_536||fn[1]==='patsubst'&&words(c).length*b.length+c.length>65_536)return fail('Expanded build argument exceeds 64 KiB');
       switch(fn[1]){
+        case 'origin': {
+          // D/F variants are defined even outside a recipe. The single-letter
+          // variables are automatic only while expanding a target's recipe.
+          if (/^[@%<?^+*][DF]$/.test(a) || Object.hasOwn(automatic, '@') && /^[@%<?^+*|]$/.test(a)) return 'automatic';
+          const origin = variables.get(a)?.origin;
+          if (origin === 'environment') control.environment(a);
+          if ((!origin || origin === 'environment') &&
+              (unmodeledMakeVariables.has(a) || /^(?:\.|(?:COMPILE|LINK|PREPROCESS|LEX|LINT|YACC)\.)/.test(a)))
+            return fail(`Cannot statically evaluate Make origin of ${a}`);
+          return origin === 'command' ? 'command line' : origin ?? 'undefined';
+        }
+        case 'lastword': return words(a).at(-1) ?? '';
+        case 'abspath': {
+          let paths = '';
+          for (const path of words(a)) {
+            if (!control.step()) return fail('Make path expansion limit');
+            const absolute = control.absolute(path);
+            if (absolute === undefined) return fail('Cannot resolve a drive-relative Make path');
+            if (paths.length + absolute.length + (paths ? 1 : 0) > 65_536)
+              return fail('Expanded build argument exceeds 64 KiB');
+            paths += (paths ? ' ' : '') + absolute;
+          }
+          return paths;
+        }
         case 'strip':return words(a).join(' ');
         case 'sort':return [...new Set(words(a))].sort().join(' ');
         case 'addprefix':return words(b).map(v=>a+v).join(' ');
@@ -105,7 +141,7 @@ export async function expandMake(text: string, variables: Map<string, MakeVariab
     // These exact read-only transforms occur in build metadata. Unknown pipelines stay unknown.
     const pipeline=command.split(/\s+\|\s+/);let value:string|undefined;
     for(let i=0;i<pipeline.length;i++){
-      const argv=splitBuildWords(pipeline[i]);if(!argv?.length)return fail('Unresolved read-only shell expression');
+      const argv=splitBuildWords(pipeline[i], 'posix', true);if(!argv?.length)return fail('Unresolved read-only shell expression');
       const [name,...args]=argv;
       if(i===0&&name==='cat'&&args.length===1)value=await control.read(args[0]);
       else if(i===0&&name==='basename'&&args.length===1)value=args[0].replace(/\/+$/,'').split('/').pop();

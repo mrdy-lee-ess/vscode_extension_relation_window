@@ -9,9 +9,10 @@ export interface BuildFileSystem {
 }
 export interface BuildEntry {
   id: string; rootUri: string; entryUri: string; cwdUri: string;
-  dialect: 'sh' | 'cmd' | 'make' | 'compilation-database'; args: string[]; evidence: BuildEvidence[];
+  dialect: 'sh' | 'cmd' | 'make' | 'compilation-database' | 'make-output'; args: string[]; evidence: BuildEvidence[];
 }
 export function buildEntryDialect(uri: string): BuildEntry['dialect'] {
+  if (/\.(?:log|txt)$/i.test(uri)) return 'make-output';
   return /\/compile_commands\.json$/i.test(uri) ? 'compilation-database' : /\.(bat|cmd)$/i.test(uri) ? 'cmd' : /\.sh$/i.test(uri) ? 'sh' : 'make';
 }
 export interface BuildDiscovery {
@@ -64,6 +65,8 @@ function recognizedCompileOption(compiler: 'gcc' | 'diab', arg: string): boolean
   // -Wp,... forwards arbitrary arguments to the preprocessor.
   return /^(?:-c|-S|-E|-g\w*|-O\w*|-pedantic|-pipe|-M(?:D|MD|P)?)$/.test(arg) ||
     /^-W(?!p,)[\w=,-]*$/.test(arg) || /^-std=[\w+]+$/.test(arg) || /^-m[\w=.+-]+$/.test(arg) ||
+    // Remaps builtin file names only. The replacement may be empty.
+    /^-fmacro-prefix-map=[^=\0\r\n]+=[^\0\r\n]*$/.test(arg) ||
     /^-f(?:no-)?(?:un)?signed-(?:char|bitfields)$/.test(arg) ||
     /^-f(?:no-)?(?:builtin|common|strict-aliasing|function-sections|data-sections|omit-frame-pointer|unwind-tables|asynchronous-unwind-tables)$/.test(arg);
 }

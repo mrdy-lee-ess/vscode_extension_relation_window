@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fingerprintBuildInput, normalizeCompileContext, sameBuildEpoch } from '../src/build-context';
+import { canUseCompileOptions, fingerprintBuildInput, normalizeCompileContext, sameBuildEpoch } from '../src/build-context';
 import { buildFixture } from './build-fixtures';
 
 for(const [group,options]of Object.entries({
@@ -79,4 +79,28 @@ test('GCC signedness and warnings keep explicit options resolved and builtins un
   const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p', argv, dialect: 'posix', evidence: [] }, fs);
   assert.equal(unit.status, 'resolved', JSON.stringify(unit.issues));
   assert.equal(unit.builtins, 'unknown');
+});
+
+test('GCC macro prefix remapping preserves explicit options without claiming builtin values', async () => {
+  const { fs } = buildFixture({});
+  const base = { profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p', dialect: 'posix' as const, evidence: [] };
+  for (const map of ['-fmacro-prefix-map=/p/=', '-fmacro-prefix-map=/src tree/=/p/']) {
+    const argv = ['arm-none-eabi-gcc', '-specs=nano.specs', '-specs=nosys.specs', map, '-DMODE=1', '-Iinc', '-c', 'a.c'];
+    const unit = await normalizeCompileContext({ ...base, argv }, fs);
+    assert.ok(canUseCompileOptions(unit), JSON.stringify(unit.issues));
+    assert.equal(unit.builtins, 'unknown');
+    assert.deepEqual(unit.macroActions, [{ kind: 'define', name: 'MODE', replacement: '1' }]);
+    assert.deepEqual(unit.includeSearch, [{ kind: 'user', uri: 'file:///p/inc' }]);
+    assert.deepEqual(unit.argv, argv);
+  }
+});
+
+test('malformed GCC remaps, unrelated switches and Diab remaps still block preprocessing', async () => {
+  const { fs } = buildFixture({});
+  for (const flags of [['gcc', '-fmacro-prefix-map'], ['gcc', '-fmacro-prefix-map=/p/'], ['gcc', '-fmacro-prefix-map==bad'],
+    ['gcc', '-fmacro-prefix-map=/p/=', '-funknown'], ['dcc', '-fmacro-prefix-map=/p/=']]) {
+    const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p',
+      dialect: 'posix', evidence: [], argv: [...flags, '-DMODE=1', '-c', 'a.c'] }, fs);
+    assert.equal(canUseCompileOptions(unit), false, JSON.stringify(flags));
+  }
 });

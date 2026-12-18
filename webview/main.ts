@@ -89,8 +89,15 @@ function renderBuild(state: ViewState) {
   const summary = active ? `${maps?.mode === 'auto' ? 'Auto-selected' : 'Selected'} · ${label}` :
     maps?.scanning ? 'Looking for linker maps…' : maps?.message ?? 'No MAP selected.';
   buildBody.replaceChildren(el('div', 'build-summary', summary));
+  if (active && maps) {
+    const verification = maps.verifying ? 'Checking source and dependency files…' :
+      (maps.linkedSources === undefined ? undefined :
+        `${maps.linkedSources} verified sources · ${maps.linkedSymbols} linked symbols`);
+    if (verification) buildBody.append(el('div', 'build-evidence', verification));
+    if (maps.verificationIssue) buildBody.append(el('div', 'muted', maps.verificationIssue));
+  }
   if (state.buildMatch) buildBody.append(el('div', 'build-evidence', state.buildMatch));
-  buildBody.append(el('p', 'muted', 'Dynsight reads existing files without running a build. A GNU ld MAP and matching .d files can resolve duplicate function definitions.'));
+  buildBody.append(el('p', 'muted', 'A GNU ld MAP and matching .d files identify linked sources and resolve duplicate definitions. They do not supply compiler settings.'));
   const actions = el('div', 'build-actions');
   actions.append(button('Browse MAP…', () => select('browse')), button('Rescan', () => send('rescanLinkMaps')));
   if (maps?.mode !== 'auto') actions.append(button('Use automatic selection', () => select('auto')));
@@ -107,15 +114,16 @@ function renderBuild(state: ViewState) {
   const details = el('div', 'build-compiler');
   details.append(el('strong', '', 'Compiler settings (optional)'));
   const result = config?.selected && config.state !== 'discovering' ? !compiler
-    ? 'No compile commands found. Choose a current compile_commands.json for this workspace.'
-    : `${config.resolved} resolved · ${config.unresolved} unresolved · ${config.state}` : '';
+    ? 'No compile commands found. Choose a current compile_commands.json or saved Make output.'
+    : `${config.resolved + config.unresolved} extracted · ${config.usable ?? config.resolved} usable · ${config.state}` : '';
   const name = config && !config.selected && (config.state === 'ready' || config.state === 'partial')
     ? `No compiler settings selected · ${config.candidates} entries found${config.state === 'partial' ? ' · Discovery incomplete' : ''}` : config?.label;
   details.append(el('div', '', name ?? 'Checking compiler settings…'));
   if (result) details.append(el('div', 'muted', result));
+  if (config?.reason) details.append(el('div', 'build-evidence', config.reason));
   if (!state.skipInactive) details.append(el('div', '', 'Enable Skip inactive branches to use compiler conditions.'));
   details.append(button('Choose compiler settings…', () => { buildPanel.close(); send('selectBuildConfiguration'); },
-    'Select a Makefile, build script or compile_commands.json for defines and include paths'));
+    'Select a Makefile, script, compile_commands.json or saved Make output (.log, .txt)'));
   buildBody.append(details);
 }
 const local = createLocalProgress(send);

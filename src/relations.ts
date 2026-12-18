@@ -2,6 +2,7 @@ import { AccessFilter, CallbackTargets, CalleeSort, CType, FileAnalysis, GraphDa
 import { SearchStore, SearchView } from './search-store';
 import { MemberResolver } from './member-resolver';
 import { includeSuffix } from './include-path';
+import { hasNonGuardCondition } from './preprocessor-branches';
 import { NavigationPages, Stored, encodeNavigation, isNavigationPacket, removalKeys, selectionStart } from './navigation-pages';
 import { locationIn, tokenizeC } from './c-tokens';
 import { BindingSymbols } from './binding-symbols';
@@ -612,7 +613,7 @@ export class RelationIndex {
   }
   private unconditional(symbol: SymbolRecord) {
     const guard = this.files.get(locationKey(symbol.location))?.guard;
-    return symbol.conditions.every(condition => condition === guard?.condition);
+    return !hasNonGuardCondition(guard, symbol.location.start, symbol.conditions);
   }
   private targetsFor(name: string, includeMacros: boolean, cache = this.pages ? undefined : this.targets) {
     const cacheKey = this.bindings && !includeMacros ? '\0' + name : name;
