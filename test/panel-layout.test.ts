@@ -174,7 +174,7 @@ test('Context Git binds call sites to the enclosing function and only answers th
 async function salguHarness() {
   const h = harness(), replies: any[] = [], opened: number[] = [];
   const parser = await createAnalyzer(path.resolve('node_modules/web-tree-sitter/web-tree-sitter.wasm'), path.resolve('node_modules/tree-sitter-c/tree-sitter-c.wasm'));
-  const file = parser.analyze('file:///demo.c', 'int count;\nvoid leaf(void){}\nvoid run(void) {\n leaf();\n unknown();\n count = 5;\n count++;\n int tmp = count;\n}');
+  const file = parser.analyze(pathToFileURL('demo.c').href, 'int count;\nvoid leaf(void){}\nvoid run(void) {\n leaf();\n unknown();\n count = 5;\n count++;\n int tmp = count;\n}');
   const symbol = (name: string) => file.symbols.find(s => s.name === name)!;
   h.view.webview = { visible: true, webview: { postMessage: (message: any) => {
     if (message.type === 'salguResult') replies.push(structuredClone(message));
@@ -338,7 +338,7 @@ test('function-name copying accepts Unicode snapshots and reports over-limit fai
   }finally{h.view.dispose();}
 });
 test('macro candidate definitions use the current validated location registry',async()=>{
-  const h=harness(),main='file:///main.c',a='file:///a.h',b='file:///b.h';
+  const h=harness(),main=pathToFileURL('main.c').href,a=pathToFileURL('a.h').href,b=pathToFileURL('b.h').href;
   const location=(uri:string)=>({uri,start:0,end:5,line:0,column:0,endLine:0,endColumn:5});
   const macro=(id:string,uri:string)=>({id,name:'CHECK',kind:'macro' as const,definition:true,pointer:false,storage:'global' as const,conditions:[],location:location(uri),extent:location(uri)});
   const first=macro('macro-a',a),second=macro('macro-b',b),run={...macro('run',main),kind:'function' as const,name:'run'};
@@ -354,7 +354,7 @@ test('macro candidate definitions use the current validated location registry',a
 });
 
 test('status-only refresh preserves the graph while source and graph settings invalidate it', async () => {
-  const h = harness(), uri = 'file:///graph-refresh.c';
+  const h = harness(), uri = pathToFileURL('graph-refresh.c').href;
   const location = { uri, start: 5, end: 9, line: 0, column: 5, endLine: 0, endColumn: 9 };
   const symbol = { id: uri + '#5', name: 'root', kind: 'function' as const, definition: true, pointer: false,
     storage: 'global' as const, conditions: [], location, extent: location };

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.126
+## 0.1.127
 
 - **Context** shows the latest commit beside the function name. Lines changed together share one label with the short hash, author, date and subject. Open **History** to review the function’s commits and diffs.
 - **Build** shows verified MAP links and distinguishes extracted commands from usable compiler options. You can select saved single-directory Make output in a .log or .txt file.
