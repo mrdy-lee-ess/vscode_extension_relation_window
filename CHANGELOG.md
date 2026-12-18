@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.128
+
+- **Context** keeps the latest function commit and **History** visible while you edit a tracked file. Each consecutive group of added or modified lines gets one **Uncommitted** label. Unchanged lines retain their original commits, even when edits shift line numbers.
+- Saved, unsaved and staged edits are compared with HEAD as they appear in the preview. After committing, select the function again in Relation to refresh its history.
+
 ## 0.1.127
 
 - **Context** shows the latest commit beside the function name. Lines changed together share one label with the short hash, author, date and subject. Open **History** to review the function’s commits and diffs.
