@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.129
+
+- Click a function name in **Callees** to preview its definition in **Context** for both direct calls and callbacks. Choose **Call** in the popup to inspect the calling line. When several definitions are possible, choose one from the candidate list.
+- Callback analysis follows more context arguments through external dispatchers and keeps entries separate when a loop copies a callback table. It uses enum values, switch cases and index exclusions to narrow the candidates at each call.
+- Run **Dynsight: Rebuild Index** once for projects indexed with an earlier version. The analysis cache format is now version 34.
+
 ## 0.1.128
 
 - **Context** keeps the latest function commit and **History** visible while you edit a tracked file. Each consecutive group of added or modified lines gets one **Uncommitted** label. Unchanged lines retain their original commits, even when edits shift line numbers.
