@@ -4,8 +4,10 @@ interface GitResult {
   gitId: number; action: string; status?: string; name?: string; commit?: ContextCommit;
   nameRow?: number; nameChanged?: boolean; firstRow?: number; lastRow?: number; initialHash?: string;
   lines?: ContextLine[]; commits?: ContextCommit[]; offset?: number; more?: boolean; hash?: string; patch?: string;
-  details?: ContextCommitDetails;
+  requestId?: number; details?: ContextCommitDetails;
 }
+
+let commitRequest = 0;
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text = '') {
   const node = document.createElement(tag);
@@ -29,10 +31,10 @@ function appendCommit(row: HTMLElement, commit: ContextCommit) {
     element('span', 'git-date muted', short), element('span', 'git-subject', commit.subject));
 }
 
-function renderDetails(body: HTMLElement, commit: ContextCommit, info?: ContextCommitDetails) {
+function renderDetails(body: HTMLElement, info?: ContextCommitDetails) {
   if (!info) { body.textContent = 'Commit details unavailable'; return; }
   const byline = element('div', 'git-byline');
-  byline.append(element('strong', '', commit.author), ' <' + info.email + '> · ' + info.date.replace('T', ' '));
+  byline.append(element('strong', '', info.author), ' <' + info.email + '> · ' + info.date.replace('T', ' '));
   body.replaceChildren(byline, element('div', 'git-message', info.message));
   const count = info.fileCount;
   const limit = count > info.files.length ? ' (first ' + info.files.length + ' shown)' : '';
@@ -60,7 +62,7 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
     list.append(element('div', 'git-note muted', 'Loading history…'));
     request('history', { offset });
   };
-  let selected: { row: HTMLButtonElement; commit: ContextCommit } | undefined;
+  let selected: { row: HTMLButtonElement; requestId: number } | undefined;
   const panel = element('section', 'git-details');
   const heading = element('div', 'git-detail-heading');
   const close = element('button', 'git-close', '×');
@@ -89,15 +91,16 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
       const collapse = selected?.row === row;
       dismiss();
       if (collapse) return;
-      selected = { row, commit };
+      const requestId = ++commitRequest;
+      selected = { row, requestId };
       row.setAttribute('aria-expanded', 'true');
       heading.replaceChildren(element('span', 'git-id', commit.hash), close);
       body.textContent = 'Loading commit details…';
-      request('details', { hash: commit.hash });
+      request('details', { hash: commit.hash, requestId });
       if (offset !== undefined) {
         diff.textContent = 'Loading changes…';
         row.after(panel, diff);
-        request('diff', { offset, hash: commit.hash });
+        request('diff', { offset, hash: commit.hash, requestId });
       } else {
         list.hidden = true;
         toggle.setAttribute('aria-expanded', 'false');
@@ -200,16 +203,19 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
         more.onclick = () => { more.remove(); load(next); };
         list.append(more);
       }
-    } else if (result.action === 'details' && selected && result.hash === selected.commit.hash) {
-      renderDetails(body, selected.commit, result.details);
+    } else if (!selected || result.requestId !== selected.requestId || result.hash !== selected.row.dataset.hash) {
+      return;
+    } else if (result.action === 'details') {
+      renderDetails(body, result.details);
       selected.row.scrollIntoView({ block: diff.isConnected ? 'start' : 'nearest', inline: 'nearest' });
-    } else if (result.action === 'diff' && selected && result.hash === selected.commit.hash && diff.isConnected) {
+      if (bar.scrollHeight > bar.clientHeight) panel.scrollIntoView({ block: 'start' });
+    } else if (result.action === 'diff' && diff.isConnected) {
       diff.replaceChildren();
       for (const line of (result.patch || 'Changes unavailable').split('\n')) {
         const kind = line.startsWith('+') ? 'git-added' : line.startsWith('-') ? 'git-removed' : line.startsWith('@@') ? 'muted' : '';
         diff.append(element('span', kind, line + '\n'));
       }
-      selected.row.scrollIntoView({ block: 'nearest' });
+      if (bar.scrollHeight <= bar.clientHeight) selected.row.scrollIntoView({ block: 'nearest' });
     }
   };
   return { receive, dispose() { clearTimeout(timer); visible.disconnect(); } };

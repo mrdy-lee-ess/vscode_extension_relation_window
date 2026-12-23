@@ -27,8 +27,11 @@ try {
         context, contextLayout, mode: 'references', candidates: [], depth: 1, fileCount: 1, status: 'Ready', issues: []
       } });
     };
-    const result = (action, payload) => dispatch({ type: 'contextGitResult', gitId: 1, action, ...payload });
     const requests = () => page.evaluate(() => window.sent.filter(m => m.type === 'contextGit'));
+    const result = async (action, payload) => {
+      const requestId = (await requests()).findLast(m => m.action === action)?.requestId;
+      await dispatch({ type: 'contextGitResult', gitId: 1, action, requestId, ...payload });
+    };
     const commit = { hash: 'ab872b3c'.repeat(5), time: 1797148800, author: 'J Lee', subject: 'Adjust current limit <trace>' };
     const previous = { hash: 'b50c2a24'.repeat(5), time: 1796090400, author: 'Kim', subject: 'Add fault check' };
     const added = { hash: '6830ba52'.repeat(5), time: 1796800000, author: 'Park', subject: 'Compare with limit' };
@@ -54,11 +57,13 @@ try {
     assert.equal(await latestCommit.count(), 1, 'the summary commit opens details');
     assert.match(await latestCommit.getAttribute('title'), gitOrder);
     const panel = page.locator('.git-details');
-    const detail = { email: 'park@example.com', date: '2026-12-09T16:30:00+09:00',
+    const detail = { author: 'Park', email: 'park@example.com', date: '2026-12-09T16:30:00+09:00',
       message: 'Compare with limit\n\n센서 값 확인 <trace>', fileCount: 2,
       files: [{ path: 'src/제어.c', added: '3', removed: '1' }, { path: 'image.bin', added: '-', removed: '-' }] };
+    const latestDetail = { ...detail, author: 'J. Lee', email: 'lee@example.com', message: commit.subject };
     await latestCommit.press('Enter');
-    assert.deepEqual((await requests()).at(-1), { type: 'contextGit', gitId: 1, action: 'details', hash: commit.hash });
+    const { requestId: firstRequest, ...firstClick } = (await requests()).at(-1);
+    assert.deepEqual(firstClick, { type: 'contextGit', gitId: 1, action: 'details', hash: commit.hash });
     assert.equal(await latestCommit.getAttribute('aria-expanded'), 'true');
     const annotation = i => rows.nth(i).locator('button.git-annotation');
     const selection = await page.locator('.code').evaluate(code => {
@@ -84,6 +89,28 @@ try {
     await page.locator('.context').screenshot({ path: 'output/playwright/context-git-details-' + (separate ? 'separate' : 'combined') + '.png' });
     await panel.getByRole('button', { name: 'Close commit details' }).click();
     assert.equal(await panel.count(), 0);
+    const fullSize = page.viewportSize();
+    const smallSize = separate ? { width: 360, height: 165 } : { width: 1000, height: 250 };
+    const readable = node => node.evaluate(e => {
+      const rect = e.getBoundingClientRect();
+      return e.contains(document.elementFromPoint(rect.left + 4, rect.top + 8));
+    });
+    await page.setViewportSize(smallSize);
+    await latestCommit.click();
+    await result('details', { hash: commit.hash, details: latestDetail });
+    await result('details', { hash: commit.hash, requestId: firstRequest, status: 'unavailable' });
+    assert.doesNotMatch(await panel.innerText(), /unavailable/i, 'a late error for the same hash cannot overwrite a successful retry');
+    assert.ok(Number.isSafeInteger(firstRequest));
+    assert.notEqual((await requests()).at(-1).requestId, firstRequest);
+    assert.match(await panel.innerText(), /J\. Lee <lee@example\.com>/, 'use the name and email from the same lookup');
+    assert.ok(await readable(panel.locator('.git-byline')), 'the author is visible when a short panel opens');
+    assert.ok(await page.locator('.code').evaluate(e => e.clientHeight > 0));
+    await page.locator('.context').screenshot({ path: 'output/playwright/context-git-small-' + (separate ? 'separate' : 'combined') + '.png' });
+    const lastFile = panel.locator('.git-file').last();
+    await lastFile.evaluate(e => e.scrollIntoView({ block: 'end' }));
+    assert.ok(await readable(lastFile), 'the last file can scroll clear of the header');
+    await panel.getByRole('button', { name: 'Close commit details' }).click();
+    await page.setViewportSize(fullSize);
     await annotation(0).click();
     assert.equal((await requests()).at(-1).hash, commit.hash, 'the name opens the function commit, not the declaration blame');
     await result('details', { hash: commit.hash, status: 'unavailable' });
@@ -159,13 +186,23 @@ try {
     await page.locator('.git-commit').first().click();
     assert.deepEqual((await requests()).slice(-2).map(m => m.action), ['details', 'diff']);
     assert.equal((await requests()).at(-1).hash, commit.hash);
-    await result('details', { hash: commit.hash, details: { ...detail, message: commit.subject, email: 'lee@example.com' } });
+    const earlier = (await requests()).slice(-2);
+    await latest.click();
+    await latest.click();
+    await result('details', { hash: commit.hash, details: latestDetail });
+    await result('details', { hash: commit.hash, requestId: earlier[0].requestId, status: 'unavailable' });
     assert.match(await panel.innerText(), /lee@example.com/);
     await result('diff', { hash: commit.hash, patch: '@@ -118,4 +118,4 @@\n-    return current > 40;\n+    return current > 42;' });
     await result('diff', { hash: previous.hash, patch: 'stale patch' });
+    await result('diff', { hash: commit.hash, requestId: earlier[1].requestId, status: 'unavailable' });
     assert.match(await page.locator('.git-diff').textContent(), /current > 42/);
     assert.ok(await page.locator('.context').evaluate(e => e.scrollWidth <= e.clientWidth && e.querySelector('.code').clientHeight > 0));
     await page.locator('.context').screenshot({ path: 'output/playwright/context-git-' + (separate ? 'separate' : 'combined') + '.png' });
+    await page.setViewportSize(smallSize);
+    const addition = page.locator('.git-diff .git-added');
+    await addition.evaluate(e => e.scrollIntoView({ block: 'center' }));
+    assert.ok(await readable(addition), 'the History diff remains reachable in a short panel');
+    await page.setViewportSize(fullSize);
     await history.click();
     assert.equal(await page.locator('.git-diff').isVisible(), false);
     await show(2);
@@ -223,10 +260,27 @@ try {
     await result('blame', blame);
     assert.equal(await inline(2), 'none');
     await show(9);
-    await result('summary', { gitId: 9, name: 'check_fault', nameRow: 0, commit: previous });
-    await result('blame', { ...blame, gitId: 9, lines: source.map(() => previous) });
+    const brief = { ...previous, subject: 'Init' };
+    await result('summary', { gitId: 9, name: 'check_fault', nameRow: 0, commit: brief });
+    await result('blame', { ...blame, gitId: 9, lines: source.map(() => brief) });
     assert.equal(await page.locator('.git-changed').count(), 0);
     assert.equal(await page.locator('.git-inline').count(), 1, 'a new function only has its name annotation');
+    if (separate) await page.setViewportSize({ width: 720, height: fullSize.height });
+    for (const i of [10, 0]) {
+      await rows.nth(i).hover();
+      const point = await annotation(i).evaluate(label => {
+        const text = document.createRange();
+        text.selectNodeContents(label);
+        const rect = text.getBoundingClientRect();
+        return { x: rect.right + 6, y: rect.top + rect.height / 2 };
+      });
+      await page.mouse.click(point.x, point.y);
+      const sent = await page.evaluate(() => window.sent.at(-1));
+      assert.equal(sent.type, 'navigateContext', 'blank space past the annotation navigates to source');
+      assert.equal(sent.line, 117 + i);
+      assert.equal(await panel.count(), 0);
+    }
+    if (separate) await page.setViewportSize(fullSize);
     const long = '    if (current > limit && is_enabled() && !is_timeout() && check_limits(channel, current)) {';
     source[2] = long;
     await show(7);

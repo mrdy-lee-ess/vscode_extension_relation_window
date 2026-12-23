@@ -70,6 +70,23 @@ test('Context details follow the selected commit and include the full message an
   ]);
 });
 
+test('Context uses the same mailmap identity for history, blame and commit details', async t => {
+  const f = fixture(t);
+  const mailmap = path.join(path.dirname(f.file), '..', '.mailmap');
+  writeFileSync(mailmap, 'Lee <lee@example.com> J Lee <test@example.com>\n');
+  const git = await openContextGit(f.file, f.text, 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  const [entry] = await git.history(3, 3, 0, 1);
+  const [line] = await git.blame(3, 3);
+  assert.ok(line !== 'uncommitted');
+  assert.equal(entry.hash, line.hash);
+  const info = await git.details(entry.hash);
+  assert.deepEqual([entry.author, line.author, info.author, info.email], ['Lee', 'Lee', 'Lee', 'lee@example.com']);
+  writeFileSync(mailmap, 'J. Lee <new@example.com> J Lee <test@example.com>\n');
+  const updated = await git.details(entry.hash);
+  assert.deepEqual([updated.author, updated.email], ['J. Lee', 'new@example.com']);
+});
+
 test('Context blame identifies each hovered line independently of the latest function commit', async t => {
   const f = fixture(t);
   const cwd = path.dirname(f.file);

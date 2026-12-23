@@ -825,7 +825,8 @@ export class RelationView implements vscode.Disposable {
       for (const item of result.commits ?? result.lines ?? [result.commit]) {
         if (item && item !== 'uncommitted') session.hashes.add(item.hash);
       }
-      return pane.webview.postMessage({ type: 'contextGitResult', action, gitId, ...result });
+      const requestId = Number.isSafeInteger(m.requestId) ? m.requestId : undefined;
+      return pane.webview.postMessage({ type: 'contextGitResult', action, gitId, requestId, ...result });
     };
     try {
       const git = await session.source;

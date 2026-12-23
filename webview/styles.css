@@ -111,6 +111,7 @@ button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .vscode-reduce-motion .idle-mascot { display: none; }
 @media (prefers-reduced-motion: reduce) { .idle-mascot { display: none; } }
 .pane-heading { display: flex; align-items: center; gap: 9px; min-height: 30px; padding: 4px 10px; background: var(--surface); border-bottom: 1px solid var(--border); overflow: hidden; white-space: nowrap; }
+.context { container: context / size; }
 .context-git { display: flex; flex-direction: column; max-height: 60%; min-height: 0; overflow: auto; container-type: inline-size; }
 .git-summary, .git-note { padding: 6px 10px; border-bottom: 1px solid var(--border); }
 .git-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; align-items: center; }
@@ -133,6 +134,11 @@ button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .git-history button:focus-visible { outline-offset: -1px; }
 .git-details { overflow: auto; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); background: var(--surface); line-height: 1.5; }
 .git-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px 2px 10px; background: var(--surface); position: sticky; top: 0; }
+/* Short panes scroll the summary and details together so the hash cannot cover the body. */
+@container context (max-height: 20em) {
+  .context-git { display: block; }
+  .git-detail-heading { position: static; }
+}
 .git-detail-heading .git-id { color: var(--accent); user-select: all; }
 .git-close { font-size: 16px; line-height: 20px; padding: 0 5px; background: transparent; border: 0; }
 .git-detail-body { padding: 0 10px 8px; }
@@ -150,13 +156,12 @@ button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .code-line:not(.git-inline, :hover, :focus-within) .git-annotation { display: none; }
 .git-annotation { scroll-margin-block: 4px; overflow: hidden; text-overflow: ellipsis; white-space: pre; text-align: left; border: 0; padding: 0;
   background: transparent; user-select: none; color: var(--muted); font: 11.5px/1.8 var(--vscode-font-family, sans-serif); }
-.code-line:not(.git-inline) .git-annotation { flex: 1; width: 0; }
+.code-line:not(.git-inline) .git-annotation { flex: 1; width: 0; max-width: max-content; }
 .highlight .git-annotation { color: color-mix(in srgb, var(--muted) 60%, var(--fg)); }
 button.git-annotation:is(:hover, :focus-visible, [aria-expanded=true]), .git-latest:is(:hover, [aria-expanded=true]) .git-id { text-decoration: underline; color: var(--accent); }
 .code-line.git-inline { width: 100%; flex-wrap: wrap; padding-left: 46px; }
 .code-line.git-inline .line-number { margin-left: -46px; }
 .code-line.git-inline .source { max-width: 100%; }
-.git-inline .git-annotation { min-width: min(100%, 240px); }
 .git-changed .line-number::after { content: ''; position: absolute; inset: 0 5px 0 auto; width: 2px; background: var(--muted); }
 .git-changed.git-inline .line-number::after { top: 3px; }
 /* Bridge a wrapped label only when the next line continues the same commit. */

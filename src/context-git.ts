@@ -7,7 +7,7 @@ import { sourceDecoder } from './source-encoding';
 export interface ContextCommit { hash: string; author: string; time: number; subject: string }
 
 export interface ContextCommitDetails {
-  email: string; date: string; message: string; fileCount: number;
+  author: string; email: string; date: string; message: string; fileCount: number;
   files: { path: string; added: string; removed: string }[];
 }
 
@@ -99,7 +99,7 @@ export async function openContextGit(file: string, text: string, encoding: strin
       return hashes.toString().trim().split('\n').at(-1) || undefined;
     },
     async history(first: number, last: number, skip: number, count: number): Promise<ContextCommit[]> {
-      const data = await log(first, last, '--skip=' + skip, '-n', String(count), '--no-patch', '--encoding=UTF-8', '--format=%H%x00%an%x00%ct%x00%s');
+      const data = await log(first, last, '--skip=' + skip, '-n', String(count), '--no-patch', '--encoding=UTF-8', '--format=%H%x00%aN%x00%ct%x00%s');
       return data.toString().split('\n').filter(Boolean).map(row => {
         const [hash, author, time, subject] = row.split('\0');
         return { hash, author, time: Number(time), subject };
@@ -107,9 +107,9 @@ export async function openContextGit(file: string, text: string, encoding: strin
     },
     async details(hash: string): Promise<ContextCommitDetails> {
       const data = await git('-c', 'core.quotePath=false', 'show', '--no-color', '--no-ext-diff', '--no-textconv',
-        '--no-show-signature', '--no-notes', '--encoding=UTF-8', '--format=%H%x00%ae%x00%cI%x00%B%x00',
+        '--no-show-signature', '--no-notes', '--encoding=UTF-8', '--format=%H%x00%aN%x00%aE%x00%cI%x00%B%x00',
         '--first-parent', '--numstat', '--no-relative', hash, '--');
-      const [id, email, date, message, stats] = data.toString().split('\0');
+      const [id, author, email, date, message, stats] = data.toString().split('\0');
       if (id !== hash) throw new Error('Unexpected commit');
       // Git quotes tabs and newlines in paths. Keep its rename notation and binary markers.
       const rows = stats.split('\n').filter(Boolean);
@@ -117,7 +117,7 @@ export async function openContextGit(file: string, text: string, encoding: strin
         const [added, removed, path] = row.split('\t');
         return { path, added, removed };
       });
-      return { email, date, message: message.trimEnd(), files, fileCount: rows.length };
+      return { author, email, date, message: message.trimEnd(), files, fileCount: rows.length };
     },
     async diff(first: number, last: number, offset: number, hash: string) {
       const data = await log(first, last, '--skip=' + offset, '-n1', '--format=%H');
