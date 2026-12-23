@@ -6,6 +6,11 @@ import { sourceDecoder } from './source-encoding';
 
 export interface ContextCommit { hash: string; author: string; time: number; subject: string }
 
+export interface ContextCommitDetails {
+  email: string; date: string; message: string; fileCount: number;
+  files: { path: string; added: string; removed: string }[];
+}
+
 export type ContextLine = ContextCommit | 'uncommitted';
 
 const run = promisify(execFile);
@@ -99,6 +104,20 @@ export async function openContextGit(file: string, text: string, encoding: strin
         const [hash, author, time, subject] = row.split('\0');
         return { hash, author, time: Number(time), subject };
       });
+    },
+    async details(hash: string): Promise<ContextCommitDetails> {
+      const data = await git('-c', 'core.quotePath=false', 'show', '--no-color', '--no-ext-diff', '--no-textconv',
+        '--no-show-signature', '--no-notes', '--encoding=UTF-8', '--format=%H%x00%ae%x00%cI%x00%B%x00',
+        '--first-parent', '--numstat', '--no-relative', hash, '--');
+      const [id, email, date, message, stats] = data.toString().split('\0');
+      if (id !== hash) throw new Error('Unexpected commit');
+      // Git quotes tabs and newlines in paths. Keep its rename notation and binary markers.
+      const rows = stats.split('\n').filter(Boolean);
+      const files = rows.slice(0, 100).map(row => {
+        const [added, removed, path] = row.split('\t');
+        return { path, added, removed };
+      });
+      return { email, date, message: message.trimEnd(), files, fileCount: rows.length };
     },
     async diff(first: number, last: number, offset: number, hash: string) {
       const data = await log(first, last, '--skip=' + offset, '-n1', '--format=%H');

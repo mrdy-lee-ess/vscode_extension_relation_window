@@ -102,11 +102,17 @@ test('reselecting a Context preview after committing refreshes Git without an in
     await summary(before);
     assert.equal(replies[0].commit?.subject, 'Call leaf');
     const ask = (action: string, extra = {}) => view.handleMessage({ type: 'contextGit', gitId: before, action, ...extra });
+    await ask('details', { hash: replies[0].commit.hash });
+    assert.equal(replies.at(-1).details?.message, 'Call leaf');
+    replies.pop();
     await ask('blame');
     const rows = replies[1].lines.slice(replies[0].nameRow);
     assert.equal(rows[0].author, 'Kim');
     assert.equal(rows[1], 'uncommitted');
     assert.equal(rows[2].author, 'Lee');
+    await ask('details', { hash: rows[0].hash });
+    assert.equal(replies.at(-1).details.message, 'Add run');
+    replies.pop();
     await ask('history', { offset: 0 });
     assert.deepEqual(Array.from(replies[2].commits, (c: any) => c.subject), ['Call leaf', 'Add run']);
     await ask('diff', { offset: 0, hash: replies[0].commit.hash });
@@ -119,6 +125,8 @@ test('reselecting a Context preview after committing refreshes Git without an in
     assert.notEqual(view.state.context.gitId, before, 'explicit selection starts a new Git snapshot');
     await summary(before);
     await summary(view.state.context.gitId);
+    await view.handleMessage({ type: 'contextGit', gitId: view.state.context.gitId, action: 'details', hash: rows[0].hash });
+    await ask('details', { hash: rows[0].hash });
     assert.equal(replies.length, 1);
     assert.equal(replies[0].commit.subject, 'Adjust count');
   } finally { view.dispose(); }
@@ -147,6 +155,12 @@ test('Context Git binds call sites to the enclosing function and only answers th
       assert.equal(replies[0].nameRow, 92 - view.state.context.firstLine);
       assert.equal(replies[0].commit.subject, 'Adjust count');
       assert.equal(replies[0].commit.author, 'Park');
+      await ask('details', { hash: 'HEAD' });
+      await ask('details', { hash: 'a'.repeat(40) });
+      assert.equal(replies.length, 1, 'only commits issued for the current preview can be inspected');
+      await ask('details', { hash: replies[0].commit.hash });
+      assert.equal(replies.at(-1).details?.message, 'Adjust count');
+      replies.pop();
       await ask('blame');
       assert.equal(replies[1].firstRow, 91 - view.state.context.firstLine);
       assert.equal(replies[1].lastRow, 95 - view.state.context.firstLine);
@@ -160,6 +174,10 @@ test('Context Git binds call sites to the enclosing function and only answers th
       assert.equal(replies[1].nameRow, replies[0].nameRow);
       await ask('history', { offset: 0 });
       assert.equal(replies[2].commits.length, 3);
+      const older = replies[2].commits[1].hash;
+      await ask('details', { hash: older });
+      assert.equal(replies.at(-1).hash, older);
+      assert.equal(replies.pop().details.message, 'Call leaf');
       await ask('diff', { offset: 1, hash: replies[2].commits[1].hash });
       assert.match(replies[3].patch, /\+  leaf\(\);/);
       assert.doesNotMatch(replies[3].patch, /void leaf/);

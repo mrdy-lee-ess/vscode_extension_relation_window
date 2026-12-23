@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
-import { openContextGit } from './context-git';
+import { openContextGit, type ContextCommit, type ContextLine } from './context-git';
 import type { WorkspaceIndex } from './workspace';
 import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
 import { ViewState, nodePreviewId, canExpandNode, canPreviewSite, type JourneyStep, type SalguItem, type SymbolSearchResult } from './view-state';
@@ -77,7 +77,7 @@ export class RelationView implements vscode.Disposable {
   private pendingTrack = false;
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
   private gitId = 0;
-  private contextGit?: { controller: AbortController; source: ReturnType<typeof openContextGit> };
+  private contextGit?: { controller: AbortController; source: ReturnType<typeof openContextGit>; hashes: Set<string> };
   private panelLayout = Promise.resolve();
   private graphSnapshot?: {
     key: string; index: WorkspaceIndex['index']; version: number; graph?: GraphData; maps?: ViewState['linkMaps'];
@@ -808,7 +808,7 @@ export class RelationView implements vscode.Disposable {
     const pane = this.state.contextLayout === 'separate' ? this.contextView : this.webview;
     if (!preview || !pane?.visible || this.disposed || !vscode.workspace.isTrusted ||
         typeof gitId !== 'number' || gitId !== preview.gitId || typeof action !== 'string' ||
-        !['summary', 'blame', 'history', 'diff'].includes(action)) return;
+        !['summary', 'blame', 'history', 'diff', 'details'].includes(action)) return;
     const location = preview.location, uri = vscode.Uri.parse(location.uri);
     const file = this.index.fileAt(location.uri, location.context);
     const syntax = this.syntaxCache;
@@ -816,17 +816,24 @@ export class RelationView implements vscode.Disposable {
     if (!this.contextGit) {
       const controller = new AbortController();
       const encoding = vscode.workspace.getConfiguration('files', uri).get<string>('encoding', 'utf8');
-      this.contextGit = { controller, source: openContextGit(uri.fsPath, file.text, encoding, controller.signal) };
+      this.contextGit = { controller, source: openContextGit(uri.fsPath, file.text, encoding, controller.signal), hashes: new Set() };
     }
     const session = this.contextGit;
-    const reply = (result: object) => {
-      if (!this.disposed && session === this.contextGit && this.state.context?.gitId === gitId &&
-          pane === (this.state.contextLayout === 'separate' ? this.contextView : this.webview))
-        return pane.webview.postMessage({ type: 'contextGitResult', action, gitId, ...result });
+    const reply = (result: { commit?: ContextCommit; commits?: ContextCommit[]; lines?: ContextLine[]; [key: string]: unknown }) => {
+      if (this.disposed || session !== this.contextGit || this.state.context?.gitId !== gitId ||
+          pane !== (this.state.contextLayout === 'separate' ? this.contextView : this.webview)) return;
+      for (const item of result.commits ?? result.lines ?? [result.commit]) {
+        if (item && item !== 'uncommitted') session.hashes.add(item.hash);
+      }
+      return pane.webview.postMessage({ type: 'contextGitResult', action, gitId, ...result });
     };
     try {
       const git = await session.source;
       if (!git || git === 'changed') return reply({ status: git ?? 'missing' });
+      if (action === 'details') {
+        if (typeof hash !== 'string' || !session.hashes.has(hash)) return;
+        return reply({ hash, details: await git.details(hash) });
+      }
       const fn = file.symbols.find(s => s.kind === 'function' && s.definition &&
         s.extent.start <= location.start && location.start < s.extent.end);
       if (action === 'blame') {

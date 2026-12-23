@@ -48,6 +48,28 @@ test('Context history follows the whole function, including a deletion, without 
   await assert.rejects(git.diff(1, 4, 0, f.first));
 });
 
+test('Context details follow the selected commit and include the full message and repository changes', async t => {
+  const f = fixture(t);
+  const message = '검사 조정 <trace>\n\nKeep the original value.\nSecond line.';
+  writeFileSync(path.join(path.dirname(f.file), '..', 'limit.bin'), Buffer.from([0, 1]));
+  const text = f.text.replace('return 2', 'return 7');
+  const hash = f.commit(text, message);
+  const git = await openContextGit(f.file, text, 'utf8', t.signal);
+  assert.ok(git && git !== 'changed');
+  const [selected] = await git.history(1, 4, 0, 1);
+  assert.equal(selected.hash, hash);
+  f.commit(f.text, 'Later commit');
+  const detail = await git.details(selected.hash);
+  assert.equal(detail.email, 'test@example.com');
+  assert.equal(detail.date, f.run('show', '-s', '--format=%cI', hash));
+  assert.equal(detail.message, message);
+  assert.equal(detail.fileCount, 2);
+  assert.deepEqual(detail.files, [
+    { path: 'limit.bin', added: '-', removed: '-' },
+    { path: 'src/-제어 [1].c', added: '1', removed: '1' }
+  ]);
+});
+
 test('Context blame identifies each hovered line independently of the latest function commit', async t => {
   const f = fixture(t);
   const cwd = path.dirname(f.file);
