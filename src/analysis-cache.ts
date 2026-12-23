@@ -21,11 +21,11 @@ type StoredRecord = CachedAnalysis & {
 };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
-// Version 33 changes conditional include guards and macro definition replay.
-export const ANALYSIS_CACHE_VERSION = 33;
+// Version 34 tracks callback contexts and enum-indexed table selections.
+export const ANALYSIS_CACHE_VERSION = 34;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
-export const workerFields = new Set(['packedRegistrations', 'text', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
+export const workerFields = new Set(['packedRegistrations', 'text', 'enumValues', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
 const maxRecordBytes = 64 * 1024 * 1024;
 export const maxGenerationBytes = 1024 * 1024 * 1024;
 // Keep the original two-line record budget, including the newlines. Only
@@ -750,7 +750,7 @@ export class AnalysisCache {
   private static hydrate(record: StoredRecord, { uri, skip, expandMacros }: Entry, text: string, propagateCallbacks = record.raw.analysisPolicy?.propagateCallbacks ?? true) {
     if (record.raw?.context && !record.contextDigest) { record.raw.text = text; record.raw.context.prepared.text = text; }
     record.derived = { ...record.raw, ...record.derived, text: record.raw?.text,
-      programs: undefined, initializers: undefined, argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined, statementConditions: undefined };
+      enumValues: undefined, programs: undefined, initializers: undefined, argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined, statementConditions: undefined };
     for (const key of record.removed ?? []) delete record.derived[key];
     if (!validFile(record.raw, uri) || !validFile(record.derived, uri) || record.raw.text !== text ||
       record.skip !== skip || record.expandMacros !== expandMacros || (record.raw.analysisPolicy?.propagateCallbacks ?? true) !== propagateCallbacks) throw new Error('Invalid analysis cache record');

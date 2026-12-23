@@ -205,8 +205,8 @@ export async function run() {
   assert.ok(outgoing, 'Callees exposes called function');
   assert.equal(outgoing.sites.length, 2);
   await api.view.handleMessage({ type: 'selectNode', key: outgoing.key });
-  assert.equal(api.view.state.context.location.start, outgoing.sites[0].location.start, 'Callees click previews actual call');
-  assert.equal(api.view.state.context.location.uri, document.uri.toString());
+  assert.equal(api.view.state.context.location.start, outgoing.location.start, 'Callees click previews the function definition');
+  assert.equal(api.view.state.context.location.uri, outgoing.location.uri);
   assert.ok(editor.selection.active.isEqual(document.positionAt(controlOffset)), 'Callees preview preserves editor');
   assert.equal(api.view.state.graph.root.name, 'control_task');
   const journey = api.view.state.journey;
@@ -725,6 +725,8 @@ export async function run() {
   const expandedCall = api.view.state.graph.root.children.find((node: any) => node.name === 'macro_target');
   assert.ok(expandedCall); assert.equal(expandedCall.callKind, 'expanded');
   await api.view.handleMessage({ type: 'selectNode', key: expandedCall.key });
+  assert.equal(api.view.state.context.location.start, macroSource.indexOf('macro_target(int x)'));
+  await api.view.handleMessage({ type: 'preview', key: expandedCall.key, id: expandedCall.sites[0].id });
   assert.equal(api.view.state.context.location.start, macroSource.indexOf('WRAP(7)'));
   assert.equal(api.view.state.graph.root.children.find((node: any) => node.name === 'macro_target').children[0].name, 'leaf');
   await vscode.workspace.fs.writeFile(macroHeader, Buffer.from('#define WRAP(x) changed_target(x)\n'));
@@ -828,8 +830,10 @@ export async function run() {
   const inferred = api.view.state.graph.root.children.find((node:any)=>node.name==='pointer_target');
   assert.ok(inferred); assert.equal(inferred.callKind,'inferred'); assert.ok(inferred.ambiguous);
   await api.view.handleMessage({type:'selectNode',key:inferred.key});
-  assert.equal(api.view.state.context.location.start,pointerSource.indexOf('review_ops.run()'));
+  assert.equal(api.view.state.context.location.start,pointerSource.indexOf('pointer_target(void)'));
   assert.equal(api.view.state.graph.root.children.find((node:any)=>node.name==='pointer_target').children[0].name,'pointer_leaf');
+  await api.view.handleMessage({type:'preview',key:inferred.key,id:inferred.sites[0].id});
+  assert.equal(api.view.state.context.location.start,pointerSource.indexOf('review_ops.run()'));
   const evidenceId=inferred.sites[0].id+':evidence:0';
   await api.view.handleMessage({type:'preview',id:evidenceId});
   assert.equal(api.view.state.context.location.start,inferred.sites[0].inference.evidence[0].location.start);

@@ -723,9 +723,9 @@ export class RelationIndex {
     return this.selectionAt(uri, offset).candidates;
   }
   // A header may use types from earlier includes in any translation unit that reads it.
-  private includedBefore(symbols: SymbolRecord[], key: string, offset: number) {
+  includedBefore<T extends Pick<SymbolRecord, 'location'>>(symbols: T[], key: string, offset: number) {
     if (!symbols.length) return [];
-    const visible = new Set<SymbolRecord>();
+    const visible = new Set<T>();
     for (const root of this.translationRoots(key)) {
       const limits = this.declarationLimits(root, key, offset);
       for (const s of symbols) if (s.location.start < (limits.get(locationKey(s.location))?.end ?? -1)) visible.add(s);

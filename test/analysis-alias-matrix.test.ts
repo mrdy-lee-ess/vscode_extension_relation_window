@@ -269,7 +269,7 @@ for (const mode of ['reject v22', 'round-trip v33', 'source text changed', 'inde
       } else {
         const restored = await current.restore(uri, raw.text, true, true);
         assert.ok(restored);
-        assert.equal(current.savedVersion, 33);
+        assert.equal(current.savedVersion, 34);
         checkCall(restored.derived, 'x->cb', ['alternate'], true);
         assert.ok(restored.raw.programs?.length);
         assert.ok(restored.derived.issues.some(issue => issue.includes(aliasLimit)));

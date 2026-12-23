@@ -67,6 +67,45 @@ async function harness(saved = new Map<string, unknown>()) {
 }
 const graph = (view: any) => JSON.stringify(view.state.graph);
 
+for (const mode of ['callees', 'both']) test(`${mode} previews function bodies and keeps individual call sites selectable`, async () => {
+  const h = await harness();
+  try {
+    const product = 'file:///product.c', stage = 'file:///stage.c';
+    const source = 'static void preprocess(void);\nvoid (*cb)(void) = preprocess;\nstatic void preprocess(void){}\nvoid direct(void){}';
+    const caller = 'extern void (*cb)(void);\nvoid direct(void);\nvoid run(void){direct(); cb(); direct();}';
+    analyzer.derive([analyzer.analyze(product, source), analyzer.analyze(stage, caller)]).forEach(file => h.index.update(file));
+    h.view.state.mode = mode;
+    await h.root('run');
+    for (const [name, kind, call] of [['direct', 'direct', 'direct();'], ['preprocess', 'inferred', 'cb();']]) {
+      const node = h.node(name);
+      assert.equal(node.callKind, kind);
+      await h.view.handleMessage({ type: 'selectNode', key: node.key });
+      assert.equal(h.view.state.context.location.uri, product);
+      assert.equal(h.view.state.context.location.start, source.lastIndexOf(name + '(void)'));
+      await h.view.handleMessage({ type: 'preview', key: node.key, id: node.sites.at(-1).id });
+      assert.equal(h.view.state.context.location.uri, stage);
+      assert.equal(h.view.state.context.location.start, caller.lastIndexOf(call));
+    }
+    assert.equal(h.view.state.graph.root.name, 'run');
+    assert.equal(h.opened.length, 0);
+  } finally { h.view.dispose(); }
+});
+
+test('a registered callback previews its definition only when invoked', async () => {
+  const h = await harness();
+  try {
+    const text = 'void target(void){}\nvoid setup(void){void (*fp)(void)=target;}\nvoid run(void){void (*fp)(void)=target; fp();}';
+    analyzer.derive([analyzer.analyze(uri, text)], undefined, undefined, false).forEach(file => h.index.update(file));
+    for (const [root, expected] of [['setup', 'target;'], ['run', 'target(void)']]) {
+      await h.root(root);
+      const node = h.node('target');
+      assert.equal(node.callKind, 'registered');
+      await h.view.handleMessage({ type: 'selectNode', key: node.key });
+      assert.equal(h.view.state.context.location.start, text.indexOf(expected));
+    }
+  } finally { h.view.dispose(); }
+});
+
 test('call journey remembers separate paths and replays a hidden function in Context without changing the tree', async () => {
   const h = await harness();
   try {

@@ -165,7 +165,7 @@ Include와 Exclude에 폴더명만 입력하면 같은 이름의 폴더를 모�
 | **Search functions or variables** | **↑ / ↓**로 결과를 골라 **Enter**로 엽니다. **Esc**로 목록을 닫아도 검색어는 남고, **↓**로 다시 열 수 있습니다. |
 | **References** | 선택한 심볼의 호출·주소 참조·선언 등을 봅니다. |
 | **Callers** | 선택한 함수를 호출하는 쪽을 봅니다. |
-| **Callees · Called functions** | 선택한 함수가 호출하는 쪽을 봅니다. |
+| **Callees · Called functions** | 일반 호출과 콜백 모두 함수명을 클릭하면 정의가 하나인 경우 Context에 함수 본문이 표시됩니다. 팝업의 **Call**을 클릭하면 호출 위치를 볼 수 있습니다. |
 | **Callers & Callees** | 선택한 함수를 중심으로 두 방향을 함께 봅니다. |
 | **1 level – 8 levels** | 처음 펼칠 깊이와 개별 가지를 펼칠 깊이입니다. |
 | 한 번 클릭 | Context 미리보기와 해당 가지 확장입니다. 같은 항목을 반복 클릭해도 무한히 깊어지지 않습니다. |

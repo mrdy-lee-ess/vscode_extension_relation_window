@@ -54,7 +54,8 @@ export type FlowExpression = { location: Location } & (
   | { kind: 'number'; value: string }
   | { kind: 'member'; object: FlowExpression; field: string; arrow: boolean }
   | { kind: 'index'; object: FlowExpression; index: FlowExpression }
-  | { kind: 'address' | 'dereference' | 'cast'; object: FlowExpression }
+  | { kind: 'address' | 'dereference'; object: FlowExpression }
+  | { kind: 'cast'; object: FlowExpression; typeName?: string }
   | { kind: 'choice' | 'sequence'; values: FlowExpression[] }
   | { kind: 'assign'; left: FlowExpression; right: FlowExpression; operator: string }
   | { kind: 'call'; callee: FlowExpression; args: FlowExpression[]; key: string }
@@ -62,8 +63,9 @@ export type FlowExpression = { location: Location } & (
   | { kind: 'unknown'; children?: FlowExpression[]; reason?: string });
 export type FlowStatement =
   | { kind: 'expression' | 'return'; value: FlowExpression }
-  | { kind: 'branch'; condition: FlowExpression; then: FlowStatement[]; otherwise: FlowStatement[]; optionalGuard?: true }
-  | { kind: 'loop'; condition: FlowExpression; body: FlowStatement[] };
+  | { kind: 'branch'; condition: FlowExpression; then: FlowStatement[]; otherwise: FlowStatement[]; optionalGuard?: true;
+      indexGuard?: { local: string; values: FlowExpression[]; exclude?: true } }
+  | { kind: 'loop'; condition: FlowExpression; body: FlowStatement[]; copyRange?: { local: string; limit: FlowExpression } };
 export interface FlowLocal { id: string; name: string; type?: CType; location: Location; scope: { start: number; end: number }; parameter?: number; conditions?: string[]; persistent?: boolean }
 export interface FlowProgram { id: string; locals: FlowLocal[]; params: string[]; body: FlowStatement[]; incomplete?: string[] }
 export interface GlobalInitializer { id: string; value: FlowExpression; location: Location }
@@ -113,6 +115,7 @@ export interface BuildMacroSummary {
   macrosTruncated: boolean;
 }
 export interface FileAnalysis {
+  enumValues?: { location: Location; entries: [string, number][] }[];
   context?: { profileId: string; unitId: string; key: string; configurationFingerprint?: string;
     prepared: import('./preprocessor-context').PreparedOccurrence; macroSummary?: BuildMacroSummary };
   analysisPolicy?: FileAnalysisPolicy;

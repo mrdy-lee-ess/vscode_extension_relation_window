@@ -2,6 +2,8 @@ import { chromium } from 'playwright';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
+import { require as requireTs } from 'tsx/cjs/api';
+const { nodePreviewId } = requireTs('../src/view-state.ts', import.meta.url);
 const fixture = JSON.parse(await readFile('test-results/ui-fixture.json', 'utf8'));
 const script = await readFile('dist/webview.js');
 const css = await readFile('dist/webview.css');
@@ -508,8 +510,7 @@ try {
         state.journey = [steps[0], steps[3]];
         state.journeyIndex = 1;
       }
-      preview(node.callKind === 'ai-candidate' && node.symbolId ? node.symbolId :
-        node.callKind || node.direction || node.definitionCandidates?.length || node.sites.some(s => s.argument || s.callKind === 'registered') || node.sites[0]?.access ? node.sites[0].id : node.symbolId ?? node.sites[0]?.id);
+      preview(nodePreviewId(node));
       if (node.name === 'control_task') state.graph = fixture.expandedGraph;
       if (node.name === 'apply' && state.graph === fixture.grouped.initial) state.graph = fixture.grouped.expanded;
       if (node.name === 'set_level' && state.graph === fixture.grouped.callees) state.graph = fixture.grouped.calleesExpanded;
@@ -1331,7 +1332,7 @@ try {
   assert.equal((await connector(callee.locator('..'))).style, 'solid');
   await callee.click();
   assert.equal(await popup.isVisible(), true, 'repeated outgoing calls show locations on click');
-  assert.ok((await page.locator('.code-line.highlight').textContent()).includes('check_fault(1);'));
+  assert.match(await page.locator('.code-line.highlight').textContent(), /void check_fault\(int value\)/);
   await callee.press('Enter');
   assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).id), fixture.calleeGraph.root.children.find(n => n.name === 'check_fault').sites[0].id);
   for (const [name, warning] of [['CHECK', 'Macro invocation'], ['handler', 'Indirect call'], ['ops->run', 'Indirect call'], ['missing', 'Unresolved call']]) {
@@ -1376,7 +1377,7 @@ try {
   const macroTarget = page.locator('[data-node-name="macro_target"] .node-title');
   assert.equal((await connector(macroTarget.locator('..'))).style, 'solid', 'expanded macro calls a known function');
   await macroTarget.click();
-  assert.ok((await page.locator('.code-line.highlight').textContent()).includes('WRAP(7)'));
+  assert.match(await page.locator('.code-line.highlight').textContent(), /void macro_target\(int x\)/);
   await macroTarget.focus(); await macroTarget.press('Space');
   assert.ok((await popup.textContent()).includes('Macro-expanded call · WRAP → CALL'));
   assert.ok((await popup.textContent()).includes('macro.h'));
@@ -1392,13 +1393,18 @@ try {
   assert.equal(pointerLink.style, 'dashed', 'an inferred target is not a direct call');
   assert.equal(pointerLink.direction, 1);
   await pointerTarget.click();
-  assert.ok((await page.locator('.code-line.highlight').textContent()).includes('callbacks.run()'));
+  assert.match(await page.locator('.code-line.highlight').textContent(), /void callback_target/);
+  await pointerTarget.press('Enter');
+  assert.equal(await page.evaluate(() => window.sent.filter(m => m.type === 'open').at(-1).id),
+    fixture.pointerGraph.root.children.find(node => node.name === 'callback_target').sites[0].id);
   assert.ok((await pointerTarget.boundingBox()).height <= 26);
   assert.equal(await pointerTarget.locator('.symbol-icon').evaluate(node => getComputedStyle(node).borderStyle), 'dashed');
   await pointerTarget.focus(); await pointerTarget.press('Space');
   assert.ok((await popup.textContent()).includes('Inferred call · callbacks.run'));
   assert.ok(await popup.locator('.evidence').count());
   assert.equal(await popup.locator('.node-actions').count(), 1);
+  await popup.locator('.site[data-site]').first().click();
+  assert.match(await page.locator('.code-line.highlight').textContent(), /callbacks\.run\(\)/);
   await popup.locator('.evidence').first().click();
   assert.ok((await page.locator('.code-line.highlight').textContent()).includes('callback_target'));
   await page.screenshot({ path: 'output/playwright/inferred-calls.png', fullPage: true });
@@ -1631,7 +1637,8 @@ try {
   await page.screenshot({ path: 'output/playwright/callees-left-callers-right.png', fullPage: true });
   await page.locator('.outgoing [data-node-name=alpha] .node-title').click();
   await page.waitForFunction(() => window.pendingBridge === 0);
-  assert.ok((await page.locator('.code-line.highlight').textContent()).includes('pivot(void){zulu();alpha();zulu();}'), 'reversed callee click previews its actual call');
+  assert.equal(state.context.location.start, state.graph.root.children.find(node => node.name === 'alpha').location.start,
+    'reversed callee click previews its definition');
   await configure({ callGraphDirection: 'callers-left' });
   assert.equal(JSON.stringify(state.graph), expandedData);
   await configure({ contextLayout: 'separate' });

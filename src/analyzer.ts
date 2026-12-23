@@ -385,6 +385,22 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         const symbol = addSymbol(name ?? node, node, 'type', !!node.childForFieldName('body'));
         symbol.id = aggregateId(node, uri, startOf);
         symbol.aggregate = nodeType.split('_')[0] as SymbolRecord['aggregate'];
+        if (symbol.aggregate === 'enum' && !symbol.scope && !hasNonGuardCondition(file.guard, symbol.location.start, symbol.conditions)) {
+          const entries: [string, number][] = [];
+          let next = 0;
+          for (const entry of node.childForFieldName('body')?.namedChildren ?? []) {
+            if (entry.type === 'comment') continue;
+            if (entry.type !== 'enumerator') break;
+            const name = entry.childForFieldName('name'), value = entry.childForFieldName('value');
+            if (value) {
+              const text = value.text.replace(/[uUlL]+$/, '');
+              next = value.type !== 'number_literal' ? NaN : /^0[0-7]+$/.test(text) ? parseInt(text, 8) : Number(text);
+            }
+            if (name && Number.isSafeInteger(next)) entries.push([name.text, next]);
+            next++;
+          }
+          if (entries.length) (file.enumValues ??= []).push({location: symbol.location, entries});
+        }
         if (!name) {
           const parentName = node.parent?.childrenForFieldName('declarator')[0];
           const alias = parentName && declarator(parentName).name?.text;

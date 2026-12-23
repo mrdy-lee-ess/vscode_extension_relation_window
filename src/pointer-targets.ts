@@ -7,10 +7,11 @@ import { FunctionArguments } from './function-arguments';
 
 type Evidence = { location: Location; reason: string };
 interface Value {
+  readonly excluded?: ReadonlySet<number>;
   readonly targets: ReadonlyMap<string, Evidence[]>; readonly objects: ReadonlySet<string>; readonly params: ReadonlySet<string>; readonly numbers: ReadonlySet<number>;
   readonly unknown: boolean; readonly nil: boolean; readonly aliasLimited?: boolean; readonly evidence: Evidence[]; readonly reasons: string[];
 }
-type ObjectAliases = Pick<Value, 'objects' | 'aliasLimited'>;
+type ObjectAliases = Pick<Value, 'objects' | 'aliasLimited'> & { context?: Evidence };
 interface Effect { value: Value; definite: boolean }
 interface RegionEffect { definite: boolean; shallow: boolean }
 interface OrderedChange { stamp: number; definite: boolean; definiteStamp?: number; exported?: boolean; shallow?: boolean; context?: string }
@@ -85,6 +86,8 @@ const empty: Value = { targets: new Map(), objects: new Set(), params: new Set()
 const blank = (): Value => empty;
 const unknown = (reason: string): Value => ({ ...blank(), unknown: true, reasons: [reason] });
 const aliasWorkLimit = 'Callback alias work limit reached; targets may be incomplete';
+const contextReason = 'Callback context may be forwarded by an unindexed implementation';
+const unknownName = 'Unknown value: ';
 const incompleteAlias: Value = { ...unknown(aliasWorkLimit), aliasLimited: true };
 const withAliasUncertainty = (value: Value, source: Pick<Value, 'aliasLimited'>): Value =>
   source.aliasLimited && !value.aliasLimited ? union(incompleteAlias, value) : value;
@@ -125,6 +128,9 @@ function evidence(value: Value, frame: Evidence): Value {
   const targets = out.targets.size ? new Map([...out.targets].map(([id, chain]) => [id, frames([...chain, frame])])) : empty.targets;
   return { ...out, targets, evidence: frames([...out.evidence, frame]) };
 }
+function withContext(value: Value, frame?: Evidence): Value {
+  return frame ? evidence(union(unknown(contextReason), value), frame) : value;
+}
 const signatures = new WeakMap<Value, string>();
 function signature(v: Value) {
   let result = signatures.get(v);
@@ -132,7 +138,7 @@ function signature(v: Value) {
   return result;
 }
 function covers(a: Value, b: Value) {
-  return (!b.unknown || a.unknown) && (!b.nil || a.nil) && (!b.aliasLimited || a.aliasLimited) &&
+  return (!a.excluded || a.excluded === b.excluded) && (!b.unknown || a.unknown) && (!b.nil || a.nil) && (!b.aliasLimited || a.aliasLimited) &&
     [...b.targets.keys()].every(key => a.targets.has(key)) && [...b.objects].every(key => a.objects.has(key)) &&
     [...b.params].every(key => a.params.has(key)) && [...b.numbers].every(key => a.numbers.has(key));
 }
@@ -728,6 +734,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   function objects(value: Value): ObjectAliases {
     const active = new Set<string>();
     const resolved = new Map<Value, Set<string>>();
+    let context: Evidence | undefined;
     let remaining = 4096, truncated = 0;
     let aliasLimited = false, hitLimit = false;
     function resolve(input: Value): Set<string> {
@@ -736,6 +743,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const before = truncated;
       const output = new Set<string>();
       const material = materialize(input);
+      context ??= material.evidence.find(frame => frame.reason === contextReason);
       aliasLimited ||= material.aliasLimited === true;
       chargeGraph(material.objects.size);
       for (const object of material.objects) {
@@ -763,7 +771,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     const aliases = resolve(value);
     if (hitLimit) notice(aliasWorkLimit, undefined, true);
-    return { objects: aliases, aliasLimited: aliasLimited || hitLimit };
+    return { objects: aliases, aliasLimited: aliasLimited || hitLimit, context };
   }
   const names = new WeakMap<Expr, SymbolRecord[]>(), types = new WeakMap<Expr, SymbolRecord | undefined>();
   function globalSymbols(expr: Extract<Expr, { kind: 'name' }>) {
@@ -1158,32 +1166,38 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   function indexSlots(base: ReadonlySet<string>, indices: Value, state: State, writing: boolean): string[] {
     const result = new Set<string>(), concrete = [...indices.numbers];
     for (const root of base) {
+      // A pointer to a single object also accepts offset zero, possibly among unknown offsets.
+      if ((!concrete.length || indices.unknown) && !indices.excluded?.has(0) && root.endsWith('@') && !root.endsWith(']@'))
+        result.add(physical(root));
       if (concrete.length && !indices.unknown) for (const n of concrete) result.add(physical(composeObject(root, '[' + n + ']')));
       else if (writing) result.add(physical(composeObject(root, '[*]')));
       else {
         const array = root.endsWith('@') ? physical(root).replace(/\[[^\]]+\]$/, '') : root;
         heapShape(array);
         const suffixes = new Set([...knownIndices(heap, array), ...knownIndices(state.memory, array)]);
-        for (const suffix of suffixes) result.add(array + suffix);
+        for (const suffix of suffixes) {
+          if (!root.endsWith('@') && indices.excluded?.has(Number(suffix.slice(1, -1)))) continue;
+          result.add(array + suffix);
+        }
         if (!suffixes.size) result.add(physical(composeObject(root, '[*]')));
       }
     }
     return [...result].slice(0, 64);
   }
-  function slots(expr: Expr, state: State, ctx: Context, writing = false, address = false): { locations: string[]; aliasLimited?: boolean } {
+  function slots(expr: Expr, state: State, ctx: Context, writing = false, address = false): { locations: string[]; aliasLimited?: boolean; context?: Evidence } {
     if (expr.kind === 'name') return { locations: [...(expr.localId ? [expr.localId, ...(expr.alternatives ?? [])] : []),
       ...(!expr.localId || expr.globalFallback ? globalSymbols(expr).filter(s => s.kind === 'variable').map(s => s.id) : [])] };
     if (expr.kind === 'cast') return slots(expr.object, state, ctx, writing, address);
     if (expr.kind === 'dereference' || expr.kind === 'member' || expr.kind === 'index') {
       const base = evaluate(expr.object, state, ctx);
-      const aliases = writing ? base : objects(base);
+      const aliases: ObjectAliases = writing ? base : objects(base);
       if (expr.kind === 'index') {
         const indices = evaluate(expr.index, state, ctx);
         return { locations: indexSlots(aliases.objects, indices, state, writing || address),
-          aliasLimited: aliases.aliasLimited || indices.aliasLimited };
+          aliasLimited: aliases.aliasLimited || indices.aliasLimited, context: aliases.context };
       }
       return { locations: [...aliases.objects].map(expr.kind === 'member' ? root => physical(root) + '.' + expr.field : physical),
-        aliasLimited: aliases.aliasLimited };
+        aliasLimited: aliases.aliasLimited, context: aliases.context };
     }
     return { locations: [] };
   }
@@ -1236,6 +1250,81 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if (!value.targets.size && !value.objects.size && !value.params.size) return value;
     return { ...blank(), numbers: value.numbers, nil: value.nil, unknown: true, reasons: ['Callback/storage addresses converted to scalar values are not tracked'] };
   }
+  function supply(fn: string, n: number, arg: Value, location: Location, inferredContext = false) {
+    const target = summaries.get(fn);
+    if (!target || (!inferredContext && !(arg.objects.size && arg.reasons.includes(contextReason)) &&
+        !parameterLayouts.get(fn)?.[n]?.some(layout => layout.layers.length || layout.fields.length))) return;
+    const reason = inferredContext ? contextReason : 'Argument ' + (n + 1) + ' to ' + (index.symbol(fn)?.name ?? 'function');
+    const value = evidence(inferredContext ? union(unknown(contextReason), arg) : arg, { location, reason }), old = target.params[n];
+    target.params[n] = old ? joined(old, value) : value;
+    if (!old || signature(old) !== signature(target.params[n])) {
+      changed = true; supplyVersions.set(fn + ':param:' + n, ++parameterRevision);
+    }
+  }
+  // An external dispatcher may forward the arguments immediately before its
+  // callback. Require an explicit cast to the corresponding parameter type.
+  function supplyCastedArguments(expr: Extract<Expr, { kind: 'call' }>, args: Value[]) {
+    const callback = args.at(-1);
+    if (callback?.targets.size !== 1 || callback.unknown) return;
+    const fn = callback.targets.keys().next().value!;
+    const program = byFunction.get(fn)?.[0];
+    if (!program || program.params.length >= args.length) return;
+    const start = args.length - 1 - program.params.length;
+    program.params.forEach((param, n) => {
+      const cast = expr.args[start + n], value = args[start + n];
+      if (cast.kind !== 'cast' || !cast.typeName || !value.objects.size) return;
+      const type = program.locals.find(local => local.id === param)?.type;
+      if (type?.name === cast.typeName && !type.layers.length) supply(fn, n, value, expr.location, true);
+    });
+  }
+  function namedParameters(declaration?: SymbolRecord) {
+    if (!declaration?.type?.name || declaration.type.layers.length) return;
+    const key = locationKey(declaration.location);
+    const types = index.symbolsNamed(declaration.type.name).filter(s => s.kind === 'type' && s.signature &&
+      locationKey(s.location) === key && s.location.start < declaration.location.start);
+    if (types.length !== 1 || types[0].signature!.variadic) return;
+    const { extent, signature } = types[0];
+    const params = index.files.get(key)?.symbols.filter(s => s.kind === 'variable' && s.scope &&
+      s.scope.start >= extent.start && s.scope.end <= extent.end);
+    return params?.length === signature?.parameters?.length ? params : undefined;
+  }
+  const pendingContexts = new Map<string, { key: string; fn: string; to: number; arg: Value; location: Location; round: number }>();
+  // A named void* shared by both function pointer prototypes is a possible
+  // context only if the callback also restores the submitted structure type.
+  function supplyNamedContext(expr: Extract<Expr, { kind: 'call' }>, args: Value[], ctx: Context) {
+    if (expr.callee.kind !== 'member' || !args.some(arg => arg.targets.size)) return;
+    const params = namedParameters(valueType(expr.callee, ctx));
+    if (!params || params.length !== args.length) return;
+    const voidPointer = (p: SymbolRecord | FlowLocal) => p.type?.name === 'void' && p.type.layers.join() === 'pointer';
+    for (const [position, callback] of args.entries()) {
+      if (callback.targets.size !== 1 || callback.unknown) continue;
+      const fn = callback.targets.keys().next().value!, program = byFunction.get(fn)?.[0];
+      const received = program && namedParameters(params[position]);
+      if (!program || received?.length !== program.params.length) continue;
+      for (const [n, arg] of args.entries()) {
+        if (!arg.objects.size || !voidPointer(params[n])) continue;
+        const to = received.findIndex(p => p.name === params[n].name && voidPointer(p));
+        if (to < 0 || !program.locals.some(p => p.parameter === to && p.name === params[n].name && voidPointer(p))) continue;
+        const type = valueType(expr.args[n], ctx)?.type;
+        if (type?.tag !== 'struct' || type.layers.join() !== 'pointer') continue;
+        const restored = program.body.some(statement => {
+          if (statement.kind !== 'expression' || statement.value.kind !== 'assign') return false;
+          const { left, right } = statement.value;
+          if (left.kind !== 'name' || right.kind !== 'cast') return false;
+          let source = right.object;
+          while (source.kind === 'cast') source = source.object;
+          const local = program.locals.find(p => p.id === left.localId)?.type;
+          return source.kind === 'name' && source.localId === program.params[to] && local?.tag === 'struct' &&
+            local.name === type.name && local.layers.join() === 'pointer';
+        });
+        if (restored) {
+          const id = expr.key + ':' + fn + ':' + to, previous = pendingContexts.get(id);
+          pendingContexts.set(id, { key: expr.key, fn, to, location: expr.location, round: roundNumber,
+            arg: previous?.round === roundNumber ? joined(previous.arg, arg) : arg });
+        }
+      }
+    }
+  }
   function memoryBuiltin(expr: Extract<Expr, { kind: 'call' }>) {
     if (expr.args.length !== 3 || expr.callee.kind !== 'name' || expr.callee.localId ||
       !['memcpy', 'memmove', 'memset'].includes(expr.callee.name)) return false;
@@ -1285,7 +1374,34 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if (expr.kind === 'initializer') return expr.entries.every(entry => effectFree(entry.value));
     return expr.kind !== 'unknown' || (expr.children ?? []).every(effectFree);
   }
+
+  const enumerators = new Map<string, {location: Location; value: number}[]>();
+  for (const file of files) for (const {location, entries} of file.enumValues ?? []) {
+    for (const [name, value] of entries) {
+      const definitions = enumerators.get(name) ?? [];
+      definitions.push({location, value});
+      enumerators.set(name, definitions);
+    }
+  }
+  function constant(expr: Expr): number | undefined {
+    if (expr.kind === 'number') {
+      const text = expr.value.replace(/[uUlL]+$/, '');
+      return /^0[0-7]+$/.test(text) ? parseInt(text, 8) : Number(text);
+    }
+    if (expr.kind !== 'name' || expr.localId) return;
+    const declarations = enumerators.get(expr.name);
+    if (!declarations || globalSymbols(expr).length) return;
+    const visible = index.includedBefore(declarations, locationKey(expr.location), expr.location.start);
+    if (visible.length === 1) return visible[0].value;
+  }
   const numericValues = new Map<number, Value>();
+  function numeric(n: number): Value {
+    const cached = numericValues.get(n);
+    if (cached) return cached;
+    const value = { ...blank(), numbers: new Set([n]), nil: n === 0 };
+    if (numericValues.size < 4096) numericValues.set(n, value);
+    return value;
+  }
   function evaluate(expr: Expr, state: State, ctx: Context, discarded = false): Value {
     currentLocation = expr.location; evaluations++;
     const work = options.workBudget?.consume(activeSymbol?.id ?? 'callback-setup');
@@ -1304,14 +1420,9 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (expired(true)) return unknown('Callback analysis stopped');
       progress(true);
     }
-    if (expr.kind === 'number') {
-      const text = expr.value.replace(/[uUlL]+$/, ''), n = /^0[0-7]+$/.test(text) ? parseInt(text, 8) : Number(text);
-      if (!Number.isFinite(n)) return unknown('Nonconstant numeric address');
-      const cached = numericValues.get(n);
-      if (cached) return cached;
-      const value = { ...blank(), numbers: new Set([n]), nil: n === 0 };
-      if (numericValues.size < 4096) numericValues.set(n, value);
-      return value;
+    if (expr.kind === 'number' || expr.kind === 'name') {
+      const n = constant(expr);
+      if (n !== undefined) return Number.isFinite(n) ? numeric(n) : unknown('Nonconstant numeric address');
     }
     if (expr.kind === 'name') {
       const values: Value[] = expr.localId ? [expr.localId, ...(expr.alternatives ?? [])].map(id => read(id, state)) : [];
@@ -1321,7 +1432,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           values.push({ ...blank(), targets: new Map([[symbol.id, [{ location: expr.location, reason: 'Function address: ' + symbol.name }]]]),unknown:partial,reasons:partial?['Build link membership is not verified across translation units']:[] });
         } else if (symbol.kind === 'variable') values.push(index.linkageUncertain(expr.location,symbol)?union(read(symbol.id,state),unknown('Build link membership is not verified across translation units')):read(symbol.id, state));
       }
-      return storedValue(expr, values.length ? union(...values) : unknown('Unknown value: ' + expr.name), state, ctx);
+      return storedValue(expr, values.length ? union(...values) : unknown(unknownName + expr.name), state, ctx);
     }
     if (expr.kind === 'address') {
       if (expr.object.kind === 'name' && !expr.object.localId) {
@@ -1334,7 +1445,8 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const targets = slots(expr.object, state, ctx, false, true);
       for (const target of targets.locations) rememberStorage(target, valueType(expr.object, ctx));
       publish({ ...blank(), objects: new Set(targets.locations) }, state);
-      return withAliasUncertainty({ ...blank(), objects: new Set(targets.locations.map(target => target + '@')) }, targets);
+      const value = withAliasUncertainty({ ...blank(), objects: new Set(targets.locations.map(target => target + '@')) }, targets);
+      return withContext(value, targets.context);
     }
     if (expr.kind === 'cast') return evaluate(expr.object, state, ctx);
     if (expr.kind === 'dereference') {
@@ -1342,7 +1454,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (pointer.targets.size) return pointer;
       const aliases = objects(pointer);
       const value = union(...[...aliases.objects].map(slot => read(physical(slot), state)));
-      return storedValue(expr, withAliasUncertainty(value, aliases), state, ctx);
+      return storedValue(expr, withAliasUncertainty(withContext(value, aliases.context), aliases), state, ctx);
     }
     if (expr.kind === 'member' || expr.kind === 'index') {
       const base = evaluate(expr.object, state, ctx);
@@ -1364,7 +1476,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         const reasons = value.aliasLimited ? [...value.reasons, ...base.reasons] : [...base.reasons, ...value.reasons];
         value = { ...value, reasons: [...new Set(reasons)].slice(0, 8) };
       }
-      return storedValue(expr, withAliasUncertainty(value, { aliasLimited: aliases.aliasLimited || indices.aliasLimited }), state, ctx);
+      return storedValue(expr, withAliasUncertainty(withContext(value, aliases.context), { aliasLimited: aliases.aliasLimited || indices.aliasLimited }), state, ctx);
     }
     if (expr.kind === 'choice') {
       const variants = expr.values.map(value => { const branch = clone(state); return { state: branch, value: evaluate(value, branch, ctx) }; });
@@ -1438,14 +1550,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           (symbol?.definition && outsideScope.has(locationKey(symbol.location)) ? ' is outside the local callback analysis scope' : ' has no indexed body'))); continue; }
         // Budgeted omissions are represented by their affected regions. An
         // indexed helper's unused arguments are not opaque mutation roots.
-        args.forEach((arg, n) => {
-          if (!parameterLayouts.get(fn)?.[n]?.some(layout => layout.layers.length || layout.fields.length)) return;
-          const value = evidence(arg, { location: expr.location, reason: 'Argument ' + (n + 1) + ' to ' + (index.symbol(fn)?.name ?? 'function') }), old = target.params[n];
-          target.params[n] = old ? joined(old, value) : value;
-          if (!old || signature(old) !== signature(target.params[n])) {
-            changed = true; supplyVersions.set(fn + ':param:' + n, ++parameterRevision);
-          }
-        });
+        args.forEach((arg, n) => supply(fn, n, arg, expr.location));
         returns.push(instantiate(target.returns, fn, args));
         chargeGraph(target.effects.size + target.regions.size + (target.omittedRegions?.size ?? 0));
         const targetRegions = new Map<string, RegionEffect>();
@@ -1493,6 +1598,10 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       }
       // Opaque calls retain their transitive pointee invalidation.
       if (opaque) {
+        if ([...resolved.targets.keys()].every(id => !byFunction.has(id))) {
+          if (direct) supplyCastedArguments(expr, args);
+          else supplyNamedContext(expr, args, ctx);
+        }
         const roots = new Set<string>();
         for (const [n, arg] of args.entries()) for (const root of opaqueRoots(expr.args[n], arg, state, ctx)) roots.add(root);
         invalidate(roots, state, ctx);
@@ -1520,13 +1629,32 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         // identical to the enabled branch that also enters the body.
         const disabled = statement.optionalGuard && !effectFree(statement.condition) ? clone(state) : undefined;
         evaluate(statement.condition, state, ctx);
-        const a = execute(statement.then, clone(state), ctx), b = execute(statement.otherwise, clone(state), ctx);
+        const yes = clone(state), guard = statement.indexGuard;
+        if (guard) {
+          const values = guard.values.map(constant).filter((n): n is number => n !== undefined && Number.isSafeInteger(n));
+          if (guard.exclude && values.length) {
+            const before = read(guard.local, yes);
+            const excluded = new Set([...(before.excluded ?? []), ...values]);
+            yes.memory.set(guard.local, { ...before, excluded, numbers: new Set([...before.numbers].filter(n => !excluded.has(n))) });
+          } else if (values.length) yes.memory.set(guard.local, numeric(values[0]));
+        }
+        const a = execute(statement.then, yes, ctx), b = execute(statement.otherwise, clone(state), ctx);
         state = a.alive && b.alive ? joinStates(a, b) : a.alive ? a : b;
         if (disabled) {
           const through = execute(statement.then, disabled, ctx);
           state = state.alive && through.alive ? joinStates(state, through) : state.alive ? state : through;
         }
       } else if (statement.kind === 'loop') {
+        const range = statement.copyRange, limit = range && constant(range.limit);
+        if (range && limit && Number.isSafeInteger(limit) && limit > 0 && limit <= 64) {
+          const copies = statement.body.slice(0, -1);
+          for (let i = 0; i < limit; i++) {
+            state.memory.set(range.local, numeric(i));
+            state = execute(copies, state, ctx);
+          }
+          state.memory.set(range.local, numeric(limit));
+          continue;
+        }
         let combined = clone(state), stable = false;
         for (let n = 0; n < 4; n++) {
           const before = clone(combined); evaluate(statement.condition, before, ctx);
@@ -1652,6 +1780,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
               const supplied = target.params[n];
               copyStorage(local, supplied ? objects(supplied) : blank(), layout, branch, ctx);
             } else {
+              const supplied = target.params[n];
+              if (!layout?.layers.length && supplied?.objects.size && supplied.reasons.includes(contextReason)) {
+                branch.memory.set(local, { ...unknown(contextReason), ...objects(supplied), evidence: supplied.evidence });
+                return branch;
+              }
               const pointer = layout?.layers[0] === 'array' || (layout?.layers[0] === 'pointer' && layout.layers[1] !== 'function');
               const callable = layout?.layers.includes('function');
               branch.memory.set(local, pointer || callable ? { ...blank(), params: new Set(callable || !layout?.id ? [id + ':param:' + n] : []), objects: new Set(pointer ? [paramRoot(id, n)] : []) } : unknown('Scalar argument/index is not propagated across functions'));
@@ -1732,6 +1865,17 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       dependencies = undefined;
     }
     if (timedOut) break;
+    // Indirect calls can gain an indexed implementation after their callers run.
+    if (!changed && pendingContexts.size) {
+      for (const { key, fn, to, arg, location } of pendingContexts.values()) {
+        const value = observations.get(key)?.value;
+        // A null or uninitialized dispatch slot alone cannot identify an external call.
+        if (value && (value.targets.size || value.reasons.some(reason => reason.startsWith(unknownName))) &&
+            [...value.targets.keys()].every(id => !byFunction.has(id)))
+          supply(fn, to, arg, location, true);
+      }
+      pendingContexts.clear();
+    }
     if (!changed) { converged = true; break; }
   }
   activeSymbol = undefined; currentLocation = undefined;

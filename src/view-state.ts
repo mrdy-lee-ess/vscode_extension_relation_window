@@ -11,8 +11,10 @@ export function isCallSite(site: GraphNode['sites'][number]) {
 export function canPreviewSite(node: GraphNode, site: GraphNode['sites'][number]) {
   return isCallSite(site) || (node.kind === 'function' && !site.access);
 }
-export function nodePreviewId(node: GraphNode): string | undefined {
+export function nodePreviewId(node: GraphNode, destination: 'context' | 'editor' = 'context'): string | undefined {
   if (node.kind === 'function' && node.definitionCandidates?.length) return node.sites[0]?.id;
+  if (destination === 'context' && node.callKind && node.kind === 'function' && node.definition && node.symbolId &&
+      node.sites.some(isCallSite)) return node.symbolId;
   if (['ai-candidate','user-confirmed'].includes(node.callKind??'') && node.symbolId) return node.symbolId;
   return node.callKind || node.direction || node.sites.some(site => site.argument || site.callKind === 'registered') || node.sites[0]?.access
     ? node.sites[0]?.id : node.symbolId ?? node.sites[0]?.id;

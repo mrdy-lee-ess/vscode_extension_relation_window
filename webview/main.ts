@@ -591,7 +591,7 @@ function drawNode(node: GraphNode): HTMLElement {
     branch.classList.add('function-value');
   }
   const card = el('article', 'node'); card.dataset.nodeName = node.name;
-  const openId = nodePreviewId(node);
+  const openId = nodePreviewId(node, 'editor');
   const showSites = node.kind === 'function' && node.sites.length > 1 && !node.sites[0].access;
   const candidateCount = node.kind === 'function' ? node.definitionCandidates?.length ?? 0 : 0;
   const candidateLabel = candidateCount > 1 ? `${candidateCount} candidates` : '';

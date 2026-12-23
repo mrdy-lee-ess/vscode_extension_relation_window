@@ -63,9 +63,12 @@ export async function run() {
   await api.view.handleMessage({ type: 'mode', value: 'callees' });
   const callees = api.view.state.graph.root.children;
   assert.ok(callees.length > 0, 'FreeRTOS queue function has outgoing calls');
-  assert.ok(callees.some((node: any) => node.name === 'xTaskRemoveFromEventList' && node.callKind === 'direct'));
-  const callee = callees.find((node: any) => node.callKind === 'direct');
+  const callee = callees.find((node: any) => node.name === 'xTaskRemoveFromEventList' && node.callKind === 'direct');
+  assert.ok(callee?.definition && !callee.definitionCandidates?.length);
   await api.view.handleMessage({ type: 'selectNode', key: callee.key });
+  assert.equal(api.view.state.context.location.start, callee.location.start);
+  assert.equal(api.view.state.context.location.uri, callee.location.uri);
+  await api.view.handleMessage({ type: 'preview', key: callee.key, id: callee.sites[0].id });
   assert.equal(api.view.state.context.location.start, callee.sites[0].location.start);
   assert.equal(api.view.state.context.location.uri, document.uri.toString());
   await api.view.handleMessage({ type: 'mode', value: 'references' });

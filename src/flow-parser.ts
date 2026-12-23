@@ -62,7 +62,10 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     }
     if (nodeType === 'number_literal' || nodeType === 'null') return {kind:'number',value:node.text,location};
     if (nodeType === 'parenthesized_expression') return expr(node.namedChildren[0]);
-    if (nodeType === 'cast_expression') return {kind:'cast',object:field('value'),location};
+    if (nodeType === 'cast_expression') {
+      const type = node.childForFieldName('type');
+      return {kind:'cast', object:field('value'), typeName:type?.childForFieldName('declarator') ? undefined : type?.childForFieldName('type')?.text, location};
+    }
     if (nodeType === 'pointer_expression') return {kind:node.childForFieldName('operator')?.text === '&'?'address':'dereference',object:field('argument'),location};
     if (nodeType === 'field_expression') return {kind:'member',object:field('argument'),field:node.childForFieldName('field')!.text,arrow:node.childForFieldName('operator')?.text === '->',location};
     if (nodeType === 'subscript_expression') return {kind:'index',object:field('argument'),index:field('index'),location};
@@ -191,6 +194,26 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         if(!namespace||!anchor||!(context?.(anchor)??[]).some(condition=>!functionConditions.includes(condition)&&!structuralConditions.has(condition)))return result;
         return[{kind:'branch',condition:{kind:'unknown',location:locate(anchor)},then:result,otherwise:[]}];
       };
+      function indexGuard(condition: Node | null, label?: Node): Extract<Statement, {kind:'branch'}>['indexGuard'] {
+        if (!condition || basic) return;
+        if (condition.type === 'parenthesized_expression') return indexGuard(condition.namedChildren[0], label);
+        if (!label) {
+          const operator = condition.childForFieldName('operator')?.text;
+          if (operator === '&&') {
+            const left = indexGuard(condition.childForFieldName('left')), right = indexGuard(condition.childForFieldName('right'));
+            if (left && right && left.local === right.local) left.values.push(...right.values);
+            return left ?? right;
+          }
+          if (operator !== '!=') return;
+          const value = condition.childForFieldName('right');
+          const guard = value && indexGuard(condition.childForFieldName('left'), value);
+          return guard ? { ...guard, exclude: true } : undefined;
+        }
+        if (condition.type !== 'identifier' || !['identifier','number_literal'].includes(label.type)) return;
+        const selector = expr(condition);
+        if (selector.kind === 'name' && selector.localId && !selector.alternatives && !selector.globalFallback)
+          return { local: selector.localId, values: [expr(label)] };
+      }
       function statements(current:Node|null|undefined):Statement[] {
         if(!current||!present(current))return[];
         const statementType = current.type;
@@ -207,14 +230,20 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
           return guarded(name,[{kind:'expression' as const,value:{kind:'assign' as const,left,right:expr(value),operator:'=',location:locate(child)}}]);
         });
         if(statementType==='expression_statement')return current.namedChildren.filter(n=>n.type!=='comment'&&(!basic||hasRegistrationEffect(n))).flatMap(n=>guarded(n,[{kind:'expression',value:expr(n)}]));
-        if(statementType==='if_statement')return[{kind:'branch',condition:expr(current.childForFieldName('condition')),then:statements(current.childForFieldName('consequence')),otherwise:statements(current.childForFieldName('alternative'))}];
+        if(statementType==='if_statement'){
+          const condition = current.childForFieldName('condition');
+          const guard = indexGuard(condition);
+          const index = guard && !condition?.descendantsOfType(['assignment_expression','update_expression','pointer_expression']).length ? guard : undefined;
+          return [{kind:'branch',condition:expr(condition),indexGuard:index,then:statements(current.childForFieldName('consequence')),otherwise:statements(current.childForFieldName('alternative'))}];
+        }
         if(statementType==='switch_statement'){
           // A preprocessor directive can leave subsequent case statements as
           // siblings of the label in Tree-sitter's switch body.
-          const cases:Node[][]=[];
+          const cases:Node[][]=[], labels:(Node|null)[]=[];
           for(const child of current.childForFieldName('body')?.namedChildren??[]){
             if(child.type==='case_statement'){
               const label=child.childForFieldName('value');
+              labels.push(label);
               cases.push(child.namedChildren.filter(node=>node.id!==label?.id));
             }else cases.at(-1)?.push(child);
           }
@@ -226,14 +255,32 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
           let otherwise:Statement[]=[],path:Statement[]=[];
           for(const arm of arms.reverse()){
             path=arm.stops?arm.body:arm.body.concat(path);
-            otherwise=[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:path,otherwise}];
+            const label = labels.pop();
+            const guard = label ? indexGuard(current.childForFieldName('condition'), label) : undefined;
+            otherwise=[{kind:'branch',condition:{kind:'unknown',location:locate(current)},indexGuard:guard,then:path,otherwise}];
           }
           return[{kind:'expression',value:expr(current.childForFieldName('condition'))},...otherwise];
         }
         if(['while_statement','do_statement','for_statement'].includes(statementType)){
           const init=current.childForFieldName('initializer'),update=current.childForFieldName('update');
           const before=init?(init.type==='declaration'?statements(init):[{kind:'expression' as const,value:expr(init)}]):[];
-          return[...before,{kind:'loop',condition:expr(current.childForFieldName('condition')),body:[...statements(current.childForFieldName('body')),...(update?[{kind:'expression' as const,value:expr(update)}]:[])]}];
+          const condition = current.childForFieldName('condition'), body = statements(current.childForFieldName('body'));
+          const loop: Extract<Statement,{kind:'loop'}> = {kind:'loop',condition:expr(condition),body};
+          // Keep the source and destination indices correlated in simple table copies.
+          const start = before.length === 1 && before[0].kind === 'expression' && before[0].value;
+          if (!basic && start && start.kind === 'assign' && start.operator === '=' && start.left.kind === 'name' && start.left.localId &&
+              start.right.kind === 'number' && /^0[uUlL]*$/.test(start.right.value) && condition?.childForFieldName('operator')?.text === '<' &&
+              condition.childForFieldName('left')?.text === start.left.name && update?.type === 'update_expression' &&
+              update.childForFieldName('operator')?.text === '++' && update.childForFieldName('argument')?.text === start.left.name) {
+            const local = start.left.localId;
+            const indexed = (e: Expr) => e.kind === 'index' && e.index.kind === 'name' && e.index.localId === local;
+            if (body.length && body.every(s => s.kind === 'expression' && s.value.kind === 'assign' && s.value.operator === '=' &&
+                indexed(s.value.left.kind === 'member' ? s.value.left.object : s.value.left) && indexed(s.value.right)) &&
+                !current.childForFieldName('body')?.descendantsOfType(['break_statement','continue_statement','call_expression','update_expression']).length)
+              loop.copyRange = {local, limit:expr(condition.childForFieldName('right'))};
+          }
+          if (update) body.push({kind:'expression',value:expr(update)});
+          return [...before, loop];
         }
         if(['preproc_if','preproc_elif','preproc_ifdef','preproc_elifdef'].includes(statementType)){
           const alternative=current.childForFieldName('alternative'),condition=current.childForFieldName('condition')??current.childForFieldName('name');
