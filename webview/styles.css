@@ -113,38 +113,56 @@ button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .pane-heading { display: flex; align-items: center; gap: 9px; min-height: 30px; padding: 4px 10px; background: var(--surface); border-bottom: 1px solid var(--border); overflow: hidden; white-space: nowrap; }
 .context-git { display: flex; flex-direction: column; max-height: 60%; min-height: 0; overflow: auto; container-type: inline-size; }
 .git-summary, .git-note { padding: 6px 10px; border-bottom: 1px solid var(--border); }
-.git-summary, .git-commit { display: grid; grid-template-columns: 60px minmax(0, 1fr) 72px minmax(0, 3fr); align-items: center; gap: 3px 10px; }
-.git-summary > *, .git-commit > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.git-summary .git-function { grid-column: 1 / -2; font: 600 12px var(--vscode-editor-font-family, monospace); color: var(--syntax-function, var(--fg)); }
+.git-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; align-items: center; }
+.git-latest { grid-column: 1 / -1; text-align: left; padding: 0; background: transparent; border: 0; }
+.git-latest, .git-commit { display: grid; grid-template-columns: 60px minmax(0, 1fr) 72px minmax(0, 3fr); align-items: center; gap: 3px 10px; }
+.git-function, .git-latest > *, .git-commit > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.git-summary .git-function { font: 600 12px var(--vscode-editor-font-family, monospace); color: var(--syntax-function, var(--fg)); }
 .git-summary .git-toggle { justify-self: end; background: transparent; }
 @container (max-width: 460px) {
-  .git-summary, .git-commit { grid-template-columns: 60px minmax(0, 1fr) 72px; }
+  .git-latest, .git-commit { grid-template-columns: 60px minmax(0, 1fr) 72px; }
   .git-subject { grid-column: 1 / -1; }
 }
 .git-toggle::after { content: ' ▾'; }.git-toggle[aria-expanded=true]::after { content: ' ▴'; }
 .git-date, .git-id { font-size: 11px; font-variant-numeric: tabular-nums; }
 .git-history { overflow: auto; border-bottom: 1px solid var(--border); }
-.git-history button { width: 100%; text-align: left; border: 0; border-radius: 0; background: transparent; padding: 6px 10px; }
+.git-history > button { width: 100%; text-align: left; border: 0; border-radius: 0; background: transparent; padding: 6px 10px; }
 .git-id { font-family: var(--vscode-editor-font-family, monospace); }
 .git-history button:hover, .git-summary button:hover { background: var(--vscode-list-hoverBackground, color-mix(in srgb, var(--fg) 8%, transparent)); }
 .git-history button[aria-expanded=true] { background: var(--vscode-list-inactiveSelectionBackground, color-mix(in srgb, var(--accent) 16%, transparent)); box-shadow: inset 2px 0 var(--accent); }
 .git-history button:focus-visible { outline-offset: -1px; }
+.git-details { overflow: auto; overflow-wrap: anywhere; border-bottom: 1px solid var(--border); background: var(--surface); line-height: 1.5; }
+.git-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px 2px 10px; background: var(--surface); position: sticky; top: 0; }
+.git-detail-heading .git-id { color: var(--accent); user-select: all; }
+.git-close { font-size: 16px; line-height: 20px; padding: 0 5px; background: transparent; border: 0; }
+.git-detail-body { padding: 0 10px 8px; }
+.git-message { white-space: pre-wrap; margin: 6px 0; }
+.git-message::first-line { font-weight: 600; }
+.git-file-count { border-top: 1px solid var(--border); padding: 5px 0 2px; }
+.git-file { display: flex; gap: 8px; font: 11.5px/1.6 var(--vscode-editor-font-family, monospace); }
+.git-file > :first-child { flex: 1; }
+.git-additions { color: var(--vscode-gitDecoration-addedResourceForeground, #74c991); }
+.git-deletions { color: var(--vscode-gitDecoration-deletedResourceForeground, #ef8787); }
 .git-diff { margin: 0; overflow-x: auto; padding: 4px 0; font: 12px/1.6 var(--vscode-editor-font-family, monospace); }
 .git-diff > span { display: block; padding: 0 10px; min-width: 100%; width: max-content; }
 .git-added { background: var(--vscode-diffEditor-insertedLineBackground, #32ba792b); }
 .git-removed { background: var(--vscode-diffEditor-removedLineBackground, #ef53502b); }
-.code-line[data-blame]:is(.git-inline, :hover)::after { content: attr(data-blame); flex: 1; width: 0; overflow: hidden; text-overflow: ellipsis;
-  pointer-events: none; user-select: none; color: var(--muted); font: 11.5px/1.8 var(--vscode-font-family, sans-serif); }
-.code-line.highlight[data-blame]::after { color: color-mix(in srgb, var(--muted) 60%, var(--fg)); }
+.code-line:not(.git-inline, :hover, :focus-within) .git-annotation { display: none; }
+.git-annotation { scroll-margin-block: 4px; overflow: hidden; text-overflow: ellipsis; white-space: pre; text-align: left; border: 0; padding: 0;
+  background: transparent; user-select: none; color: var(--muted); font: 11.5px/1.8 var(--vscode-font-family, sans-serif); }
+.code-line:not(.git-inline) .git-annotation { flex: 1; width: 0; }
+.highlight .git-annotation { color: color-mix(in srgb, var(--muted) 60%, var(--fg)); }
+button.git-annotation:is(:hover, :focus-visible, [aria-expanded=true]), .git-latest:is(:hover, [aria-expanded=true]) .git-id { text-decoration: underline; color: var(--accent); }
 .code-line.git-inline { width: 100%; flex-wrap: wrap; padding-left: 46px; }
 .code-line.git-inline .line-number { margin-left: -46px; }
 .code-line.git-inline .source { max-width: 100%; }
-.code-line.git-inline::after { min-width: min(100%, 240px); }
+.git-inline .git-annotation { min-width: min(100%, 240px); }
 .git-changed .line-number::after { content: ''; position: absolute; inset: 0 5px 0 auto; width: 2px; background: var(--muted); }
 .git-changed.git-inline .line-number::after { top: 3px; }
 /* Bridge a wrapped label only when the next line continues the same commit. */
 .git-changed.git-inline:has(+ .git-changed:not(.git-inline)) .line-number::after { bottom: -1lh; }
-body:not(.vscode-high-contrast, .vscode-high-contrast-light) :is(.code-line.git-inline, .git-changed .line-number)::after { opacity: .55; }
+body:not(.vscode-high-contrast, .vscode-high-contrast-light) .git-inline .git-annotation:not(:hover, :focus-visible, [aria-expanded=true]),
+body:not(.vscode-high-contrast, .vscode-high-contrast-light) .git-changed .line-number::after { opacity: .55; }
 .pane-heading strong { font-size: 12px; font-weight: 600; }
 .relation-summary { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .relation-summary:has(+ .journey:not([hidden])) { max-width: 35%; }
