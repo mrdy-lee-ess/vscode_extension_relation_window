@@ -9,7 +9,8 @@ export async function run() {
   const detailed = process.env.DYNSIGHT_TEST_DETAILED === 'full';
   await vscode.workspace.getConfiguration('dynsight').update('smartAnalysis.macro', detailed, vscode.ConfigurationTarget.Global);
   const start = Date.now();
-  const api = await vscode.extensions.getExtension('dylee.dynsight')!.activate();
+  await vscode.extensions.getExtension('dylee.dynsight')!.activate();
+  const api = await vscode.commands.executeCommand<any>('dynsight.test.getInternals');
   const selectAndWaitForRoot = async (editor: vscode.TextEditor, offset: number, name: string) => {
     // Native dialogs can take focus while the workspace is being indexed.
     api.view.setWindowFocused(true);

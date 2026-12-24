@@ -84,6 +84,75 @@ function fixture(t, files = [], options = {}) {
   return { workspace, adapter, created, changed, deleted, closed, edited, saved, configuration, folders };
 }
 
+const lookup = { projectUri: 'file:///review', kind: 'symbols', text: 'tick' };
+const hidden = t => {
+  const file = uri('clock.c');
+  return fixture(t, [file], { foreground: false, sources: new Map([[file.toString(),
+    'static void tick(void){}\nvoid run(void){ tick(); }']]) });
+};
+test('query API rejects a matching counter from a previous extension host', async t => {
+  const first = hidden(t).workspace.readApi();
+  const result = await first.query(lookup);
+  const reopened = hidden(t).workspace.readApi();
+  const reply = await reopened.query({ kind:'relations', projectUri:lookup.projectUri, symbolId:result.items[0].id,
+    mode:'callers', revision:result.revision });
+  assert.equal(reply.reason, 'stale');
+});
+test('query API starts a hidden index and returns isolated symbols and caller sites without showing the UI', async t => {
+  const { workspace } = hidden(t), api = workspace.readApi();
+  assert.deepEqual(Object.keys(api).sort(), ['query', 'version']); assert.equal(api.version, 1); assert.ok(Object.isFrozen(api));
+  assert.equal((await api.query({ ...lookup, projectUri: 'file:///other' })).reason, 'project-mismatch');
+  assert.equal(workspace.worker, undefined);
+  const result = await bounded(api.query(lookup));
+  assert.equal(result.status, 'ok'); assert.equal(result.items[0].path, 'clock.c'); assert.equal(result.items[0].line, 1);
+  assert.equal(workspace.foreground, false); assert.equal(workspace.analysisRunnable, false);
+  result.items[0].conditions.push('mutated');
+  assert.equal((await api.query(lookup)).items[0].conditions.length, 0);
+  const op = { projectUri: lookup.projectUri, kind: 'relations', mode: 'callers', symbolId: result.items[0].id, revision: result.revision };
+  const relations = await api.query(op);
+  assert.equal(relations.status, 'ok'); assert.equal(relations.items[0].name, 'run');
+  assert.equal(relations.items[0].line, 2); assert.equal(typeof relations.items[0].ambiguous, 'boolean');
+  assert.equal((await api.query({ ...op, revision: 'old' })).reason, 'stale');
+  assert.equal((await api.query({ ...lookup, kind: 'reindex' })).reason, 'invalid-query');
+  assert.equal(await workspace.navigate(workspace.index, { kind: 'symbols', text: 'tick', limit: 1 }), undefined);
+});
+test('query API rejects dirty files, invalid scopes and user stop; leases survive panel changes and expire independently', async t => {
+  const { workspace, adapter } = hidden(t), api = workspace.readApi();
+  await bounded(api.query(lookup));
+  adapter.textDocuments.push({ uri: uri('clock.c'), isDirty:true });
+  assert.equal((await api.query(lookup)).reason, 'unsaved-sources'); adapter.textDocuments.pop();
+  adapter.workspaceFolders.push({uri:uri('other')});
+  assert.equal((await api.query(lookup)).reason, 'project-mismatch'); adapter.workspaceFolders.pop();
+  const pending = [], navigate = workspace.navigate.bind(workspace);
+  workspace.navigate = async (...args) => { const gate=deferred(); pending.push(gate); await gate.promise; return navigate(...args); };
+  const cancelled = new Emitter(), token = { isCancellationRequested:false, onCancellationRequested:cancelled.event };
+  const a=api.query(lookup,token), b=api.query(lookup);
+  await new Promise(r=>setTimeout(r,20)); assert.equal(pending.length,2);
+  workspace.setForeground(true); workspace.setForeground(false);
+  token.isCancellationRequested=true; cancelled.fire();
+  assert.equal((await bounded(a)).reason,'cancelled'); assert.equal(cancelled.listeners.size,0);
+  assert.equal(workspace.analysisRunnable,true); pending[1].resolve(); pending[0].resolve();
+  assert.equal((await bounded(b)).status,'ok'); assert.equal(workspace.analysisRunnable,false);
+  const c=api.query(lookup); await new Promise(r=>setTimeout(r,20));
+  workspace.stopAnalysis();
+  assert.equal((await bounded(c)).reason,'analysis-paused'); pending[2].resolve();
+  assert.equal((await api.query(lookup)).reason,'analysis-paused');
+  assert.equal(workspace.analysisRunnable,false);
+});
+test('query API discards answers after an index replacement and releases blocked requests on disposal', async t => {
+  const {workspace} = hidden(t), api=workspace.readApi();
+  await bounded(api.query(lookup));
+  const started=deferred(),gate=deferred();
+  workspace.navigate=async()=>{started.resolve();await gate.promise;return {value:[]};};
+  const pending=api.query(lookup);await bounded(started.promise);
+  workspace.advanceRevision();gate.resolve();
+  assert.equal((await bounded(pending)).reason,'stale');
+  await bounded(workspace.reindex());
+  const second=deferred();workspace.navigate=()=>{second.resolve();return new Promise(()=>{});};
+  const disposed=api.query(lookup);await bounded(second.promise);await workspace.dispose();
+  assert.equal((await bounded(disposed)).reason,'closed');
+});
+
 test('hidden startup waits for the Dynsight panel before discovering files or starting a worker', async t => {
   const file = uri('foreground.c');
   const { workspace, adapter } = fixture(t, [file], { foreground: false, sources: new Map([[file.toString(), 'void foreground(void){}']]) });

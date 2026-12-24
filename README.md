@@ -15,6 +15,18 @@ C 소스 폴더만 열어 함수의 호출·참조 관계, 변수의 읽기·쓰
 
 VS Code 데스크톱 1.95 이상이 필요합니다. 기본 분석은 로컬 WASM으로 수행합니다. 선택 기능인 **AI 콜백 분석**을 켜면 관련 소스 일부를 선택한 Copilot·Claude Code·Codex 계정으로 전송하며 계정 사용량 한도가 적용됩니다. 업데이트 확인을 켜면 GitHub에 릴리스 정보를 요청합니다. 릴리스 게시 전 검증은 Windows·macOS·Ubuntu에서 단위 테스트와 Extension Host 통합 테스트를 실행합니다. WSL 원격 연결 및 원격 자동 설치는 실환경 미검증입니다. 웹 전용 VS Code는 지원하지 않습니다.
 
+### 폐쇄망 엔진 설치
+
+설치한 VSIX와 같은 릴리스의 `dynsight-engine-<플랫폼>-<아키텍처>.gz` 파일을 확장 호스트에 복사합니다. 예를 들어 Windows x64에서는 `dynsight-engine-win32-x64.gz`를 사용합니다. 첫 실행 전 컴퓨터 설정 `dynsight.engine.offlineDirectory`에 압축 파일이 있는 폴더의 절대 경로를 입력합니다. 압축 해제한 엔진의 크기와 SHA-256을 검증하며, 파일이 없거나 검증에 실패해도 다운로드하지 않습니다. 자동 업데이트 조회도 끄려면 `dynsight.automaticUpdates`를 끕니다.
+
+### 다른 확장의 소스 조회
+
+신뢰한 단일 폴더에서 `await vscode.extensions.getExtension('dylee.dynsight')?.activate()`가 돌려주는 API의 `version === 1`을 확인합니다. `query(input, cancellationToken?)`은 패널을 열지 않고 색인을 사용합니다. 모든 요청에는 해당 폴더의 `uri.toString()`을 `projectUri`로 전달합니다.
+
+- `kind: 'symbols'`와 `text`로 심볼을 찾습니다. 결과의 `items[].id`와 `revision`은 함께 사용합니다.
+- `kind: 'relations'`, `symbolId`, `revision`과 `mode`를 전달합니다. 모드는 `callers`, `callees`, `references` 중 하나입니다.
+- 두 요청 모두 기본 20건이며 `limit`은 1~50입니다. 성공 결과의 줄·열은 1부터 시작합니다. `partial`, `truncated`, 조건, 모호성 및 추론 한계를 확인하세요. `status: 'unavailable'`과 `reason`은 조회할 수 없는 이유를 알립니다. `stale`이면 심볼부터 다시 조회합니다.
+
 ## 상세 분석과 AI 콜백 후보
 
 **Settings → Smart Analysis: AI** 하나에서 설정합니다. 체크하면 **1/2: 설치된 Copilot / Claude Code / Codex 선택 → 2/2: 해당 모델 선택**이 이어집니다. 모델은 이름을 보고 목록에서 고르며, Claude Code·Codex에는 **Default model**도 있습니다. 두 단계를 마친 선택만 함께 저장합니다. 중간에 취소하면 새로 켠 체크가 꺼집니다. 같은 항목의 **Choose or change AI extension and model…** 링크나 **Dynsight: Configure Smart Analysis AI**로 다시 선택할 수 있습니다. **선택한 하나만 요청을 처리하며 다른 제공자로 자동 전환하지 않습니다.** 별도 CLI·경로·모델 ID 입력은 필요하지 않습니다. 선택한 확장에 로그인해 두세요.

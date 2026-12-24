@@ -47,7 +47,7 @@ function limitBytes(limit: number, hash?: Hash) {
 }
 
 export async function resolveEngineRuntime(storageRoot: string, version: string, manifest: EngineManifest,
-  options: { platform?: string; arch?: string; fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string> {
+  options: { platform?: string; arch?: string; fetcher?: typeof fetch; signal?: AbortSignal; offlineDirectory?: string } = {}): Promise<string> {
   if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) || manifest?.version !== version)
     throw new Error('Engine manifest version does not match this extension.');
   const platform = options.platform ?? process.platform, key = `${platform}-${options.arch ?? process.arch}`;
@@ -64,19 +64,27 @@ export async function resolveEngineRuntime(storageRoot: string, version: string,
   if (await verifiedCache(file, asset)) return file;
 
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const url = releaseDownloadUrl(version, `dynsight-engine-${key}.gz`);
+  const name = `dynsight-engine-${key}.gz`;
   const timeout = AbortSignal.timeout(180_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-  const response = await (options.fetcher ?? fetch)(url, { signal });
-  if (!response.ok || !response.body) {
-    await response.body?.cancel();
-    throw new Error(`Cannot download the Dynsight engine (HTTP ${response.status}).`);
-  }
   const staging = await mkdtemp(path.join(directory, '.install-'));
   const candidate = path.join(staging, path.basename(file));
   try {
     const hash = createHash('sha256');
-    const source = Readable.fromWeb(response.body as ReadableStream<Uint8Array>);
+    let source: Readable;
+    if (options.offlineDirectory) {
+      if (!path.isAbsolute(options.offlineDirectory)) throw new Error('An absolute offline engine directory is required.');
+      const archive = path.join(options.offlineDirectory, name);
+      if (!(await lstat(archive)).isFile()) throw new Error('Expected a regular offline engine archive.');
+      source = createReadStream(archive);
+    } else {
+      const response = await (options.fetcher ?? fetch)(releaseDownloadUrl(version, name), { signal });
+      if (!response.ok || !response.body) {
+        await response.body?.cancel();
+        throw new Error(`Cannot download the Dynsight engine (HTTP ${response.status}).`);
+      }
+      source = Readable.fromWeb(response.body as ReadableStream<Uint8Array>);
+    }
     await pipeline(source, limitBytes(maxBytes), createGunzip(), limitBytes(asset.bytes, hash),
       createWriteStream(candidate, { flags: 'wx', mode: 0o600 }), { signal });
     if (hash.digest('hex') !== asset.sha256.toLowerCase()) throw new Error('Engine executable checksum does not match the manifest.');

@@ -16,6 +16,18 @@ const manifest: EngineManifest = { version, assets: { 'linux-x64': asset, 'win32
 const linux = { platform: 'linux', arch: 'x64' };
 const offline: typeof fetch = async () => { throw new Error('unexpected network access'); };
 
+test('first install from a local release archive never fetches or trusts corrupt bytes', async t => {
+  const root=await storage(t), offlineDirectory=path.join(root,'offline');
+  await fs.mkdir(offlineDirectory);
+  const file=path.join(offlineDirectory,'dynsight-engine-linux-x64.gz');
+  const options={ ...linux, offlineDirectory, fetcher:offline };
+  await assert.rejects(resolveEngineRuntime(root, version, manifest, options),/ENOENT/);
+  await writeFile(file,gzipSync(Buffer.alloc(raw.length)));
+  await assert.rejects(resolveEngineRuntime(root, version, manifest, options),/checksum/);
+  await writeFile(file,zipped);
+  assert.deepEqual(await readFile(await resolveEngineRuntime(root, version, manifest, options)),raw);
+});
+
 async function storage(t: TestContext) {
   const root = await mkdtemp(path.join(tmpdir(), 'dynsight-installer-test-'));
   t.after(() => rm(root, { recursive: true, force: true }));

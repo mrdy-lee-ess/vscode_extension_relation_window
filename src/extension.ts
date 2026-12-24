@@ -31,7 +31,8 @@ export async function activate(context: vscode.ExtensionContext) {
       return JSON.parse(await readFile(path.join(dist, 'development-node.json'), 'utf8')).execPath;
     }
     const manifest = JSON.parse(await readFile(path.join(dist, 'engine-manifest.json'), 'utf8'));
-    return resolveEngineRuntime(context.globalStorageUri.fsPath, context.extension.packageJSON.version, manifest, { signal });
+    const offlineDirectory = vscode.workspace.getConfiguration('dynsight').get<string>('engine.offlineDirectory')?.trim();
+    return resolveEngineRuntime(context.globalStorageUri.fsPath, context.extension.packageJSON.version, manifest, { signal, offlineDirectory });
   });
   registerBuildConfigurations(context, workspace);
   const copilot = registerCopilotCallbacks(context, workspace);
@@ -83,7 +84,9 @@ export async function activate(context: vscode.ExtensionContext) {
   for (const { command } of context.extension.packageJSON.contributes.commands as { command: string }[])
     context.subscriptions.push(vscode.commands.registerCommand(command.replace(/^dynsight\./, 'cRelation.'),
       (...args: unknown[]) => vscode.commands.executeCommand(command, ...args)));
-  return { workspace, view };
+  if (context.extensionMode === vscode.ExtensionMode.Test)
+    context.subscriptions.push(vscode.commands.registerCommand('dynsight.test.getInternals', () => ({ workspace, view })));
+  return workspace.readApi();
 }
 
 export function deactivate() {

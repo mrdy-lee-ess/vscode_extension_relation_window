@@ -25,7 +25,8 @@ export async function run() {
     }
     return originalFetch(input, init);
   };
-  const api = await ext.activate();
+  await ext.activate();
+  const api = await vscode.commands.executeCommand<any>('dynsight.test.getInternals');
   const waitFor = async (condition: () => boolean, message: string) => {
     const deadline = Date.now() + 5000;
     while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));

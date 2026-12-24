@@ -260,6 +260,12 @@
           "scope": "window",
           "description": "Enable the Code Guide for the selected symbol. It uses the local index and sends no AI requests."
         },
+        "dynsight.engine.offlineDirectory": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute directory on this extension host containing the matching dynsight-engine-<platform>-<arch>.gz release file. When set, engine installation never downloads a missing file."
+        },
         "dynsight.include": {
           "order": 20,
           "type": "array",

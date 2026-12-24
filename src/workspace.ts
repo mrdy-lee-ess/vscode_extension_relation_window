@@ -2,6 +2,7 @@ import { maxIndexEntries, maxIndexMetadataBytes, SourceInventory } from './index
 import * as vscode from 'vscode';
 import { isNavigationPacket, recordsFromPacket } from './navigation-pages';
 import { SearchStore } from './search-store';
+import { inProject, parseQuery, readIndex, unavailable } from './read-api';
 import { reclaimAbandonedScratchDirectories } from './scratch-directory';
 import { AnalysisProcess, compactIndexFile } from './analysis-process';
 import type { EngineError } from './engine-watchdog';
@@ -10,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { analysisConfiguration, analysisScope, configured } from './analysis-policy';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ANALYSIS_CACHE_VERSION, CacheIncompatibility, CacheSaveResult, readPublishedManifest } from './analysis-cache';
 import { CallbackProgress, FileAnalysis, fileKey } from './model';
 import { RelationIndex } from './relations';
@@ -115,6 +116,9 @@ export class WorkspaceIndex implements vscode.Disposable {
   private startupRebuild?: RebuildIntent;
   private manualRebuild?: { key: string; promise: Promise<void> };
   private indexWork = 0;
+  private readonly queries = new Set<(reason: string) => void>();
+  private readonly querySession = randomUUID();
+  private queryStartup = false;
   private stopVersion = 0;
   private activeCacheSave?: { id: number; cancelled: boolean };
   private buildInitializer?: () => Promise<void>;
@@ -219,7 +223,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.changed.fire();
   }
   private updateAnalysisAvailability() {
-    const runnable = !this.disposed && (this.foreground || this.indexWork > 0);
+    const runnable = !this.disposed && (this.foreground || this.queries.size > 0 || this.indexWork > Number(this.queryStartup));
     if (runnable === this.analysisRunnable) return;
     this.worker?.postMessage({ type: 'foreground', active: runnable });
     if (runnable) {
@@ -480,6 +484,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       return;
     }
     const stopping = this.stopVersion;
+    this.queryStartup = !this.foreground && this.queries.size > 0 && !this.startupRebuild && !rebuildReason;
     await this.runIndexWork(async () => {
       try {
         void reclaimAbandonedScratchDirectories();
@@ -520,6 +525,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         if (!this.disposed && !this.workerError && stopping === this.stopVersion) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = `Index error: ${String(error)}. Run Rebuild Index.`; this.changed.fire(); }
       } finally {
         this.initializing = false;
+        this.queryStartup = false;
         this.drainDeferredSources();
         this.scheduleRelationUpdate();
         if (!this.cacheBlocked) this.startupSourceUris = undefined;
@@ -919,8 +925,53 @@ export class WorkspaceIndex implements vscode.Disposable {
     })();
     return { id, promise };
   }
-  async navigate<Q extends NavigationQuery>(index: RelationIndex, operation: Q): Promise<{ value: NavigationResult<Q> } | undefined> {
-    if (this.disposed || !this.foreground) return;
+  readApi() {
+    return Object.freeze({ version: 1 as const, query: (input: unknown, token?: vscode.CancellationToken) => this.query(input, token) });
+  }
+  private async query(input: unknown, token?: vscode.CancellationToken) {
+    const q = parseQuery(input);
+    if (!q) return unavailable('invalid-query');
+    const blocked = () => this.disposed ? 'closed' : !inProject(q.projectUri) ? 'project-mismatch' :
+      token?.isCancellationRequested ? 'cancelled' : this.analysisPaused ? 'analysis-paused' :
+      this.hasDirtySources ? 'unsaved-sources' : this.workerError || this.cacheBlocked ? 'index-unavailable' : undefined;
+    const reason = blocked();
+    if (reason) return unavailable(reason);
+    let interrupt!: (reason: string) => void;
+    const interrupted = new Promise<ReturnType<typeof unavailable>>(resolve => { interrupt = why => resolve(unavailable(why)); });
+    const listener = token?.onCancellationRequested(() => interrupt('cancelled'));
+    this.queries.add(interrupt);
+    this.updateAnalysisAvailability();
+    const run = async () => {
+      await this.ready;
+      if (!this.queries.has(interrupt)) return unavailable('cancelled');
+      const issue = blocked();
+      if (issue) return unavailable(issue);
+      this.drainDeferredSources();
+      await this.whenIdle();
+      if (!this.queries.has(interrupt)) return unavailable('cancelled');
+      if (this.pendingRelations.size && !this.hasDirtySources) {
+        this.releaseRelationDelay();
+        await this.derive();
+      }
+      if (!this.stable || this.failures.size) return unavailable(blocked() ?? 'index-not-ready');
+      const index = this.index;
+      const version = () => [this.querySession, this.epoch, this.revision, this.contextRevision, index.version].join('.');
+      const revision = version();
+      const current = () => this.queries.has(interrupt) && !blocked() && this.stable && !this.failures.size &&
+        this.index === index && version() === revision;
+      const result = await readIndex(q, revision, operation => this.navigate(index, operation, current), this.fileLimitReached || this.buildMembershipUnknown);
+      return current() ? result : unavailable(blocked() ?? 'stale');
+    };
+    try { return await Promise.race([interrupted, run()]); }
+    catch { return unavailable(blocked() ?? 'index-unavailable'); }
+    finally {
+      listener?.dispose();
+      this.queries.delete(interrupt);
+      this.updateAnalysisAvailability();
+    }
+  }
+  async navigate<Q extends NavigationQuery>(index: RelationIndex, operation: Q, allowed = () => this.foreground): Promise<{ value: NavigationResult<Q> } | undefined> {
+    if (this.disposed || !allowed()) return;
     const view = index.navigationView;
     // The host retains its accepted, paged view even if the engine stops.
     const fallback = () => {
@@ -932,7 +983,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (!view || this.workerError) return fallback();
     if (!this.worker) return;
     const worker = this.worker, version = index.version;
-    const current = () => !this.disposed && this.foreground && this.worker === worker && index.version === version;
+    const current = () => !this.disposed && allowed() && this.worker === worker && index.version === version;
     try {
       const reply = await this.request<NavigationReply<Q>>({ type: 'navigation', view, operation }).promise;
       if (current() && 'value' in reply) return reply;
@@ -1092,7 +1143,8 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.worker.postMessage({ type: 'cancel', id: active.id });
   }
   stopAnalysis() {
-    if (this.disposed || (!this.activeAnalysis && !this.indexWork)) return;
+    if (this.disposed || (!this.activeAnalysis && !this.indexWork && !this.queries.size)) return;
+    for (const interrupt of this.queries) interrupt('analysis-paused');
     this.stopVersion++;
     this.startupRebuild = undefined;
     this.manualRebuild = undefined;
@@ -1101,7 +1153,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.activeAnalysis) {
       this.cancelActiveAnalysis();
       this.status = 'Stopping local analysis…';
-    } else {
+    } else if (this.indexWork) {
       this.advanceEpoch();
       this.indexing = false;
       this.cacheBlocked = true;
@@ -1303,6 +1355,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   dispose() {
     if (this.shutdown) return this.shutdown;
     this.disposed = true;
+    for (const interrupt of this.queries) interrupt('closed');
     this.engineAbort.abort();
     this.foregroundWait?.resume(); this.analysisWait?.resume(); this.deferredSources.clear();
     clearTimeout(this.relationTimer);

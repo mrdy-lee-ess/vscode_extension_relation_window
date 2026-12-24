@@ -20,7 +20,8 @@ export async function run() {
   };
   let withinDeadline = startDeadline('initial indexing and navigation');
   try {
-    const api = await vscode.extensions.getExtension('dylee.dynsight')!.activate();
+    await vscode.extensions.getExtension('dylee.dynsight')!.activate();
+    const api = await vscode.commands.executeCommand<any>('dynsight.test.getInternals');
     api.view.setWindowFocused(true);
     await vscode.commands.executeCommand('dynsight.explorer.focus');
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, 'target.c'));

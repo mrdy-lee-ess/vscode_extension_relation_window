@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 
 export async function run() {
   const ext = vscode.extensions.getExtension('dylee.dynsight')!;
-  const api = await ext.activate();
+  await ext.activate();
+  const api = await vscode.commands.executeCommand<any>('dynsight.test.getInternals');
   api.view.setWindowFocused(true);
   await vscode.commands.executeCommand('dynsight.explorer.focus');
   await api.workspace.ready;
