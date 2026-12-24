@@ -88,7 +88,7 @@ function groupCallees(groups: RelationGroup[], acrossParents = false) {
   return rows;
 }
 
-// This binding is scoped to one graph query. Raw index, reference and callback
+// This binding is scoped to one graph or Code Guide call query. Raw index, reference and callback
 // lookups must still see all source definitions, even across build changes.
 function graphBindings(links: GraphLinks, lookup: (name: string) => { definitions: SymbolRecord[]; inheritedRoots: Map<string, Set<string>> }) {
   const sources = new Set(links.sources), symbols = new Map(links.symbols);
@@ -908,6 +908,10 @@ export class RelationIndex {
     }
     if (mode === 'callees' && target.kind !== 'variable') return this.callees(target, sort, includeFunctionArguments, localOnly, bind);
     return this.incomingRelations(target, mode, filter, includeFunctionArguments, undefined, localOnly, bind);
+  }
+  guideRelations(id: string, mode: 'callers' | 'callees' | 'references', filter: AccessFilter, sort: CalleeSort, links?: GraphLinks) {
+    const bind = links && mode !== 'references' ? graphBindings(links, name => this.targetsFor(name, false)) : undefined;
+    return this.relations(id, mode, filter, sort, false, true, bind);
   }
   private incomingRelations(target: SymbolRecord, mode: RelationMode, filter: AccessFilter, includeFunctionArguments: boolean, ids?: Set<string>, localOnly = false, bind?: GraphBinding): RelationGroup[] {
     const groups = new Map<string, RelationGroup>();

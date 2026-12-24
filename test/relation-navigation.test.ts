@@ -1382,6 +1382,46 @@ async function mapGraph() {
   return { ...h, paths, maps };
 }
 
+test('Code Guide uses the active MAP for calls and rejects locations after a MAP switch', async () => {
+  const h = await mapGraph();
+  try {
+    const rootId = h.view.state.graph.root.symbolId;
+    const query = async (question: string, requestId: number) => {
+      await h.view.handleMessage({ type: 'salguQuery', rootId, question, requestId });
+      return h.messages.find(m => m.type === 'salguResult' && m.requestId === requestId);
+    };
+    const callers = await query('callers', 1);
+    assert.deepEqual(Array.from(callers.items, (item: any) => [item.name, item.path]), [['before', h.paths[1]]]);
+    const callees = await query('callees', 2);
+    assert.deepEqual(Array.from(callees.items, (item: any) => [item.name, item.candidate]), [['after', false]]);
+
+    h.maps.status = { active: 'mock.map' };
+    await h.view.handleMessage({ type: 'salguOpen', rootId, requestId: 2, index: 0 });
+    assert.deepEqual(h.opened, []);
+    assert.equal((await query('callers', 3)).unavailable, true);
+    await h.view.refresh();
+    const switched = await query('callers', 4);
+    assert.deepEqual(Array.from(switched.items, (item: any) => item.path), [h.paths[0]]);
+  } finally { h.view.dispose(); }
+});
+
+test('Code Guide lists each invocation once when several definitions share a name', async () => {
+  const h = await mapGraph();
+  try {
+    h.maps.status = { active: undefined };
+    const source = 'void A(void){after();after();}';
+    await h.update(source);
+    const rootId = h.view.state.graph.root.symbolId;
+    const requestId = 1;
+    await h.view.handleMessage({ type: 'salguQuery', rootId, question: 'callees', requestId });
+    const reply = h.messages.find(m => m.type === 'salguResult' && m.requestId === requestId);
+    assert.deepEqual(Array.from(reply.items, (item: any) => [item.name, item.line, item.candidate]),
+      [['after', 1, true], ['after', 1, true]]);
+    for (const index of [0, 1]) await h.view.handleMessage({ type: 'salguOpen', rootId, requestId, index });
+    assert.deepEqual(h.opened.map(open => open.options.selection.column), [source.indexOf('after'), source.lastIndexOf('after')]);
+  } finally { h.view.dispose(); }
+});
+
 test('MAP slot recall restores a saved implementation inside a non-first grouped branch', async () => {
   const h = await mapGraph();
   try {

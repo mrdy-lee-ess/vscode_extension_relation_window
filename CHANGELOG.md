@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.130
+
+- **Code Guide** uses the active MAP when listing callers and callees. Switching MAPs invalidates results from the previous selection.
+- Multiple definitions for one function no longer repeat the same call site in **Code Guide**. Separate calls on the same line each keep their own source location.
+
 ## 0.1.129
 
 - Click a function name in **Callees** to preview its definition in **Context** for both direct calls and callbacks. Choose **Call** in the popup to inspect the calling line. When several definitions are possible, choose one from the candidate list.

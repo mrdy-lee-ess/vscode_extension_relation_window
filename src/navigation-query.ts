@@ -5,7 +5,7 @@ import type { NavigationViewVersion } from './search-store';
 export type NavigationQuery =
   | { kind: 'selection'; uri: string; key: string; offset: number }
   | { kind: 'symbol'; id: string }
-  | { kind: 'salgu'; id: string; mode: 'callers' | 'callees' | 'references'; filter: AccessFilter; sort: CalleeSort }
+  | { kind: 'salgu'; id: string; mode: 'callers' | 'callees' | 'references'; filter: AccessFilter; sort: CalleeSort; links?: GraphLinks }
   | { kind: 'graph'; root: { id: string; name: string; uri: string }; mode: RelationMode; depth: number;
       expanded: Record<string, number>; filter: AccessFilter; sort: CalleeSort; includeFunctionArguments: boolean; links?: GraphLinks }
   | { kind: 'functions'; text: string; limit: number }
@@ -47,10 +47,16 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
     case 'symbols': return index.findSymbols(query.text, query.limit, query.excludeUris);
     case 'salgu': {
       // Filter before graph limits and AI substitutions. Only return the locations the guide can show.
-      const groups = index.relations(query.id, query.mode, query.filter, query.sort, false, true);
+      const groups = index.guideRelations(query.id, query.mode, query.filter, query.sort, query.links);
       const items: NavigationResults['salgu']['items'] = [];
+      const callSites = new Set<string>();
       for (const group of groups) for (const site of group.sites) {
-        if (query.mode !== 'references' && (site.kind !== 'call' || site.argument || site.callKind === 'registered')) continue;
+        if (query.mode !== 'references') {
+          if (site.kind !== 'call' || site.argument || site.callKind === 'registered') continue;
+          const key = JSON.stringify([site.id, group.name]);
+          if (callSites.has(key)) continue;
+          callSites.add(key);
+        }
         if (items.length === 60) return { items, truncated: true };
         const candidate = site.ambiguous || site.conditions.length > 0 || !!group.symbol?.conditions.length || !!site.indirect ||
           site.callKind === 'inferred' || group.callKind === 'unresolved' || group.callKind === 'indirect';

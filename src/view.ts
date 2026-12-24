@@ -279,7 +279,7 @@ export class RelationView implements vscode.Disposable {
     const { rootId, snapshot } = request, { guide } = this.salguSettings();
     if (!guide || this.disposed || !this.workspace.foreground || !this.webview?.visible || !this.windowFocused ||
         !snapshot?.graph || snapshot !== this.graphSnapshot || snapshot.graph !== this.state.graph ||
-        snapshot.index !== this.index || snapshot.version !== snapshot.index.version ||
+        snapshot.index !== this.index || snapshot.version !== snapshot.index.version || snapshot.maps !== this.linkMaps?.status ||
         snapshot.graph.root.symbolId !== rootId || this.root?.id !== rootId) return;
     return this.root;
   }
@@ -301,7 +301,7 @@ export class RelationView implements vscode.Disposable {
     const calls = question === 'callers' || question === 'callees';
     const access = question === 'read' || question === 'write';
     if (!root || !snapshot || !(question === 'references' || (calls && kind === 'function') || (access && kind === 'variable'))) return unavailable();
-    const reply = await this.query(snapshot.index, { kind: 'salgu', id: rootId, mode: calls ? question : 'references',
+    const reply = await this.queryWithMap(snapshot.index, { kind: 'salgu', id: rootId, mode: calls ? question : 'references',
       filter: access ? question : 'all', sort: this.state.calleeSort });
     if (this.disposed || this.webview !== view || this.salguRequest !== request) return;
     if (!reply || !this.currentSalguRoot(request)) return unavailable();
@@ -446,7 +446,7 @@ export class RelationView implements vscode.Disposable {
       else {
         let pending = this.pendingGraph;
         if (pending?.key !== key || pending.index !== index || pending.version !== version || pending.maps !== maps) {
-          pending = { key, index, version, maps, reply: this.queryGraph(index, operation) };
+          pending = { key, index, version, maps, reply: this.queryWithMap(index, operation) };
           this.pendingGraph = pending;
         }
         const reply = await pending.reply;
@@ -608,7 +608,7 @@ export class RelationView implements vscode.Disposable {
     return { kind: 'graph', root: { id: root.id, name: root.name, uri: root.uri }, mode: options.mode, depth: options.depth, expanded,
       filter: options.accessFilter, sort: options.calleeSort, includeFunctionArguments: options.includeFunctionArguments };
   }
-  private async queryGraph(index: WorkspaceIndex['index'], operation: GraphQuery) {
+  private async queryWithMap<Q extends GraphQuery | Extract<NavigationQuery, { kind: 'salgu' }>>(index: WorkspaceIndex['index'], operation: Q) {
     const maps = this.linkMaps?.status;
     if (!maps?.active || operation.mode === 'references') return this.query(index, operation);
     const links = await this.linkMaps?.graphLinks?.();
@@ -710,7 +710,7 @@ export class RelationView implements vscode.Disposable {
     const { mode } = slot.options;
     const expanded: Record<string, number> = {}, keys: (string | undefined)[] = [];
     let selectedNodeKey: string | undefined;
-    const build = () => this.queryGraph(index, this.graphQuery(root, slot.options, expanded));
+    const build = () => this.queryWithMap(index, this.graphQuery(root, slot.options, expanded));
     const initial = await build();
     if (!initial || !current()) return;
     const { symbol } = initial.value;
