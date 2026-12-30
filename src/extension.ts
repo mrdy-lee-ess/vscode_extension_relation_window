@@ -9,6 +9,7 @@ import { registerIssueReporting } from './issue-report-service';
 import { migrateSettings, prepareUpgrade } from './branding-migration';
 import { registerCopilotCallbacks } from './copilot-service';
 import { registerScopeFolders } from './scope-folders';
+import { registerBuildInputs } from './build-input-service';
 import { registerBuildConfigurations } from './build-service';
 import { registerLinkMaps } from './link-map';
 import { registerMarkdownPreview } from './markdown-preview';
@@ -34,6 +35,7 @@ export async function activate(context: vscode.ExtensionContext) {
     const offlineDirectory = vscode.workspace.getConfiguration('dynsight').get<string>('engine.offlineDirectory')?.trim();
     return resolveEngineRuntime(context.globalStorageUri.fsPath, context.extension.packageJSON.version, manifest, { signal, offlineDirectory });
   });
+  const buildInputs = registerBuildInputs(context, workspace);
   registerBuildConfigurations(context, workspace);
   const copilot = registerCopilotCallbacks(context, workspace);
   const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState, registerLinkMaps(context, workspace));
@@ -85,7 +87,7 @@ export async function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(vscode.commands.registerCommand(command.replace(/^dynsight\./, 'cRelation.'),
       (...args: unknown[]) => vscode.commands.executeCommand(command, ...args)));
   if (context.extensionMode === vscode.ExtensionMode.Test)
-    context.subscriptions.push(vscode.commands.registerCommand('dynsight.test.getInternals', () => ({ workspace, view })));
+    context.subscriptions.push(vscode.commands.registerCommand('dynsight.test.getInternals', () => ({ workspace, view, buildInputs })));
   return workspace.readApi();
 }
 

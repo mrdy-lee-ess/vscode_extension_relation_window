@@ -1,6 +1,6 @@
 # Dynsight Build Scope and Change Verification Implementation Plan
 
-> **For agentic workers:** REQUIRED EXECUTION SKILL: Use superpowers:executing-plans by default for continuous inline implementation. Use superpowers:subagent-driven-development only when the user explicitly requested subagents or parallel agent work. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED EXECUTION SKILL: Use superpowers:executing-plans by default for continuous inline implementation. Use superpowers:subagent-driven-development only when the user explicitly requested subagents or parallel agent work. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal** — 먼저 실제 입력과 검색 범위의 차이를 재현하고 입력·사용자 추가·미확인·충돌을 구분하는 독립 검증 단위를 만든다.
 
@@ -10,7 +10,13 @@
 
 ---
 
-[설계 근거와 전체 판정 규칙](../specs/2026-12-30-build-scope-and-change-verification-design.md) · 문서 단계 · 체크박스는 구현 진행 상태다.
+[설계 근거와 전체 판정 규칙](../specs/2026-12-30-build-scope-and-change-verification-design.md) · 체크박스는 구현 진행 상태다.
+
+## 1단계 적용 범위
+
+사용자가 요청한 첫 빌드 자동 식별을 위해 작업 1과 작업 4의 수집 부분을 먼저 연결했다. `build-input-service.ts`가 Task·통합 셸의 실행 구간과 외부 파일 활동을 구분한다. 기존 분석 워커의 별도 실행에서 `build-input-discovery.ts`가 새 오브젝트와 GCC 의존 파일 또는 Ninja v4 기록을 대조한다. 사용자 설정을 덮어쓰지 않는다. 명령 팔레트의 **Dynsight: Show Observed Build Inputs**에서 해당 창의 관측 목록을 확인할 수 있다.
+
+이 결과는 관측 시점의 후보 목록이다. 실행 명령의 종료 상태만으로 특정 최종 출력에 모두 반영됐다고 판정하지 않는다. 작업 4의 대상별 성공 기록 복구와 재사용 검증, 작업 5의 기본 인덱스 변경은 남아 있다. 변경 반영 판정도 이번 범위에서 제외한다.
 
 ## 작업 범위와 의존성
 
@@ -27,7 +33,7 @@
 
 ### 1. 사용자가 추가한 소스와 빌드 근거를 분리한다
 
-- [ ] `test/build-input-audit.test.ts`에 다음 시험을 저장한다.
+- [x] `test/build-input-audit.test.ts`에 다음 시험을 저장한다.
 
 ```ts
 import { test } from 'node:test';
@@ -55,8 +61,8 @@ test('a partial set cannot evict other sources', () => {
 });
 ```
 
-- [ ] 실행한다. `node --import tsx --test test/build-input-audit.test.ts`에서 새 모듈 누락을 확인한다.
-- [ ] `src/build-input-audit.ts`에 첫 판정 단위를 작성한다. `complete`는 독립적으로 검증한 대상 입력 범위에만 부여한다. 캐시나 MAP이 존재한다는 이유로 부여하지 않는다.
+- [x] 실행한다. `node --import tsx --test test/build-input-audit.test.ts`에서 새 모듈 누락을 확인한다.
+- [x] `src/build-input-audit.ts`에 첫 판정 단위를 작성한다. `complete`는 독립적으로 검증한 대상 입력 범위에만 부여한다. 캐시나 MAP이 존재한다는 이유로 부여하지 않는다.
 
 ```ts
 export function auditScope(inputs: string[], extra: string[], current: string[],
@@ -76,7 +82,7 @@ export function auditScope(inputs: string[], extra: string[], current: string[],
 }
 ```
 
-- [ ] 같은 명령에서 2개 시험 통과를 확인한다. `unobserved`는 이번 근거에서 찾지 못한 파일이다. 이 값을 삭제나 회색 표시의 근거로 사용하지 않는다. `replaceAllowed`는 후보 범위 전환 요건 하나다. 명시적 차단이 있어 범위를 교체할 수 없으므로 기존 notes.c는 유지한다. 실제 교체는 분석 완료와 최신 버전 확인 뒤 통합부에서 처리한다. watch 이벤트, 캐시 복원, 재시작도 같은 규칙을 적용한다.
+- [x] 같은 명령에서 2개 시험 통과를 확인한다. `unobserved`는 이번 근거에서 찾지 못한 파일이다. 이 값을 삭제나 회색 표시의 근거로 사용하지 않는다. `replaceAllowed`는 후보 범위 전환 요건 하나다. 명시적 차단이 있어 범위를 교체할 수 없으므로 기존 notes.c는 유지한다. 실제 교체는 분석 완료와 최신 버전 확인 뒤 통합부에서 처리한다. watch 이벤트, 캐시 복원, 재시작도 같은 규칙을 적용한다.
 - [ ] 해당 두 파일만 커밋한다. `git add src/build-input-audit.ts test/build-input-audit.test.ts && git commit --only -m "Audit build inputs and user additions" -- src/build-input-audit.ts test/build-input-audit.test.ts`
 
 ### 2. 변경 반영 근거를 컴파일 단위별로 구분한다

@@ -899,6 +899,15 @@ are discarded automatically.
 
 The graph displays at most 300 nodes. Recursion stops expansion along that path. Macro and callback analysis is bounded, and compiler-specific syntax may remain unsupported. Missing relationships can therefore also be an analysis limitation.
 
+## Observed C build inputs
+
+Open a trusted C workspace before building as usual. Run **Dynsight: Show Observed Build Inputs** from the Command Palette to see the last observation per folder. No AI or compilation database is required.
+
+- Dynsight checks new objects against GCC dependency files (`.d`) or Ninja v4 dependency records. The list covers local C sources and headers. **Remapped units** counts inferred mappings from a different absolute path, such as a container path.
+- **Task exited 0** and **Shell exited 0** describe command completion. **File activity only** means the exit status is unknown.
+- A partial rebuild or missing dependency data can leave gaps. Use your normal full build for broader coverage. A reload clears observations. Simultaneous builds in one folder may mix inputs.
+- The list cannot establish final linkage, execution or change propagation. It leaves the index, Relation, Context and AI scope unchanged.
+
 ## Existing Make build configurations
 
 Open **Build** in the Relation footer to see the current linker MAP and optional compiler settings. Dynsight reads existing files without running a build.
