@@ -49,7 +49,8 @@ async function harness(saved = new Map<string, unknown>()) {
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, setTimeout, clearTimeout,
     require: (name: string) => name === 'vscode' ? vscode : require(name) });
   const workspace = { foreground: true, setForeground(active: boolean) { this.foreground = active; }, isTyping: () => false,
-    index, basicIndex: index, indexFor: (_uri: string) => index, changed, diagnosticsChanged, failures: new Map(), skipInactive: true,
+    index, basicIndex: index, indexFor: (_uri: string) => index, beginEditorNavigation: () => undefined,
+    changed, diagnosticsChanged, failures: new Map(), skipInactive: true,
     analyzeCallbacks: true, status: 'Index ready', buildMembership: () => 'included', buildProfile: undefined as any,
     navigate: async <Q extends NavigationQuery>(target: RelationIndex, query: Q) => ({ value: runNavigation(target, query) }) };
   const view = new module.exports.RelationView(workspace, {}, undefined, storage);
@@ -698,6 +699,128 @@ test('a cursor move during typing follows the replacement function once its sour
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.view.state.graph.root.name, 'replacement');
   } finally { h.view.dispose(); }
+});
+
+const selectedFunction = (name: string) => {
+  const start = source.indexOf(name + '(void)');
+  return { document: { uri: { path: '/navigation.c', toString: () => uri },
+    getWordRangeAtPosition: () => ({ start }), offsetAt: (offset: number) => offset },
+    selection: { isEmpty: false, start, active: start + name.length } };
+};
+
+test('selecting the same identifier again retries a lost graph and publishes both views', async () => {
+  const h = await harness(), navigate = h.workspace.navigate;
+  const contexts: any[] = [];
+  h.view.contextView = { webview: { postMessage: async (message: any) => contexts.push(message) } };
+  try {
+    const editor = selectedFunction('B');
+    h.workspace.navigate = async (index, query) => query.kind === 'graph' ? undefined as any : navigate(index, query);
+    await h.view.track(editor);
+    h.workspace.navigate = navigate;
+    await h.view.track(editor);
+    assert.equal(h.messages.filter(message => message.type === 'state').at(-1).state.graph.root.name, 'B');
+    assert.equal(contexts.at(-1).context.label, 'B');
+    assert.equal(contexts.at(-1).context.location.start, editor.selection.start);
+  } finally { h.view.dispose(); }
+});
+
+for (const cause of ['missing file', 'editing', 'prior MAP match', 'MAP change during graph', 'lost graph'])
+test('continuous source arrivals cannot postpone an editor selection after ' + cause, async () => {
+  const h = await harness();
+  try {
+    const editor = selectedFunction('D');
+    const navigate = h.workspace.navigate;
+    if (cause === 'prior MAP match') h.view.state.buildMatch = 'Previous definition via MAP';
+    if (cause === 'missing file' || cause === 'prior MAP match') h.index.remove(uri);
+    if (cause === 'editing') h.workspace.isTyping = () => true;
+    if (cause === 'lost graph' || cause === 'MAP change during graph') {
+      h.workspace.navigate = async (index, query) => {
+        if (query.kind === 'graph') {
+          if (cause === 'lost graph') return undefined as any;
+          h.view.linkMaps = { status: { active: 'updated.map' } };
+        }
+        return navigate(index, query);
+      };
+    }
+    await h.view.track(editor);
+    h.workspace.navigate = navigate;
+    h.workspace.isTyping = () => false;
+    h.index.update(analyzer.analyze(uri, source));
+    for (let n = 0; n < 12; n++) {
+      h.index.update(analyzer.analyze('file:///other-' + n + '.c', 'int other_' + n + ';'));
+      h.workspace.changed.fire();
+      await new Promise(resolve => setTimeout(resolve, 15));
+    }
+    assert.equal(h.view.state.graph?.root.name, 'D');
+    assert.equal(h.view.state.context?.label, 'D');
+  } finally { h.view.dispose(); }
+});
+
+test('an unresolved function click follows its definition during a continuous rebuild', async () => {
+  const h = await harness();
+  try {
+    const caller = 'void test(void){D();}';
+    h.index.update(analyzer.analyze(uri, caller));
+    const start = caller.indexOf('D()');
+    await h.view.track({ document: { uri: { path: '/navigation.c', toString: () => uri },
+      getWordRangeAtPosition: () => ({ start }), offsetAt: (value: number) => value },
+      selection: { isEmpty: true, active: start } });
+    h.index.update(analyzer.analyze('file:///callee.c', 'void D(void){}'));
+    for (let n = 0; n < 50 && h.view.state.context?.label !== 'D'; n++) {
+      h.workspace.changed.fire();
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(h.view.state.graph?.root.name, 'D');
+    assert.equal(h.view.state.context?.location.uri, 'file:///callee.c');
+  } finally { h.view.dispose(); }
+});
+
+test('a selected call is resolved again when the rebuild finds its definition after the prototype', async () => {
+  const h = await harness();
+  try {
+    const caller = 'extern void work(void); void test(void){work();}';
+    const start = caller.lastIndexOf('work');
+    h.index.update(analyzer.analyze(uri, caller));
+    Object.assign(h.workspace, { basicReady: false });
+    const editor = { document: { uri: { path: '/navigation.c', toString: () => uri },
+      getWordRangeAtPosition: () => ({ start }), offsetAt: (p: number) => p }, selection: { isEmpty: true, active: start } };
+    await h.view.track(editor);
+    assert.equal(h.view.state.context?.location.uri, uri);
+    await h.view.track(editor);
+    h.index.update(analyzer.analyze('file:///work.c', 'void work(void){}'));
+    Object.assign(h.workspace, { basicReady: true });
+    h.workspace.changed.fire();
+    await new Promise(resolve => setTimeout(resolve, 125));
+    assert.equal(h.view.state.graph?.root.name, 'work');
+    assert.equal(h.view.state.context?.location.uri, 'file:///work.c');
+  } finally { h.view.dispose(); }
+});
+
+test('a late automatic retry cannot clear a new editor’s pending selection', { timeout: 3000 }, async () => {
+  const h = await harness(), navigate = h.workspace.navigate;
+  let enter!: () => void, release!: () => void;
+  const waiting = new Promise<void>(resolve => { enter = resolve; });
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  try {
+    h.workspace.isTyping = () => true;
+    await h.view.track(selectedFunction('D'));
+    h.workspace.isTyping = () => false;
+    h.workspace.navigate = async (index, query) => {
+      if (query.kind === 'selection' && query.uri === uri) { enter(); await delayed; }
+      return navigate(index, query);
+    };
+    h.workspace.changed.fire();
+    await waiting;
+    const next = selectedFunction('B');
+    next.document.uri = { path: '/new.c', toString: () => 'file:///new.c' };
+    await h.view.track(next);
+    h.index.update(analyzer.analyze(next.document.uri.toString(), source));
+    h.workspace.changed.fire();
+    release();
+    await new Promise(resolve => setTimeout(resolve, 125));
+    assert.equal(h.view.state.context?.location.uri, 'file:///new.c');
+    assert.equal(h.view.state.graph?.root.name, 'B');
+  } finally { release(); h.view.dispose(); }
 });
 
 test('a late engine selection cannot replace the latest cursor result', async () => {
@@ -1360,7 +1483,8 @@ test('a delayed saved graph cannot undo a newer direction change', { timeout: 30
   } finally { release(); await recalling; h.view.dispose(); }
 });
 
-test('a slot recall waiting for a write cannot replace a newer cursor selection', { timeout: 3000 }, async () => {
+for (const prior of [false, true])
+test('queued slot recall respects the latest cursor action, prior automatic retry = ' + prior, { timeout: 3000 }, async () => {
   const h = await harness();
   await h.view.handleMessage({ type: 'saveSlot', slot: 0, key: h.node('B').key });
   await h.root('Top');
@@ -1371,17 +1495,20 @@ test('a slot recall waiting for a write cannot replace a newer cursor selection'
   const writing = h.view.handleMessage({ type: 'saveSlot', slot: 1, key: 'root' });
   try {
     await entered;
+    if (prior) {
+      h.workspace.isTyping = () => true;
+      await h.view.track(selectedFunction('D'));
+      h.workspace.isTyping = () => false;
+    }
     recall = h.view.handleMessage({ type: 'recallSlot', slot: 0 });
-    const offset = source.indexOf('D(void)');
-    const editor = { document: { uri: { path: '/navigation.c', toString: () => uri },
-      getWordRangeAtPosition: () => ({ start: offset }), offsetAt: () => offset },
-      selection: { isEmpty: true, active: offset } };
-    assert.equal(await h.view.track(editor, true), true);
-    assert.equal(h.view.state.graph.root.name, 'D');
+    if (prior) {
+      h.workspace.changed.fire();
+      await new Promise(resolve => setTimeout(resolve, 125));
+    } else assert.equal(await h.view.track(selectedFunction('D'), true), true);
     release(); await Promise.all([writing, recall]);
-    assert.equal(h.view.state.graph.root.name, 'D', 'the queued slot recall overwrote the newer cursor root');
+    assert.equal(h.view.state.graph.root.name, prior ? 'A' : 'D');
     assert.equal(h.view.state.slots[1].name, 'Top', 'the original slot write still succeeds');
-    assert.equal(h.opened.length, 0);
+    assert.equal(h.opened.length, prior ? 1 : 0);
   } finally { release(); await Promise.allSettled([writing, recall]); h.view.dispose(); }
 });
 

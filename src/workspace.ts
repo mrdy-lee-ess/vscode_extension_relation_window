@@ -26,6 +26,7 @@ import { BuildStatus, CopilotWaitReason, Diagnostics, IndexDiagnostics, RebuildR
 const sourcePattern = '**/*.{c,h,C,H}';
 const relationUpdateDelay = 60 * 60 * 1000;
 const typingDelay = 650;
+const editorNavigationLimitMs = 3000;
 
 interface RebuildIntent { reason: RebuildReason; settings?: string[]; started: boolean }
 
@@ -75,7 +76,10 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.isLinkedSource(uri) || this.isBuildDependency(uri)) return 'included';
     return profile ? 'unknown' : undefined;
   }
-  indexFor(uri: string) { return this.index.contextsAt(uri).length ? this.index : this.sourceIndex; }
+  indexFor(uri: string) {
+    const index = this.index;
+    return index === this.sourceIndex || index.contextsAt(uri).length ? index : this.sourceIndex;
+  }
   private get buildEpoch(): BuildEpoch | undefined { return this.selectedBuild ? {profileId:this.selectedBuild.id, fingerprint:this.selectedBuild.fingerprint, contextRevision:this.contextRevision, sourceRevision:this.revision} : undefined; }
   private buildScope(): BuildSourceScope | undefined {
     const root = this.selectedBuild?.entry.rootUri;
@@ -152,6 +156,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private callbackProgress?: CallbackProgress;
   private foregroundWait?: { promise: Promise<void>; resume: () => void };
   private analysisWait?: { promise: Promise<void>; resume: () => void };
+  private editorRead?: { done: Promise<void>; finish: () => void; owner: number };
   private indexing = false;
   private jobs = new Set<Promise<void>>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -162,7 +167,32 @@ export class WorkspaceIndex implements vscode.Disposable {
     return this.jobs.size || this.timers.size !== this.pendingAdditions.size || this.deferredSources.size;
   }
   private readonly pendingEdits = new Set<string>();
-  isTyping(uri: vscode.Uri) { return this.pendingEdits.has(uri.toString()); }
+  isTyping(uri: vscode.Uri) {
+    const key = uri.toString();
+    // Hot-exit buffers can precede activation and have no edit event. Cache
+    // restoration validates disk first and applies unsaved overlays last.
+    return this.pendingEdits.has(key) || (this.restoringCache && vscode.workspace.textDocuments.some(
+      doc => !doc.isClosed && doc.isDirty && doc.uri.toString() === key));
+  }
+  // Selection, MAP lookup and the graph must see the same published revision.
+  // Let the engine keep working, but briefly hold the next background result.
+  // Overlapping cursor moves share a deadline so a stalled reader cannot stop indexing.
+  beginEditorNavigation() {
+    if ((!this.indexing && !this.activeAnalysis) || !this.foreground || this.disposed) return;
+    if (!this.editorRead) {
+      let resume!: () => void;
+      const done = new Promise<void>(resolve => { resume = resolve; });
+      const finish = () => {
+        clearTimeout(timer);
+        this.editorRead = undefined;
+        resume();
+      };
+      const timer = setTimeout(finish, editorNavigationLimitMs);
+      this.editorRead = { done, finish, owner: 0 };
+    }
+    const read = this.editorRead, owner = ++read.owner;
+    return () => { if (this.editorRead === read && read.owner === owner) read.finish(); };
+  }
   private deferredSources = new Map<string, { uri: vscode.Uri; at: number; deleted: boolean; notifyOnChange?: SourceEvent }>();
   private drainingSources?: Promise<void>;
   private readonly pendingRelations = new Set<string>();
@@ -224,6 +254,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       this.foregroundWait = undefined;
       waiting.resume();
     } else {
+      this.editorRead?.finish();
       let resume!: () => void;
       const promise = new Promise<void>(resolve => { resume = resolve; });
       this.foregroundWait = { promise, resume };
@@ -434,6 +465,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const { requestId, buildEpoch } = message;
     let accepted = false;
     try {
+      if (this.editorRead) await this.editorRead.done;
       if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       const active = this.activeAnalysis, expected = this.buildEpoch;
       if (this.disposed || this.cacheBlocked || this.worker !== worker || this.workerError || active?.id !== requestId ||
@@ -680,6 +712,7 @@ export class WorkspaceIndex implements vscode.Disposable {
           if (version !== (this.versions.get(key) ?? 0)) { if (!this.deleted.has(key)) await this.enqueue(uri); continue; }
           const request = this.request<{ hit: boolean; invalid?: boolean; file?: FileAnalysis; stamp?: number }>({ type: 'cache-restore', sourceEpoch: epoch, uri: key, text, ...options });
           const result = await request.promise;
+          if (this.editorRead) await this.editorRead.done;
           if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
           if (this.disposed || epoch !== this.epoch) return;
           if (result.invalid) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.sourceIndex.clear(); this.indexDiagnostics.cache.state = 'invalid'; this.status = 'Saved index is damaged. Run Rebuild Index.'; return; }
@@ -688,6 +721,7 @@ export class WorkspaceIndex implements vscode.Disposable {
             this.rawVersions.set(key, request.id); this.appliedDerived.set(key, result.stamp); this.rawOptions.set(key, JSON.stringify(options));
             this.sourceIndex.update(compactIndexFile(result.file)); this.advanceRevision();
             this.indexDiagnostics.cache.restored++;
+            if (vscode.window?.activeTextEditor?.document.uri.toString() === key) this.changed.fire();
           } else await this.enqueue(uri);
         } catch (error) {
           if (this.workerError) throw this.workerError;
@@ -989,6 +1023,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       const request = this.request<FileAnalysis>({ uri: key, sourceEpoch: epoch, deferred: this.relationsWaiting, ...options,
         ...(readByEngine ? { type: 'analyze-disk' } : { text, reuseSourceText: true }) });
       const result = await request.promise;
+      if (changedAt === undefined && this.editorRead) await this.editorRead.done;
       if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       if (this.disposed || epoch !== this.epoch || version !== this.versions.get(key)) return;
       this.rawVersions.set(key, request.id); this.appliedDerived.delete(key); this.advanceRevision();
@@ -1290,6 +1325,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   }
   stopAnalysis() {
     if (this.disposed || (!this.activeAnalysis && !this.indexWork && !this.queries.size)) return;
+    this.editorRead?.finish();
     for (const interrupt of this.queries) interrupt('analysis-paused');
     this.stopVersion++;
     this.startupRebuild = undefined;
@@ -1511,6 +1547,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   dispose() {
     if (this.shutdown) return this.shutdown;
     this.disposed = true;
+    this.editorRead?.finish();
     for (const interrupt of this.queries) interrupt('closed');
     this.engineAbort.abort();
     this.foregroundWait?.resume(); this.analysisWait?.resume(); this.deferredSources.clear();

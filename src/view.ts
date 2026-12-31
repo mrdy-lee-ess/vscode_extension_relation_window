@@ -72,9 +72,10 @@ export class RelationView implements vscode.Disposable {
   private preferences: vscode.Disposable;
   private diagnosticsListener: vscode.Disposable;
   private refreshTimer?: ReturnType<typeof setTimeout>;
+  private refreshStarted = 0;
   private openingSource?: object;
   private lastEditor?: vscode.TextEditor;
-  private pendingTrack = false;
+  private pendingTrack?: 'selection' | 'dependencies';
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
   private gitId = 0;
   private contextGit?: { controller: AbortController; source: ReturnType<typeof openContextGit>; hashes: Set<string> };
@@ -121,7 +122,7 @@ export class RelationView implements vscode.Disposable {
         if (analysisChanged) {
           this.clearHistory();
           this.callbackFocus = undefined; this.state.callback = undefined;
-          void this.track(this.lastEditor, true).then(changed => { if (!changed) void this.refresh(); });
+          void this.trackOrRefresh(this.lastEditor, true);
         } else {
           void this.refresh();
         }
@@ -141,12 +142,23 @@ export class RelationView implements vscode.Disposable {
         (this.graphSnapshot.index !== this.index || this.graphSnapshot.version !== this.graphSnapshot.index.version);
       if (matchedIndexChanged || (mapChanged && (this.state.buildMatch || this.state.candidates.length))) {
         this.state.buildMatch = undefined;
-        if (!this.state.locked) this.pendingTrack = true;
+        if (!this.state.locked) this.pendingTrack ??= 'dependencies';
       }
+      // A stream of unrelated files must not keep resetting the first retry
+      // once the selected file is available. Check unresolved dependencies
+      // less often and keep ordinary refreshes debounced.
+      if (!this.refreshTimer) this.refreshStarted = Date.now();
+      else if (workspace.foreground && this.pendingTrack && this.lastEditor &&
+          (this.pendingTrack === 'selection' || Date.now() - this.refreshStarted >= 750) &&
+          workspace.basicIndex.files.has(this.lastEditor.document.uri.toString()) &&
+          !workspace.isTyping(this.lastEditor.document.uri)) return;
       clearTimeout(this.refreshTimer);
+      this.refreshTimer = undefined;
       if (!workspace.foreground) return;
-      this.refreshTimer = setTimeout(async () => {
-        if (!this.pendingTrack || !await this.track(this.lastEditor)) await this.refresh();
+      this.refreshTimer = setTimeout(() => {
+        this.refreshTimer = undefined;
+        if (this.pendingTrack) void this.trackOrRefresh(this.lastEditor);
+        else void this.refresh();
       }, 70);
     });
   }
@@ -251,7 +263,7 @@ export class RelationView implements vscode.Disposable {
     const resumed = active && !this.workspace.foreground;
     this.workspace.setForeground(active);
     if (!active) { this.selectionRequest++; this.refreshRequest++; this.pendingGraph = undefined; }
-    if (resumed) void this.track(vscode.window.activeTextEditor).then(changed => { if (!changed) void this.refresh(); });
+    if (resumed) void this.trackOrRefresh(vscode.window.activeTextEditor);
     this.publishSymbolSearchIndex();
     this.publishMascotAvailability();
   }
@@ -345,6 +357,11 @@ export class RelationView implements vscode.Disposable {
     }
     return status;
   }
+  private async trackOrRefresh(editor: vscode.TextEditor | undefined, explicit = false) {
+    const tracking = this.track(editor, explicit), owner = this.selectionRequest;
+    // An older request must not clear the retry timer for a newer selection.
+    if (!await tracking && owner === this.selectionRequest && !this.refreshTimer) await this.refresh();
+  }
   async track(editor: vscode.TextEditor | undefined, explicit = false) {
     const tracking = !this.state.locked && (!this.openingSource || explicit);
     const request = tracking ? ++this.selectionRequest : this.selectionRequest;
@@ -362,18 +379,25 @@ export class RelationView implements vscode.Disposable {
     if (this.workspace.isTyping(editor.document.uri)) {
       // Selection events also fire on each keystroke. The parsed revision
       // triggers the normal pending selection refresh.
-      this.pendingTrack = true;
+      this.pendingTrack = 'selection';
       return false;
     }
-    this.pendingTrack = false;
+    this.pendingTrack = undefined;
     const position = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
     const word = editor.document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
     if (!word) return false;
     const uri = editor.document.uri.toString(), offset = editor.document.offsetAt(word.start), index = this.workspace.indexFor(uri);
     const contexts = index.contextsAt(uri);
+    if (!contexts.length) { this.pendingTrack = 'selection'; return false; }
     if (contexts.length > 1 && this.contextKey(uri, index) === uri) { void this.chooseContext(editor, contexts); return false; }
+    const finish = this.workspace.beginEditorNavigation();
+    try { return await this.followSelection(editor, position, offset, index, request); }
+    finally { finish?.(); }
+  }
+  private async followSelection(editor: vscode.TextEditor, position: vscode.Position, offset: number, index: WorkspaceIndex['index'], request: number) {
+    const uri = editor.document.uri.toString();
     const documentVersion = editor.document.version, version = index.version;
-    this.pendingTrack = true;
+    this.pendingTrack = 'selection';
     const reply = await this.query(index, { kind: 'selection', uri, key: this.contextKey(uri, index), offset });
     const maps = this.linkMaps?.status;
     const match = reply && !reply.value.callback && reply.value.candidates.length > 1
@@ -383,8 +407,13 @@ export class RelationView implements vscode.Disposable {
       this.workspace.indexFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
       editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
     const { callback: foundCallback, callbackText, candidates, selectedType } = reply.value;
-    // Included headers can arrive or disappear while the type name is still selected.
-    this.pendingTrack = !!selectedType;
+    // A call may initially resolve to a prototype or the first of several
+    // definitions. Keep following it until the remaining files arrive.
+    const symbol = match?.symbol ?? candidates[0];
+    const provisional = this.workspace.basicReady === false &&
+      (!symbol?.definition || symbol.location.uri !== uri || symbol.location.start !== offset);
+    const recheck = selectedType || provisional ? 'dependencies' : undefined;
+    this.pendingTrack = recheck;
     const callback = this.state.analyzeCallbacks || foundCallback?.targets.length ? foundCallback : undefined;
     if (callback && callbackText !== undefined) {
       if (this.callbackFocus?.uri === uri && this.callbackFocus.offset === offset && this.state.callback) return false;
@@ -395,22 +424,25 @@ export class RelationView implements vscode.Disposable {
       this.state.graph = undefined; this.state.candidates = []; await this.refresh(true, callback); return true;
     }
     if (!candidates.length) {
-      this.pendingTrack = true;
+      this.pendingTrack = 'dependencies';
       if (!selectedType) return false;
       this.state.unresolvedType = selectedType;
       await this.showCandidates([]);
       return true;
     }
-    if (match?.symbol) {
-      await this.setRoot(match.symbol, match.message); return true;
-    }
-    if (candidates.length > 1) {
+    if (!match?.symbol && candidates.length > 1) {
       await this.showCandidates(candidates, match?.message); return true;
     }
     // Cursor movement inside an unchanged symbol must not resend a large graph to WSL.
-    if (this.root?.id === candidates[0].id && this.state.graph && !this.state.buildMatch) return false;
-    this.activity.fire('editor-selection');
-    await this.setRoot(candidates[0]);
+    if (!match?.symbol && this.root?.id === symbol.id && this.currentGraph() && !this.state.buildMatch) return false;
+    if (!match?.symbol) this.activity.fire('editor-selection');
+    // A resolved name is not yet a displayed graph. A MAP change or a stale
+    // graph reply must still leave this selection eligible for the first retry.
+    this.pendingTrack = 'selection';
+    const update = this.setRoot(symbol, match?.message);
+    const owner = this.selectionRequest;
+    await update;
+    if (owner === this.selectionRequest && this.currentGraph()) this.pendingTrack = recheck;
     return true;
   }
   private showCandidates(candidates: SymbolRecord[], evidence?: string) {
@@ -603,7 +635,7 @@ export class RelationView implements vscode.Disposable {
     const symbol = (await this.query(snapshot.index, { kind: 'symbol', id: target.id }))?.value;
     if (!symbol || this.disposed || !this.workspace.foreground || this.currentGraph() !== snapshot) return;
     this.state.locked = true;
-    this.pendingTrack = false;
+    this.pendingTrack = undefined;
     this.selection = symbol.id;
     this.selectedNodeKey = undefined;
     await this.setRoot(symbol);
@@ -714,7 +746,7 @@ export class RelationView implements vscode.Disposable {
     const version = index.version, root = matchSavedSymbol(savedRoot, symbols);
     if (!root) { void vscode.window.showWarningMessage(`Saved symbol is unavailable: ${savedRoot.name}`); return; }
     const request = ++this.selectionRequest, maps = this.linkMaps?.status;
-    this.pendingTrack = false;
+    this.pendingTrack = undefined;
     const current = () => recall.sequence === this.slotRecallRequest && request === this.selectionRequest &&
       !this.disposed && this.workspace.foreground && maps === this.linkMaps?.status &&
       this.workspace.indexFor(savedRoot.uri) === index && index.version === version;
@@ -781,7 +813,9 @@ export class RelationView implements vscode.Disposable {
     let recall: SlotRecall | undefined;
     if (m.type === 'recallSlot') {
       const editor = vscode.window.activeTextEditor;
-      recall = { sequence: ++this.slotRecallRequest, selectionRequest: this.selectionRequest, editor, selection: editor?.selection };
+      // The click supersedes older automatic retries even while a save is pending.
+      this.pendingTrack = undefined;
+      recall = { sequence: ++this.slotRecallRequest, selectionRequest: ++this.selectionRequest, editor, selection: editor?.selection };
     }
     const action = this.slotActions.then(async () => {
       const current = this.savedSlots[slot];
@@ -1088,7 +1122,7 @@ export class RelationView implements vscode.Disposable {
             this.state.candidates !== choices || this.index !== index || index.version !== version) break;
         const current = reply.value;
         if (current && current.name === selected.name && current.kind === selected.kind && current.definition === selected.definition) {
-          this.pendingTrack = false;
+          this.pendingTrack = undefined;
           await this.setRoot(current);
         } else { this.state.candidates = choices.filter(s => s !== selected); await this.refresh(); }
       } break;
@@ -1103,7 +1137,7 @@ export class RelationView implements vscode.Disposable {
         break;
       case 'pinNode': if (typeof m.key === 'string') await this.pinNode(m.key); break;
       case 'skip': if (typeof m.value === 'boolean') await vscode.workspace.getConfiguration('dynsight').update('skipInactive', m.value, vscode.workspace.workspaceFolders?.length ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global); break;
-      case 'refresh': await this.workspace.reindex('toolbar'); if (!await this.track(vscode.window.activeTextEditor)) await this.refresh(); break;
+      case 'refresh': await this.workspace.reindex('toolbar'); await this.trackOrRefresh(vscode.window.activeTextEditor); break;
       case 'expand': case 'collapse': case 'expandSpecial': {
         if (typeof m.key !== 'string') return;
         const key = m.key, node = this.nodes.get(key);

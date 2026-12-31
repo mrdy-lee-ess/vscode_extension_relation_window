@@ -69,7 +69,8 @@ function fixture(t, files = [], options = {}) {
     onDidChangeConfiguration: configuration.event, onDidChangeWorkspaceFolders: folders.event,
     fs: { readFile: async file => Buffer.from(options.sources?.get(file.toString()) ?? '') }
   };
-  const vscode = { EventEmitter: Emitter, Uri, RelativePattern: class { constructor(base, pattern) { this.pattern = pattern; } }, env: {}, version: 'test', workspace: adapter };
+  const vscode = { EventEmitter: Emitter, Uri, RelativePattern: class { constructor(base, pattern) { this.pattern = pattern; } },
+    env: {}, window: { state: { focused: true } }, version: 'test', workspace: adapter };
   const module = { exports: {} };
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, AbortController, setTimeout, clearTimeout,
     ...(options.clock && { Date: options.clock.Date, setTimeout: options.clock.setTimeout, clearTimeout: options.clock.clearTimeout }),
@@ -81,7 +82,7 @@ function fixture(t, files = [], options = {}) {
     } });
   const workspace = new module.exports.WorkspaceIndex(options.extensionPath ?? process.cwd(), options.storage, options.foreground, options.resolveEngine, options.metadataBytes);
   t.after(async () => { const worker = workspace.worker; workspace.dispose(); await worker?.terminate(); });
-  return { workspace, adapter, created, changed, deleted, closed, edited, saved, configuration, folders };
+  return { workspace, adapter, created, changed, deleted, closed, edited, saved, configuration, folders, vscode };
 }
 
 const lookup = { projectUri: 'file:///review', kind: 'symbols', text: 'tick' };
@@ -1403,7 +1404,15 @@ for (const recorded of [true, false]) test('one-hour idle update preserves the d
   first.workspace.dispose(); clock.advance(600_000);
   if (!recorded) await rm(path.join(storage, 'pending-analysis.json'));
   const next = fixture(t, [file], { sources, storage, clock }); next.adapter.textDocuments = [document];
+  next.vscode.window = { activeTextEditor: { document } };
+  let followedDiskInsteadOfEditor = false;
+  next.workspace.changed.event(() => {
+    const indexed = next.workspace.index.files.get(file.toString());
+    if (indexed && indexed.text !== document.getText() && !next.workspace.isTyping(file)) followedDiskInsteadOfEditor = true;
+  });
   await next.workspace.ready; await bounded(next.workspace.whenIdle());
+  assert.equal(followedDiskInsteadOfEditor, false, 'selection must wait for the unsaved editor overlay');
+  assert.equal(next.workspace.isTyping(file), false);
   assert.equal(next.workspace.diagnostics.index.deferredUpdate?.at, recorded ? deadline : clock.now + 3_600_000, 'a restored dirty overlay keeps its deadline or starts a new wait if its record is unavailable');
   document.isDirty = false; sources.set(file.toString(), document.getText()); next.saved.fire(document); await bounded(next.workspace.whenIdle());
   assert.equal(next.workspace.diagnostics.index.relationPasses, 0);
@@ -1749,6 +1758,64 @@ test('a Worker failure raised while dispatching derive retains the fatal status'
   assert.equal(injected, true);
   assert.match(workspace.status, /memory/i);
   assert.ok(workspace.failures.has('worker'));
+});
+
+for (const stage of ['selection', 'graph']) test('editor navigation survives a rebuild publishing another file during ' + stage, async t => {
+  const file = uri('selected.c'), other = uri('other.c');
+  const name = 'selected_function', source = 'void callee(void){} void selected_function(void){callee();}';
+  const { workspace, vscode } = fixture(t, [file, other], { sources: new Map([[file.toString(), source], [other.toString(), 'int other;']]) });
+  const nextFile = deferred(), reading = deferred(), release = deferred();
+  const request = workspace.request;
+  workspace.request = function(message) {
+    const job = request.call(this, message);
+    if (message.uri === other.toString()) job.promise = job.promise.then(async value => {
+      nextFile.resolve(); await reading.promise; return value;
+    });
+    if (message.operation?.kind === stage) job.promise = job.promise.then(async value => {
+      reading.resolve(); await release.promise; return value;
+    });
+    return job;
+  };
+  const module = { exports: {} };
+  const viewBundle = buildSync({ entryPoints: ['src/view.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode'] });
+  runInNewContext(viewBundle.outputFiles[0].text, { module, exports: module.exports, process, Buffer, URL, setTimeout, clearTimeout,
+    require: name => name === 'vscode' ? vscode : require(name) });
+  await bounded(nextFile.promise);
+  const view = new module.exports.RelationView(workspace, {});
+  try {
+    const start = source.indexOf(name);
+    const tracked = view.track({ document: { uri: file, getWordRangeAtPosition: () => ({ start }), offsetAt: p => p },
+      selection: { isEmpty: false, start, active: start + name.length } });
+    await bounded(reading.promise);
+    await new Promise(resolve => setImmediate(resolve));
+    release.resolve();
+    await bounded(tracked);
+    assert.equal(view.state.graph?.root.name, name);
+    assert.equal(view.state.context?.location.start, start);
+    await bounded(workspace.ready);
+    assert.ok(workspace.index.files.has(other.toString()), 'background source is still published');
+  } finally { reading.resolve(); release.resolve(); view.dispose(); }
+});
+
+test('overlapping editor selections share a deadline and release publication on blur', async t => {
+  const clock = idleClock(), { workspace } = fixture(t, [], { clock });
+  await bounded(workspace.ready);
+  workspace.indexing = true;
+  const earlier = workspace.beginEditorNavigation();
+  const read = workspace.editorRead;
+  clock.advance(2500);
+  const later = workspace.beginEditorNavigation();
+  earlier();
+  assert.equal(workspace.editorRead, read);
+  clock.advance(500);
+  await bounded(read.done);
+  assert.equal(workspace.editorRead, undefined);
+  workspace.beginEditorNavigation();
+  later();
+  const active = workspace.editorRead;
+  workspace.setForeground(false);
+  await bounded(active.done);
+  assert.equal(workspace.editorRead, undefined);
 });
 
 test('the accepted index serves pending and new navigation after an engine exit', async t => {
