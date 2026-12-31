@@ -125,6 +125,83 @@ async function scenario(t, options = {}) {
   const profileManifest = id => path.join(storage, 'analysis-cache', 'profiles', id, 'manifest.json');
   return { storage, files, saved, settings, open, seed, base, profileManifest };
 }
+for (const blocked of ['old cache', 'stopped rebuild']) test('hidden retry refreshes the selected scope after ' + blocked, async t => {
+  const s = await scenario(t), profile = await s.seed();
+  if (blocked === 'old cache') await updateManifest(s.profileManifest(profile.id), data => { data.analysisVersion = 34; });
+  else for (const name of ['build/a.c', 'build/b.c', 'other/extra.c']) s.files.set(root + '/' + name, source);
+  const next = s.open({ metadataBytes: 2200 });
+  await next.settle();
+  const exclude = rules => {
+    s.settings.set('exclude', rules);
+    next.configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  };
+  if (blocked === 'stopped rebuild') {
+    const pause = gate(), read = next.adapter.fs.readFile;
+    next.adapter.fs.readFile = async uri => {
+      if (uri.toString() === root + '/main.c') { pause.entered.resolve(); await pause.released.promise; }
+      return read(uri);
+    };
+    exclude(['./build']);
+    await bounded(pause.entered.promise);
+    next.workspace.stopAnalysis();
+    pause.released.resolve();
+    await next.settle();
+  }
+  assert.equal(next.workspace.diagnostics.index.rebuildRequired, 'cache');
+  exclude(['./build', './other']);
+  next.workspace.setForeground(false);
+  await bounded(next.workspace.reindex());
+  assert.equal(next.workspace.diagnostics.index.cache.saved, 1);
+  const fingerprint = next.workspace.buildProfile.fingerprint;
+  await next.close();
+  const reopened = s.open({ metadataBytes: 2200 });
+  await reopened.settle();
+  assert.equal(reopened.workspace.diagnostics.index.cache.restored, 1);
+  assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
+  assert.equal(reopened.workspace.buildProfile.fingerprint, fingerprint);
+});
+
+test('metadata scope profile updates finish the cache check even while waiting for a manual rebuild', async t => {
+  const s = await scenario(t), profile = await s.seed();
+  await updateManifest(s.profileManifest(profile.id), data => { data.analysisVersion = 34; });
+  const next = s.open();
+  await next.settle();
+  s.settings.set('exclude', ['./build']);
+  next.configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await next.commands.get('dynsight.refreshBuildConfiguration')();
+  assert.equal(next.workspace.diagnostics.index.cache.state, 'incompatible');
+  assert.equal(next.workspace.diagnostics.index.cache.reason, 'analysis-version');
+  await next.workspace.setBuildProfile(undefined);
+  assert.equal(next.workspace.diagnostics.index.cache.savedVersion, next.workspace.diagnostics.index.cache.version);
+  assert.equal(next.workspace.diagnostics.index.cache.reason, 'workspace-settings');
+  assert.match(next.workspace.status, /settings changed/);
+  assert.doesNotMatch(next.workspace.status, /34 →/);
+  s.settings.delete('exclude');
+  next.configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await next.workspace.setBuildProfile(profile);
+  await next.workspace.setBuildProfile(undefined);
+  assert.equal(next.workspace.diagnostics.index.cache.state, 'blocked');
+  assert.match(next.workspace.status, /Run Rebuild Index/);
+  assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
+});
+
+test('metadata scope diagnostics follow the current profile while blocked', async t => {
+  const s = await scenario(t), profile = await s.seed();
+  await updateManifest(s.profileManifest(profile.id), data => { data.analysisVersion = 34; });
+  s.saved.delete('buildConfiguration-v1');
+  s.files.set(root + '/build/a.c', source);
+  s.files.set(root + '/build/b.c', source);
+  const next = s.open({ metadataBytes: 2200 });
+  await next.settle();
+  const version = next.workspace.diagnostics.index.cache.version;
+  assert.equal(next.workspace.diagnostics.index.cache.savedVersion, version);
+  await next.commands.get('dynsight.selectBuildConfiguration')();
+  assert.equal(next.workspace.diagnostics.index.cache.savedVersion, 34);
+  await next.workspace.setBuildProfile(undefined);
+  assert.equal(next.workspace.diagnostics.index.cache.savedVersion, version);
+  assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
+});
+
 test('a narrowed oversized scope publishes the selected build with the new settings before a hidden restart', async t => {
   const s = await scenario(t);
   const selected = await s.seed();

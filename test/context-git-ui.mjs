@@ -275,6 +275,8 @@ try {
     await result('blame', blame);
     assert.equal(await inline(2), 'none');
     await show(9);
+    // Wait for both preview requests before replying so they cannot arrive after the click.
+    await page.waitForFunction(() => window.sent.some(m => m.gitId === 9 && m.action === 'blame'));
     const brief = { ...previous, subject: 'Init' };
     await result('summary', { gitId: 9, name: 'check_fault', nameRow: 0, commit: brief });
     await result('blame', { ...blame, gitId: 9, lines: source.map(() => brief) });

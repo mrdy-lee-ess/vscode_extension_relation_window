@@ -2245,6 +2245,103 @@ test('metadata scope change cannot expose a previously indexed file outside the 
   assert.equal(workspace.sourceFiles.has(old.toString()), false);
 });
 
+test('metadata scope excludes old temporary symbols even if the replacement discovery fails', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-temporary-scope-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const old = uri('old/main.c'), files = [old, uri('keep.c'), uri('b.c')];
+  const { workspace, adapter, configuration } = fixture(t, files, { storage, metadataBytes: 2200,
+    sources: new Map([[old.toString(), 'void old_function(void){}']]) });
+  await workspace.ready;
+  await bounded(workspace.reindex('partial'));
+  const search = () => workspace.navigate(workspace.index, { kind: 'symbols', text: 'old_function', limit: 10 });
+  assert.equal((await search()).value.length, 1);
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'exclude' ? ['./old'] : fallback });
+  adapter.findFiles = async () => { throw new Error('discovery unavailable'); };
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await bounded(workspace.whenIdle());
+  assert.match(workspace.status, /Index error/);
+  assert.equal(workspace.sourceFiles.has(old.toString()), false);
+  assert.equal((await search())?.value.length ?? 0, 0);
+  assert.ok(workspace.sourceFiles.has(files[1].toString()));
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'exclude' ? ['./old', 'keep.c'] : fallback });
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.sourceFiles.size, 0, 'further exclusions still apply during the failed scan');
+});
+
+for (const oversized of [true, false]) test('metadata scope queues watcher reads until discovery finishes, oversized=' + oversized, async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-watcher-scope-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const main = uri('main.c'), late = uri('late.c');
+  const { workspace, adapter, configuration, created } = fixture(t, [main], { storage, metadataBytes: 2200,
+    sources: new Map([[late.toString(), 'void late_change(void){}']]) });
+  await workspace.ready;
+  const file = path.join(storage, 'analysis-cache', 'manifest.json'), before = await readFile(file, 'utf8');
+  const scan = deferred(), entered = deferred(), releaseRead = deferred(), read = adapter.fs.readFile;
+  let reads = 0;
+  adapter.findFiles = () => { entered.resolve(); return scan.promise; };
+  adapter.fs.readFile = async uri => {
+    if (uri.toString() === late.toString()) { reads++; await releaseRead.promise; }
+    return read(uri);
+  };
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.include' });
+  await bounded(entered.promise);
+  created.fire(late);
+  await bounded((async () => { while (workspace.timers.size) await new Promise(r => setTimeout(r, 10)); })());
+  const readsDuringDiscovery = reads;
+  scan.resolve(oversized ? [main, late, uri('third.c')] : [main]);
+  await bounded(workspace.reconciling);
+  releaseRead.resolve();
+  await bounded(workspace.whenIdle());
+  if (oversized) {
+    assert.equal(workspace.diagnostics.index.rebuildRequired, 'source-limit');
+    assert.equal(workspace.sourceFiles.size, 0);
+    assert.equal(workspace.diagnostics.index.sourceParses, 1);
+    assert.equal(await readFile(file, 'utf8'), before);
+  } else {
+    assert.equal(workspace.index.symbolsNamed('late_change').length, 1);
+    assert.equal(reads, 1);
+  }
+  assert.equal(readsDuringDiscovery, 0);
+});
+
+test('metadata scope reports the workspace version when leaving observed inputs for an oversized workspace', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-observed-scope-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('main.c')], { workspace } = fixture(t, files, { storage, metadataBytes: 2200 });
+  await workspace.ready;
+  const file = path.join(storage, 'analysis-cache', 'manifest.json');
+  const original = JSON.parse(await readFile(file, 'utf8'));
+  await writeFile(file, JSON.stringify({ ...original, analysisVersion: 34 }));
+  await workspace.applyInputs(new Map([[lookup.projectUri, new Set(['main.c'])]]));
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.cache.savedVersion, original.analysisVersion);
+  files.push(uri('a.c'), uri('b.c'));
+  await workspace.applyInputs(new Map());
+  assert.equal(workspace.diagnostics.index.cache.state, 'blocked');
+  assert.equal(workspace.diagnostics.index.cache.savedVersion, 34);
+  assert.equal(workspace.sourceFiles.size, 0);
+});
+
+for (const shrink of [false, true]) test('metadata scope keeps temporary navigation on Skip Inactive changes, shrink=' + shrink, async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-temporary-options-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('main.c'), uri('b.c'), uri('c.c')];
+  const { workspace, adapter, configuration } = fixture(t, files, { storage, metadataBytes: 2200,
+    sources: new Map([[files[0].toString(), '#if 0\nvoid inactive(void){}\n#endif\n']]) });
+  await workspace.ready;
+  await bounded(workspace.reindex('partial'));
+  assert.equal(workspace.index.symbolsNamed('inactive').length, 0);
+  if (shrink) files.pop();
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'skipInactive' ? false : fallback });
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.skipInactive' });
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.sourceFiles.size, 2);
+  assert.equal(workspace.index.symbolsNamed('inactive').length, 1);
+  assert.equal(workspace.diagnostics.index.cache.saved, 0);
+  await assert.rejects(readFile(path.join(storage, 'analysis-cache', 'manifest.json')), { code: 'ENOENT' });
+});
+
 test('metadata scope partial session skips both caches even when files disappear before the retry', async t => {
   const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-partial-unsaved-'));
   t.after(() => rm(storage, { recursive: true, force: true }));
