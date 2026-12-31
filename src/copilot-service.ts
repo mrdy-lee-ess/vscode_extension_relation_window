@@ -171,6 +171,49 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     if (disposed || epoch !== revision) return false;
     return epoch === revision && !disposed;
   }
+  // A single explicit investigation uses the selected account, without
+  // turning on automatic callback requests or publishing callback hints.
+  async function questionProvider() {
+    if (disposed || !vscode.workspace.isTrusted || configuring) return;
+    if ((provider()==='auto' || (provider()==='copilot' && !configuredModel())) && !await pickSelection()) return;
+    const kind=provider(), id=configuredModel(), epoch=revision;
+    const current=()=>!disposed && vscode.workspace.isTrusted && epoch===revision && provider()===kind && configuredModel()===id;
+    if (!current() || kind==='auto') return;
+    const label=[providerLabel(),selection?.modelLabel ?? id].filter(Boolean).join(' · ');
+    if (kind==='copilot') {
+      const chat=(await vscode.lm.selectChatModels({vendor:'copilot',id})).find(item=>item.id===id);
+      if (!chat || !current()) return;
+      return {label,complete:(prompt:string,signal:AbortSignal)=>completeCopilot(chat,prompt,signal,current,()=>{})};
+    }
+    const cli=await createCliCallbackProvider({provider:kind,executable:await bundledAiEngine(kind),model:id});
+    return {label,complete:async(prompt:string,signal:AbortSignal)=>{
+      if (!current()) throw new Error('AI selection changed');
+      const response=await cli.complete(prompt,signal);
+      if (!current()) throw new Error('AI selection changed');
+      return response;
+    }};
+  }
+  async function completeCopilot(selected:SavedModel,prompt:string,signal:AbortSignal,current:()=>boolean,onRequest:()=>void) {
+    const cancellation = new vscode.CancellationTokenSource();
+    let cancelled=false;
+    let rejectWait!: (error: Error) => void;
+    const interrupted = new Promise<never>((_, reject) => { rejectWait = reject; });
+    const abort = () => { cancelled=true; cancellation.cancel(); rejectWait(new Error('Copilot request cancelled')); };
+    signal.addEventListener('abort', abort, {once: true});
+    const timeout = setTimeout(() => { cancelled=true; cancellation.cancel(); rejectWait(new Error('Callback request timed out')); }, 60_000);
+    const check = () => { if (cancelled || signal.aborted || cancellation.token.isCancellationRequested || !current()) throw new Error('Copilot request cancelled'); };
+    try { return await Promise.race([interrupted, (async () => {
+      check(); const selectedModel = model?.id === selected.id && model.version === selected.version ? model :
+        (await vscode.lm.selectChatModels({vendor: 'copilot', id: selected.id})).find(value => value.version === selected.version);
+      check(); if (!selectedModel) throw new Error('Copilot model unavailable');
+      const message = vscode.LanguageModelChatMessage.User(prompt), tokens = await selectedModel.countTokens(message, cancellation.token);
+      check(); if (tokens > selectedModel.maxInputTokens - 1024) throw new Error('Callback context exceeds model input limit');
+      onRequest();
+      const response = await selectedModel.sendRequest([message], {}, cancellation.token); check(); let text = '';
+      for await (const fragment of response.text) { check(); text += fragment; if (Buffer.byteLength(text) > 64 * 1024) throw new Error('Callback response too large'); }
+      return text;
+    })()]); } finally { clearTimeout(timeout); signal.removeEventListener('abort', abort); cancellation.dispose(); }
+  }
   function setup() {
     if (controller || (!cliProvider && !savedModel) || !context.storageUri) return;
     const selected = cliProvider ? {id:configuredModel(),version:cliProvider.modelKey} : savedModel!;
@@ -195,25 +238,9 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
         try {return await cliProvider!.complete(prompt,signal);}
         catch(error) {if(!signal.aborted)activity.error=error instanceof Error?error.message:'AI request failed';throw error;}
       }} : {modelKey: `copilot:${selected.id}:${selected.version}`, complete: async (prompt, signal) => {
-        const cancellation = new vscode.CancellationTokenSource();
-        let cancelled=false;
-        let rejectWait!: (error: Error) => void;
-        const interrupted = new Promise<never>((_, reject) => { rejectWait = reject; });
-        const abort = () => { cancelled=true; cancellation.cancel(); rejectWait(new Error('Copilot request cancelled')); };
-        signal.addEventListener('abort', abort, {once: true});
-        const timeout = setTimeout(() => { cancelled=true; cancellation.cancel(); rejectWait(new Error('Callback request timed out')); }, 60_000);
-        const check = () => { if (cancelled || signal.aborted || cancellation.token.isCancellationRequested || !enabled() || configuredModel() !== selected.id) throw new Error('Copilot request cancelled'); };
-        try { return await Promise.race([interrupted, (async () => {
-          check(); const selectedModel = model?.id === selected.id && model.version === selected.version ? model :
-            (await vscode.lm.selectChatModels({vendor: 'copilot', id: selected.id})).find(value => value.version === selected.version);
-          check(); if (!selectedModel) throw new Error('Copilot model unavailable');
-          const message = vscode.LanguageModelChatMessage.User(prompt), tokens = await selectedModel.countTokens(message, cancellation.token);
-          check(); if (tokens > selectedModel.maxInputTokens - 1024) throw new Error('Callback context exceeds model input limit');
+        return completeCopilot(selected,prompt,signal,()=>enabled() && configuredModel()===selected.id,()=>{
           activity.requests++; status('analyzing');
-          const response = await selectedModel.sendRequest([message], {}, cancellation.token); check(); let text = '';
-          for await (const fragment of response.text) { check(); text += fragment; if (Buffer.byteLength(text) > 64 * 1024) throw new Error('Callback response too large'); }
-          return text;
-        })()]); } finally { clearTimeout(timeout); signal.removeEventListener('abort', abort); cancellation.dispose(); }
+        });
       }}});
   }
   async function analyzeAutomatically() {
@@ -458,6 +485,6 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     }),
     {dispose() { disposed = true;setupAbort?.abort();pickerCancellation?.cancel();clearTimeout(timer); controller?.dispose(); }}
   );
-  return {ready: workspace.ready.then(analyzeAutomatically), actions};
+  return {ready: workspace.ready.then(analyzeAutomatically), actions, questionProvider};
 }
 export type CallbackActions = ReturnType<typeof registerCopilotCallbacks>['actions'];

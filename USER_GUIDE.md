@@ -935,7 +935,9 @@ Open the trusted local workspace before building as usual in a VS Code Task or i
 2. Select a result in **Dynsight Investigation** to open source and follow it in Relation and Context. Unlock a pinned root to follow selections. **Possible value paths** pairs writes and reads of a shared symbol. Check the instance and execution order separately.
 3. Alternatively, select a variable or function and run **Dynsight: Trace Symbol and Callbacks**. Inspect assignment inputs, arguments, registrations, indirect calls and direct calls. `?` marks uncertainty. Follow **Trace Related Symbol** and use the back arrow to retrace your steps.
 4. Expand **Test the hypothesis** for branch alternatives, watch expressions and candidate statements before and after a write. Check debug information and optimization for actual stoppable addresses. Review device and volatile reads for side effects. Dynsight does not evaluate expressions, set breakpoints or run the target.
-5. Repeat after a source or target change. Check **Analysis notices** when the index is partial. The investigation runs locally without AI. Closing it clears the in-memory trail.
+5. Repeat after a source or target change. Check **Analysis notices** when the index is partial. The default search runs locally. Closing the investigation clears its in-memory trail.
+6. Select one of up to three lines starting with `L` at the top of **Dynsight Investigation** to open the source. Expand **More evidence** for additional lines and **#if · Build conditions** for links to the preprocessor directives. Scopes over 20,971,520 UTF-16 units or 300,000 indexed code rows use symbol search only.
+7. Optionally run **Dynsight: Explain Code Evidence with AI**. After confirmation the selected provider receives the question and scoped C and header snippets in up to two requests. Account usage may apply. Automatic callback analysis settings stay unchanged. **보완** marks locally added lines. **Partial** indicates incomplete evidence. Verify runtime behavior separately.
 
 ## Existing Make build configurations
 

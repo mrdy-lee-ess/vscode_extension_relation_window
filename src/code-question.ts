@@ -21,7 +21,7 @@ const vocabulary:Record<string,string>={
   '모터':'motor','속도':'speed','한계':'limit','설정':'config','제어':'control','충전':'charge',
   '방전':'discharge','배터리':'battery','접촉기':'contactor','컨택터':'contactor','랙':'rack'
 };
-const synonyms:Record<string,string[]>={
+export const synonyms:Record<string,string[]>={
   nv:['nvm','nvram','flash','eeprom','nonvolatile'], config:['cfg','settings','configuration'],
   control:['ctrl'],read:['load'],save:['write','store'],send:['tx','transmit','sendto'],receive:['rx','recv','recvfrom'],address:['addr'],
   start:['init','startup','boot'], voltage:['volt'],temperature:['temp'], interrupt:['irq','isr'],irq:['interrupt','isr'],isr:['interrupt','irq'],
@@ -32,7 +32,7 @@ function words(name:string) {
   return name.replace(/([A-Z]+)([A-Z][a-z])/g,'$1 $2').replace(/([a-z0-9])([A-Z])/g,'$1 $2')
     .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
-function extract(question:string) {
+export function extract(question:string) {
   const terms=new Set<string>();
   for (const [word] of question.matchAll(/[A-Za-z_]\w*|[가-힣]+/g)) {
     const korean=Object.keys(vocabulary).find(k=>word.startsWith(k));

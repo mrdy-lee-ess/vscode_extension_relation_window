@@ -5,12 +5,15 @@ import { serialize } from 'node:v8';
 import { runNavigation, type NavigationReply, type NavigationRequest } from './navigation-query';
 import { RelationIndex } from './relations';
 import { SearchStore } from './search-store';
+import { createEvidenceSearch } from './evidence-search';
 
 const store = new SearchStore(workerData.searchPath, undefined, true);
 const foreground = new Int32Array(workerData.foreground);
 const indexes = new Map<string, RelationIndex>();
 
 let parser:ReturnType<typeof observationParser> | undefined;
+let evidence: { view: NavigationRequest['view']; search: ReturnType<typeof createEvidenceSearch> } | undefined;
+let release: ReturnType<typeof setTimeout> | undefined;
 function query(request: NavigationRequest, syntax?:Awaited<ReturnType<typeof observationParser>>): NavigationReply {
   const { view, operation } = request;
   if (!Atomics.load(foreground, 0)) return { stale: true };
@@ -22,7 +25,14 @@ function query(request: NavigationRequest, syntax?:Awaited<ReturnType<typeof obs
       index = new RelationIndex('paged', store, view.id);
       indexes.set(view.id, index);
     }
+    if (evidence && (evidence.view.id!==view.id || evidence.view.version!==view.version)) evidence=undefined;
     index.observeNavigation(view.version);
+    if (operation.kind==='evidence' && syntax) {
+      evidence ??= {view, search:createEvidenceSearch(index,syntax)};
+      clearTimeout(release);
+      release=setTimeout(()=>{ evidence=undefined; },90_000);
+      return {value:evidence.search(operation.question,operation.answers)};
+    }
     if (operation.kind==='investigate' && syntax) {
       const value=runNavigation(index,operation);
       if (value) value.observations=observations(syntax,index,value);
@@ -37,7 +47,7 @@ parentPort!.on('message', async (request: NavigationRequest) => {
   try {
     // Load the C grammar only for an explicit investigation, before opening
     // the database snapshot. Ordinary navigation pays no parsing cost.
-    const syntax=request.operation.kind==='investigate' ?
+    const syntax=request.operation.kind==='investigate' || request.operation.kind==='evidence' ?
       await (parser ??= observationParser(path.join(__dirname,'web-tree-sitter.wasm'),path.join(__dirname,'tree-sitter-c.wasm'))) : undefined;
     reply = { id: request.id, result: query(request,syntax) };
   }

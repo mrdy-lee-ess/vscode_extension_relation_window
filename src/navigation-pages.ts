@@ -72,7 +72,7 @@ function queryPacket(packet: NavigationPacket, source?: Block) {
   const navigation = !source ? packet.navigation : { ...packet.navigation, source: {
     offset: source.offset, bytes: source.bytes, portable: !!source.portable, snapshotPath: source.file.filename
   } };
-  return JSON.stringify({ uri, projectScoped, includes, systemIncludes, includeSites, guard, navigation, issues: [],
+  return JSON.stringify({ uri, projectScoped, includes, systemIncludes, includeSites, inactive:packet.inactive, guard, navigation, issues: [],
     text: navigation.source ? '' : packet.text, symbols: packet.symbols, references: packet.references,
     functionArguments: packet.functionArguments, callbackRegistrations: packet.callbackRegistrations,
     context: context && { ...context, macroSummary: undefined, prepared: { key: context.key, uri, text: '', maskedText: '',
