@@ -89,13 +89,16 @@ function integerCondition(expression: string, env: Environment, closed: boolean,
 
 export async function preparePreprocessorContext(unit: CompileUnitContext, fs: BuildFileSystem, text: string,
   control: { shouldCancel?: () => boolean; workBudget: AnalysisWorkBudget; eligibleHeader: (uri: string) => boolean;
+    headerCharacters?: number;
     onOccurrence?: (occurrence: PreparedOccurrence) => void;
     checkMemory?: (chars: number) => void }): Promise<PreparedContext> {
   const result: PreparedContext = { occurrences: [], dependencies: [], missingCandidates: [], issues: [], fingerprint: '' };
   const environment: Environment = new Map(), texts = new Map<string, string | undefined>([[unit.sourceUri, text]]), stack = new Set<string>();
+  let headerCharacters = 0;
   let serial = 0, stopped = false, definitionVersion = 0, opaqueVersion = 0;
   const versions = new Map<string, number>(), identities = new Map<string, string>();
   const once = new Map<string, MacroBranch[][]>();
+  const guardNames = new Map<string,string>();
   // Keep structural guard evidence separate from values made unknown by a
   // missing system header. Never infer a numeric macro value from this map.
   const guarded = new Map<string, { uri: string; path: MacroBranch[] }[]>();
@@ -143,6 +146,16 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     environment.set(name, action.kind === 'undef' ? null : { name, body: action.replacement ?? '1', parameters: fn ? fn[2].split(',').map(v => v.trim()).filter(Boolean) : undefined, location: origin, conditions: [] });
   }
   async function visit(uri: string, source: string, env: Environment, depth: number, pathConditions: MacroBranch[] = []): Promise<PreparedOccurrence | undefined | null> {
+    const knownGuard = guardNames.get(uri);
+    const covered = (path: MacroBranch[]) => path.every(b => pathConditions.some(other => b.key === other.key && b.value === other.value));
+    const visits = knownGuard ? guarded.get(knownGuard)?.filter(v => v.uri === uri) : undefined;
+    const skipped = once.get(uri)?.some(covered) || visits?.some(v => covered(v.path));
+    if (!skipped && uri!==unit.sourceUri && control.headerCharacters!==undefined &&
+        (headerCharacters+=source.length)>control.headerCharacters) {
+      addIssue('automatic-header-limit','Automatic header traversal limit. Later conditions may be unresolved.');
+      opaque(env);
+      return null;
+    }
     control.checkMemory?.(source.length);
     const entryEnvironmentFingerprint = envFingerprint(env);
     const key = fingerprintBuildInput([unit.id, uri, entryEnvironmentFingerprint, ++serial]);
@@ -161,10 +174,8 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       }
     }
     const occurrence: PreparedOccurrence = { key, uri, text: source, entryEnvironmentFingerprint, maskedText: source, inactive: [], timeline: [], resolvedIncludes: [] };
-    const guardName = wholeHeaderGuard(tokens);
-    const covered = (path: MacroBranch[]) => path.every(b => pathConditions.some(other => b.key === other.key && b.value === other.value));
-    const visits = guardName ? guarded.get(guardName)?.filter(v => v.uri === uri) : undefined;
-    const skipped = once.get(uri)?.some(covered) || visits?.some(v => covered(v.path));
+    const guardName = knownGuard ?? wholeHeaderGuard(tokens);
+    if (guardName) guardNames.set(uri, guardName);
     // A missing compiler header can leave many mutually exclusive paths
     // unresolved. Bound speculative replays per unit. A new header, a
     // guard reopened by #undef, or a direct multi-include stays eligible.

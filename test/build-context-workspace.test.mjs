@@ -22,9 +22,13 @@ test('worker applies selected build options and returns contextual facts for A t
     for (const [uri, text] of [['file:///p/main.c', '#include "ops.h"\nvoid run(void){RUN();}'], ['file:///p/inc/ops.h', 'static void first(void){}static void second(void){}\n#if MODE==1\n#define RUN() first()\n#else\n#define RUN() second()\n#endif']]) {
       const job = request({ uri, text, skip: true, expandMacros: true, propagateCallbacks: true }); await job.promise; versions.push([uri, job.id, -job.id]);
     }
-    for (const mode of [1, 2, 1]) {
+    for (const [index,mode] of [1, 2, 1].entries()) {
       const epoch = { profileId: 'A', fingerprint: 'mode-' + mode, contextRevision: mode, sourceRevision: 1 };
-      const result = await request({ type: 'derive', versions, buildProfile: profile(mode), buildEpoch: epoch, buildScope: { rootUri: 'file:///p', include: [], exclude: [] } }).promise;
+      const result = await request({ type: 'derive', versions, buildProfile: profile(mode), buildEpoch: epoch, buildScope: {
+        rootUri: 'file:///p', include: [], exclude: index===2 ? ['inc/**'] : [],
+        // A verified, explicitly allowed build input can be outside default discovery globs.
+        files: index ? ['main.c','inc/ops.h'] : undefined
+      } }).promise;
       assert.deepEqual(result.buildEpoch, epoch);
       assert.ok(result.buildFiles?.length >= 2);
       const main = result.buildFiles.find(file => file.uri.endsWith('/main.c'));

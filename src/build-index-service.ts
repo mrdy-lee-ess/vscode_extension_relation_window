@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { observedProfile } from './observed-compiler';
 import { analysisScope, configured } from './analysis-policy';
 import { chooseInputs, expandAdditions, type IndexChoice } from './build-index-scope';
 import type { BuildObservation } from './build-input-history';
@@ -35,7 +36,13 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
         }
       }
     }
-    if (revision===generation) await workspace.applyInputs(targets,extra);
+    // WorkspaceIndex has one build projection. Never let one automatic
+    // target hide other roots or replace an explicit manual configuration.
+    const key=folders().length===1 ? folders()[0].uri.toString():undefined;
+    const data=key && targets.has(key) && !profileRoot ? records.get(key):undefined;
+    const profile=key && data?.target && data.compilation?.length
+      ? await observedProfile(key,data.target,data.compilation) : undefined;
+    if (revision===generation) await workspace.applyInputs(targets,extra,profile);
   }
   async function save(folder:vscode.WorkspaceFolder,next:IndexChoice) {
     await context.workspaceState.update('localScope:'+folder.uri.toString(),next);
@@ -76,7 +83,7 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
     if (!folder) return;
     const record=records.get(folder.uri.toString()), choice=choices(folder);
     const items=[
-      {label:'Automatic · use verified MAP inputs',run:()=>save(folder,{additions:choice.additions})},
+      {label:'Automatic · use verified build inputs',run:()=>save(folder,{additions:choice.additions})},
       {label:'Use workspace Include and Exclude',run:()=>save(folder,{workspace:true,additions:choice.additions})},
       {label:'Add local C file or folder…',run:()=>add(undefined,folder)},
       ...(choice.additions ?? []).map(name=>({label:'Remove · '+name,
@@ -114,5 +121,11 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
       if (!['captured','reused','restored'].includes(data.decision)) return;
       records.set(folder.uri.toString(),data);
       await apply();
+      if (data.decision==='captured' && data.saved && data.rebuilt?.length && !data.changedSince?.length &&
+          folders().length===1 && !profileRoot && records.get(folder.uri.toString())===data &&
+          chooseInputs(data,choices(folder))) {
+        const hashes=new Map(data.builtInputs?.map(([name,hash])=>[vscode.Uri.joinPath(folder.uri,name).toString(),hash]));
+        workspace.confirmBuild(data.saved,hashes);
+      }
     }};
 }

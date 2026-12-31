@@ -12,7 +12,7 @@ function safeName(name:string) {
 export function chooseInputs(record:Observation|undefined, choice:IndexChoice) {
   if (choice.workspace || !record?.target || record.blocked || record.unresolved ||
       !['captured','reused','restored'].includes(record.decision)) return;
-  if (record.basis !== 'map' && !(record.basis === 'inferred' && choice.accept === record.target)) return;
+  if (record.basis !== 'map' && record.basis !== 'link' && !(record.basis === 'inferred' && choice.accept === record.target)) return;
   const files=[...record.files,...record.libraryFiles ?? []];
   if (record.files.length && files.every(f => safeName(f) && /\.[ch]$/i.test(f))) return files;
 }

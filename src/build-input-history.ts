@@ -1,21 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { explicitLink, matchCompilers, sameCompilerOptions, type Compilation } from './observed-compiler';
 import { linkedObjects } from './build-archive';
 import { scanBuildInputs, type InputWindow, type ObservedInputs } from './build-input-discovery';
 
 export type BuildRequest = InputWindow & {
-  event: 'success' | 'restore' | 'files'; command?: string; cache?: string;
+  event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[];
 };
-type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]};
+type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]; compilation?:Compilation[]};
 type Snapshot = Summary & {
-  target: string; basis:'map'|'inferred'; fingerprint:string; objects:string[]; hashes?:string[]; saved:number;
+  target: string; basis:'map'|'inferred'|'link'; fingerprint:string; objects:string[]; hashes?:string[]; saved:number;
 };
 type History = { active:string; records:Snapshot[]; commands:Record<string,string> };
 type Target = { file:string; objects:Set<string>; basis:Snapshot['basis']; missing?:boolean; libraries?:Set<string> };
 export type BuildObservation = Summary & {
   decision:'captured'|'retained'|'reused'|'restored'|'candidate'; target?:string;
-  basis?:Snapshot['basis']; saved?:number; reason:string; changedSince?:string[];
+  basis?:Snapshot['basis']; saved?:number; reason:string; changedSince?:string[]; rebuilt?:string[]; builtInputs?:[string,string][]; optionsChanged?:string[]; unverified?:string[];
 };
 const digest = (input:Buffer|string) => createHash('sha256').update(input).digest('hex');
 const maxBytes = 16 * 1024 * 1024;
@@ -31,8 +32,21 @@ function load(cache?:string):History {
 }
 function save(cache:string|undefined,history:History) {
   if (!cache) return;
-  const body = JSON.stringify({version:1,history,digest:digest(JSON.stringify(history))});
-  if (Buffer.byteLength(body)>maxBytes) throw Error('Build cache limit');
+  // Limit by size as well as by record count. Large command lists must
+  // not disable incremental builds for all other targets.
+  let body:string;
+  for (;;) {
+    body=JSON.stringify({version:1,history,digest:digest(JSON.stringify(history))});
+    if (Buffer.byteLength(body)<=maxBytes) break;
+    const discard=history.records.length-1-(history.records.at(-1)?.target===history.active?1:0);
+    if (discard<0) {
+      if (!history.records[0]?.compilation) throw Error('Build cache limit');
+      delete history.records[0].compilation;
+    } else {
+      const [old]=history.records.splice(discard,1);
+      for (const [key,target] of Object.entries(history.commands)) if (target===old.target) delete history.commands[key];
+    }
+  }
   mkdirSync(path.dirname(cache),{recursive:true});
   const temp = cache+'.'+randomUUID();
   try {
@@ -84,6 +98,13 @@ function fingerprints(root:string, names:string[], local:ReadonlySet<string>) {
   return hashes;
 }
 
+// Never carry flags across an object replacement, even at the same path and mtime.
+function objectStamp(name:string,artifacts:Map<string,number>) {
+  if (!artifacts.has(name)) return '';
+  const stat=statSync(name);
+  return stat.size<=maxBytes ? stat.mtimeMs+'-'+digest(readFileSync(name)) : '';
+}
+
 export function observeBuild(request:BuildRequest):BuildObservation {
   const history = load(request.cache);
   const find = (name:string) => history.records.find(r=>r.target===name);
@@ -96,8 +117,10 @@ export function observeBuild(request:BuildRequest):BuildObservation {
   const alias = request.command && history.commands[request.command];
   const known = request.event==='restore' ? last : alias ? find(alias) : undefined;
   let selected:Target|undefined, reuse:Snapshot|undefined, reason='', fingerprint='';
+  let inventory=new Map<string,number>();
   let local:ReadonlySet<string>=new Set(), nonC:ReadonlySet<string>=new Set();
   const observed = scanBuildInputs(request, (artifacts,files,other) => {
+    inventory=artifacts;
     nonC=other;
     local=files;
     if (request.event==='files') return;
@@ -111,6 +134,8 @@ export function observeBuild(request:BuildRequest):BuildObservation {
       if ([...linked.objects].some(p=>!/\.[sS]\.o$/.test(p))) options.push(linked);
     }
     for (const file of outputs) {
+      const linked=explicitLink(request.commands??[], file, artifacts, root);
+      if (linked) { options.push({file,objects:linked,basis:'link'}); continue; }
       // Where a link manifest is unavailable, only propose observed siblings.
       // Never silently combine all .d files in the workspace or present this as link evidence.
       const dir = path.dirname(file), peers = new Set<string>();
@@ -167,12 +192,20 @@ export function observeBuild(request:BuildRequest):BuildObservation {
       save(request.cache,history);
     }
     const hashes = fingerprints(root,inputs,local);
-    const changedSince = hashes && reuse.hashes ? inputs.filter((_,i)=>hashes[i]!==reuse!.hashes![i]) : undefined;
+    const mixed = new Set(reuse.compilation?.flatMap(row=>row.inputOverrides?.map(([name])=>name)??[]));
+    const changedSince = hashes && reuse.hashes
+      ? inputs.filter((name,i)=>mixed.has(name) || hashes[i]!==reuse!.hashes![i]) : undefined;
     const info = view(reuse,restore ? 'restored' : 'reused',
       changedSince===undefined ? 'Output verified · disk comparison unavailable' :
       changedSince.length ? 'Output unchanged · disk contents differ from last observation' :
       restore ? 'Last successful output verified' : 'No new build inputs');
-    return {...info,changedSince};
+    const unverified:string[]=[];
+    const compilation=reuse.compilation?.map(row=>{
+      if (row.stamp && row.stamp===objectStamp(path.join(root,row.object),inventory)) return row;
+      unverified.push(row.source);
+      return {source:row.source,object:row.object,stamp:''};
+    });
+    return {...info,compilation,changedSince,unverified,rebuilt:[]};
   }
   if (!selected) return last ? retain(reason) : {...summary,decision:'candidate',reason};
   const target=relative(selected.file), previous=find(target);
@@ -188,11 +221,67 @@ export function observeBuild(request:BuildRequest):BuildObservation {
     if (last) return retain('Incomplete dependency evidence');
     return {...summary,decision:'candidate',reason:'Incomplete dependency evidence'};
   }
-  const record:Snapshot = {...summary,target,objects:matched,hashes:fingerprints(root,[...summary.files,...summary.libraryFiles ?? []],local),basis:selected.basis,fingerprint,saved:request.until};
+  const inputs=[...summary.files,...summary.libraryFiles??[]];
+  const hashes=fingerprints(root,inputs,local);
+  const current=new Map(inputs.map((n,i)=>[n,hashes?.[i]]));
+  const prior=new Map([...previous?.files??[],...previous?.libraryFiles??[]].map((n,i)=>[n,previous?.hashes?.[i]]));
+  const byObject=new Map(previous?.compilation?.map(c=>[c.object,c]));
+  const commands=matchCompilers(root,units,inventory,request.commands??[]);
+  const rebuilt:string[]=[], optionsChanged:string[]=[], unverified:string[]=[];
+  const pending=new Set<string>(), compiled=new Set<string>();
+  const versions=new Map<string,string>();
+  const times=new Map<string,number>();
+  const newer=(name:string,time:number)=>{
+    if (!times.has(name)) times.set(name,statSync(path.join(root,name)).mtimeMs);
+    return times.get(name)!>time;
+  };
+  summary.compilation=units.map(u=>{
+    const file=path.join(root,u.object), stamp=objectStamp(file,inventory);
+    const old=byObject.get(u.object),command=commands.get(u.object);
+    const deps=[u.source,...u.headers], built=fresh(inventory.get(file)!);
+    const reuseObject=!built && stamp && old?.stamp===stamp && old.source===u.source;
+    const row:Compilation=reuseObject ? {...old} : {source:u.source,object:u.object,stamp};
+    const exceptions=new Map(old?.inputOverrides);
+    delete row.inputOverrides;
+    if (built) rebuilt.push(u.source);
+    else if (!reuseObject) unverified.push(u.source);
+    if (hashes) for (const name of deps) {
+      const disk=current.get(name)!;
+      // A save during linking can be newer than the fresh object. An
+      // unchanged sibling keeps its own last observed header version.
+      const priorVersion=exceptions.get(name)??prior.get(name);
+      const version=!built && priorVersion!==undefined ? priorVersion :
+        newer(name,inventory.get(file)!) ? '' : disk;
+      if (version!==disk) pending.add(name);
+      if (built) compiled.add(name);
+      if (!versions.has(name)) versions.set(name,version);
+      else if (versions.get(name)!==version) (row.inputOverrides??=[]).push([name,version]);
+    }
+    if (reuseObject || !stamp || !command || (!built && command.origin==='terminal')) return row;
+    const cwd=relative(command.cwd!);
+    const agrees=old?.argv && old.source===u.source && old.cwd===cwd && sameCompilerOptions(old.argv,command.argv);
+    // Old metadata cannot override a later, different live compile.
+    if (previous && old && command.time!==undefined && command.time<=previous.saved && !agrees) return row;
+    row.cwd=cwd;
+    row.argv=command.argv;
+    row.origin=command.origin;
+    if (old?.argv && !agrees) optionsChanged.push(u.source);
+    return row;
+  });
+  if (hashes) inputs.forEach((name,i)=>{hashes[i]=versions.get(name)??hashes[i];});
+  const record:Snapshot = {...summary,target,objects:matched,hashes,basis:selected.basis,fingerprint,saved:request.until};
   history.active=target;
   history.records=[record,...history.records.filter(r=>r.target!==target)].slice(0,32);
   if (request.command) history.commands[request.command]=target;
   for (const [key,file] of Object.entries(history.commands)) if (!find(file)) delete history.commands[key];
   save(request.cache,history);
-  return view(record,'captured',record.basis==='map' ? 'Linker MAP and compiler dependencies' : 'Inferred from observed objects without a linker MAP');
+  reason=record.basis==='link'?'Observed link command and compiler dependencies':
+    record.basis==='map' ? 'Linker MAP and compiler dependencies' : 'Inferred from observed objects without a linker MAP';
+  if (!hashes) reason+=' · disk comparison unavailable';
+  const builtInputs:[string,string][]=[];
+  for (const name of compiled) {
+    const hash=current.get(name);
+    if(hash && !pending.has(name)) builtInputs.push([name,hash]);
+  }
+  return {...view(record,'captured',reason),rebuilt,builtInputs,optionsChanged,unverified,changedSince:hashes?[...pending]:undefined};
 }

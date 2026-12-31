@@ -133,7 +133,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
       if (!entry.isFile()) continue;
       if (/\.(s|asm|cc|cpp|cxx)$/i.test(entry.name)) { other.add(path.parse(entry.name).name); continue; }
       if (/\.[ch]$/.test(entry.name)) { local.add(file); add(byName,entry.name,file); continue; }
-      if (entry.name !== '.ninja_deps' && !/\.(?:o|obj|d|elf|map|axf|out|a)$/i.test(entry.name) &&
+      if (!['.ninja_deps','compile_commands.json','build.ninja','rules.ninja'].includes(entry.name) && !/\.(?:o|obj|d|elf|map|axf|out|a)$/i.test(entry.name) &&
           (!select || path.extname(entry.name))) continue;
       if (window.exclude?.length && !metadata.matches(relativeName(file))) continue;
       try { artifacts.set(file,statSync(file).mtimeMs); }
@@ -206,7 +206,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
   }
   // An external SDK header or a single basename is never enough to infer a container mount.
   const prefixes = [...mounts].filter(([,set]) => set.size >= 2).map(([prefix]) => prefix);
-  const units: { object: string; source: string; headers: string[] }[] = [];
+  const units: { object: string; source: string; mountedSource?:string; headers: string[] }[] = [];
   for (const {rule,relative,output} of matches) {
     let i = 0, mapped = false;
     const inputs = rule.inputs.filter(s => /\.[ch]$/.test(s)).map(item => {
@@ -229,6 +229,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
     });
     if (mapped) remapped++;
     if (inputs[0]) units.push({ object: relativeName(output), source: inputs[0],
+      mountedSource:mapped && path.isAbsolute(rule.inputs[0]) ? rule.inputs[0] : undefined,
       headers: [...new Set(inputs.filter((f): f is string => !!f?.endsWith('.h')))].sort() });
   }
   const matched = matches.map(m => relativeName(m.output));

@@ -205,3 +205,33 @@ test('a direct include after a possible guarded include is never speculative wor
   assert.ok(result.occurrences.some(o => o.maskedText.includes('void provisional')));
   assert.ok(!result.issues.some(issue => issue.code === 'include-alternatives'));
 });
+
+test('an automatic header budget keeps earlier options but leaves conditions after large headers unresolved',async()=>{
+  const f=buildFixture({'large.h':'#undef ENABLED\n'});
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    argv:['gcc','-DENABLED','-c','a.c'],dialect:'posix',evidence:[]},f.fs);
+  const text='#ifndef ENABLED\nint wrong;\n#endif\n#include "large.h"\n#ifdef ENABLED\nint one;\n#else\nint two;\n#endif';
+  const result=await preparePreprocessorContext(unit,f.fs,text,{workBudget:new AnalysisWorkBudget(),eligibleHeader:()=>true,headerCharacters:4});
+  const main=result.occurrences.find(o=>o.uri===unit.sourceUri)!;
+  assert.ok(result.issues.some(i=>i.code==='automatic-header-limit'));
+  assert.ok(!main.maskedText.includes('wrong') && main.maskedText.includes('one') && main.maskedText.includes('two'));
+});
+
+test('a skipped guarded or once-only include does not exhaust the automatic header budget', async () => {
+  for(const header of ['#pragma once\n#define VALUE 1\n', '#ifndef CFG_H\n#define CFG_H\n#define VALUE 1\n#endif\n']) {
+    const f = buildFixture({ 'cfg.h': header });
+    const unit = await normalizeCompileContext({ profileId:'A', sourceUri:'file:///p/a.c', cwdUri:'file:///p',
+      argv:['gcc','-UCFG_H','-c','a.c'], dialect:'posix', evidence:[] }, f.fs);
+    const run = (between:string) => preparePreprocessorContext(unit, f.fs,
+      '#include "cfg.h"\n'+between+'#include "cfg.h"\n#if VALUE == 1\nint chosen;\n#else\nint wrong;\n#endif',
+      { workBudget:new AnalysisWorkBudget(), eligibleHeader:()=>true, headerCharacters:header.length });
+    const result=await run('');
+    assert.ok(!result.issues.some(i=>i.code==='automatic-header-limit'));
+    assert.ok(!result.occurrences.at(-1)!.maskedText.includes('wrong'));
+    if (header.startsWith('#ifndef')) {
+      const reopened = await run('#undef CFG_H\n');
+      assert.ok(reopened.issues.some(i=>i.code==='automatic-header-limit'));
+      assert.ok(reopened.occurrences.at(-1)!.maskedText.includes('wrong'));
+    }
+  }
+});

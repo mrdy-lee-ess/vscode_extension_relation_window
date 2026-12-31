@@ -3660,3 +3660,39 @@ test('pending diagnostics count distinct sources under the busiest workspace fol
   sources.set(again.toString(),'int value0=7;');changed.fire(again);await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.deferredUpdate.folders[0].files,1);
 });
+
+test('a confirmed build releases earlier or content-matched saves and preserves later edits', async t => {
+  const source = uri('main.c');
+  const { workspace } = fixture(t,[source],{sources:new Map([[source.toString(),'int main(void){return 0;}']])});
+  await bounded(workspace.ready);
+  const observed=Date.now(), name=source.toString();
+  const hashes=new Map([[name,require('node:crypto').createHash('sha256').update('new contents').digest('hex')]]);
+  workspace.deferRelations(name,observed-10);
+  assert.equal(workspace.relationsWaiting,true);
+  workspace.confirmBuild(observed,hashes);
+  assert.equal(workspace.relationsWaiting,false);
+  workspace.deferRelations(name,observed-1);
+  assert.equal(workspace.relationsWaiting,false,'a late filesystem event must not reinstate the delay');
+  workspace.deferRelations(name,observed+1,'new contents');
+  assert.equal(workspace.relationsWaiting,false,'late delivery with matching bytes');
+  workspace.deferRelations(name,observed+2,'later edit');
+  workspace.confirmBuild(observed,hashes);
+  assert.equal(workspace.relationsWaiting,true);
+});
+
+test('a build cannot release an unrelated pending edit or a mismatched delayed save', async t=>{
+  const source=uri('main.c'),other=uri('other.c');
+  const {workspace}=fixture(t,[source,other],{sources:new Map([[source.toString(),'int m;'],[other.toString(),'int n;']])});
+  await bounded(workspace.ready);
+  const time=Date.now();
+  const hashes=new Map([[source.toString(),require('node:crypto').createHash('sha256').update('int m;').digest('hex')]]);
+  workspace.deferRelations(other.toString(),time-10);
+  workspace.confirmBuild(time,hashes);
+  assert.equal(workspace.relationsWaiting,true);
+  workspace.clearPendingRelations();
+  workspace.deferRelations(other.toString(),time-1);
+  assert.equal(workspace.relationsWaiting,true);
+  workspace.clearPendingRelations();
+  workspace.deferRelations(source.toString(),time-1,'int edited;');
+  assert.equal(workspace.relationsWaiting,true);
+});

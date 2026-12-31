@@ -38,6 +38,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private buildCacheFailed = false;
   private appliedBuild = new Map<string, number>();
   private selectedBuild?: BuildProfile;
+  observedBuild?: BuildProfile;
   private contextRevision = 0;
   buildPending = false;
   buildStatus?: BuildStatus;
@@ -48,12 +49,22 @@ export class WorkspaceIndex implements vscode.Disposable {
   get extraIndex() { return this.additions?.basicIndex; }
   get extraReady() { return this.additions?.ready; }
   isAdditional(uri:string) { return this.extraIndex?.files.has(uri) ?? false; }
-  async applyInputs(inputs:Map<string,ReadonlySet<string>>, extra?:Map<string,ReadonlySet<string>>) {
+  async applyInputs(inputs:Map<string,ReadonlySet<string>>, extra?:Map<string,ReadonlySet<string>>, observed?:BuildProfile) {
     if (this.disposed) return;
     const key = inputs.size ? createHash('sha256').update(JSON.stringify([...inputs].map(([k,v])=>[k,[...v]]))).digest('hex') : undefined;
     const changed = key !== this.inputsKey;
     this.inputs = inputs.size ? inputs : undefined;
     this.inputsKey = key;
+    const profileChanged=this.observedBuild?.fingerprint!==observed?.fingerprint;
+    if (changed || profileChanged) {
+      this.lastConfirmedBuild=0;
+      this.compiledInputs.clear();
+    }
+    if (profileChanged) {
+      const previous=this.observedBuild;
+      this.observedBuild=observed;
+      if (observed || this.selectedBuild===previous) await this.setBuildProfile(observed,changed);
+    }
     if (extra) {
       if (![...extra.values()].some(files=>files.size)) {
         this.additions?.dispose();
@@ -136,7 +147,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     const names=this.inputs?.get(root!);
     return {rootUri:root!,include:scope.include,exclude:scope.exclude,files:names?[...names]:undefined,nocase:process.platform === 'win32'};
   }
-  async setBuildProfile(profile: BuildProfile | undefined) {
+  async setBuildProfile(profile: BuildProfile | undefined, reconciling=false) {
     if (this.disposed) return;
     const pending=this.buildPending;
     this.buildPending = false;
@@ -151,7 +162,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.sourceChanged.fire('configuration'); this.changed.fire();
     // A rebuild refreshing the selected profile will initialize its own cache
     // and derive once the new inventory has been read.
-    if (this.initializing || this.buildScopeEpoch === this.epoch) return;
+    if (reconciling || this.initializing || this.buildScopeEpoch === this.epoch) return;
     const refresh = async () => {
       if (this.storagePath) await this.initCache();
       await this.deriving; await this.derive();
@@ -1186,7 +1197,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         return;
       }
       if (notifyOnChange) { this.cancelCacheSave(); this.sourceChanged.fire(notifyOnChange); notifyOnChange = undefined; }
-      if (changedAt !== undefined) this.deferRelations(key, changedAt);
+      if (changedAt !== undefined) this.deferRelations(key, changedAt, text);
       if (text !== undefined) checkSourceSize(text.length);
       // Ignore duplicate watcher/close events before interrupting a live pass.
       this.cancelActiveAnalysis(); this.buildCurrent = false;
@@ -1375,9 +1386,30 @@ export class WorkspaceIndex implements vscode.Disposable {
     }, Math.max(0, this.relationUpdateAt - Date.now()));
     this.relationTimer.unref?.();
   }
-  private deferRelations(uri: string, at = Date.now()) {
+  private lastConfirmedBuild = 0;
+  private compiledInputs = new Map<string,string>();
+  private matchesBuild(uri:string,text?:string) {
+    const hash=this.compiledInputs.get(uri);
+    return !!hash && text!==undefined && createHash('sha256').update(text).digest('hex')===hash;
+  }
+  confirmBuild(until:number,hashes:Map<string,string>) {
+    if (until<this.lastConfirmedBuild || !hashes.size) return;
+    this.lastConfirmedBuild=until;
+    this.compiledInputs=hashes;
+    if (this.relationUpdateAt!==undefined && !this.hasDirtySources &&
+        [...this.pendingRelations].every(uri=>hashes.has(uri) &&
+          (this.relationUpdateAt!<=until+relationUpdateDelay || this.matchesBuild(uri,this.sourceIndex.files.get(uri)?.text)))) {
+      this.releaseRelationDelay();
+      this.scheduleRelationUpdate();
+    }
+  }
+  private deferRelations(uri: string, at = Date.now(), text?:string) {
     if (this.rebuildActive) return;
-    this.recordPendingSource(uri); this.relationUpdateAt = Math.max(this.relationUpdateAt ?? 0, at + relationUpdateDelay);
+    this.recordPendingSource(uri);
+    // Watchers can finish parsing a save after the corresponding link.
+    const compiled=(text===undefined ? at<=this.lastConfirmedBuild && this.compiledInputs.has(uri) :
+      this.matchesBuild(uri,text)) && !this.hasDirtySources;
+    this.relationUpdateAt = Math.max(this.relationUpdateAt ?? 0, compiled ? Date.now() : at+relationUpdateDelay);
     if (!this.drainingSources) this.scheduleRelationUpdate();
     this.persistPendingRelations();
     if (this.indexDiagnostics.cache) this.indexDiagnostics.cache.state = 'deferred';

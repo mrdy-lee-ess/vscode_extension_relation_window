@@ -137,6 +137,9 @@ export class BuildAnalysis {
       const useOptions = canUseCompileOptions(unit);
       const effective = useOptions ? unit : { ...unit, macroActions: [], includeSearch: [], forcedInputs: [] };
       const prepared = await preparePreprocessorContext(effective, fs, source.text, {
+        // Bound repeated SDK header expansions in a passive, automatic build.
+        // Manual configurations retain their original analysis limits.
+        headerCharacters: profile.observed ? Math.min(65536,Math.floor(2_000_000/profile.units.length)) : undefined,
         workBudget: budget, shouldCancel, eligibleHeader, checkMemory, onOccurrence: retainOccurrence
       });
       if(!prepared.occurrences.length && !shouldCancel?.())throw new Error(prepared.issues.map(issue=>issue.message).join('; ') || 'No build preprocessing facts available');
@@ -188,7 +191,10 @@ export class BuildAnalysis {
         output.push(retained);
       }
       const entry = { unit: signature, source, dependencies: new Map(prepared.dependencies.map(d => [d.uri, getSource(d.uri)])), files: output };
-      if (!shouldCancel?.() && !prepared.issues.some(i => /limit|cancelled/.test(i.code))) next.set(unit.id, entry);
+      // The automatic cap is fixed for this profile. Even the first over-budget
+      // header is a tracked dependency. Transient work limits still require a retry.
+      const transient = prepared.issues.some(i => i.code !== 'automatic-header-limit' && /limit|cancelled/.test(i.code));
+      if (!shouldCancel?.() && !transient) next.set(unit.id, entry);
       result.push(...output);
     }
     this.cache = next;

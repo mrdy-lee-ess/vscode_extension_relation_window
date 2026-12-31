@@ -19,7 +19,7 @@ function observer() {
       onDidCloseTerminal:listen('close')}
   };
   class Worker extends EventEmitter {
-    constructor() { super(); workers.push(this); }
+    constructor(_:string,options:any) { super(); (this as any).options=options; workers.push(this); }
     terminate() {}
   }
   const module = {exports:{} as any}, req = createRequire(process.cwd() + '/package.json');
@@ -37,11 +37,13 @@ test('one process task with an unmatched shell start completes once, failure ret
   const {events,workers,results,task,shell} = observer();
   events.emit('start',task); events.emit('shell',shell); events.emit('exit',task); events.emit('cancel',task);
   assert.equal(workers.length,1);
-  workers[0].emit('message',{files:['a.c']});
+  workers[0].emit('message',{files:['a.c'],rebuilt:['a.c'],optionsChanged:['a.c']});
   events.emit('start',task); events.emit('exit',{...task,exitCode:2});
   assert.equal(workers.length,1);
   assert.equal(results.get('file:///p').files[0],'a.c');
   assert.match(results.get('file:///p').status,/failed/i);
+  assert.equal(results.get('file:///p').rebuilt,undefined);
+  assert.equal(results.get('file:///p').optionsChanged,undefined);
 });
 
 test('untrusted folders and ordinary shell commands do not trigger scans, closing a terminal releases its window', () => {
@@ -64,4 +66,16 @@ test('a delayed worker message cannot replace the status of a subsequent failed 
   workers[0].emit('message',{files:['good.c'],decision:'captured',reason:'earlier success'});
   assert.match(results.get('file:///p').status,/failed/i);
   assert.equal(results.get('file:///p').files[0],'good.c');
+});
+
+test('streams complete compile lines only, even across chunks and an early shell exit',async()=>{
+  const {events,workers,shell}=observer();
+  Object.assign(shell.execution,{read:async function*(){
+    yield 'unrelated terminal text\r\narm-none-eabi-g';
+    yield 'cc -DMODE=2 -c app.c -o app.o\r\n';
+  }});
+  events.emit('shell',shell); events.emit('end',shell);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(Array.from((workers[0] as any).options.workerData.buildInputs.commands),
+    ['arm-none-eabi-gcc -DMODE=2 -c app.c -o app.o']);
 });

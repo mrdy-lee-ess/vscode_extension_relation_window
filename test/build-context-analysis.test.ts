@@ -662,3 +662,24 @@ test('per-call uncertainty shares a summary while the file retains every header 
     assert.equal(ref.analysis, calls[0].analysis);
   }
 });
+
+test('automatic header cutoff is reusable only while its input and dependencies stay unchanged',async()=>{
+  const f=buildFixture({'a.c':'#include "budget.h"\n#if FLAG\nint chosen;\n#else\nint wrong;\n#endif',
+    'budget.h':' '.repeat(65537)+'\n#define FLAG 1\n'});
+  const raw=[...f.texts].map(([uri,text])=>parser.analyze(uri,text));
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    dialect:'posix',evidence:[],argv:['gcc','-c','a.c']},f.fs);
+  const profile={...(await fixture()).profile,observed:true,units:[unit]};
+  const analysis=new BuildAnalysis();
+  const prepare=async()=>(await analysis.prepare(parser,raw,profile,new AnalysisWorkBudget())).find(file=>file.uri===unit.sourceUri)!;
+  const first=await prepare();
+  assert.ok(first.issues.some(s=>s.includes('Automatic header traversal limit')));
+  assert.ok(first.symbols.some(s=>s.name==='wrong'));
+  assert.ok(first===await prepare());
+  const index=raw.findIndex(f=>f.uri.endsWith('/budget.h'));
+  raw[index]=parser.analyze(raw[index].uri,'#define FLAG 1\n');
+  const updated=await prepare();
+  assert.ok(updated!==first);
+  assert.ok(!updated.issues.some(s=>s.includes('Automatic header traversal limit')));
+  assert.ok(updated.symbols.some(s=>s.name==='chosen') && !updated.symbols.some(s=>s.name==='wrong'));
+});

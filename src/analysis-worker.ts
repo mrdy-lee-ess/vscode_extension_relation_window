@@ -670,7 +670,13 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             uri=canonicalBuildUri(uri,scope.nocase);
             if (!uri.startsWith(root)) return false;
             const relative = decodeURIComponent(uri.slice(root.length));
-            if (localInputs) return localInputs.has(relative);
+            // The compiler inventory contains existing inputs only. Probing a
+            // missing local .h in a permitted search directory must continue to
+            // the next -I. readText still sees only indexed files, never disk.
+            if (localInputs) {
+              if (localInputs.has(relative)) return true;
+              if (!relative.endsWith('.h')) return false;
+            }
             return (!includes.length || includes.some(m => m.match(relative))) && !excludes.some(m => m.match(relative));
           };
           const budget = new AnalysisWorkBudget(undefined, true);

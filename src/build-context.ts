@@ -35,6 +35,7 @@ export interface BuildProfile {
   id: string; entry: BuildEntry; fingerprint: string; units: CompileUnitContext[];
   coverage: 'complete' | 'partial' | 'unknown'; dependencies: { uri: string; digest: string }[];
   unresolvedArtifacts?: string[];
+  observed?: boolean;
   relevantEnvironment: string[]; issues: BuildIssue[];
 }
 export interface BuildEpoch { profileId: string; fingerprint: string; contextRevision: number; sourceRevision: number }
@@ -65,6 +66,7 @@ function recognizedCompileOption(compiler: 'gcc' | 'diab', arg: string): boolean
   // -Wp,... forwards arbitrary arguments to the preprocessor.
   return /^(?:-c|-S|-E|-g\w*|-O\w*|-pedantic|-pipe|-M(?:D|MD|P)?)$/.test(arg) ||
     /^-W(?!p,)[\w=,-]*$/.test(arg) || /^-std=[\w+]+$/.test(arg) || /^-m[\w=.+-]+$/.test(arg) ||
+    /^-Wa,-alms=[^,]+$/.test(arg) || /^-f(?:align-functions=\d+|short-enums)$/.test(arg) ||
     // Remaps builtin file names only. The replacement may be empty.
     /^-fmacro-prefix-map=[^=\0\r\n]+=[^\0\r\n]*$/.test(arg) ||
     /^-f(?:no-)?(?:un)?signed-(?:char|bitfields)$/.test(arg) ||
@@ -169,7 +171,7 @@ export async function normalizeCompileContext(invocation: CompileInvocation, fs:
         const raw = value((include ?? forced)!);
         if (!raw) { issue('missing-option-value', `Missing option value: ${arg}`); continue; }
         if(raw==='-'||raw==='@'||raw.startsWith('=')||raw.startsWith('$SYSROOT')){issue('unsupported-option',`Include search semantics not resolved: ${arg} ${raw}`);continue;}
-        const uri = resolveBuildUri(invocation.cwdUri, raw);
+        const uri = resolveBuildUri(invocation.cwdUri, raw.replace(/([^/:])\/{2,}/g,'$1/'));
         if (include) unit.includeSearch.push({ kind: include === '-iquote' ? 'quote' : include === '-isystem' ? 'system' : include === '-idirafter' ? 'after' : 'user', uri });
         else unit.forcedInputs.push({ kind: forced === '-imacros' ? 'macros' : 'header', uri });
       } else if (arg === '-o') { const output = args[++n]; if (output) unit.outputUri = resolveBuildUri(invocation.cwdUri, output); else issue('missing-option-value', 'Missing output path'); }

@@ -74,7 +74,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
       const config = vscode.workspace.getConfiguration('dynsight', folder.uri);
       return [folder.uri.toString(), config.get<string[]>('include', []).map(scopePattern), config.get<string[]>('exclude', []).map(scopePattern)];
     });
-    const key = fingerprintBuildInput([files.sort(), scopes, selected]);
+    const key = fingerprintBuildInput([files.sort(), scopes, selected,workspace.observedBuild?.fingerprint]);
     if (key === inputKey) return;
     inputKey = key; const epoch = ++revision;
     workspace.buildPending = !!selected;
@@ -102,17 +102,21 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
         await workspace.setBuildProfile(current);
         if (disposed || epoch !== revision) return;
       }
+      if (!selected) {
+        current=workspace.observedBuild;
+        usable=current ? countUsableCompileCommands(current,files) : 0;
+      }
       const resolved = current?.units.filter(unit => unit.status === 'resolved').length ?? 0;
       const label = current
-        ? `${decodeURIComponent(current.entry.entryUri.split('/').pop()!)} · ${commandSummary(current)}${suggestedDatabase() ? ' · Try compile_commands.json' : ''}`
+        ? `${(selected?'':'Automatic · ')+decodeURIComponent(current.entry.entryUri.split('/').pop()!)} · ${commandSummary(current)}${suggestedDatabase() ? ' · Try compile_commands.json' : ''}`
         : `No build selected · ${entries.length} found${discoveryIssues.length?' · Discovery incomplete':''}`;
       workspace.buildStatus = { label, usable: current ? usable : undefined, reason: current && buildReason(current, usable),
         state: discoveryIssues.length||current && (current.coverage !== 'complete' || current.units.length !== resolved) ? 'partial' : 'ready', candidates: entries.length, resolved, unresolved: (current?.units.length ?? 0) - resolved };
       changed();
     } catch (error) {
       if (disposed || epoch !== revision) return;
-      current = undefined;
-      await workspace.setBuildProfile(undefined).catch(()=>{});
+      current = selected ? undefined : workspace.observedBuild;
+      if (selected) await workspace.setBuildProfile(undefined).catch(()=>{});
       workspace.buildStatus = { label: `Build configuration: ${String(error)}`, state: 'error', candidates: entries.length, resolved: 0, unresolved: 0 }; changed();
     }
   }
@@ -137,7 +141,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
     const candidates = suggestion ? [suggestion, ...entries.filter(entry => entry !== suggestion)] : entries;
     const choices = candidates.map(entry => ({ label: decodeURIComponent(entry.entryUri.split('/').pop()!), description: entry.entryUri, entry,
       detail: entry === suggestion ? 'Suggested because the selected build has no usable C commands. Check that the database matches this checkout.' : undefined }));
-    const choice = await vscode.window.showQuickPick([...choices, { label: 'Choose build entry file…', description: '', entry: undefined }, { label: 'Use basic source analysis', description: 'Clear the selected build configuration', entry: undefined }], { title: 'Select build configuration' });
+    const choice = await vscode.window.showQuickPick([...choices, { label: 'Choose build entry file…', description: '', entry: undefined }, { label: 'Use automatic build configuration', description: 'Clear manual selection and use observed compiler options when available', entry: undefined }], { title: 'Select build configuration' });
     if (!choice || disposed) return;
     let entry = choice.entry;
     if (choice.label === 'Choose build entry file…') {
@@ -162,7 +166,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
     workspace.setBuildInitializer(selected ? () => refresh(false, true) : undefined);
     await context.workspaceState.update(storageKey, selected);
     await selectProfile?.(selected?.rootUri);
-    if (!selected) { await workspace.setBuildProfile(undefined); }
+    if (!selected) { await workspace.setBuildProfile(workspace.observedBuild); }
     await refresh(); await report();
   }
   const watcher = vscode.workspace.createFileSystemWatcher('**/*');

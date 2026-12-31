@@ -17,8 +17,8 @@ function project(t: TestContext) {
     utimesSync(f,time,time);
     return f;
   }
-  function observe(command = 'A', event:BuildRequest['event']='success') {
-    const r = observeBuild({root,cache,command,event,since:time*1000-500,until:time*1000+500});
+  function observe(command = 'A', event:BuildRequest['event']='success', commands:string[]=[]) {
+    const r = observeBuild({root,cache,command,event,commands,since:time*1000-500,until:time*1000+500});
     time += 5;
     return r;
   }
@@ -172,4 +172,207 @@ test('restoring a snapshot with a missing source never activates a stale path',t
   initial();
   rmSync(put('one/main.c'));
   assert.equal(observe('','restore').decision,'retained');
+});
+
+test('observed flags follow the object through an incremental link, a no-op and a restart',t=>{
+  const {put,compile,link,observe} = project(t);
+  compile('one','main','a.h'); compile('one','aux','b.h'); link('one');
+  const flags=(name:string,n:number)=>'arm-none-eabi-gcc -DMODE='+n+' -UUNUSED -Iinc -c '+name+'.c -o build/obj/'+name+'.o';
+  const first=observe('A','success',[flags('main',1),flags('aux',2)]);
+  assert.equal(first.compilation?.length,2);
+  assert.equal(first.compilation?.find(x=>x.source==='one/main.c')?.cwd,'one');
+  put('one/a.h','changed without compilation');
+  compile('one','aux','b.h');link('one');
+  const partial=observe('A','success',[flags('aux',3)]);
+  assert.deepEqual(partial.changedSince,['one/a.h']);
+  assert.deepEqual(partial.rebuilt,['one/aux.c']);
+  for (const r of [partial,observe(),observe('A','restore')]) {
+    assert.deepEqual(r.changedSince,['one/a.h']);
+    for(const x of r.compilation!) assert.ok(x.argv?.includes(x.source==='one/aux.c'?'-DMODE=3':'-DMODE=1'));
+  }
+  compile('one','main','a.h');link('one');
+  const silent=observe();
+  assert.deepEqual(silent.changedSince,[]);
+  assert.equal(silent.compilation?.find(x=>x.source==='one/main.c')?.argv,undefined);
+  assert.ok(silent.compilation?.find(x=>x.source==='one/aux.c')?.argv?.includes('-DMODE=3'));
+});
+
+test('wrong object, invocation conflicts and unrelated console lines never become options',t=>{
+  const {cache,compile,link,observe}=project(t);
+  compile('one','main','a.h');compile('one','aux','b.h');link('one');
+  const r=observe('A','success',['terminal noise should not be stored','gcc -DTEST -c main.c -o build/obj/aux.o',
+    'gcc -DA -c aux.c -o build/obj/aux.o','gcc -DB -c aux.c -o build/obj/aux.o']);
+  assert.equal(r.compilation?.filter(x=>x.argv).length,0);
+  assert.equal(readFileSync(cache,'utf8').includes('terminal noise'),false);
+});
+
+test('a compile database is selected only by matching source, output and directory', t=>{
+  const {put,compile,link,observe}=project(t);
+  const dir=path.dirname(put('one/Makefile'));
+  put('one/build/compile_commands.json',JSON.stringify(['build/obj','other'].map((out,i)=>({
+    directory:dir,file:'main.c',arguments:['gcc','-DTEST='+i,'-c','main.c','-o',out+'/main.o']}))));
+  compile('one','main','a.h');link('one',['main']);
+  const c=observe().compilation?.[0];
+  assert.equal(c?.origin,'database');
+  assert.ok(c?.argv?.includes('-DTEST=0'));
+  put('one/build/obj/main.o','different binary');
+  assert.equal(observe('A','restore').compilation?.[0]?.argv,undefined);
+});
+
+test('live link with explicit relative inputs confirms a target without a map', t=>{
+  const {put,compile,observe}=project(t);
+  compile('one','main','a.h');compile('one','aux','b.h');
+  put('one/build/main.elf');
+  const r=observe('A','success',['gcc -DHELL=1 -c main.c -o build/obj/main.o','gcc build/obj/main.o -o build/main.elf']);
+  assert.deepEqual(r.files,['one/a.h','one/main.c']);
+  assert.equal(r.basis,'link');
+});
+
+
+test('incomplete explicit links including an archive or implicit object do not narrow scope', t=>{
+  const {put,compile,observe}=project(t);
+  compile('one','main','a.h'); compile('one','aux','b.h');
+  put('one/build/libmore.a'); put('one/build/main.elf');
+  const r=observe('A','success',['gcc build/obj/main.o build/libmore.a -o build/main.elf']);
+  assert.equal(r.basis,'inferred');
+  assert.ok(r.files.includes('one/aux.c'));
+});
+
+test('a source saved after object emission is not cleared by the new output or restart', t=>{
+  const {compile,link,put,observe}=project(t);
+  compile('one','main','a.h');link('one',['main']);
+  utimesSync(put('one/main.c','edit while linking'),100000.3,100000.3);
+  const first=observe();
+  assert.deepEqual(first.changedSince,['one/main.c']);
+  assert.deepEqual(observe('','restore').changedSince,['one/main.c']);
+  compile('one','main','a.h');link('one',['main']);
+  assert.deepEqual(observe().changedSince,[]);
+});
+
+test('a changed dependency of a reused object remains pending through unrelated links and restart',t=>{
+  const {initial,compile,link,put,observe}=project(t);
+  initial();
+  put('one/b.h','saved edit');
+  for(let i=0;i<2;i++) {
+    compile('one','main','a.h'); link('one');
+    assert.deepEqual(observe().changedSince,['one/b.h']);
+  }
+  assert.deepEqual(observe('','restore').changedSince,['one/b.h']);
+});
+
+test('a compile database cannot contradict or replace a live terminal invocation',t=>{
+  const {compile,link,put,observe}=project(t);
+  const dir=path.dirname(put('one/Makefile'));
+  put('one/compile_commands.json',JSON.stringify([{directory:dir,file:'main.c',command:'gcc -DOLD=1 -c main.c -o build/obj/main.o'}]));
+  compile('one','main','a.h');link('one',['main']);
+  const r=observe('A','success',['gcc -DNEW=1 -c main.c -o build/obj/main.o']);
+  assert.equal(r.compilation?.[0]?.origin,'terminal');
+  assert.ok(r.compilation?.[0]?.argv?.includes('-DNEW=1'));
+});
+
+test('a suffix alone cannot bind another absolute checkout to a local unit or store sensitive flags',t=>{
+  const {compile,link,observe,cache}=project(t);
+  compile('one','main','a.h');compile('one','aux','b.h');link('one');
+  const r=observe('A','success',['gcc -DTEST -c /foreign/one/main.c -o build/obj/main.o',
+    'gcc -DAPI_TOKEN=sensitive_test -c aux.c -o build/obj/aux.o']);
+  assert.equal(r.compilation?.filter(x=>x.argv).length,0);
+  assert.equal(readFileSync(cache,'utf8').includes('sensitive_test'),false);
+});
+
+test('silent CMake uses matching direct Ninja rules and ignores launcher commands',t=>{
+  const {compile,link,put,observe}=project(t);
+  put('one/build.ninja','build build/obj/main.o: C_COMPILER main.c\n  DEFINES = -DSWITCH=1\n  INCLUDES = -Iinc\n  FLAGS = -O2\n');
+  const rule='rule C_COMPILER\n  command = gcc $DEFINES $INCLUDES $FLAGS -MD -MT $out -MF $DEP_FILE -o $out -c $in\n';
+  put('one/CMakeFiles/rules.ninja',rule);
+  compile('one','main','a.h');link('one',['main']);
+  const first=observe();
+  assert.equal(first.compilation?.[0]?.origin,'ninja');
+  assert.ok(first.compilation?.[0]?.argv?.includes('-DSWITCH=1'));
+  put('one/CMakeFiles/rules.ninja',rule.replace('gcc','wrapper gcc'));
+  compile('one','main','a.h'); link('one',['main']);
+  assert.equal(observe().compilation?.[0]?.argv,undefined);
+});
+
+test('shared header becomes current after the last dependent object is rebuilt separately',t=>{
+  const {compile,link,put,observe}=project(t);
+  compile('one','main','common.h');compile('one','aux','common.h');link('one');observe();
+  put('one/common.h','v2');put('one/build/obj/main.o','main-v2');link('one');
+  assert.deepEqual(observe().changedSince,['one/common.h']);
+  assert.deepEqual(observe('','restore').changedSince,['one/common.h']);
+  put('one/build/obj/aux.o','aux-v2');link('one');
+  const complete=observe();
+  assert.deepEqual(complete.changedSince,[]);
+  assert.ok(complete.builtInputs?.some(([name])=>name==='one/common.h'));
+  assert.deepEqual(observe('','restore').changedSince,[]);
+});
+
+test('reverting a shared header does not verify siblings compiled with different contents',t=>{
+  const {compile,link,put,observe}=project(t);
+  compile('one','main','common.h');compile('one','aux','common.h');link('one');observe();
+  put('one/common.h','v2');put('one/build/obj/aux.o','aux-v2');link('one');
+  assert.deepEqual(observe().changedSince,['one/common.h']);
+  utimesSync(put('one/common.h'),100000,100000);
+  assert.deepEqual(observe().changedSince,['one/common.h']);
+  assert.deepEqual(observe('','restore').changedSince,['one/common.h']);
+  put('one/build/obj/aux.o','aux-orig');link('one');
+  assert.deepEqual(observe().changedSince,[]);
+});
+
+test('a relative command cannot give two sibling units the same options without a unique working directory',t=>{
+  const {compile,put,observe}=project(t);
+  for(const dir of ['left','right'])compile(dir,'main','common.h');
+  put('out/app.elf');
+  put('out/app.map','LOAD left/build/obj/main.o\nLOAD right/build/obj/main.o\nOUTPUT(out/app.elf elf32)\n');
+  const r=observe('A','success',['gcc -DLEFT -c main.c -o build/obj/main.o']);
+  assert.equal(r.compilation?.length,2);
+  assert.equal(r.compilation?.filter(x=>x.argv).length,0);
+});
+
+test('libraries in linker forwarding cannot prove a complete object list',t=>{
+  for(const forwarded of ['--start-group,libmore.a,--end-group', '-lmore', '--library=more']) {
+    const {compile,put,observe}=project(t);
+    compile('one','main','a.h');compile('one','aux','b.h');put('one/build/main.elf');
+    const r=observe('A','success',['gcc build/obj/main.o -Wl,'+forwarded+' -o build/main.elf']);
+    assert.equal(r.basis,'inferred',forwarded);
+    assert.ok(r.files.includes('one/aux.c'));
+  }
+});
+
+test('unavailable input hashes never report a successful disk comparison',t=>{
+  const {compile,link,put,observe}=project(t);
+  compile('one','main','a.h');link('one',['main']);
+  put('one/a.h',' '.repeat(16*1024*1024+1));
+  const captured=observe();
+  assert.equal(captured.decision,'captured');
+  assert.deepEqual(captured.builtInputs,[]);
+  for(const data of [captured,observe(),observe('','restore')]) {
+    assert.equal(data.changedSince,undefined);
+    assert.match(data.reason,/comparison unavailable/);
+  }
+});
+
+test('matching Ninja and compilation database records agree across depfile flags, differing defines stay ambiguous',t=>{
+  const {compile,link,put,observe}=project(t);
+  const dir=path.dirname(put('one/Makefile'));
+  put('one/build.ninja','build build/obj/main.o: C_COMPILER main.c\n  DEFINES = -DSWITCH=1\n  INCLUDES = -Iinc\n  FLAGS = -O2\n');
+  put('one/CMakeFiles/rules.ninja','rule C_COMPILER\n  command = gcc $DEFINES $INCLUDES $FLAGS -MD -MT $out -MF $DEP_FILE -o $out -c $in\n');
+  for(const n of [1,2]) {
+    put('one/compile_commands.json',JSON.stringify([{directory:dir,file:'main.c',
+      arguments:['gcc','-DSWITCH='+n,'-Iinc','-O2','-MD','-MT','build/obj/main.o','-MF','main.d','-o','build/obj/main.o','-c','./main.c']}]));
+    compile('one','main','a.h');link('one',['main']);
+    const u=observe().compilation?.[0];
+    assert.equal(!!u?.argv,n===1);
+  }
+});
+
+test('an old compilation database cannot silently reapply superseded flags on a quiet rebuild',t=>{
+  const {compile,link,put,observe}=project(t);
+  const dir=path.dirname(put('one/Makefile'));
+  const db=()=>put('one/compile_commands.json',JSON.stringify([{directory:dir,file:'main.c',command:'gcc -DOLD -c main.c -o build/obj/main.o'}]));
+  db();compile('one','main','a.h');link('one',['main']);
+  assert.equal(observe('A','success',['gcc -DACTUAL -c main.c -o build/obj/main.o']).compilation?.[0]?.origin,'terminal');
+  compile('one','main','a.h');link('one',['main']);
+  assert.equal(observe().compilation?.[0]?.argv,undefined);
+  db();compile('one','main','a.h');link('one',['main']);
+  assert.equal(observe().compilation?.[0]?.origin,'database');
 });
