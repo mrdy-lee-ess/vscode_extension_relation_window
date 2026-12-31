@@ -939,7 +939,7 @@ test('a callback settings change does not drop a creation queued while hidden', 
   try {
     workspace.setForeground(true);
     await bounded(reading.promise);
-    await workspace.reconciling;
+    await bounded(workspace.reconciling);
   } finally { release.resolve(); }
   await bounded(workspace.whenIdle());
   assert.equal(workspace.analyzeCallbacks, false);
@@ -2321,6 +2321,127 @@ test('metadata scope reports the workspace version when leaving observed inputs 
   assert.equal(workspace.diagnostics.index.cache.state, 'blocked');
   assert.equal(workspace.diagnostics.index.cache.savedVersion, 34);
   assert.equal(workspace.sourceFiles.size, 0);
+});
+
+test('a blocked workspace reports the saved version of the selected MAP scope in both directions', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-blocked-map-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('main.c'), uri('extra.c')], inputs = new Map([[lookup.projectUri, new Set(['main.c'])]]);
+  const first = fixture(t, files, { storage }).workspace;
+  await first.ready;
+  const file = path.join(storage, 'analysis-cache', 'manifest.json');
+  const base = JSON.parse(await readFile(file, 'utf8'));
+  await first.applyInputs(inputs);
+  await bounded(first.whenIdle());
+  await first.dispose();
+  const observed = path.join(storage, 'analysis-cache', 'observed', 'manifest.json');
+  const original = await readFile(observed, 'utf8');
+  assert.equal(JSON.parse(original).analysisVersion, base.analysisVersion);
+  const legacy = JSON.stringify({ ...base, analysisVersion: 34 });
+  await writeFile(file, legacy);
+
+  const { workspace } = fixture(t, files, { storage });
+  await workspace.ready;
+  assert.equal(workspace.diagnostics.index.cache.savedVersion, 34);
+  workspace.setForeground(false);
+  await bounded(workspace.applyInputs(inputs));
+  assert.equal(workspace.diagnostics.index.cache.savedVersion, base.analysisVersion);
+  assert.equal(workspace.diagnostics.index.cache.state, 'blocked');
+  assert.doesNotMatch(workspace.status, /34 →/);
+  assert.equal(workspace.diagnostics.index.cache.reason, undefined);
+  await bounded(workspace.applyInputs(new Map()));
+  assert.equal(workspace.diagnostics.index.cache.savedVersion, 34);
+  assert.match(workspace.status, /34 →/);
+  assert.equal(workspace.diagnostics.index.sourceParses, 0);
+  assert.equal(await readFile(file, 'utf8'), legacy);
+  assert.equal(await readFile(observed, 'utf8'), original);
+});
+
+test('Skip Inactive retains a new file whose first analysis reply is pending', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-pending-create-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('main.c')], late = uri('late.c');
+  const { workspace, adapter, created, configuration } = fixture(t, files, { storage,
+    sources: new Map([[late.toString(), 'void late_change(void){}\n#if 0\nvoid disabled(void){}\n#endif\n']]) });
+  await workspace.ready;
+  const entered = deferred(), release = deferred(), request = workspace.request.bind(workspace);
+  workspace.request = message => {
+    const reply = request(message);
+    if (message.uri !== late.toString() || !message.text) return reply;
+    workspace.request = request;
+    return { ...reply, promise: reply.promise.then(async result => {
+      entered.resolve();
+      await release.promise;
+      return result;
+    }) };
+  };
+  files.push(late);
+  created.fire(late);
+  await bounded(entered.promise);
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'skipInactive' ? false : fallback });
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.skipInactive' });
+  release.resolve();
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.sourceFiles.size, 2);
+  assert.equal(workspace.index.symbolsNamed('late_change').length, 1);
+  assert.equal(workspace.index.symbolsNamed('disabled').length, 1);
+  const saved = JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8'));
+  assert.equal(saved.entries.length, 2);
+});
+
+test('deleting the last rejected watcher file clears the limit without a scan or relation update', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-watcher-recovery-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('a.c'), uri('b.c')], extra = uri('extra.c'), other = uri('other.c');
+  const { workspace, adapter, created, deleted, changed } = fixture(t, files, { storage, metadataBytes: 2200 });
+  await workspace.ready;
+  const before = workspace.diagnostics.index;
+  let scans = 0;
+  adapter.findFiles = async () => { scans++; return files; };
+  files.push(extra, other);
+  created.fire(extra);
+  created.fire(other);
+  await bounded(workspace.whenIdle());
+  changed.fire(extra);
+  await bounded(workspace.whenIdle());
+  files.pop();
+  deleted.fire(other);
+  assert.equal(workspace.diagnostics.index.fileLimitReached, true);
+  assert.equal(workspace.diagnostics.index.cache.state, 'blocked');
+  files.pop();
+  deleted.fire(extra);
+  await bounded(workspace.whenIdle());
+  const after = workspace.diagnostics.index;
+  assert.equal(after.fileLimitReached, false);
+  assert.equal(workspace.status, 'Index ready');
+  assert.equal(after.cache.state, 'updated');
+  assert.equal(after.sourceParses, before.sourceParses);
+  assert.equal(after.relationPasses, before.relationPasses);
+  assert.equal(scans, 0);
+});
+
+for (const scenario of ['missed delete', 'still over', 'too many notifications']) test('Skip Inactive rechecks a watcher overflow after ' + scenario, async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-watcher-overflow-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('a.c'), uri('b.c')], removed = scenario !== 'still over';
+  const { workspace, adapter, created, deleted, configuration } = fixture(t, files, { storage, metadataBytes: 2200 });
+  await workspace.ready;
+  const file = path.join(storage, 'analysis-cache', 'manifest.json'), original = await readFile(file, 'utf8');
+  const extras = scenario === 'too many notifications' ? [uri('x.c'), uri('y.c'), uri('z.c')] : [uri('extra.c')];
+  files.push(...extras);
+  for (const extra of extras) created.fire(extra);
+  await bounded(workspace.whenIdle());
+  if (removed) files.splice(2);
+  if (scenario === 'too many notifications') for (const extra of extras) deleted.fire(extra);
+  assert.equal(workspace.diagnostics.index.fileLimitReached, true);
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'skipInactive' ? false : fallback });
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.skipInactive' });
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.fileLimitReached, !removed);
+  assert.equal(workspace.diagnostics.index.rebuildRequired, removed ? undefined : 'source-limit');
+  assert.equal(workspace.sourceFiles.size, removed ? 2 : 0);
+  if (removed) assert.equal(workspace.diagnostics.index.cache.saved, 2);
+  else assert.equal(await readFile(file, 'utf8'), original);
 });
 
 for (const shrink of [false, true]) test('metadata scope keeps temporary navigation on Skip Inactive changes, shrink=' + shrink, async t => {

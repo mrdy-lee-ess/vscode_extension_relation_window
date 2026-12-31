@@ -258,7 +258,9 @@ export class WorkspaceIndex implements vscode.Disposable {
   private versions = new Map<string, number>();
   private sourceSequence = 0;
   private readonly reservedFiles: SourceInventory;
-  private fileLimitReached = false;
+  private readonly rejectedFiles: SourceInventory;
+  private inventoryIncomplete = false;
+  private get fileLimitReached() { return this.inventoryIncomplete || this.rejectedFiles.size > 0; }
   private disposables: vscode.Disposable[] = [];
   private serial = 0;
   private epoch = 0;
@@ -602,6 +604,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   constructor(private extensionPath: string, private storagePath?: string, foreground = true, private resolveEngine?: (signal: AbortSignal) => Promise<string>,
     private readonly metadataBytes = maxIndexMetadataBytes) {
     this.reservedFiles = new SourceInventory(metadataBytes);
+    this.rejectedFiles = new SourceInventory(metadataBytes);
     if (storagePath) this.restoreLegacyPolicy(path.join(storagePath, 'analysis-cache'));
     this.restorePendingRelations();
     if (!foreground) this.setForeground(false);
@@ -741,7 +744,8 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
       if (limited) break;
     }
-    this.fileLimitReached = limited;
+    this.inventoryIncomplete = limited;
+    this.rejectedFiles.clear();
     // Discovery order can change between VS Code sessions. An identical inventory
     // must keep its published traversal order, including files that need reparsing.
     const uris = !this.fileLimitReached && publishedOrder?.length === seen.size && publishedOrder.every(key => seen.has(key))
@@ -931,7 +935,18 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.scopes.clear();
     this.manualRebuild = undefined;
     this.cancelCacheSave();
-    if (rediscover && this.cacheBlocked && !this.initializing) this.removeOutsideScope();
+    if (rediscover && this.cacheBlocked && !this.initializing) {
+      this.removeOutsideScope();
+      // MAP selection can switch manifests while a rejected cache still requires a manual rebuild.
+      if (this.cacheBlocked === 'saved-index' && !this.workerError && !this.disposed) {
+        return this.runIndexWork(async () => {
+          try { await this.initCache(); }
+          catch (error) {
+            if (!this.disposed && this.cacheBlocked === 'saved-index' && !this.workerError) this.blockRebuild(error);
+          }
+        });
+      }
+    }
     if (rediscover && this.storagePath && (this.fileLimitReached || this.temporaryIndex) && !this.initializing && (!this.cacheBlocked || this.cacheBlocked === 'source-limit'))
       return this.reindex('configuration').catch(() => { /* The rebuild reports its own error. */ });
     if (this.initializing) {
@@ -947,6 +962,9 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (this.initializing) await this.ready;
     if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
     if (this.disposed || this.cacheBlocked) return;
+    // A watcher may have refused a file that has since disappeared. Only a
+    // fresh scan can tell whether a normal session is still over its limit.
+    rediscover ||= this.fileLimitReached && !this.temporaryIndex;
     this.cancelActiveAnalysis();
     this.releaseRelationDelay();
     const epoch = this.advanceEpoch();
@@ -954,7 +972,8 @@ export class WorkspaceIndex implements vscode.Disposable {
     const reconciling = (async () => {
       try {
         this.removeOutsideScope();
-        const { uris } = rediscover || this.failures.size ? await this.discover() : { uris: [...this.sourceIndex.files.keys()].map(uri => vscode.Uri.parse(uri)) };
+        // The previous epoch may still have been waiting for a new file's first result.
+        const { uris } = rediscover || this.failures.size ? await this.discover() : { uris: [...this.reservedFiles].map(uri => vscode.Uri.parse(uri)) };
         if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         if (this.disposed || epoch !== this.epoch) return;
         if (rediscover && this.buildInitializer && !this.fileLimitReached) {
@@ -967,7 +986,14 @@ export class WorkspaceIndex implements vscode.Disposable {
         for (const key of this.reservedFiles) if (!active.has(key)) this.remove(vscode.Uri.parse(key));
         for (const key of this.failures.keys()) if (key !== 'derived' && key !== 'worker' && !active.has(key)) this.failures.delete(key);
         this.advanceRevision();
-        for (const uri of uris) { if (this.disposed || epoch !== this.epoch) return; this.deleted.delete(uri.toString()); await this.enqueue(uri); }
+        for (const uri of uris) {
+          if (this.disposed || epoch !== this.epoch) return;
+          const key = uri.toString();
+          // The deferred queue replays its latest event in the new epoch.
+          if (this.deferredSources.has(key)) continue;
+          this.deleted.delete(key);
+          await this.enqueue(uri);
+        }
         if (this.disposed || epoch !== this.epoch) return;
         this.indexing = false; await this.derive();
       } catch (error) { if (epoch === this.epoch) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = `Index error: ${String(error)}. Run Rebuild Index.`; } }
@@ -1042,7 +1068,9 @@ export class WorkspaceIndex implements vscode.Disposable {
       const queued = this.timers.delete(key) || this.deferredSources.has(key);
       this.deferredSources.delete(key); this.pendingEdits.delete(key);
       this.versions.delete(key); this.deleted.delete(key);
-      if (queued && this.analysisRunnable && !this.timers.size && !this.deferredSources.size &&
+      const recovered = this.rejectedFiles.delete(key) && !this.fileLimitReached;
+      if (recovered) { this.status = this.completedStatus(); this.changed.fire(); }
+      if ((queued || recovered) && this.analysisRunnable && !this.timers.size && !this.deferredSources.size &&
           (this.revision !== this.derivedRevision || this.storagePath && this.savedRevision !== this.revision))
         void this.derive();
       return;
@@ -1116,11 +1144,18 @@ export class WorkspaceIndex implements vscode.Disposable {
     // Reserve before IO so simultaneous new files cannot exceed the limit.
     if (!this.reservedFiles.reserve(key)) {
       this.pendingEdits.delete(key);
-      this.fileLimitReached = true;
+      // Keep refused watcher paths instead of their versions. If even this
+      // bounded list fills up, only a fresh discovery can clear the warning.
+      this.versions.delete(key);
+      if (!this.inventoryIncomplete && !this.rejectedFiles.reserve(key)) {
+        this.inventoryIncomplete = true;
+        this.rejectedFiles.clear();
+      }
       if (!this.indexing) this.status = this.completedStatus();
       this.changed.fire();
       return this.derive();
     }
+    this.rejectedFiles.delete(key);
     const job = this.analyze(uri, changedAt, notifyOnChange);
     this.jobs.add(job);
     void job.finally(() => { this.jobs.delete(job); if (!this.indexing && !this.jobs.size && !this.timers.size) void this.derive(); });

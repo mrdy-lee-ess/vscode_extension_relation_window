@@ -10,6 +10,8 @@ export class SourceInventory {
 
   constructor(private readonly limit = maxIndexMetadataBytes) {}
 
+  get size() { return this.paths.size; }
+
   has(uri: string) { return this.paths.has(uri); }
 
   reserve(uri: string) {
@@ -22,7 +24,9 @@ export class SourceInventory {
   }
 
   delete(uri: string) {
-    if (this.paths.delete(uri)) this.bytes -= bookkeepingBytes + Buffer.byteLength(uri);
+    if (!this.paths.delete(uri)) return false;
+    this.bytes -= bookkeepingBytes + Buffer.byteLength(uri);
+    return true;
   }
 
   clear() {
