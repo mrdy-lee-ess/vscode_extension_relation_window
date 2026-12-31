@@ -38,7 +38,7 @@ export interface BuildProfile {
   relevantEnvironment: string[]; issues: BuildIssue[];
 }
 export interface BuildEpoch { profileId: string; fingerprint: string; contextRevision: number; sourceRevision: number }
-export interface BuildSourceScope { rootUri: string; include: string[]; exclude: string[]; nocase?: boolean }
+export interface BuildSourceScope { rootUri: string; files?:string[]; include: string[]; exclude: string[]; nocase?: boolean }
 // Standard embedded GCC specs leave driver defaults unknown. Any other gap
 // (including a missing response file) can change the explicit options themselves.
 export function canUseCompileOptions(unit: CompileUnitContext): boolean {

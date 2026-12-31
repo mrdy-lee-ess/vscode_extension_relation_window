@@ -145,3 +145,31 @@ test('a no-op after a rapid header edit retains actual inputs and reports on-dis
   put('one/a.h');
   assert.deepEqual(observe().changedSince,[]);
 });
+
+test('only the byte-identical local member of a linked archive supplements the compiler inputs', t=>{
+  const {compile,put,observe}=project(t);
+  compile('one','main','a.h');
+  put('one/lib.c'); put('one/lib.o','body');put('one/lib.d','lib.o: lib.c');
+  put('one/wrong.o','unrelated');put('one/wrong.d','wrong.o: wrong.c');put('one/wrong.c');
+  const member=(name:string)=> (name+'/').padEnd(16)+'0'.padEnd(32)+'4'.padEnd(10)+'`\nbody';
+  put('one/lib.a','!<arch>\n'+member('lib.o')+member('wrong.o'));
+  put('one/build/app.elf','exe');
+  put('one/build/app.map','lib.a(lib.o)\nlib.a(wrong.o)\nLOAD build/obj/main.o\nLOAD lib.a\nOUTPUT(build/app.elf elf32)\n');
+  const hit=observe();
+  assert.deepEqual(hit.files,['one/a.h','one/main.c']);
+  assert.deepEqual(hit.libraryFiles,['one/lib.c']);
+  assert.deepEqual(observe('','restore').libraryFiles,hit.libraryFiles);
+});
+
+test('the first MAP with a missing C dependency must not claim a complete target',t=>{
+  const {put,compile,observe,link}=project(t);
+  compile('one','main','a.h');
+  put('one/build/obj/aux.o'); put('one/aux.c'); link('one');
+  assert.equal(observe().decision,'candidate');
+});
+test('restoring a snapshot with a missing source never activates a stale path',t=>{
+  const {put,observe,initial}=project(t);
+  initial();
+  rmSync(put('one/main.c'));
+  assert.equal(observe('','restore').decision,'retained');
+});

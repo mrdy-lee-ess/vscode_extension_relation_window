@@ -1058,3 +1058,30 @@ test('a trailing comment on an empty macro preserves the next directive and its 
     assert.ok(expanded.references.some(ref => ref.kind === 'call' && ref.name === 'target'));
   }
 });
+
+test('a unique token-pasted signature anchors the generated name at its invocation and retains body calls', () => {
+  const source = ['#define TASK(arg) static void worker_##arg(void)', 'void send(void){}',
+    'TASK(rx) { send(); }', 'TASK(tx) { send(); }'].join('\n');
+  const index = project({ 'main.c': source });
+  for (const [name, line] of [['worker_rx', 2], ['worker_tx', 3]] as const) {
+    const [symbol] = index.symbolsNamed(name);
+    assert.equal(symbol?.location.line, line);
+    assert.deepEqual(calls(index, name).map(g => g.name), ['send']);
+  }
+  const uncertain = project({ 'other.c': '#if X\n#define JOB(x) void a_##x(void)\n#else\n#define JOB(x) void b_##x(void)\n#endif\nJOB(t){}' });
+  assert.equal(uncertain.symbols().filter(s => /^(a|b)_t$/.test(s.name)).length, 0);
+});
+
+test('static array macros can retain their declarator when all alignment and length choices agree on the name and type',()=>{
+  const make=(right:string)=>project({'pool.c':[
+    '#if PAD', '#define BUF(v, n) ALIGN(8) word v[SIZE(n)]', '#else', '#define BUF(v, n) '+right,
+    '#endif','#define AREA(v, n) BUF(v,n)', 'static AREA(pool, 32);','void run(void){ use(pool); }'
+  ].join('\n')});
+  const index=make('word v[n]');
+  const [symbol]=index.symbolsNamed('pool');
+  assert.equal(symbol?.location.line,6);
+  assert.equal(symbol?.kind,'variable');
+  assert.equal(index.relations(symbol.id,'references')[0]?.name,'run');
+  for (const declaration of ['word other[n]', 'other v[n]', 'word v(void)'])
+    assert.ok(!make(declaration).symbolsNamed('pool').some(s=>s.kind==='variable' && s.definition));
+});

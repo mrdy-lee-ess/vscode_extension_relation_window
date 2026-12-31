@@ -1,17 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { linkedObjects } from './build-archive';
 import { scanBuildInputs, type InputWindow, type ObservedInputs } from './build-input-discovery';
 
 export type BuildRequest = InputWindow & {
   event: 'success' | 'restore' | 'files'; command?: string; cache?: string;
 };
-type Summary = Omit<ObservedInputs,'units'|'matched'>;
+type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]};
 type Snapshot = Summary & {
   target: string; basis:'map'|'inferred'; fingerprint:string; objects:string[]; hashes?:string[]; saved:number;
 };
 type History = { active:string; records:Snapshot[]; commands:Record<string,string> };
-type Target = { file:string; objects:Set<string>; basis:Snapshot['basis']; missing?:boolean };
+type Target = { file:string; objects:Set<string>; basis:Snapshot['basis']; missing?:boolean; libraries?:Set<string> };
 export type BuildObservation = Summary & {
   decision:'captured'|'retained'|'reused'|'restored'|'candidate'; target?:string;
   basis?:Snapshot['basis']; saved?:number; reason:string; changedSince?:string[];
@@ -57,7 +58,8 @@ function mappedTarget(root:string, map:string, artifacts:Map<string,number>):Tar
     if (artifacts.has(object)) objects.add(object);
     else if (object.startsWith(root+path.sep)) missing=true;
   }
-  return {file,objects,basis:'map',missing};
+  const libraries=linkedObjects(text,path.resolve(dir,path.relative(path.dirname(declared),'.')),artifacts);
+  return {file,objects,basis:'map',missing,libraries};
 }
 function view(record:Snapshot|undefined, decision:BuildObservation['decision'],reason:string):BuildObservation {
   if (!record) return {...empty,decision:'candidate',reason};
@@ -94,8 +96,9 @@ export function observeBuild(request:BuildRequest):BuildObservation {
   const alias = request.command && history.commands[request.command];
   const known = request.event==='restore' ? last : alias ? find(alias) : undefined;
   let selected:Target|undefined, reuse:Snapshot|undefined, reason='', fingerprint='';
-  let local:ReadonlySet<string>=new Set();
-  const observed = scanBuildInputs(request, (artifacts,files) => {
+  let local:ReadonlySet<string>=new Set(), nonC:ReadonlySet<string>=new Set();
+  const observed = scanBuildInputs(request, (artifacts,files,other) => {
+    nonC=other;
     local=files;
     if (request.event==='files') return;
     const changed = [...artifacts].filter(([,mtime])=>request.event==='success' && fresh(mtime)).map(([f])=>f);
@@ -129,7 +132,7 @@ export function observeBuild(request:BuildRequest):BuildObservation {
     if (options.length===1) {
       selected=options[0];
       if (statSync(selected.file).size<=128*1024*1024) fingerprint=digest(readFileSync(selected.file));
-      return selected.objects;
+      return new Set([...selected.objects,...selected.libraries ?? []]);
     }
     if (options.length>1) reason='Multiple outputs changed';
     else if (changed.length) reason='Cannot bind changed artifacts to one output';
@@ -143,16 +146,28 @@ export function observeBuild(request:BuildRequest):BuildObservation {
     if (!last && request.event==='success' && changed.length && !options.length) return;
     return new Set();
   });
-  const {units,matched,...summary}=observed;
+  const {units,matched,...base}=observed;
+  const summary:Summary=base;
+  if (selected?.libraries?.size) {
+    const direct=new Set(units.filter(unit=>selected!.objects.has(path.join(root,unit.object)))
+      .flatMap(unit=>[unit.source,...unit.headers]));
+    const additional=summary.files.filter(name=>!direct.has(name));
+    if (additional.length) {
+      summary.libraryFiles=additional;
+      summary.files=summary.files.filter(name=>direct.has(name));
+    }
+  }
   if (request.event==='files') return {...summary, decision:'candidate',reason:'Exit status unknown'};
   if (reuse) {
+    const inputs=[...reuse.files,...reuse.libraryFiles ?? []];
+    if (inputs.some(name=>!local.has(path.join(root,name)))) return retain('Saved input missing or no longer local');
     const restore = request.event==='restore';
     if (!restore) {
       history.active=reuse.target;
       save(request.cache,history);
     }
-    const hashes = fingerprints(root,reuse.files,local);
-    const changedSince = hashes && reuse.hashes ? reuse.files.filter((_,i)=>hashes[i]!==reuse!.hashes![i]) : undefined;
+    const hashes = fingerprints(root,inputs,local);
+    const changedSince = hashes && reuse.hashes ? inputs.filter((_,i)=>hashes[i]!==reuse!.hashes![i]) : undefined;
     const info = view(reuse,restore ? 'restored' : 'reused',
       changedSince===undefined ? 'Output verified · disk comparison unavailable' :
       changedSince.length ? 'Output unchanged · disk contents differ from last observation' :
@@ -162,11 +177,18 @@ export function observeBuild(request:BuildRequest):BuildObservation {
   if (!selected) return last ? retain(reason) : {...summary,decision:'candidate',reason};
   const target=relative(selected.file), previous=find(target);
   const missing = previous?.objects.some(name=>selected!.objects.has(path.join(root,name)) && !matched.includes(name));
-  if (selected.missing || missing || !fingerprint || !matched.length || !summary.files.length || summary.unresolved || summary.blocked) {
+  // A previous list can detect a disappearing .d, but the first link needs an independent check too.
+  const found=new Set(matched), sources=new Set([...local].filter(f=>f.endsWith('.c')).map(f=>path.parse(f).name));
+  const incomplete=[...selected.objects].some(object=>{
+    if (found.has(relative(object))) return false;
+    const stem=path.parse(object).name;
+    return !/\.(s|asm|cc|cpp|cxx)$/i.test(stem) && (!nonC.has(stem) || sources.has(stem));
+  });
+  if (incomplete || selected.missing || missing || !fingerprint || !matched.length || !summary.files.length || summary.unresolved || summary.blocked) {
     if (last) return retain('Incomplete dependency evidence');
     return {...summary,decision:'candidate',reason:'Incomplete dependency evidence'};
   }
-  const record:Snapshot = {...summary,target,objects:matched,hashes:fingerprints(root,summary.files,local),basis:selected.basis,fingerprint,saved:request.until};
+  const record:Snapshot = {...summary,target,objects:matched,hashes:fingerprints(root,[...summary.files,...summary.libraryFiles ?? []],local),basis:selected.basis,fingerprint,saved:request.until};
   history.active=target;
   history.records=[record,...history.records.filter(r=>r.target!==target)].slice(0,32);
   if (request.command) history.commands[request.command]=target;

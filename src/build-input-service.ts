@@ -8,6 +8,7 @@ import { configured } from './analysis-policy';
 import { auditScope } from './build-input-audit';
 import { splitBuildWords } from './build-context';
 import type { BuildRequest, BuildObservation } from './build-input-history';
+import type { registerBuildIndex } from './build-index-service';
 import type { WorkspaceIndex } from './workspace';
 
 type Observation = BuildObservation & {
@@ -24,7 +25,7 @@ function commandId(cwd:string|undefined, command:string|string[]|undefined) {
   return args?.length ? hash([cwd,args]) : undefined;
 }
 
-export function registerBuildInputs(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
+export function registerBuildInputs(context: vscode.ExtensionContext, workspace: WorkspaceIndex, scope?: ReturnType<typeof registerBuildIndex>) {
   const sessions = new Map<string, Session>(), results = new Map<string, Observation>();
   const shells = new WeakMap<vscode.Terminal,vscode.TerminalShellExecution>();
   let activated = Date.now();
@@ -55,8 +56,10 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     const worker = s.worker = new Worker(path.join(context.extensionPath,'dist','analysis-worker.cjs'), {
       workerData: {buildInputs:options}, resourceLimits:{maxOldGenerationSizeMb:192}
     });
+    let update: Promise<void>|undefined;
     worker.on('message', (data: BuildObservation) => {
       if (s.worker !== worker) return;
+      update=scope?.update(s.folder,data);
       const current=results.get(key);
       if (current && current.until>=until && current.status.startsWith('Command failed')) {
         // A fast subsequent failure may finish before the preceding successful scan.
@@ -74,7 +77,10 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       } else results.set(key,{ ...data, since, until, status });
     });
     worker.on('error', () => { if (s.worker === worker) mark('Dependency scan incomplete'); });
-    worker.on('exit', () => { if (s.worker === worker) s.worker = undefined; });
+    return new Promise<void>(resolve=>worker.on('exit', () => {
+      if (s.worker === worker) s.worker = undefined;
+      resolve(update);
+    }));
   }
 
   function start(key: object, folder: vscode.WorkspaceFolder | undefined, task = false, command?:string) {
@@ -134,15 +140,20 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     }
     sessions.clear();
     results.clear();
+    scope?.reset();
   }
 
   async function report() {
     const lines = ['Dynsight · Observed C build inputs',
       'Last successful observation per target. Inferred and partial results require confirmation.',
-      'No proof of final linkage, active target or runtime execution. The search index is unchanged.',''];
+      'Open Manage Build Index to select the scope. No proof of runtime execution or final linkage.',''];
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       const r = results.get(folder.uri.toString());
       lines.push(folder.name);
+      if (scope) {
+        lines.push('  '+scope.describe(folder));
+        for (const name of scope.choices(folder).additions ?? []) lines.push('  Local selection · '+name);
+      }
       if (!r) { lines.push('  No observed C dependencies yet.',''); continue; }
       const sourceCount = r.files.filter(f => f.endsWith('.c')).length;
       lines.push('  ' + r.status + ' · ' + new Date(r.until).toISOString(),
@@ -161,6 +172,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         lines.push('  Observed but outside the current index ' + audit.missing.length);
       }
       for (const file of r.files) lines.push(file);
+      if (r.libraryFiles?.length) lines.push('  Extra paths from verified local archive members · '+r.libraryFiles.length,...r.libraryFiles);
       lines.push('');
     }
     const doc = await vscode.workspace.openTextDocument({language:'plaintext', content:lines.join('\n')});
@@ -169,7 +181,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
 
   function restore(folder:vscode.WorkspaceFolder) {
     const s = session(folder);
-    if (s) inspect(s,Date.now(),'Restore');
+    if (s) return inspect(s,Date.now(),'Restore');
   }
   const watchers = new Map<string,vscode.FileSystemWatcher>();
   function watch(folder: vscode.WorkspaceFolder) {
@@ -178,9 +190,10 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     watchers.set(folder.uri.toString(),watcher);
     watcher.onDidChange(changed);
     watcher.onDidCreate(changed);
-    restore(folder);
+    return restore(folder);
   }
-  vscode.workspace.workspaceFolders?.forEach(watch);
+  const initial = vscode.workspace.workspaceFolders?.map(watch) ?? [];
+  if (scope) workspace.inputStartup = Promise.all(initial).then(()=>scope.apply());
   context.subscriptions.push(
     vscode.tasks.onDidStartTask(e => {
       const scope = e.execution.task.scope;

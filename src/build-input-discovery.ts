@@ -106,7 +106,7 @@ function resolveRule(rule: Rule, output: string, local: Set<string>, byName: Map
 }
 
 // Called in a short-lived analysis worker. Never open any path supplied by a dependency record.
-export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<string,number>, local: ReadonlySet<string>) => Set<string> | undefined) {
+export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<string,number>, local: ReadonlySet<string>, other: ReadonlySet<string>) => Set<string> | undefined) {
   const root = path.resolve(window.root), real = realpathSync(root);
   const local = new Set<string>(), byName = new Map<string,string[]>(), objects = new Map<string,string[]>();
   const files = new Set<string>(), external = new Set<string>(), blocked = new Set<string>();
@@ -116,7 +116,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
   const relativeName = (file: string) => path.relative(root,file).split(path.sep).join('/');
   const rules: Rule[] = [];
   let unresolved = 0, remapped = 0, entries = 0, bytes = 0;
-  const artifacts = new Map<string,number>();
+  const artifacts = new Map<string,number>(), other = new Set<string>();
   const pending = [root];
   while (pending.length) {
     const dir = pending.pop()!;
@@ -131,8 +131,9 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
         continue;
       }
       if (!entry.isFile()) continue;
+      if (/\.(s|asm|cc|cpp|cxx)$/i.test(entry.name)) { other.add(path.parse(entry.name).name); continue; }
       if (/\.[ch]$/.test(entry.name)) { local.add(file); add(byName,entry.name,file); continue; }
-      if (entry.name !== '.ninja_deps' && !/\.(?:o|obj|d|elf|map|axf|out)$/i.test(entry.name) &&
+      if (entry.name !== '.ninja_deps' && !/\.(?:o|obj|d|elf|map|axf|out|a)$/i.test(entry.name) &&
           (!select || path.extname(entry.name))) continue;
       if (window.exclude?.length && !metadata.matches(relativeName(file))) continue;
       try { artifacts.set(file,statSync(file).mtimeMs); }
@@ -140,7 +141,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
     }
   }
 
-  const selection = select?.(artifacts,local);
+  const selection = select?.(artifacts,local,other);
   const inWindow = (mtime:number) => mtime >= window.since && mtime < window.until + 1;
   for (const [file,mtime] of artifacts) {
     if (selection ? !selection.has(file) : !inWindow(mtime)) continue;

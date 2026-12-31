@@ -6,6 +6,7 @@ export interface CToken {
   invocation?: Location;
   hidden?: string[];
   unexpanded?: boolean;
+  pasted?: boolean;
   directive?: boolean;
   choiceOperand?: boolean;
 }

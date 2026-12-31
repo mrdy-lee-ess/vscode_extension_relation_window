@@ -56,7 +56,10 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     for (const key of ['total', 'completed', 'remaining', 'failures', 'candidates', 'notFound', 'contextLimited', 'excluded'] as const) activity[key] = value[key] ?? 0;
     activity.cacheHits = value.cached;
   }
-  const eligible = (uri: string) => workspace.eligible(vscode.Uri.parse(uri));
+  const eligible = (uri: string) => {
+    const file = vscode.Uri.parse(uri);
+    return workspace.eligible(file) && (workspace.shareable?.(file) ?? true);
+  };
   function expandsAiScope(snapshot: CopilotSnapshot) {
     if (context.workspaceState.get<boolean>(sharedScopeKey)) return false;
     const previous = new Map<string, ReturnType<typeof previousAiScope>>();

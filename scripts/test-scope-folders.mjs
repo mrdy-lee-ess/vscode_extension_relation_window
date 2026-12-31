@@ -12,6 +12,7 @@ try {
     await mkdir(path.join(root, '.vscode'), { recursive: true });
     await mkdir(path.join(root, 'App'));
     await writeFile(path.join(root, 'App', 'main.c'), 'void scope_test(void) {}');
+    await writeFile(path.join(root, 'App', 'alternate.c'), 'void scope_test(void) {}');
     const nested = path.join(root, 'sub', 'App');
     await mkdir(path.join(nested, 'Generated'), { recursive: true });
     await writeFile(path.join(nested, 'nested.h'), '#define NESTED 1');

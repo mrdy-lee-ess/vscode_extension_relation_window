@@ -422,7 +422,7 @@ export class MacroExpander {
         const text = left.text + right.text;
         const pasted = tokenizeC(text, () => invocation.location);
         if (text && (pasted.length !== 1 || pasted[0].text !== text)) this.issues.add(`Macro ${macro.name}: invalid token paste ${text}`);
-        result.splice(i - 1, 3, { ...invocation, text }); i -= 1;
+        result.splice(i - 1, 3, { ...invocation, text, pasted: true }); i -= 1;
       }
       return { tokens: result.filter(t => t.text !== '').map(token => ({ ...token,
         invocation: invocation.invocation ?? invocation.location,
