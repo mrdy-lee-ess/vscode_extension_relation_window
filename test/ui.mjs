@@ -1869,8 +1869,25 @@ try {
   await diagnosticDialog.getByRole('button', { name:'Review excluded folders…' }).click();
   assert.equal(await diagnosticDialog.isVisible(),false);
   assert.ok(await page.evaluate(()=>window.sent.some(message=>message.type==='reviewExclusions')));
+  const oversized = { ...diagnostics, index: { ...diagnostics.index, basicReady:false, fileLimitReached:true,
+    rebuildRequired:'source-limit', basicWaitReason:'source-limit', metadataLimitBytes:32*MiB,
+    cache:{state:'blocked',reason:'source-metadata-limit',version:38,savedVersion:34,restored:0,saved:0} } };
+  await configure({ diagnostics:oversized });
+  const reviewScope = page.getByRole('button', {name:'Review exclusions',exact:true});
+  assert.ok(await reviewScope.isVisible());
+  await page.evaluate(()=>{ window.sent.length=0; });
+  await reviewScope.click();
+  assert.ok(await page.evaluate(()=>window.sent.some(message=>message.type==='reviewExclusions')));
+  await page.getByRole('button',{name:'Diagnostics',exact:true}).click();
+  assert.match(await diagnosticDialog.textContent(), /32 MiB.*[Cc]ache.*[Ee]xclude/);
+  assert.match(await diagnosticDialog.textContent(), /Analysis v38 \/ saved v34/);
+  assert.equal(await diagnosticDialog.getByRole('button',{name:'Review excluded folders…'}).count(),1);
+  await diagnosticDialog.getByRole('button',{name:'Index without saving'}).click();
+  assert.ok(await page.evaluate(()=>window.sent.some(message=>message.type==='indexPartial')));
+  assert.equal(await diagnosticDialog.isVisible(),false);
   await configure({diagnostics});
   await page.getByRole('button',{name:'Diagnostics',exact:true}).click();
+  assert.doesNotMatch(await diagnosticDialog.textContent(), /Index without saving|source metadata limit/);
   assert.doesNotMatch(await diagnosticDialog.textContent(), /build\/review/);
   const interruptedDiagnostics = { ...diagnostics, status: 'Partial index: callback analysis interrupted. See Analysis notices.',
     index: { ...diagnostics.index, basicReady: true, detailedCurrent: true,

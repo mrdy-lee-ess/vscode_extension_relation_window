@@ -962,6 +962,7 @@ export class RelationView implements vscode.Disposable {
       case 'readyContext': void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context }); break;
       case 'settings': await vscode.commands.executeCommand('dynsight.openSettings'); break;
       case 'reviewExclusions': await vscode.commands.executeCommand('dynsight.selectExcludeFolders'); break;
+      case 'indexPartial': await this.workspace.reindex('partial'); await this.trackOrRefresh(vscode.window.activeTextEditor); break;
       case 'help': await vscode.commands.executeCommand('dynsight.help'); break;
       case 'searchSymbols': {
         const view = this.webview;

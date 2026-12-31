@@ -37,7 +37,9 @@ function fixture() {
     changed: emitter, diagnosticsChanged: emitter,
     diagnostics: { host: sample, workerError: 'ERR_WORKER_OUT_OF_MEMORY PRIVATE', index: { rebuilds: [{ number: 1, at: 1, reason: 'startup', outcome: 'completed', settings: ['include', 'PRIVATE_PATTERN'], rawError: 'PRIVATE',
       files: { searchResults: 1800, selected: 1800, discoveryComplete: true, indexed: 297, failed: 1503, missing: 0, paths: ['PRIVATE'] }
-    }], lastSourceEvent: { at: 1, kind: 'editor-close', uri: 'PRIVATE' } } }, status: 'Analysis stopped',
+    }], fileLimitReached: true, metadataLimitBytes: 33554432,
+      cache: { state: 'blocked', reason: 'source-metadata-limit', version: 38, savedVersion: 34, saved: 0, path: 'PRIVATE' },
+      lastSourceEvent: { at: 1, kind: 'editor-close', uri: 'PRIVATE' } } }, status: 'Analysis stopped',
     index: { files: new Map() }, failures: new Map(), request() { throw Error('Unexpected Worker request'); }
   }, { activity: emitter, state: { mode: 'both', depth: 1, accessFilter: 'all', calleeSort: 'name', contextLayout: 'combined', callGraphDirection: 'callers-left' } });
   return { calls, records, history, vscode, document, run: () => command(), choose: (value?: string, index = choices.length - 1) => choices[index](value) };
@@ -117,6 +119,9 @@ test('report includes saved history and host evidence without asking the Worker'
   assert.ok(f.records.length > 0);
   assert.equal(f.records[0].index.lastRebuild.files.selected, 1800);
   assert.equal(f.records[0].index.lastRebuild.files.indexed, 297);
+  assert.equal(f.records[0].index.fileLimitReached, true);
+  assert.equal(f.records[0].index.cache.reason, 'source-metadata-limit');
+  assert.equal(f.records[0].index.cache.savedVersion, 34);
   assert.doesNotMatch(JSON.stringify(f.records), /PRIVATE/);
 });
 test('Save report writes reviewed content; cancel does not write or share', async () => {

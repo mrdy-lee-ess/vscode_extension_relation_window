@@ -159,6 +159,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
       }
     }
     selected = entry; current = undefined; inputKey = ''; revision++;
+    workspace.setBuildInitializer(selected ? () => refresh(false, true) : undefined);
     await context.workspaceState.update(storageKey, selected);
     await selectProfile?.(selected?.rootUri);
     if (!selected) { await workspace.setBuildProfile(undefined); }

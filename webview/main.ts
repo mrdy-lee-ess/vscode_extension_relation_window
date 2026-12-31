@@ -19,7 +19,7 @@ const send = (type: string, rest = {}) => api.postMessage({ type, ...rest });
 const app = document.getElementById('app')!;
 const contextOnly = document.body.dataset.view === 'context';
 const diagnostics = contextOnly ? undefined : createDiagnostics(__EXTENSION_VERSION__, () => send('diagnostics'),
-  () => send('reportIssue'), () => send('selectBuildConfiguration'), () => send('reviewExclusions'));
+  () => send('reportIssue'), () => send('selectBuildConfiguration'), () => send('reviewExclusions'), () => send('indexPartial'));
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = '') {
   const node = document.createElement(tag); node.className = className; node.textContent = text; return node;
 }

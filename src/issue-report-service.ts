@@ -22,6 +22,9 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
       index: index ? { sessionStartedAt: index.sessionStartedAt, rebuildCount: index.rebuildCount,
         sourceParses: index.sourceParses, relationPasses: index.relationPasses,
         basicReady: index.basicReady, detailedCurrent: index.detailedCurrent,
+        fileLimitReached: index.fileLimitReached, metadataLimitBytes: index.metadataLimitBytes,
+        cache: index.cache && { state: index.cache.state, reason: index.cache.reason,
+          version: index.cache.version, savedVersion: index.cache.savedVersion, saved: index.cache.saved, restored: index.cache.restored },
         rebuildRequired: index.rebuildRequired, pendingFiles: index.deferredUpdate?.files, failedSources: index.failedSources,
         localPauseReason: index.callbackAnalysis?.pauseReason, localOutcome: index.callbackAnalysis?.progress?.outcome,
         macroLimitedFiles: index.callbackAnalysis?.macroFiles, callbackLimitedFiles: index.callbackAnalysis?.callbackFiles,
@@ -37,6 +40,7 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
     const data = workspace.diagnostics;
     const key = [statusKind(workspace.status), data.worker?.phase, !!data.workerError,
       data.index?.relationPasses, data.index?.detailedCurrent, data.index?.rebuildRequired,
+      data.index?.fileLimitReached, data.index?.cache?.state, data.index?.cache?.reason,
       data.index?.callbackAnalysis?.pauseReason, data.index?.callbackAnalysis?.progress?.outcome,
       data.index?.rebuildCount, data.index?.rebuilds.at(-1)?.outcome].join(':');
     if (key !== lastTransition) { lastTransition = key; record('analysis-state'); }

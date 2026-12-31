@@ -2150,6 +2150,162 @@ test('a full C/H inventory with long paths fits beyond 10,000 entries without lo
   assert.equal(workspace.diagnostics.index.fileLimitReached, false);
 });
 
+test('oversized rebuild preserves the saved generation, then a narrower scope saves and reopens', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-scope-limit-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('current.c')], options = { storage, metadataBytes: 2200 };
+  const first = fixture(t, files, options).workspace;
+  await first.ready;
+  await first.dispose();
+  const filename = path.join(storage, 'analysis-cache', 'manifest.json');
+  const manifest = JSON.parse(await readFile(filename, 'utf8'));
+  const version = manifest.analysisVersion;
+  manifest.analysisVersion = 34;
+  await writeFile(filename, JSON.stringify(manifest));
+  files.push(uri('build/a/current.c'), uri('build/b/current.c'));
+  const { workspace, adapter, configuration } = fixture(t, files, options);
+  await workspace.ready;
+  assert.equal(workspace.diagnostics.index.cache.reason, 'analysis-version');
+  await bounded(workspace.reindex('toolbar'));
+  const blocked = workspace.diagnostics.index;
+  assert.equal(blocked.sourceParses, 0, 'do not parse a truncated inventory automatically');
+  assert.equal(blocked.relationPasses, 0);
+  assert.equal(blocked.rebuildRequired, 'source-limit');
+  assert.equal(blocked.rebuilds.at(-1).outcome, 'partial');
+  assert.equal(blocked.rebuilds.at(-1).files.discoveryComplete, false);
+  assert.equal(blocked.cache.state, 'blocked');
+  assert.equal(blocked.cache.reason, 'source-metadata-limit');
+  assert.equal(blocked.cache.savedVersion, 34);
+  assert.equal(blocked.cache.saved, 0);
+  assert.match(workspace.status, /metadata limit.*[Cc]ache.*[Ee]xclude/);
+  assert.equal(workspace.basicReady, false);
+  assert.equal(await readFile(filename, 'utf8'), JSON.stringify(manifest));
+  const configure = target => {
+    const original = target.getConfiguration;
+    target.getConfiguration = (...args) => {
+      const config = original(...args);
+      return { ...config, get: (key, fallback) => key === 'exclude' ? ['./build'] : config.get(key, fallback) };
+    };
+  };
+  configure(adapter);
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.fileLimitReached, false);
+  assert.equal(workspace.diagnostics.index.cache.state, 'updated');
+  assert.equal(workspace.diagnostics.index.cache.savedVersion, version);
+  assert.equal(workspace.diagnostics.index.cache.saved, 1);
+  assert.equal(workspace.basicReady, true);
+  await workspace.dispose();
+  const reopened = fixture(t, files, options);
+  configure(reopened.adapter);
+  await reopened.workspace.ready;
+  assert.equal(reopened.workspace.diagnostics.index.cache.restored, 1);
+  assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
+  assert.equal(reopened.workspace.diagnostics.index.relationPasses, 0);
+});
+
+test('an oversized restore stops before reading files and allows explicit unsaved partial navigation', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-restore-limit-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('first.c')], options = { storage, metadataBytes: 2200 };
+  const first = fixture(t, files, options).workspace;
+  await first.ready;
+  await first.dispose();
+  const filename = path.join(storage, 'analysis-cache', 'manifest.json');
+  const before = await readFile(filename, 'utf8');
+  files.push(uri('extra.c'), uri('another.c'));
+  const { workspace } = fixture(t, files, options);
+  await bounded(workspace.ready);
+  assert.equal(workspace.diagnostics.index.rebuildRequired, 'source-limit');
+  assert.equal(workspace.diagnostics.index.cache.restored, 0);
+  assert.equal(workspace.diagnostics.index.sourceParses, 0);
+  await bounded(workspace.reindex('partial'));
+  assert.equal(workspace.basicReady, true);
+  assert.equal(workspace.index.files.size, 2);
+  assert.equal(workspace.diagnostics.index.rebuildRequired, undefined);
+  assert.equal(workspace.diagnostics.index.cache.reason, 'source-metadata-limit');
+  assert.equal(await readFile(filename, 'utf8'), before);
+});
+
+test('metadata scope change cannot expose a previously indexed file outside the new scope', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-scope-change-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const old = uri('old/secret.c'), files = [old];
+  const { workspace, adapter, configuration } = fixture(t, files, { storage, metadataBytes: 2200,
+    sources: new Map([[old.toString(), 'void old_symbol(void){}']]) });
+  await workspace.ready;
+  assert.equal(workspace.index.symbolsNamed('old_symbol').length, 1);
+  files.push(uri('a.c'), uri('b.c'), uri('c.c'));
+  adapter.getConfiguration = () => ({ get: (key, fallback) => key === 'exclude' ? ['./old'] : fallback });
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.rebuildRequired, 'source-limit');
+  assert.equal(workspace.eligible(old), false);
+  assert.equal(workspace.index.symbolsNamed('old_symbol').length, 0);
+  assert.equal(workspace.sourceFiles.has(old.toString()), false);
+});
+
+test('metadata scope partial session skips both caches even when files disappear before the retry', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-partial-unsaved-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('a.c'), uri('b.c'), uri('c.c')];
+  const { workspace } = fixture(t, files, { storage, metadataBytes: 2200 });
+  workspace.setBuildInitializer(() => workspace.setBuildProfile({ id:'test', fingerprint:'test',
+    entry:{ rootUri:'file:///review' }, units:[], coverage:'complete' }));
+  await bounded(workspace.ready);
+  assert.equal(workspace.diagnostics.index.rebuildRequired, 'source-limit');
+  files.pop();
+  await bounded(workspace.reindex('partial'));
+  const directory = path.join(storage, 'analysis-cache', 'profiles', 'test');
+  const checkMissing = async () => {
+    for (const dir of [directory, path.join(directory, 'build-facts')])
+      await assert.rejects(readFile(path.join(dir, 'manifest.json')), { code: 'ENOENT' });
+  };
+  await checkMissing();
+  assert.equal(workspace.basicReady, true);
+  assert.equal(workspace.diagnostics.index.cache.state, 'disabled');
+  await bounded(workspace.reindex());
+  assert.equal(workspace.diagnostics.index.cache.saved, 2);
+  assert.equal(workspace.diagnostics.index.cache.state, 'updated');
+  await readFile(path.join(directory, 'build-facts', 'manifest.json'));
+});
+
+test('metadata scope settings superseding startup do not parse queued files ahead of discovery', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-scope-queue-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('one.c'), uri('two.c'), uri('three.c')];
+  const { workspace, created, configuration } = fixture(t, files, { storage, metadataBytes: 2200 });
+  workspace.setBuildInitializer(async () => {});
+  const entered = deferred(), release = deferred(), init = workspace.initCache.bind(workspace);
+  workspace.initCache = async includeOrder => {
+    if (includeOrder) { entered.resolve(); await release.promise; }
+    return init(includeOrder);
+  };
+  await bounded(entered.promise);
+  for (const file of files) created.fire(file);
+  configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  release.resolve();
+  await bounded(workspace.ready);
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.rebuildRequired, 'source-limit');
+  assert.equal(workspace.diagnostics.index.sourceParses, 0);
+});
+
+test('metadata scope early rebuild still reports the stored version', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-early-scope-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = [uri('a.c')], options = { storage, metadataBytes: 2200 };
+  const first = fixture(t, files, options).workspace;
+  await first.ready;
+  await first.dispose();
+  const saved = JSON.parse(await readFile(path.join(storage, 'analysis-cache', 'manifest.json'), 'utf8'));
+  files.push(uri('b.c'), uri('c.c'));
+  const next = fixture(t, files, options).workspace;
+  await bounded(next.reindex());
+  assert.equal(next.diagnostics.index.cache.savedVersion, saved.analysisVersion);
+  assert.equal(next.diagnostics.index.rebuildRequired, 'source-limit');
+});
+
 test('watcher events respect the file limit while existing files can update and deletion frees capacity', async t => {
   const files = Array.from({ length: 5 }, (_, n) => uri(`f${n}.h`));
   const { workspace, adapter, created, changed, deleted } = fixture(t, files, { metadataBytes: 4300 });
@@ -2710,7 +2866,7 @@ test('failed scope discovery cannot later report excluded old source as a ready 
  await workspace.reconciling;
  assert.match(workspace.status,/Index error/);
  sources.set(next.toString(),'void changed_function(void){}');changed.fire(next);await bounded(workspace.whenIdle());
- assert.equal(workspace.index.files.has(first.toString()) && workspace.status==='Index ready',false,
+ assert.equal(workspace.index.files.has(first.toString()),false,
   'excluded source must not silently remain in a current index after failed scope change');
 });
 

@@ -900,7 +900,10 @@ the entire source file from ordinary symbol navigation.
 
 1. Check **Following selection** versus **Pinned · Follow paused**.
 2. Check the status and file count. If **Index ready** shows zero files, use **Settings** to check Include paths, casing and Exclude matches. An empty folder or a folder without C/H files also produces zero files.
-3. **Partial index: source metadata limit reached** means some C/H paths did not fit in the 32 MiB inventory budget. Each unique path reserves 1 KiB plus the UTF-8 size of its URI, including pending reads. Existing files still update. Deletion and failed reads release space. The status bar shows source counts, basic relations, macro expansion, callbacks, transfer and cache saving as they run.
+3. **Partial index: source metadata limit reached** means some C/H paths did not fit in the 32 MiB inventory budget. Each unique path reserves 1 KiB plus the UTF-8 size of its URI, including pending reads. Deletion and failed reads release space.
+   - When discovery exceeds the limit in a workspace with disk caching, Dynsight stops before parsing and keeps the previous cache. Use **Review exclusions** to exclude duplicate source trees or narrow **Include**. Changing the scope starts a new scan. To exclude only a top-level build folder, add `./build` to the current Exclude list.
+   - Under **Diagnostics → Disk cache**, **Analysis v38 / saved v34** means the saved index still uses v34. A **blocked (source-metadata-limit)** cache cannot be updated by rebuilding the same scope. After a successful save, look for **updated** with matching versions.
+   - **Diagnostics → Index without saving** indexes only the files that fit for this session. Relations involving omitted files may be missing.
 4. Expand **Analysis notices**. For files over 2,000,000 UTF-16 code units the worker checks available heap before analysis. The upper bound is 8,000,000 units. The worker never indexes a truncated prefix. If a file fails, Dynsight can cache the successful files and retry missing files at startup. Unsupported C syntax can also produce notices. **Index ready** means indexing finished, not that every file was analyzed without errors.
 5. **Rebuild index** repeats analysis with the current settings. It does not change the scope or limits.
 

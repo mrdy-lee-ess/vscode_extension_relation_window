@@ -8,13 +8,13 @@ const phaseNames: Record<AnalysisPhase | 'idle', string> = {
 const mib = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MiB`;
 const time = (at: number) => new Date(at).toLocaleTimeString('en-GB', { hour12: false });
 const rebuildNames: Record<RebuildReason, string> = { startup: 'Extension startup', configuration: 'Analysis settings changed',
-  'workspace-folders': 'Workspace folders changed', command: 'Rebuild command', toolbar: 'Rebuild button' };
+  'workspace-folders': 'Workspace folders changed', command: 'Rebuild command', toolbar: 'Rebuild button', partial: 'Index without saving' };
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = '', className = '') {
   const node = document.createElement(tag); node.textContent = text; node.className = className; return node;
 }
 
 export function createDiagnostics(version: string, refresh: () => void, reportIssue: () => void, chooseBuild: () => void,
-  reviewExclusions: () => void) {
+  reviewExclusions: () => void, indexPartial: () => void) {
   const dialog = el('dialog', '', 'memory-diagnostics');
   dialog.setAttribute('aria-label', 'Memory diagnostics');
   const header = el('div', '', 'diagnostics-heading');
@@ -24,6 +24,9 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
   const exclude = el('button', 'Review excluded folders…');
   exclude.type = 'button';
   exclude.onclick = () => { dialog.close(); reviewExclusions(); };
+  const unsaved = el('button', 'Index without saving');
+  unsaved.type = 'button';
+  unsaved.onclick = () => { dialog.close(); indexPartial(); };
   report.type = refreshButton.type = close.type = choose.type = 'button';
   report.title = 'Prepare a local report to review before sharing on GitHub';
   report.onclick = reportIssue;
@@ -34,7 +37,7 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
   let data: Diagnostics | undefined, state: ViewState | undefined, lastIncident = '';
   function render() {
     const historyOpen = body.querySelector('details')?.open ?? false;
-    const focused = [choose, exclude].find(button => document.activeElement === button);
+    const focused = [choose, exclude, unsaved].find(button => document.activeElement === button);
     body.replaceChildren();
     if (!data) { body.append(el('p', 'Waiting for analysis measurements…')); return; }
     const worker = data.worker;
@@ -51,7 +54,14 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
       if(index.basicReady !== undefined)body.append(el('div',`Basic navigation: ${basic} · Detailed results: ${index.detailedCurrent ? partial ? 'current (partial)' : 'current' : 'pending or partial'}`));
       if (index.failedSources) body.append(el('div', `Source failures: ${index.failedSources}. Check Analysis notices for affected files.`, 'warning'));
       if (index.rebuildRequired === 'session-files') body.append(el('div', 'Temporary index files are missing. Rebuild index recreates the search database and analysis engine.', 'warning'));
-      else if (index.basicReady === false && index.basicWaitReason) body.append(el('div', copilotWaitMessage(index.basicWaitReason)));
+      else if (index.basicReady === false && index.basicWaitReason && index.basicWaitReason !== 'source-limit') body.append(el('div', copilotWaitMessage(index.basicWaitReason)));
+      if (index.fileLimitReached) {
+        const budget = index.metadataLimitBytes ? ' of ' + index.metadataLimitBytes / 1048576 + ' MiB' : '';
+        const save = index.cache?.state === 'blocked' ? ' Disk cache cannot be saved for this scope.' : '';
+        body.append(el('div', `The source metadata limit${budget} was reached.${save} Narrow Include or Exclude. Check for duplicate source folders under build/.`, 'warning'), exclude);
+        if (index.rebuildRequired === 'source-limit')
+          body.append(el('div', 'You can also index only the files that fit for this session. Results will be incomplete.'), unsaved);
+      }
       if (index.deferredUpdate) {
         const when = index.rebuildRequired ? 'Waiting for Rebuild index' : index.callbackAnalysis?.paused ? 'Waiting for Resume local' :
           index.deferredUpdate.at > Date.now() ? time(index.deferredUpdate.at) : 'Delay elapsed';
@@ -61,7 +71,7 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
         const folders = el('div', 'Most pending files by folder', 'diagnostics-selection');
         for (const { folder, files } of index.deferredUpdate.folders)
           folders.append(el('div', folder + ' · ' + files, 'muted'));
-        folders.append(exclude);
+        if (!index.fileLimitReached) folders.append(exclude);
         body.append(folders);
       }
       if (index.callbackAnalysis) {

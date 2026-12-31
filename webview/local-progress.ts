@@ -11,7 +11,10 @@ export function createLocalProgress(send:(type:string,value?:Record<string,unkno
   const actions=document.createElement('div');actions.className='local-actions';
   const stop=document.createElement('button');stop.type='button';stop.textContent='Stop local';stop.onclick=()=>{stop.disabled=true;stop.textContent='Stopping…';send('localStop');};
   const retry=document.createElement('button');retry.type='button';retry.textContent='Retry local';
-  retry.onclick=()=>send(diagnostics?.index?.rebuildRequired?'refresh':'localResume');
+  retry.onclick=()=>{
+    const required=diagnostics?.index?.rebuildRequired;
+    send(required==='source-limit'?'reviewExclusions':required?'refresh':'localResume');
+  };
   summary.append(text,name);actions.append(stop,retry);root.append(summary,actions);
   const popup=document.createElement('div');popup.className='function-name-popup';popup.hidden=true;popup.setAttribute('role','dialog');popup.setAttribute('aria-label','Current function');
   const full=document.createElement('div');full.className='full-function-name';
@@ -39,11 +42,12 @@ export function createLocalProgress(send:(type:string,value?:Record<string,unkno
     root.hidden=!rebuild&&!deferred&&!analysis?.running&&!analysis?.paused&&!interrupted&&!fixed;
     if (rebuild && !analysis?.running) {
       const reason=rebuild==='session-files'?'Temporary index files missing':rebuild==='engine'?'Analysis engine unavailable':'Index rebuild required';
-      text.textContent=reason+(deferred?` · ${deferred.files} pending file(s)`:'');
+      const oversized=rebuild==='source-limit';
+      text.textContent=oversized?'Source metadata limit reached · Cache not saved':reason+(deferred?` · ${deferred.files} pending file(s)`:'');
       stop.hidden=name.hidden=true;
       retry.hidden=retry.disabled=false;
-      retry.textContent='Rebuild index';
-      retry.title=summary.title='Rebuild the local index from workspace sources.';
+      retry.textContent=oversized?'Review exclusions':'Rebuild index';
+      retry.title=summary.title=oversized?'Exclude duplicate source trees or open Diagnostics for partial indexing.':'Rebuild the local index from workspace sources.';
       close();
       return;
     }

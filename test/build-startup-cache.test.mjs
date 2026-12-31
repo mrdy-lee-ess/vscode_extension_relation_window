@@ -95,7 +95,7 @@ async function scenario(t, options = {}) {
     const localRequire = Object.assign(name => name === 'vscode' ? vscode : name === 'node:worker_threads' ? { Worker: TracedWorker } : require(name), { resolve: require.resolve });
     runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, AbortController, performance, setTimeout, clearTimeout,
       __dirname: path.join(process.cwd(), 'src'), require: localRequire });
-    const workspace = new module.exports.WorkspaceIndex(process.cwd(), storage);
+    const workspace = new module.exports.WorkspaceIndex(process.cwd(), storage, true, undefined, overrides.metadataBytes);
     const context = { subscriptions: [], workspaceState: { get: key => saved.get(key), update: async (key, value) => saved.set(key, value) } };
     const service = module.exports.registerBuildConfigurations(context, workspace);
     let closed = false;
@@ -125,6 +125,81 @@ async function scenario(t, options = {}) {
   const profileManifest = id => path.join(storage, 'analysis-cache', 'profiles', id, 'manifest.json');
   return { storage, files, saved, settings, open, seed, base, profileManifest };
 }
+test('a narrowed oversized scope publishes the selected build with the new settings before a hidden restart', async t => {
+  const s = await scenario(t);
+  const selected = await s.seed();
+  const filename = s.profileManifest(selected.id);
+  const previous = JSON.parse(await readFile(filename, 'utf8'));
+  s.files.set(root + '/build/a/main.c', source);
+  s.files.set(root + '/build/b/main.c', source);
+  const next = s.open({ metadataBytes: 2200 });
+  await next.settle();
+  assert.equal(next.workspace.diagnostics.index.rebuildRequired, 'source-limit');
+  assert.equal(next.workspace.diagnostics.index.cache.savedVersion, previous.analysisVersion);
+  next.workspace.setForeground(false);
+  s.settings.set('exclude', ['./build']);
+  next.configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await bounded(next.workspace.whenIdle());
+  assert.equal(next.workspace.diagnostics.index.cache.state, 'updated');
+  assert.equal(next.workspace.diagnostics.index.cache.saved, 1);
+  assert.equal(next.workspace.diagnostics.index.relationPasses, 1);
+  await next.close();
+  const reopened = s.open({ metadataBytes: 2200 });
+  await reopened.settle();
+  assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
+  assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
+  assert.deepEqual(targetNames(reopened.workspace), ['first']);
+});
+
+test('a build first selected while blocked also uses the narrowed scope on the next start', async t => {
+  const s = await scenario(t);
+  s.files.set(root + '/build/a.c', source);
+  s.files.set(root + '/build/b.c', source);
+  const next = s.open({ metadataBytes: 2200 });
+  await next.settle();
+  assert.equal(next.workspace.diagnostics.index.rebuildRequired, 'source-limit');
+  await next.commands.get('dynsight.selectBuildConfiguration')();
+  assert.ok(next.workspace.buildProfile);
+  next.workspace.setForeground(false);
+  s.settings.set('exclude', ['./build']);
+  next.configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  await bounded(next.workspace.whenIdle());
+  assert.equal(next.workspace.diagnostics.index.cache.saved, 1);
+  await next.close();
+  const reopened = s.open({ metadataBytes: 2200 });
+  await reopened.settle();
+  assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
+});
+
+test('the last exclusion wins when a hidden selected build changes scope during cache initialization', async t => {
+  const s = await scenario(t);
+  await s.seed();
+  for (const name of ['build/a.c', 'build/b.c', 'other/extra.c']) s.files.set(root + '/' + name, source);
+  const next = s.open({ metadataBytes: 2200 });
+  await next.settle();
+  assert.equal(next.workspace.diagnostics.index.rebuildRequired, 'source-limit');
+  next.workspace.setForeground(false);
+  const exclude = rules => {
+    s.settings.set('exclude', rules);
+    next.configuration.fire({ affectsConfiguration: key => key === 'dynsight.exclude' });
+  };
+  const init = next.workspace.initCache.bind(next.workspace);
+  next.workspace.initCache = async () => {
+    next.workspace.initCache = init;
+    const result = await init();
+    exclude(['./build', './other']);
+    return result;
+  };
+  exclude(['./build']);
+  await bounded(next.workspace.whenIdle());
+  assert.equal(next.workspace.diagnostics.index.cache.saved, 1);
+  await next.close();
+  const reopened = s.open({ metadataBytes: 2200 });
+  await reopened.settle();
+  assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
+  assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
+});
+
 async function updateManifest(filename, mutate) {
   const data = JSON.parse(await readFile(filename, 'utf8')); mutate(data); await writeFile(filename, JSON.stringify(data)); return data;
 }
@@ -200,6 +275,29 @@ test('missing selected cache creates the selected projection instead of acceptin
   assert.ok(JSON.parse(await readFile(s.profileManifest(profile.id), 'utf8')).entries.length);
   assert.equal(await readFile(s.base, 'utf8'), base);
   assert.ok(next.messages.filter(message => message.type === 'cache-init').every(message => message.directory.endsWith(profile.id)));
+});
+
+test('a build profile switch while reading after a cache mismatch saves only to the new profile', async t => {
+  const s = await scenario(t), original = await s.seed();
+  const first = s.profileManifest(original.id);
+  await updateManifest(first, data => { data.analysisVersion = 34; });
+  const before = await readFile(first, 'utf8');
+  const next = s.open();
+  await next.settle();
+  next.workspace.setForeground(false);
+  const pause = gate(), read = next.adapter.fs.readFile;
+  next.adapter.fs.readFile = async uri => {
+    if (uri.toString() === root + '/main.c') { pause.entered.resolve(); await pause.released.promise; }
+    return read(uri);
+  };
+  const rebuilding = next.workspace.reindex();
+  await bounded(pause.entered.promise);
+  const switching = next.workspace.setBuildProfile({ ...original, id:'other', fingerprint:'other' });
+  pause.released.resolve();
+  await bounded(Promise.all([switching, rebuilding]));
+  assert.equal(await readFile(first, 'utf8'), before);
+  const saved = JSON.parse(await readFile(s.profileManifest('other'), 'utf8'));
+  assert.equal(saved.key, next.workspace.analysisKey);
 });
 
 test('blocked startup retains source candidates through refresh, rebuild and immediate restart', async t => {

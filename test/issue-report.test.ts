@@ -16,6 +16,17 @@ function input(): IssueReportInput {
         phases: { callbacks: { before: sample, after: sample } }, firstLimit: { phase: 'callbacks', sample },
         counts: { files: 1820, sourceChars: 6000000, references: 82000, programs: 12000, macroFiles: 196 } } } };
 }
+test('a blocked inventory reports why the older cache is still on disk', () => {
+  const data = input();
+  data.diagnostics.index = { sessionStartedAt: now, rebuildCount: 1, rebuilds: [], sourceParses: 0, relationPasses: 0,
+    fileLimitReached: true, rebuildRequired: 'source-limit', metadataLimitBytes: 33554432,
+    cache: { state: 'blocked', reason: 'source-metadata-limit', version: 38, savedVersion: 34, restored: 0, saved: 0 } };
+  const report = createIssueReport(data);
+  assert.match(report, /"rebuildRequired": "source-limit"/);
+  assert.match(report, /"reason": "source-metadata-limit"/);
+  assert.match(report, /"metadataLimitBytes": 33554432/);
+  assert.doesNotMatch(report, /secret/);
+});
 test('large file rejections remain identifiable without including paths', () => {
   const value = input();
   value.state.issues = ['secret/device.h: File exceeds the 8,000,000 character analysis limit'];

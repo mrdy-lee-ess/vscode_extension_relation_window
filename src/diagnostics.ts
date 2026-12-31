@@ -11,6 +11,7 @@ export const copilotWaitMessages = {
   'relations': 'Waiting for local relation analysis to finish.',
   'analysis-deferred': 'Detailed relations are waiting for one hour without source changes. Save modified files, or use Update now to skip the wait.',
   'cache-rebuild-required': 'Saved index is unavailable. Run Rebuild index.',
+  'source-limit': 'Narrow Include or Exclude to fit the source metadata limit before rebuilding.',
   'worker-unavailable': 'Analysis Worker stopped. Run Rebuild index.',
   'analysis-failed': 'Local relation analysis failed. Check Analysis notices, then Rebuild index.',
   'source-failed': 'Some source files failed to index. Check Analysis notices, fix or exclude those files, then Rebuild index.',
@@ -27,7 +28,7 @@ export interface BuildStatus {
   label: string; state: 'discovering' | 'ready' | 'partial' | 'error';
   candidates: number; resolved: number; unresolved: number; usable?: number; reason?: string;
 }
-export type RebuildReason = 'startup' | 'configuration' | 'workspace-folders' | 'command' | 'toolbar';
+export type RebuildReason = 'startup' | 'configuration' | 'workspace-folders' | 'command' | 'toolbar' | 'partial';
 export type SourceEvent = 'editor-change' | 'editor-save' | 'editor-close' | 'file-create' | 'file-change' | 'file-delete';
 export interface RebuildRecord {
   number: number; at: number; reason: RebuildReason; settings?: string[]; finishedAt?: number;
@@ -40,17 +41,17 @@ export interface RebuildRecord {
 export interface IndexDiagnostics {
   indexedFiles?: number;
   basicReady?: boolean; detailedCurrent?: boolean;
-  rebuildRequired?: 'session-files' | 'cache' | 'engine';
+  rebuildRequired?: 'session-files' | 'cache' | 'engine' | 'source-limit';
   deferredUpdate?: { at: number; files: number; persistenceError?: boolean; folders?: { folder: string; files: number }[] };
-  failedSources?: number; basicWaitReason?: CopilotWaitReason; fileLimitReached?: boolean;
+  failedSources?: number; basicWaitReason?: CopilotWaitReason; fileLimitReached?: boolean; metadataLimitBytes?: number;
   callbackAnalysis?: {
     paused: boolean; running: boolean; pauseReason?: 'user' | 'engine';
     interrupted?: boolean; limited?: boolean; macroFiles?: number; callbackFiles?: number; callbackTargetStorageLimit?: number; progress?: CallbackProgress;
   };
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
-  cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'partial' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
-    reason?: CacheIncompatibility | 'size-limit' | 'source-failed' | 'write-failed'; version?: number; savedVersion?: number; restored: number; saved: number };
+  cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'partial' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error' | 'blocked';
+    reason?: CacheIncompatibility | 'size-limit' | 'source-failed' | 'write-failed' | 'source-metadata-limit'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {
   residentFiles?: number; analysisThread?: number;

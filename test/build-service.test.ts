@@ -15,7 +15,7 @@ function buildService(files: Record<string, string>, folders = ['file:///p']) {
   const exclude = ['**/build/**'];
   const previews: string[] = [], picks: any[][] = [], reads: string[] = [];
   const workspace = { ready: Promise.resolve(), sourceFiles: new Map([['file:///p/App/a.c', { uri: 'file:///p/App/a.c' }]]), changed: emitter,
-    get buildSourceUris() { return [...this.sourceFiles.keys()]; },
+    get buildSourceUris() { return [...this.sourceFiles.keys()]; }, setBuildInitializer() {},
     buildPending:false,setBuildProfile: async (profile: unknown) => { if(profile)assert.equal(workspace.buildPending,true,'AI stays pending while a selected configuration is refreshed');workspace.buildPending=false;applied = profile; } };
   const vscode = { FileType: { File: 1, Directory: 2, SymbolicLink: 64 }, Uri: { parse: uri },
     workspace: { workspaceFolders: folders.map((name, index) => ({ uri: uri(name), name, index })),
