@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { WorkspaceIndex } from './workspace';
 import { CopilotCallbackController, CallbackHint, CopilotSnapshot, CopilotProgress, CopilotProvider } from './copilot-callbacks';
-import { createCliCallbackProvider, listCliModels, AiModelChoice, CliProvider } from './cli-callback-provider';
+import { createCodexQuestionSession, createCliCallbackProvider, listCliModels, AiModelChoice, CliProvider } from './cli-callback-provider';
 import { bundledAiEngine, installedAiExtensions } from './ai-extensions';
 import { isCallbackSite, CallbackSite } from './copilot-context';
 import { applyCallbackHints } from './copilot-relations';
@@ -23,6 +23,8 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
   let savedModel = context.workspaceState.get<SavedModel>('copilotCallbackModel');
   let model: vscode.LanguageModelChat | undefined, controller: CopilotCallbackController | undefined;
   let cliProvider: CopilotProvider | undefined;
+  let questions: ReturnType<typeof createCodexQuestionSession> | undefined;
+  function closeQuestions() { questions?.dispose(); questions=undefined; }
   let selection=context.workspaceState.get<AiSelection>(selectionKey);
   let configuring=false,setupAbort:AbortController|undefined,pickerCancellation:vscode.CancellationTokenSource|undefined;
   let overrides = new CallbackOverrideStore(context.workspaceState.get(storageKey));
@@ -117,7 +119,9 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
         try {catalog=await listCliModels({provider:chosen.value,executable,model:''},abort.signal);}
         catch(error) {if(abort.signal.aborted)return false;unavailable=true;}
         if(!current())return false;
-        choicesForModel=[{id:'',label:'Default model',description:unavailable?'Additional models could not be loaded. Use the installed extension default.':'Use the installed extension default.'},...catalog];
+        const description=chosen.value==='codex' ? 'Code questions use Luna first, then Astra only for new evidence. Callbacks use the extension default.'
+          : unavailable?'Additional models could not be loaded. Use the installed extension default.':'Use the installed extension default.';
+        choicesForModel=[{id:'',label:'Default model',description},...catalog];
       }
       const chosenModel=await vscode.window.showQuickPick(choicesForModel.map(value=>({label:value.label,description:value.description,value})),
         {title:`Smart Analysis AI · 2/2: Choose a ${chosen.label} model`,placeHolder:'Choose a model from the list. No source is sent during setup.'},cancellation.token);
@@ -125,6 +129,7 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
       const next:AiSelection={provider:chosen.value,modelId:chosenModel.value.id,modelLabel:chosenModel.value.label};
       await context.workspaceState.update(selectionKey,next);
       if(!current()){await context.workspaceState.update(selectionKey,selection);return false;}
+      closeQuestions();
       selection=next;controller?.dispose();controller=undefined;cliProvider=undefined;model=undefined;hints.clear();suggestions.clear();activity.error=undefined;
       status(enabled()?'waiting-for-saved-index':'off');project();
       return true;
@@ -183,14 +188,30 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
     if (kind==='copilot') {
       const chat=(await vscode.lm.selectChatModels({vendor:'copilot',id})).find(item=>item.id===id);
       if (!chat || !current()) return;
-      return {label,complete:(prompt:string,signal:AbortSignal)=>completeCopilot(chat,prompt,signal,current,()=>{})};
+      return {label,firstLabel:label,combined:label,complete:(prompt:string,signal:AbortSignal)=>completeCopilot(chat,prompt,signal,current,()=>{})};
     }
-    const cli=await createCliCallbackProvider({provider:kind,executable:await bundledAiEngine(kind),model:id});
-    return {label,complete:async(prompt:string,signal:AbortSignal)=>{
-      if (!current()) throw new Error('AI selection changed');
-      const response=await cli.complete(prompt,signal);
-      if (!current()) throw new Error('AI selection changed');
-      return response;
+    // Only the Codex default uses two models. A pinned model stays pinned.
+    const hybrid=kind==='codex' && !id;
+    const first=hybrid?'gpt-6-luna':id;
+    const followUp=hybrid?'gpt-6.3-astra':undefined;
+    const executable=await bundledAiEngine(kind);
+    const cli=kind==='claude' ? await createCliCallbackProvider({provider:kind,executable,model:first}) : undefined;
+    if (!current()) return;
+    const firstLabel=hybrid?'Codex · '+first:label;
+    const combined=followUp?firstLabel+' → '+followUp:firstLabel;
+    return {label:followUp?combined+' if needed':label,firstLabel,combined,
+      complete:async(prompt:string,signal:AbortSignal,pass:number)=>{
+        if (!current() || signal.aborted) throw new Error('AI selection changed');
+        let response:string;
+        if (cli) response=await cli.complete(prompt,signal);
+        else {
+          if (questions && questions.executable!==executable) closeQuestions();
+          questions ??= createCodexQuestionSession(executable);
+          const next=pass===1 && followUp;
+          response=await questions.complete(next || first,hybrid && !next ? 'low' : undefined,prompt,signal);
+        }
+        if (!current()) throw new Error('AI selection changed');
+        return response;
     }};
   }
   async function completeCopilot(selected:SavedModel,prompt:string,signal:AbortSignal,current:()=>boolean,onRequest:()=>void) {
@@ -479,11 +500,12 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
         setupAbort?.abort();pickerCancellation?.cancel();
       }
       if (['copilotCallbacks', 'copilotModel', 'smartAnalysis.copilot', 'smartAnalysis.ai', 'smartAnalysis.provider', 'include', 'exclude'].some(key => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`))) {
+        closeQuestions();
         automaticPaused = false;
         stop(enabled() ? 'waiting-for-saved-index' : 'off'); controller?.dispose(); controller = undefined; model = undefined; cliProvider=undefined; activity.error=undefined; hints.clear(); project(); schedule();
       }
     }),
-    {dispose() { disposed = true;setupAbort?.abort();pickerCancellation?.cancel();clearTimeout(timer); controller?.dispose(); }}
+    {dispose() { disposed = true;closeQuestions();setupAbort?.abort();pickerCancellation?.cancel();clearTimeout(timer); controller?.dispose(); }}
   );
   return {ready: workspace.ready.then(analyzeAutomatically), actions, questionProvider};
 }

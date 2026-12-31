@@ -104,6 +104,11 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     tree.message=message ?? (current?.question ? result?.answer || current.question :
       current && [question?.title,current.title,w.status].filter(Boolean).join('\n'));
     rows=[...first,...(current?.entries ?? []).filter(entry=>!entry.empty || !evidence.length)].map(row);
+    const verified=result?.status==='supported' ? result.items.slice(0,3) : [];
+    view.setEvidence(verified.map(({location,role,relationId},i)=>({
+      key:rows[i].command!.arguments![0], location, role, symbol:relationId,
+      file:vscode.Uri.parse(location.uri).path.split('/').at(-1) ?? ''
+    })));
     void command('setContext','dynsight.canExplainEvidence',!!current?.question && !!evidence.length && !active);
     void command('setContext','dynsight.canGoBack',stack.length>1);
     changed.fire();
@@ -140,6 +145,10 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     if (stack.at(-1)!==page) return;
     if (!valid(page) || doc.isDirty || location.line>=doc.lineCount ||
         doc.lineAt(location.line).text.trim().slice(0,240)!==entry.source) return invalidate();
+    if (view.state.evidence?.some(link=>link.key===key)) {
+      await view.focusEvidence(key,true);
+      return;
+    }
     const selection=new vscode.Range(doc.positionAt(location.start),doc.positionAt(location.end));
     const editor=await vscode.window.showTextDocument(doc,{selection,preview:true});
     if (stack.at(-1)!==page || !valid(page)) return;
@@ -195,6 +204,8 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     const current=()=>!request.signal.aborted && stack.at(-1)===page && valid(page) &&
       vscode.workspace.isTrusted && w.copilotSnapshotReady && w.diagnostics.index?.fileLimitReached===false;
     const answers:string[]=[];
+    const follow=view.evidenceFollower();
+    let answered=false;
     try {
       if (!current()) { page.note='AI requires a trusted workspace and a saved index without missing sources.'; return; }
       const provider=await questionProvider();
@@ -213,7 +224,9 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
             if (!result.prompt) {
               if (result.answer) {
                 page.evidence=result;
-                page.note=(result.status==='supported'?'':'Partial · ')+provider.label+' × '+answers.length;
+                answered=result.status==='supported';
+                const used=answers.length===1 ? provider.firstLabel : provider.combined;
+                page.note=(result.status==='supported'?'':'Partial · ')+used+' × '+answers.length;
               } else page.note='No verified AI answer. Local evidence retained.';
               return;
             }
@@ -222,7 +235,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
               return w.eligible(uri) && w.shareable(uri);
             })) { page.note='Evidence outside the shared source scope. Nothing further was sent.'; return; }
             progress.report({message:answers.length?'Checking additional evidence…':'Checking source conditions…'});
-            answers.push(await provider.complete(result.prompt,request.signal));
+            answers.push(await provider.complete(result.prompt,request.signal,answers.length));
           }
           page.note='Analysis stopped. Run the local search again.';
         } finally { listener.dispose(); }
@@ -230,7 +243,13 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     } catch {
       page.note=request.signal.aborted?'AI cancelled.':'AI unavailable or answer could not be verified. Check the selected extension and sign-in.';
     } finally {
-      if (active===request) { active=undefined; render(); }
+      if (active===request) {
+        active=undefined;
+        render();
+        const first=view.state.evidence?.find((link,i)=>link.symbol && page.evidence?.items[i].scope!=='file') ??
+          view.state.evidence?.find(link=>link.symbol);
+        if (answered && first && current()) await follow(first.key);
+      }
     }
   }
   async function selected() {

@@ -168,7 +168,10 @@ divider.onpointerdown = event => { divider.setPointerCapture(event.pointerId); }
 divider.onpointermove = event => { if (divider.hasPointerCapture(event.pointerId)) resize((event.clientX - panes.getBoundingClientRect().left) / panes.clientWidth * 100); };
 divider.onpointerup = event => divider.releasePointerCapture(event.pointerId);
 divider.onkeydown = event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); resize(split + (event.key === 'ArrowLeft' ? -3 : 3)); } };
-relation.append(graphHeader, candidates, graph);
+const evidence = el('nav', 'answer-evidence');
+evidence.setAttribute('aria-label', 'Answer evidence');
+evidence.hidden = true;
+relation.append(graphHeader, evidence, candidates, graph);
 const salgu = contextOnly ? undefined : createSalguGuide(send);
 graphHeader.append(el('strong', '', 'Relation'), graphSummary, journey);
 if (salgu) graphHeader.append(salgu.trigger);
@@ -889,6 +892,33 @@ function renderJourney(state: ViewState, graphChanged: boolean) {
     branch.append(stem);
   });
 }
+let evidenceKeys = '';
+function renderEvidence(state: ViewState) {
+  const links = state.evidence ?? [];
+  evidence.hidden = !links.length;
+  // Row keys are unique across questions. Keep the buttons in place while
+  // changing the preview so keyboard focus and horizontal scroll survive.
+  const keys = links.map(link => link.key).join(',');
+  if (keys !== evidenceKeys) {
+    evidenceKeys = keys;
+    evidence.replaceChildren(el('span'));
+    for (const [i, { location, role, file, key }] of links.entries()) {
+      const title = file+':'+(location.line+1)+' · '+role;
+      const hit = button((i+1)+'  '+role+' · L'+(location.line+1), () => send('openEvidence', {key}), title);
+      hit.setAttribute('aria-label', title);
+      evidence.append(hit);
+    }
+  }
+  if (!links.length) return;
+  evidence.firstElementChild!.textContent = state.locked ? '근거 · 고정됨' : '답변 근거';
+  const active = state.context?.location;
+  for (const [i, {location}] of links.entries()) {
+    const hit = evidence.children[i+1];
+    if (active && active.uri===location.uri && active.context===location.context && active.start===location.start)
+      hit.setAttribute('aria-current', 'location');
+    else hit.removeAttribute('aria-current');
+  }
+}
 function render(state: ViewState, revealContext: boolean) {
   currentSlots = state.slots ?? [];
   slotControls.forEach(({ recall, protect }, slot) => {
@@ -958,6 +988,7 @@ function render(state: ViewState, revealContext: boolean) {
       candidates.append(label, choice);
     }
   }
+  renderEvidence(state);
   const direction = state.graph?.callers ? state.callGraphDirection ?? 'callers-left' : undefined;
   graph.dataset.flow = !variable && state.mode === 'callees' ? 'outgoing' : 'incoming';
   const name = state.graph?.root.name ?? state.callback?.expression ?? state.candidates[0]?.name ?? state.unresolvedType?.name ?? 'Select a symbol';

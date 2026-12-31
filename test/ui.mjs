@@ -24,6 +24,28 @@ try {
   await mascotPage.addInitScript(() => { window.sent = []; window.acquireVsCodeApi = () => ({ postMessage(message) { window.sent.push(message); } }); });
   const url = `http://127.0.0.1:${server.address().port}`;
   await mascotPage.goto(url);
+  // Publishing a graph or a Context preview must not steal keyboard focus.
+  const evidencePage = await browser.newPage({ viewport: { width: 650, height: 310 } });
+  await evidencePage.addInitScript(() => {
+    window.sent = [];
+    window.acquireVsCodeApi = () => ({ postMessage(message) { window.sent.push(message); } });
+  });
+  await evidencePage.goto(url);
+  const showEvidence = evidence => evidencePage.evaluate(state => {
+    window.dispatchEvent(new MessageEvent('message', { data: { type:'state', state } }));
+  }, { ...state, evidence });
+  const links = [0,1,2].map(i => ({key:10+i,role:'Condition',file:'demo.c',location:{...fixture.graph.root.location,line:30+i}}));
+  const bar = evidencePage.locator('.answer-evidence');
+  await showEvidence(links);
+  assert.equal(await bar.locator('button').count(),3);
+  await bar.locator('button').last().focus();
+  await showEvidence(links);
+  assert.equal(await bar.locator('button').last().evaluate(el=>el===document.activeElement),true);
+  await evidencePage.keyboard.press('Enter');
+  assert.deepEqual(await evidencePage.evaluate(()=>window.sent.find(x=>x.type==='openEvidence')), {type:'openEvidence',key:12});
+  await showEvidence([]);
+  assert.equal(await bar.isVisible(),false);
+  await evidencePage.close();
   const mascot = mascotPage.locator('.idle-mascot');
   const cat = mascot.locator('.mascot-cat');
   const draw = (...values) => mascotPage.evaluate(values => {

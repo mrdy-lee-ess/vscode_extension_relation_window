@@ -1,6 +1,7 @@
 // This stage runs only after ranking. Its input has stable IDs and is never trimmed.
 const { scan } = require('./rows.cjs');
 const { extract, synonyms } = require('../code-question');
+const restricted = /\/Users\/|\/private\/|@\w+\.|password\s*=|api_key\s*=|https?:\/\//i;
 const entities = {
   세마포어: 'sem semaphore',
   메일박스: 'mb mbox mailbox',
@@ -119,6 +120,22 @@ function inspect(a, fn, selected, want, control) {
         if (r && r.owner === owner) want(r, priority);
       }
     }
+    // Only an adjacent write in the same block can supply this condition.
+    // Compare syntax nodes so other->flags never matches dev->flags.
+    function precedingWrite(n, cond) {
+      if (!cond || n.type !== 'if_statement' || n.parent?.type !== 'compound_statement') return;
+      let prev = n.previousNamedSibling;
+      while (prev?.type === 'comment') prev = prev.previousNamedSibling;
+      if (prev?.type !== 'expression_statement') return;
+      const expr = prev.firstNamedChild;
+      if (expr?.type !== 'assignment_expression') return;
+      const left = expr.childForFieldName('left');
+      if (!left || !['identifier', 'field_expression'].includes(left.type)) return;
+      const name = left.text.replace(/\s+/g, '');
+      if (!/^\w+(?:(?:->|\.)\w+)*$/.test(name)) return;
+      if (cond.descendantsOfType(left.type).some((node) => node.text.replace(/\s+/g, '') === name))
+        return [first(prev), last(prev)];
+    }
     function visit(n) {
       if (first(n) > hi + 1 || last(n) < lo - 3) return;
       const type = n.type;
@@ -133,6 +150,11 @@ function inspect(a, fn, selected, want, control) {
             const cond = n.childForFieldName('condition');
             const head =
               type === 'do' ? [last(body), last(n)] : [first(n), cond ? last(cond) : Math.max(first(n), first(body) - 1)];
+            const write = precedingWrite(n, cond);
+            if (write) {
+              span(...write, 0);
+              control(first(n), last(n), [write], true);
+            }
             control(first(body), last(body), [head]);
             if (alt) control(first(alt), last(alt), [head, [first(alt), first(alt)]]);
           }
@@ -213,7 +235,7 @@ function create(a, e) {
         rows.length - protectedRows.length >= 32 ||
         size + n > 2100 ||
         code.length > 455 ||
-        /\/Users\/|\/private\/|@\w+\.|password\s*=|api_key\s*=|https?:\/\//i.test(code + JSON.stringify(pp))
+        restricted.test(code + JSON.stringify(pp))
       )
         continue;
       rows.push({ file, line, end, code, scope, kind, pp, macro, id: 'R' + (rows.length + 1) });
@@ -238,4 +260,4 @@ function create(a, e) {
   }
   return { guard, funcs };
 }
-module.exports = { create, match, inspect, entities, actions, concepts };
+module.exports = { create, match, inspect, entities, actions, concepts, restricted };

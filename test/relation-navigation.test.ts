@@ -1909,3 +1909,48 @@ test('tracking a blank line while locked retires the previous editor MAP status 
     assert.equal(queries,0);
   } finally { h.view.dispose(); }
 });
+
+test('answer evidence previews a cited line under its owning function without opening an editor', async () => {
+  const h = await harness();
+  try {
+    const owner = h.index.symbols().find(s => s.name==='B' && s.definition)!;
+    const at = source.indexOf('C();');
+    const location = { ...owner.location, start:at, column:at, end:at+3, endColumn:at+3 };
+    const link = {key:40, symbol:owner.id, location, role:'Call', file:'navigation.c'};
+    h.view.setEvidence([link]);
+    await h.view.focusEvidence(40,false);
+    assert.equal(h.view.state.graph.root.name,'B');
+    assert.equal(h.view.state.context.location.start,at);
+    assert.equal(h.opened.length,0);
+    await h.view.focusEvidence(40,true);
+    assert.equal(h.opened.length,1);
+    assert.equal(h.opened[0].options.selection.column,at);
+    h.view.setEvidence([]);
+    await h.view.focusEvidence(40,true);
+    assert.equal(h.opened.length,1);
+  } finally { h.view.dispose(); }
+});
+
+test('a pin protects graph and Context and a later selection wins over a pending answer', async () => {
+  const h = await harness();
+  try {
+    const symbol = h.index.symbols().find(s=>s.name==='B' && s.definition)!;
+    const link = {key:14, symbol:symbol.id, location:symbol.location, role:'Call',file:'navigation.c'};
+    h.view.setEvidence([link]);
+    h.view.state.locked=true;
+    const context=h.view.state.context;
+    await h.view.focusEvidence(14,true);
+    assert.equal(h.view.state.graph.root.name,'A');
+    assert.equal(h.view.state.context,context);
+    assert.equal(h.opened.length,1);
+    h.view.state.locked=false;
+    const follow=h.view.evidenceFollower();
+    await h.root('C');
+    await follow(14);
+    assert.equal(h.view.state.graph.root.name,'C');
+    const pending=h.view.focusEvidence(14,false);
+    h.view.setEvidence([]);
+    await pending;
+    assert.equal(h.view.state.graph.root.name,'C');
+  } finally { h.view.dispose(); }
+});

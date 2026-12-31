@@ -29,7 +29,7 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
     if(!installed.includes(provider))throw new Error('Install the selected AI extension');return `/extensions/${provider}/bundled`;
   }};
   const calls:string[]=[],queries:unknown[]=[],messages:string[]=[],prompts:string[]=[],executedCommands:string[]=[];
-  const cliSelections:{provider:string;model:string;executable:string}[]=[],cliSignals:AbortSignal[]=[];
+  const cliSelections:{provider:string;model:string;effort?:string;executable:string}[]=[],cliSignals:AbortSignal[]=[];
   const pickerCalls:{title:string;labels:string[]}[]=[],catalogCalls:string[]=[],stateWrites:{key:string;value:unknown}[]=[];
   let picks:(string|undefined)[]|undefined;
   const uri = (value: string) => ({ path: new URL(value).pathname, toString: () => value });
@@ -73,7 +73,15 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
     sourceChanged:new Emitter(),settled:new Emitter(),changed:new Emitter(),diagnosticsChanged:new Emitter(),whenIdle:async()=>{},copilotDiagnostics:undefined as any};
   workspace.index.update(file);
   function stop(){for(const item of context.subscriptions.splice(0))item.dispose();}
-  const cli={listCliModels:async(options:{provider:string},signal:AbortSignal)=>{catalogCalls.push(options.provider);await Promise.race([waitHeld(options.provider,'models'),new Promise<never>((_,reject)=>signal.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}))]);return[{id:options.provider+'-balanced',label:'Balanced model'},{id:options.provider+'-fast',label:'Fast model'}];},createCliCallbackProvider:async(options:{provider:string;model:string;executable:string})=>{cliSelections.push(options);return{modelKey:JSON.stringify(options),complete:async(prompt:string,signal:AbortSignal)=>{
+  const sessions:{closed:boolean}[]=[];
+  const cli={createCodexQuestionSession:(executable:string)=>{
+    const state={closed:false}; sessions.push(state);
+    return {executable,dispose(){state.closed=true;},async complete(model:string,effort:string|undefined,prompt:string,signal:AbortSignal){
+      assert.equal(state.closed,false);
+      const options={provider:'codex',executable,model,effort};
+      return (await cli.createCliCallbackProvider(options)).complete(prompt,signal);
+    }};
+  },listCliModels:async(options:{provider:string},signal:AbortSignal)=>{catalogCalls.push(options.provider);await Promise.race([waitHeld(options.provider,'models'),new Promise<never>((_,reject)=>signal.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}))]);return[{id:options.provider+'-balanced',label:'Balanced model'},{id:options.provider+'-fast',label:'Fast model'}];},createCliCallbackProvider:async(options:{provider:string;model:string;executable:string})=>{cliSelections.push(options);return{modelKey:JSON.stringify(options),complete:async(prompt:string,signal:AbortSignal)=>{
     calls.push(options.provider);prompts.push(prompt);cliSignals.push(signal);activeCli++;maxActiveCli=Math.max(maxActiveCli,activeCli);
     try {
       if(cliFailure)throw new Error('Selected extension request failed');
@@ -83,7 +91,7 @@ async function harness(denied=false, timeoutMs?:number, siteCount=denied?2:1, re
   }};}};
   function start(){const module={exports:{}as any};runInNewContext(bundle,{module,exports:module.exports,process,Buffer,URL,AbortController,setTimeout:(fn:()=>void,ms:number)=>setTimeout(fn,ms===60_000&&timeoutMs!==undefined?timeoutMs:ms),clearTimeout,setImmediate,require:(name:string)=>name==='vscode'?vscode:name==='./cli-callback-provider'?cli:name==='./ai-extensions'?aiExtensions:require(name)});return module.exports.registerCopilotCallbacks(context,workspace);}
   async function startPaused(){const api=start();await commands.get('dynsight.stopCopilotAnalysis')!();await api.ready;return api;}
-  return{start,startPaused,stop,config,commands,calls,prompts,queries,messages,workspace,update,state,tokens,folders,folderConfigs,cliSelections,cliSignals,vscode,pickerCalls,catalogCalls,stateWrites,executedCommands,
+  return{start,startPaused,stop,sessions,config,commands,calls,prompts,queries,messages,workspace,update,state,tokens,folders,folderConfigs,cliSelections,cliSignals,vscode,pickerCalls,catalogCalls,stateWrites,executedCommands,
     picks:(values:(string|undefined)[])=>{picks=values;},
     installed:(ids:string[])=>{installed=ids;},failCli:()=>{cliFailure=true;},maxActiveCli:()=>maxActiveCli,
     setReply:(value:(prompt:string)=>string)=>{reply=value;},
@@ -752,4 +760,58 @@ test('manual function search does not materialize the project callback context',
   Object.defineProperty(owner, 'references', { get() { reads++; return references; } });
   assert.equal((await api.actions.search(action, 'other')).length, 50);
   assert.equal(reads, 1, 'decode the source references only once per search');
+});
+
+test('default Codex investigations start with Luna and create Astra only for an explicit evidence follow-up', async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.config.set('smartAnalysis.provider','codex');
+  const api=await h.startPaused(), provider=await api.questionProvider();
+  assert.match(provider.label,/gpt-6-luna/);
+  assert.match(provider.label,/gpt-6\.3-astra/);
+  const signal=new AbortController().signal;
+  await provider.complete('first',signal,0);
+  assert.deepEqual(h.cliSelections.map(s=>s.model),['gpt-6-luna']);
+  assert.equal(h.cliSelections[0].effort,'low');
+  await provider.complete('more',signal,1);
+  assert.deepEqual(h.cliSelections.map(s=>s.model),['gpt-6-luna','gpt-6.3-astra']);
+  assert.equal(h.calls.length,2);
+});
+for(const kind of ['codex','claude']) test(kind+' pinned investigation models apply to both passes',async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.state.set('smartAiSelection-v1',{provider:kind,modelId:'pinned',modelLabel:'Pinned'});
+  const api=await h.startPaused(),provider=await api.questionProvider();
+  const signal=new AbortController().signal;
+  await provider.complete('first',signal,0);
+  await provider.complete('more',signal,1);
+  assert.deepEqual(h.calls,[kind,kind]);
+  assert.ok(h.cliSelections.every(s=>s.model==='pinned'));
+});
+
+
+test('aborted Codex investigations never prepare a more expensive retry',async t=>{
+  const h=await harness();t.after(h.dispose);h.config.set('smartAnalysis.provider','codex');
+  const api=await h.startPaused(),provider=await api.questionProvider();
+  const request=new AbortController();
+  await provider.complete('first',request.signal,0);
+  request.abort();
+  await assert.rejects(provider.complete('more',request.signal,1));
+  assert.equal(h.cliSelections.length,1);
+  assert.equal(h.calls.length,1);
+});
+
+test('Codex question transport is lazy, shared after consent and discarded on scope changes',async t=>{
+  const h=await harness();t.after(h.dispose);
+  h.config.set('smartAnalysis.provider','codex');
+  const api=await h.startPaused(), signal=new AbortController().signal;
+  const first=await api.questionProvider();
+  assert.equal(h.sessions.length,0);
+  await first.complete('one',signal,0);
+  await (await api.questionProvider()).complete('two',signal,0);
+  assert.equal(h.sessions.length,1);
+  await h.update('exclude',['private/**']);
+  assert.equal(h.sessions[0].closed,true);
+  await assert.rejects(first.complete('stale',signal,0));
+  await (await api.questionProvider()).complete('three',signal,0);
+  assert.equal(h.sessions.length,2);
+  assert.deepEqual(h.prompts,['one','two','three']);
 });

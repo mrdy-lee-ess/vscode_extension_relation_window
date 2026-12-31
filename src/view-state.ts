@@ -26,7 +26,11 @@ export interface JourneyStep { key: string; name: string; id: string; location: 
 export type SymbolSearchResult = Pick<SymbolRecord, 'id' | 'name' | 'kind' | 'definition'> & { path: string; line: number };
 export type SalguItem = { name: string; path: string; line: number; candidate: boolean };
 export type ContextLayout = 'combined' | 'combined-full-width' | 'combined-keep-left-sidebar' | 'combined-center' | 'combined-keep-right-sidebar' | 'separate';
+export interface EvidenceLink {
+  key: number; symbol?: string; location: Location; role: string; file: string;
+}
 export interface ViewState {
+  evidence?: EvidenceLink[];
   slots: SlotSummary[]; canGoBack: boolean; selectedNodeKey?: string;
   journey?: JourneyStep[]; journeyIndex?: number; sourceRevision?: number;
   graph?: GraphData; context?: Preview; candidates: SymbolRecord[];

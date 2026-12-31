@@ -172,6 +172,9 @@ button.git-annotation:is(:hover, :focus-visible, [aria-expanded=true]), .git-lat
 body:not(.vscode-high-contrast, .vscode-high-contrast-light) .git-inline .git-annotation:not(:hover, :focus-visible, [aria-expanded=true]),
 body:not(.vscode-high-contrast, .vscode-high-contrast-light) .git-changed .line-number::after { opacity: .55; }
 .pane-heading strong { font-size: 12px; font-weight: 600; }
+.answer-evidence { display: flex; align-items: center; gap: 6px; flex: none; overflow-x: auto; padding: 5px 10px; border-bottom: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+.answer-evidence button { flex: none; padding: 2px 7px; color: var(--fg); }
+.answer-evidence button[aria-current] { background: var(--selection); border-color: var(--accent); }
 .relation-summary { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .relation-summary:has(+ .journey:not([hidden])) { max-width: 35%; }
 .journey { display: flex; align-items: center; flex: 1; min-width: 0; height: 18px; padding-left: 9px; gap: 8px; border-left: 1px solid var(--control-border); }

@@ -1,5 +1,5 @@
 const { scan } = require('./rows.cjs');
-const { inspect, concepts, entities, actions } = require('./guard.cjs');
+const { inspect, concepts, entities, actions, restricted } = require('./guard.cjs');
 const { extract, synonyms } = require('../code-question');
 const vocabulary = {
   ...entities,
@@ -142,14 +142,14 @@ function create(a, e) {
           const weight = target ? (write ? Math.min(priority, 1) : priority) : priority + 4;
           if (!seen.has(k) && (!needs.has(k) || needs.get(k).weight > weight)) needs.set(k, { r, weight });
         },
-        (lo, hi, spans) => {
+        (lo, hi, spans, update = false) => {
           const header = new Set();
           for (const [i, j] of spans)
             for (let n = i; n <= j; n++) {
               const r = f.byLine.get(n);
               if (r?.owner === fn.owner) header.add(r.line);
             }
-          if (header.size) links.push({ file, scope, lo, hi, header: [...header] });
+          if (header.size) links.push({ file, scope, lo, hi, update, header: [...header] });
         }
       );
       if (ok) controls.push(...links);
@@ -164,7 +164,7 @@ function create(a, e) {
         rows.length - prior.rows.length >= 24 ||
         size + n > 1800 ||
         code.length > 455 ||
-        /\/Users\/|\/private\/|@\w+\.|password\s*=|api_key\s*=|https?:\/\//i.test(code + JSON.stringify(pp))
+        restricted.test(code + JSON.stringify(pp))
       ) {
         gaps.add(scope);
         continue;

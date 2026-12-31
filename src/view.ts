@@ -446,6 +446,39 @@ export class RelationView implements vscode.Disposable {
     if (owner === this.selectionRequest && this.currentGraph()) this.pendingTrack = recheck;
     return true;
   }
+  setEvidence(links: ViewState['evidence']) {
+    if (!links?.length && !this.state.evidence) return;
+    this.state.evidence = links?.length ? links : undefined;
+    this.publish();
+  }
+  evidenceFollower() {
+    const request=this.selectionRequest, context=this.state.context, locked=this.state.locked;
+    return (key:number) => {
+      if (!locked && request===this.selectionRequest && context===this.state.context)
+        return this.focusEvidence(key,false);
+    };
+  }
+  async focusEvidence(key:number, open:boolean) {
+    const link=this.state.evidence?.find(item=>item.key===key);
+    if (!link || this.disposed || !this.workspace.foreground) return;
+    const {location,symbol}=link, index=this.workspace.indexFor(location.uri), version=index.version;
+    const current=()=>!this.disposed && this.workspace.foreground && !this.state.locked &&
+      this.state.evidence?.includes(link) && this.workspace.indexFor(location.uri)===index && index.version===version;
+    if (open && !await this.openSource(location)) return;
+    if (!current()) return;
+    if (symbol) {
+      const request=this.selectionRequest, context=this.state.context;
+      const target=(await this.query(index,{kind:'symbol',id:symbol}))?.value;
+      if (request!==this.selectionRequest || context!==this.state.context || !current() || !target?.definition ||
+          target.location.uri!==location.uri || target.location.context!==location.context) return;
+      const render=this.setRoot(target);
+      const owner=this.selectionRequest;
+      await render;
+      if (!current() || owner!==this.selectionRequest || this.state.graph?.root.symbolId!==symbol) return;
+    } else if (!open || this.index!==index) return;
+    this.preview('evidence:'+key,{location,label:link.role+' · '+link.file});
+    this.publish(true);
+  }
   private showCandidates(candidates: SymbolRecord[], evidence?: string) {
     this.state.buildMatch = evidence;
     this.root = undefined; this.selection = undefined; this.selectedNodeKey = undefined; this.expanded = {};
@@ -938,6 +971,10 @@ export class RelationView implements vscode.Disposable {
     }
     if (typeof m.type === 'string' && ['selectNode', 'pinNode', 'navigateContext', 'choose', 'mode', 'depth', 'lock', 'skip', 'refresh', 'expand', 'collapse', 'expandSpecial', 'open'].includes(m.type)) this.activity.fire(m.type);
     switch (m.type) {
+      case 'openEvidence':
+        if (this.state.evidence?.some(item=>item.key===m.key))
+          await vscode.commands.executeCommand('dynsight.openEvidence',m.key);
+        return;
       case 'requestCallSite': {
         const { requestId, rootId, key, id } = m;
         if (!Number.isSafeInteger(requestId) || typeof rootId !== 'string' || typeof key !== 'string' || typeof id !== 'string') return;
