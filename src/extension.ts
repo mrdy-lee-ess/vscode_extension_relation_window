@@ -9,6 +9,7 @@ import { registerIssueReporting } from './issue-report-service';
 import { migrateSettings, prepareUpgrade } from './branding-migration';
 import { registerCopilotCallbacks } from './copilot-service';
 import { registerScopeFolders } from './scope-folders';
+import { registerInvestigation } from './investigation-service';
 import { registerBuildIndex } from './build-index-service';
 import { registerBuildInputs } from './build-input-service';
 import { registerBuildConfigurations } from './build-service';
@@ -41,6 +42,7 @@ export async function activate(context: vscode.ExtensionContext) {
   registerBuildConfigurations(context, workspace);
   const copilot = registerCopilotCallbacks(context, workspace);
   const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState, registerLinkMaps(context, workspace));
+  const investigation = registerInvestigation(context,workspace,view);
   registerIssueReporting(context, workspace, view);
   const reveal = () => vscode.commands.executeCommand('dynsight.explorer.focus');
   const progress = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left);
@@ -89,7 +91,7 @@ export async function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(vscode.commands.registerCommand(command.replace(/^dynsight\./, 'cRelation.'),
       (...args: unknown[]) => vscode.commands.executeCommand(command, ...args)));
   if (context.extensionMode === vscode.ExtensionMode.Test)
-    context.subscriptions.push(vscode.commands.registerCommand('dynsight.test.getInternals', () => ({ workspace, view, buildInputs, buildIndex })));
+    context.subscriptions.push(vscode.commands.registerCommand('dynsight.test.getInternals', () => ({ workspace, view, buildInputs, buildIndex, investigation })));
   return workspace.readApi();
 }
 

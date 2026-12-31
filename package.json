@@ -24,6 +24,30 @@
   "contributes": {
     "commands": [
       {
+        "command": "dynsight.askCode",
+        "title": "Dynsight: Ask About Code (Local)",
+        "icon": "$(search)"
+      },
+      {
+        "command": "dynsight.traceSymbol",
+        "title": "Dynsight: Trace Symbol and Callbacks"
+      },
+      {
+        "command": "dynsight.investigationBack",
+        "title": "Previous Investigation",
+        "icon": "$(arrow-left)"
+      },
+      {
+        "command": "dynsight.followEvidence",
+        "title": "Trace Related Symbol",
+        "icon": "$(references)"
+      },
+      {
+        "command": "dynsight.closeInvestigation",
+        "title": "Close Investigation",
+        "icon": "$(close)"
+      },
+      {
         "command": "dynsight.manageBuiltinMarkdown",
         "title": "Dynsight: Manage Built-in Markdown"
       },
@@ -145,6 +169,21 @@
       }
     ],
     "menus": {
+      "editor/context": [
+        {
+          "command": "dynsight.traceSymbol",
+          "when": "editorLangId == c",
+          "group": "navigation@91"
+        }
+      ],
+      "view/title": [
+        { "command": "dynsight.investigationBack", "when": "view == dynsight.investigation && dynsight.canGoBack", "group": "navigation@1" },
+        { "command": "dynsight.askCode", "when": "view == dynsight.investigation || view == dynsight.explorer", "group": "navigation@2" },
+        { "command": "dynsight.closeInvestigation", "when": "view == dynsight.investigation", "group": "navigation@3" }
+      ],
+      "view/item/context": [
+        { "command": "dynsight.followEvidence", "when": "view == dynsight.investigation && viewItem == dynsight.related", "group": "inline" }
+      ],
       "explorer/context": [
         {
           "command": "dynsight.addLocalSource",
@@ -180,6 +219,9 @@
         }
       ],
       "commandPalette": [
+        { "command": "dynsight.investigationBack", "when": "false" },
+        { "command": "dynsight.followEvidence", "when": "false" },
+        { "command": "dynsight.closeInvestigation", "when": "false" },
         {
           "command": "dynsight.addIncludeFolders",
           "when": "false"
@@ -201,6 +243,11 @@
     },
     "views": {
       "explorer": [
+        {
+          "id": "dynsight.investigation",
+          "name": "Dynsight Investigation",
+          "when": "dynsight.hasInvestigation"
+        },
         {
           "type": "webview",
           "id": "dynsight.context",

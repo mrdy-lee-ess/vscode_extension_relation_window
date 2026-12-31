@@ -64,3 +64,45 @@ test('an indexed write excludes the index and a subsequent comma expression from
   const index=project('int dest[8], src, i, extra;\nvoid copy(void){ dest[i] = src, extra++; }');
   assert.deepEqual(trace(index,'dest').items.filter(t=>t.kind==='input').map(t=>t.name),['src']);
 });
+
+test('a mixed-language question finds separate entry, persisted settings and decision candidates without naming a function',()=>{
+  const index=project([
+    'int savedLimit, flashLimit, fanSpeed;',
+    'void startPumpMotor(void){}',
+    'void read_settings(void){savedLimit = flashLimit;}',
+    'int is_load_ok(void){return fanSpeed < savedLimit;}',
+    'void unrelated(void){ /* start pump motor flash */ }'
+  ].join('\n'));
+  const ask=(question:string)=>runNavigation(index,{kind:'question',question});
+  const result=ask('pump 모터를 시작하면 NV 읽은 값으로 load 확인하나?');
+  assert.equal(result.hits[0].name,'startPumpMotor');
+  assert.ok(result.hits.some(t=>t.name==='read_settings' && t.bodyMatches.includes('nv') && !t.matches.includes('nv')));
+  assert.ok(result.hits.some(t=>t.name==='is_load_ok'));
+  assert.ok(!result.hits.some(t=>t.name==='unrelated'));
+  assert.equal(ask('fanSpeed').hits[0].name,'fanSpeed');
+  assert.deepEqual(ask('존재하지 않는 xyzneverfound 상태?').hits,[]);
+  assert.deepEqual(ask('a'.repeat(600)).hits,[]);
+});
+test('acronyms can match successive identifier words and a short token never matches a substring',()=>{
+  const index=project('void start_bus_access_control(void){} void invalid(void){} void init_flash(void){}');
+  const {hits}=runNavigation(index,{kind:'question',question:'BAC bus NV'});
+  assert.deepEqual(hits[0]?.matches.sort(),['bac','bus']);
+  assert.ok(!hits.some(t=>t.name==='invalid'));
+  assert.equal(runNavigation(index,{kind:'question',question:'BAC'}).hits[0]?.name,'start_bus_access_control');
+});
+
+test('a multi-term question can lead through a shared value to the matching decision and favors bodies over declarations',()=>{
+  const index=project('int value, flashWord;\nvoid motor_load(void);\nvoid motor_load(void){ value=flashWord; }\nint valve_test(void){return value>2;}',
+    'static int value; int valve_other(void){return value;}');
+  const r=runNavigation(index,{kind:'question',question:'motor NV valve'});
+  assert.equal(r.hits[0].definition,true);
+  assert.equal(r.links.length,1);
+  const link=r.links[0];
+  assert.deepEqual([link.name,link.from,link.to,link.write.line,link.read.line],['value','motor_load','valve_test',2,3]);
+});
+
+test('conditional but uniquely resolved struct fields carry an uncertainty marker across a value path',()=>{
+  const index=project('#if FEATURE\nstruct Cfg { int threshold; };\n#endif\nstruct Cfg cfg; int flashWord;\nvoid motor_load(void){cfg.threshold=flashWord;}\nint valve_check(void){return cfg.threshold>1;}');
+  const result=runNavigation(index,{kind:'question',question:'motor NV valve'});
+  assert.equal(result.links[0]?.conditional,true);
+});
