@@ -1,8 +1,10 @@
 import type { AccessFilter, CallbackTargets, CalleeSort, GraphData, GraphLinks, Location, RelationMode, SymbolRecord } from './model';
+import { investigate, type Investigation } from './code-investigation';
 import type { RelationIndex } from './relations';
 import type { NavigationViewVersion } from './search-store';
 
 export type NavigationQuery =
+  | { kind: 'investigate'; id: string }
   | { kind: 'selection'; uri: string; key: string; offset: number }
   | { kind: 'symbol'; id: string }
   | { kind: 'salgu'; id: string; mode: 'callers' | 'callees' | 'references'; filter: AccessFilter; sort: CalleeSort; links?: GraphLinks }
@@ -12,6 +14,7 @@ export type NavigationQuery =
   | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] };
 
 interface NavigationResults {
+  investigate: Investigation | undefined;
   selection: ReturnType<RelationIndex['selectionAt']> & { callback?: CallbackTargets; callbackText?: string };
   symbol: SymbolRecord | undefined;
   salgu: { items: { name: string; location: Location; candidate: boolean }[]; truncated: boolean };
@@ -36,6 +39,7 @@ export function sameNavigationQuery(left: NavigationQuery, right: NavigationQuer
 export function runNavigation<Q extends NavigationQuery>(index: RelationIndex, query: Q): NavigationResult<Q>;
 export function runNavigation(index: RelationIndex, query: NavigationQuery): NavigationResult<NavigationQuery> {
   switch (query.kind) {
+    case 'investigate': return investigate(index, query.id);
     case 'selection': {
       const callback = index.callbackAt(query.key, query.offset);
       const selection = index.selectionAt(query.key, query.offset);
