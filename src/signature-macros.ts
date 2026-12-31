@@ -1,5 +1,5 @@
 import { Parser } from 'web-tree-sitter';
-import { CToken, locationIn, tokenizeC } from './c-tokens';
+import { CToken, identifier, locationIn, tokenizeC } from './c-tokens';
 import { MacroChoice, MacroExpander } from './macro-expansion';
 import { declarator } from './type-info';
 
@@ -8,8 +8,30 @@ export interface Signature {
   origins: { offset: number; start: number; end: number }[];
 }
 
-// Expand only complete file-scope signatures. A name must designate a real
-// source token so that the definition, body and navigation share a stable ID.
+// For a file-scope storage macro the declarator may be unambiguous even when
+// the alignment and array bound have too many expansions. Never infer a size.
+function storageArray(input: CToken[], lookup: (name: string, offset: number) => MacroChoice[]) {
+  if (input[0]?.text !== 'static' || input[2]?.text !== '(' || input.at(-1)?.text !== ')') return;
+  const expander = new MacroExpander((name, offset) => lookup(name, offset).map(choice => {
+    const macro = choice.macro;
+    if (!macro?.parameters || !/\[[^\[\];{}]+\]\s*$/.test(macro.body)) return choice;
+    return { ...choice, macro: { ...macro, body: macro.body.replace(/\[[^\[\];{}]+\]\s*$/, '[]') } };
+  }));
+  const variants = expander.expand(input);
+  if (expander.issues.size || !variants.length) return;
+  const [type, name] = variants[0].tokens.slice(-4);
+  if (!type || !name || !identifier.test(type.text) || !input.some(t => t.location.start === name.location.start && t.text === name.text)) return;
+  for (const {tokens} of variants) {
+    if (tokens.at(-4)?.text !== type.text || tokens.at(-3)?.text !== name.text ||
+        tokens.at(-3)?.location.start !== name.location.start || tokens.at(-2)?.text !== '[' || tokens.at(-1)?.text !== ']') return;
+    const prefix = tokens.slice(1, -4).map(t => t.text).join('');
+    if (prefix && !/^\w+\([\w(),]+\)$/.test(prefix)) return;
+  }
+  return [input[0], ...variants[0].tokens.slice(-4)];
+}
+
+// A unique token-pasted function has no literal name in the file. Its macro
+// invocation supplies the stable location for navigation and body references.
 export function expandSignatures(parser: Parser, text: string, lookup: (name: string, offset: number) => MacroChoice[]) {
   const signatures: Signature[] = [];
   let header: CToken[] = [], depth = 0;
@@ -21,8 +43,9 @@ export function expandSignatures(parser: Parser, text: string, lookup: (name: st
     const input = header; header = [];
     if (token.text === '{') depth++;
     if (!input.some((t, i) => input[i + 1]?.text === '(' && lookup(t.text, t.location.start).some(c => c.macro?.parameters))) continue;
+    const array = !depth ? storageArray(input, lookup) : undefined;
     const expander = new MacroExpander(lookup);
-    const variants = expander.expand(input);
+    const variants = array ? [{ tokens: array, changed: true }] : expander.expand(input);
     if (variants.length !== 1 || !variants[0].changed || expander.issues.size) continue;
     const signature: Signature = { start: input[0].location.start, end: input.at(-1)!.location.end, text: '', origins: [] };
     for (const part of variants[0].tokens) {
@@ -39,7 +62,9 @@ export function expandSignatures(parser: Parser, text: string, lookup: (name: st
       if (declarations.length !== 1) continue;
       const { name, functionLike } = declarator(declarations[0]);
       const origin = signature.origins.find(t => t.offset === name?.startIndex);
-      if (functionLike && name && origin && text.slice(origin.start, origin.end) === name.text) signatures.push(signature);
+      if ((!functionLike && !array) || !name || !origin) continue;
+      const part = variants[0].tokens[signature.origins.indexOf(origin)];
+      if (text.slice(origin.start, origin.end) === name.text || part.pasted) signatures.push(signature);
     } finally { probe.delete(); }
   }
   return signatures;

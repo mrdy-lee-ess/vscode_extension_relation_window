@@ -25,7 +25,7 @@ export function parseQuery(input: unknown): Query | undefined {
     return { kind: q.kind, projectUri: q.projectUri, symbolId: q.symbolId, revision: q.revision, mode: q.mode, limit: q.limit };
 }
 
-export async function readIndex(q: Query, revision: string, navigate: Navigate, partial: boolean) {
+export async function readIndex(q: Query, revision: string, navigate: Navigate, partial: boolean, allowed:(uri:string)=>boolean, excludeUris?:string[]) {
   const limit = q.limit ?? 20;
   const location = (loc: Location) => {
     if (!loc.uri.startsWith(q.projectUri.replace(/\/$/, '') + '/')) throw new Error('Outside query project');
@@ -37,20 +37,23 @@ export async function readIndex(q: Query, revision: string, navigate: Navigate, 
     storage: s.storage, conditions: [...s.conditions], ...location(s.location) });
   const common = { status: 'ok' as const, projectUri: q.projectUri, revision, partial };
   if (q.kind === 'symbols') {
-    const reply = await navigate({ kind: 'symbols', text: q.text, limit: limit + 1 });
+    const reply = await navigate({ kind: 'symbols', text: q.text, limit: limit + 1, excludeUris });
     if (!reply) return unavailable('stale');
-    return { ...common, items: reply.value.slice(0, limit).map(symbol), truncated: reply.value.length > limit };
+    const visible = reply.value.filter(s=>allowed(s.location.uri));
+    return { ...common, items: visible.slice(0, limit).map(symbol), truncated: reply.value.length > limit };
   }
   if (q.revision !== revision) return unavailable('stale');
   const found = await navigate({ kind: 'symbol', id: q.symbolId });
   if (!found?.value) return unavailable(found ? 'unknown-symbol' : 'stale');
   const root = found.value;
+  if (!allowed(root.location.uri)) return unavailable('unknown-symbol');
   if (root.kind !== 'function' && q.mode !== 'references') return unavailable('invalid-query');
   const graph = (await navigate({ kind: 'graph', root: { id: root.id, name: root.name, uri: root.location.uri },
     mode: q.mode, depth: 1, expanded: {}, filter: 'all', sort: 'source', includeFunctionArguments: false }))?.value.graph;
   if (!graph) return unavailable('stale');
   const items = [];
   for (const node of graph.root.children) for (const site of node.sites) {
+    if (!allowed(site.location.uri) || (node.location && !allowed(node.location.uri))) continue;
     if (items.length === limit) return { ...common, root: symbol(root), items, truncated: true };
     items.push({ name: node.name, kind: site.kind, ...location(site.location), access: site.access,
       conditions: [...new Set([...node.conditions, ...site.conditions])], ambiguous: site.ambiguous || node.ambiguous,

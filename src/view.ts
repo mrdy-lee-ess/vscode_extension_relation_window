@@ -345,6 +345,7 @@ export class RelationView implements vscode.Disposable {
     let status = this.workspace.status;
     const activeUri = this.lastEditor?.document.uri.toString();
     if (activeUri) {
+      if (this.workspace.isAdditional?.(activeUri)) return status+' · Local addition (separate relations)';
       const linked = this.workspace.isLinkedSource?.(activeUri);
       const membership = this.workspace.buildProfile && this.workspace.buildMembership(activeUri);
       if (membership === 'unknown' || membership === 'excluded')
@@ -976,13 +977,15 @@ export class RelationView implements vscode.Disposable {
         const search: NonNullable<RelationView['symbolSearch']> = { requestId: m.requestId, build: this.workspace.buildProfile?.fingerprint, matches: [] };
         this.symbolSearch = search;
         const operation = { kind: 'symbols', text, limit } as const;
-        const [active, fallback] = await Promise.all([this.query(index, operation), index === basic ? undefined :
+        const extra=this.workspace.extraIndex, extraVersion=extra?.version;
+        const [additional,active, fallback] = await Promise.all([extra && this.query(extra,operation),this.query(index, operation), index === basic ? undefined :
           this.query(basic, { ...operation, excludeUris: [...new Set([...index.files.values()].map(file => file.uri))] })]);
         if (this.disposed || this.webview !== view || this.symbolSearch !== search) return;
-        const current = active && this.workspace.index === index && index.version === version &&
+        const current = active && extra===this.workspace.extraIndex && extraVersion===extra?.version && this.workspace.index === index && index.version === version &&
           (index === basic || (fallback && basic.version === basicVersion));
         if (current) {
-          for (const [scope, reply] of [[index, active], [basic, fallback]] as const) {
+          for (const [scope, reply] of [[index, active], [basic, fallback], [extra,additional]] as const) {
+            if (!scope) continue;
             for (const symbol of reply?.value ?? []) {
               const file = scope.fileAt(symbol.location.uri, symbol.location.context);
               if (file) search.matches.push({ symbol, index: scope, file });
@@ -992,7 +995,7 @@ export class RelationView implements vscode.Disposable {
           search.matches.length = Math.min(search.matches.length, limit);
         }
         const results: SymbolSearchResult[] = search.matches.map(({ symbol: { id, name, kind, definition, location } }) => ({ id, name, kind, definition,
-          path: vscode.workspace.asRelativePath(vscode.Uri.parse(location.uri)), line: location.line }));
+          path: (this.workspace.isAdditional?.(location.uri)?'[Local] ':'') + vscode.workspace.asRelativePath(vscode.Uri.parse(location.uri)), line: location.line }));
         await view.webview.postMessage({ type: 'symbolSearchResults', requestId: search.requestId, results, unavailable: !current });
         break;
       }

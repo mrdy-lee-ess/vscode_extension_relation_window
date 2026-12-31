@@ -22,7 +22,8 @@ type StoredRecord = CachedAnalysis & {
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
 // Version 37 preserves visible enum macros and nested initializer alternatives.
-export const ANALYSIS_CACHE_VERSION = 37;
+// Version 38 retains bodies of uniquely token-pasted functions.
+export const ANALYSIS_CACHE_VERSION = 38;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
 export const workerFields = new Set(['packedRegistrations', 'text', 'enumValues', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);

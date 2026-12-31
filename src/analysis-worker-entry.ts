@@ -1,5 +1,6 @@
 import { linuxHeap } from './analysis-heap';
-import { isMainThread, Worker, workerData } from 'node:worker_threads';
+import { observeBuild } from './build-input-history';
+import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { deserialize, serialize } from 'node:v8';
@@ -191,6 +192,8 @@ if (isMainThread) {
       target.postMessage(request);
     }
   });
+} else if (workerData.buildInputs) {
+  parentPort!.postMessage(observeBuild(workerData.buildInputs));
 } else if (workerData.callbackReader) {
   void import('./callback-context-worker');
 } else if (workerData.navigationReader) {

@@ -41,6 +41,38 @@ export class WorkspaceIndex implements vscode.Disposable {
   private contextRevision = 0;
   buildPending = false;
   buildStatus?: BuildStatus;
+  private inputs?: Map<string,ReadonlySet<string>>;
+  private inputsKey?: string;
+  inputStartup?: Promise<unknown>;
+  private additions?: WorkspaceIndex;
+  get extraIndex() { return this.additions?.basicIndex; }
+  get extraReady() { return this.additions?.ready; }
+  isAdditional(uri:string) { return this.extraIndex?.files.has(uri) ?? false; }
+  async applyInputs(inputs:Map<string,ReadonlySet<string>>, extra?:Map<string,ReadonlySet<string>>) {
+    if (this.disposed) return;
+    const key = inputs.size ? createHash('sha256').update(JSON.stringify([...inputs].map(([k,v])=>[k,[...v]]))).digest('hex') : undefined;
+    const changed = key !== this.inputsKey;
+    this.inputs = inputs.size ? inputs : undefined;
+    this.inputsKey = key;
+    if (extra) {
+      if (![...extra.values()].some(files=>files.size)) {
+        this.additions?.dispose();
+        this.additions=undefined;
+      } else {
+        // Source-only additions have their own graph. They must never change build call targets.
+        if (!this.additions) {
+          const index = this.additions = new WorkspaceIndex(this.extensionPath,undefined,this.foreground,this.resolveEngine);
+          index.changed.event(()=>this.changed.fire());
+        }
+        void this.additions.applyInputs(extra);
+      }
+    }
+    if (changed) {
+      this.sourceChanged.fire('configuration');
+      await this.reconcile();
+    }
+    this.changed.fire();
+  }
   get index() { return this.skipInactive && this.buildCurrent && this.buildIndex && (this.buildIndex.files.size || this.selectedBuild?.coverage === 'complete') ? this.buildIndex : this.sourceIndex; }
   get basicIndex() { return this.sourceIndex; }
   get callbackIndexes() { return this.index===this.sourceIndex?[this.sourceIndex]:[this.sourceIndex,this.index]; }
@@ -77,6 +109,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     return profile ? 'unknown' : undefined;
   }
   indexFor(uri: string) {
+    if (this.isAdditional(uri)) return this.extraIndex!;
     const index = this.index;
     return index === this.sourceIndex || index.contextsAt(uri).length ? index : this.sourceIndex;
   }
@@ -86,7 +119,8 @@ export class WorkspaceIndex implements vscode.Disposable {
     const folder = root && vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(root));
     if (!folder) return;
     const scope = this.scope(folder);
-    return {rootUri:root!,include:scope.include,exclude:scope.exclude,nocase:process.platform === 'win32'};
+    const names=this.inputs?.get(root!);
+    return {rootUri:root!,include:scope.include,exclude:scope.exclude,files:names?[...names]:undefined,nocase:process.platform === 'win32'};
   }
   async setBuildProfile(profile: BuildProfile | undefined) {
     if (this.disposed) return;
@@ -248,6 +282,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     return this.status;
   }
   setForeground(active: boolean) {
+    this.additions?.setForeground(active);
     if (this.disposed || active === this.foreground) return;
     if (active) {
       const waiting = this.foregroundWait!;
@@ -567,6 +602,8 @@ export class WorkspaceIndex implements vscode.Disposable {
       this.initializing = false;
       return;
     }
+    await this.inputStartup;
+    if (this.disposed) return;
     const stopping = this.stopVersion;
     this.queryStartup = !this.foreground && this.queries.size > 0 && !this.startupRebuild && !rebuildReason;
     await this.runIndexWork(async () => {
@@ -619,7 +656,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     });
   }
   get analysisKey() {
-    return createHash('sha256').update(JSON.stringify({ analysisVersion: ANALYSIS_CACHE_VERSION, schema: 2, build:this.selectedBuild?.fingerprint, remote: vscode.env.remoteName ?? '', skip: this.skipInactive, callbacks: this.analyzeCallbacks,
+    return createHash('sha256').update(JSON.stringify({ analysisVersion: ANALYSIS_CACHE_VERSION, schema: 2, localInputs:this.inputsKey, build:this.selectedBuild?.fingerprint, remote: vscode.env.remoteName ?? '', skip: this.skipInactive, callbacks: this.analyzeCallbacks,
       folders: (vscode.workspace.workspaceFolders ?? []).map(folder => {
         const scope = this.scope(folder);
         // Preserve the cache key of workspaces that already analyzed every indexed file.
@@ -646,6 +683,18 @@ export class WorkspaceIndex implements vscode.Disposable {
     const seen = new Map<string, vscode.Uri>(), inventory = new SourceInventory(this.metadataBytes);
     let searchResults = 0, limited = false;
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      const names = this.inputs?.get(folder.uri.toString());
+      if (names) {
+        for (const name of names) {
+          const uri=vscode.Uri.joinPath(folder.uri,name);
+          if (!this.eligible(uri)) continue;
+          searchResults++;
+          if (!inventory.reserve(uri.toString())) { limited=true; break; }
+          seen.set(uri.toString(),uri);
+        }
+        if (limited) break;
+        continue;
+      }
       const scope = this.scope(folder), exclude = `{${scope.exclude.join(',')}}`;
       for (const include of scope.include.length ? scope.include : [sourcePattern]) {
         if (!this.analysisRunnable && !await this.waitForAnalysis()) return { uris: [], searchResults };
@@ -671,7 +720,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     return { uris, searchResults };
   }
   private initCache(includeOrder = false) {
-    return this.request<{ state: 'missing' | 'ready' | 'incompatible' | 'invalid'; reason?: CacheIncompatibility; savedVersion?: number; order?: string[] }>({ type: 'cache-init', ...(includeOrder && { includeOrder }), directory: this.selectedBuild ? path.join(this.storagePath!, 'analysis-cache', 'profiles', this.selectedBuild.id) : path.join(this.storagePath!, 'analysis-cache'), key: this.analysisKey, legacyRoots: [...this.legacyRoots] }).promise;
+    return this.request<{ state: 'missing' | 'ready' | 'incompatible' | 'invalid'; reason?: CacheIncompatibility; savedVersion?: number; order?: string[] }>({ type: 'cache-init', ...(includeOrder && { includeOrder }), directory: path.join(this.storagePath!, 'analysis-cache', ...(this.selectedBuild ? ['profiles',this.selectedBuild.id] : []), ...(this.inputsKey ? ['observed'] : [])), key: this.analysisKey, legacyRoots: [...this.legacyRoots] }).promise;
   }
   private async restoreCache() {
     this.indexing = true;
@@ -684,7 +733,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       this.indexDiagnostics.cache.state = initialized.state === 'ready' ? 'checking' : initialized.state;
       this.indexDiagnostics.cache.reason = initialized.reason;
       this.indexDiagnostics.cache.savedVersion = initialized.savedVersion;
-      if (initialized.state === 'missing') { this.indexing = false; await this.rebuildIndex('startup'); return; }
+      if (initialized.state === 'missing' || (this.inputsKey && initialized.state === 'incompatible' && initialized.reason === 'workspace-settings')) { this.indexing = false; await this.rebuildIndex('startup'); return; }
       if (initialized.state === 'incompatible') {
         this.cacheBlocked = true; this.derivedRevision = this.revision;
         this.status = initialized.reason === 'analysis-version'
@@ -867,6 +916,11 @@ export class WorkspaceIndex implements vscode.Disposable {
     return value;
   }
   eligible(uri: vscode.Uri) {
+    const folder=vscode.workspace.getWorkspaceFolder(uri);
+    const files=folder && this.inputs?.get(folder.uri.toString());
+    return files ? files.has(vscode.workspace.asRelativePath(uri,false).replace(/\\/g,'/')) : this.shareable(uri);
+  }
+  shareable(uri: vscode.Uri) {
     const folder = vscode.workspace.getWorkspaceFolder(uri);
     return !!folder && /\.[ch]$/i.test(uri.path) && this.scope(folder).matches(vscode.workspace.asRelativePath(uri, false));
   }
@@ -1102,7 +1156,13 @@ export class WorkspaceIndex implements vscode.Disposable {
       const revision = version();
       const current = () => this.queries.has(interrupt) && !blocked() && this.stable && !this.failures.size &&
         this.index === index && version() === revision;
-      const result = await readIndex(q, revision, operation => this.navigate(index, operation, current), this.fileLimitReached || this.buildMembershipUnknown);
+      const allowed=(uri:string)=>this.shareable(vscode.Uri.parse(uri));
+      // Filter local-only paths before ranking. Hidden SDK names must not
+      // exhaust a small public search limit or displace an allowed match.
+      const excludeUris = this.inputs && q.kind==='symbols'
+        ? [...new Set([...index.files.values()].map(f=>f.uri))].filter(uri=>!allowed(uri)) : undefined;
+      const result = await readIndex(q, revision, operation => this.navigate(index, operation, current),
+        this.fileLimitReached || this.buildMembershipUnknown, allowed, excludeUris);
       return current() ? result : unavailable(blocked() ?? 'stale');
     };
     try { return await Promise.race([interrupted, run()]); }
@@ -1115,6 +1175,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   }
   async navigate<Q extends NavigationQuery>(index: RelationIndex, operation: Q, allowed = () => this.foreground): Promise<{ value: NavigationResult<Q> } | undefined> {
     if (this.disposed || !allowed()) return;
+    if (this.additions && index === this.extraIndex) return this.additions.navigate(index,operation,allowed);
     const view = index.navigationView;
     // The host retains its accepted, paged view even if the engine stops.
     const fallback = () => {
@@ -1545,6 +1606,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     return [...this.contextEngines.keys()].map(engine => engine.terminate());
   }
   dispose() {
+    this.additions?.dispose();
     if (this.shutdown) return this.shutdown;
     this.disposed = true;
     this.editorRead?.finish();

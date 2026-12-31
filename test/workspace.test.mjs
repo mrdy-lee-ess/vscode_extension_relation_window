@@ -24,6 +24,7 @@ class Uri {
   constructor(value) { this.value = value; this.path = new URL(value).pathname; }
   toString() { return this.value; }
   static parse(value) { return new Uri(value); }
+  static joinPath(root, name) { return Uri.parse(root.toString() + '/' + name); }
 }
 const uri = name => Uri.parse(`file:///review/${name}`);
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
@@ -91,6 +92,36 @@ const hidden = t => {
   return fixture(t, [file], { foreground: false, sources: new Map([[file.toString(),
     'static void tick(void){}\nvoid run(void){ tick(); }']]) });
 };
+test('a build-only file can be navigated locally without expanding the query API', async t => {
+  const sdk = uri('third_party/driver.c'), main = uri('main.c');
+  const { workspace, adapter } = fixture(t, [main], { foreground: false, sources: new Map([
+    [sdk.toString(),'void private_tick(void) {} void run(void){} void run2(void){}'],
+    [main.toString(),'void public_run(void){ private_tick(); }']
+  ]) });
+  const prior = adapter.getConfiguration;
+  adapter.getConfiguration = (...args) => {
+    const options = prior(...args);
+    return { ...options, get: (key, fallback) => key === 'exclude' ? ['third_party'] : options.get(key, fallback) };
+  };
+  await workspace.applyInputs(new Map([[lookup.projectUri, new Set(['main.c','third_party/driver.c'])]]));
+  const api = workspace.readApi();
+  const result = await bounded(api.query(lookup));
+  assert.equal(result.status, 'ok');
+  assert.ok(workspace.index.files.has(sdk.toString()));
+  assert.ok(workspace.eligible(sdk));
+  assert.equal(workspace.shareable(sdk),false);
+  assert.equal(result.items.length,0);
+  const [symbol] = workspace.index.symbolsNamed('private_tick');
+  assert.ok(symbol);
+  const key = { projectUri:lookup.projectUri, revision:result.revision, kind:'relations', mode:'callers', symbolId:symbol.id };
+  assert.equal((await api.query(key)).reason,'unknown-symbol');
+  const visible = await api.query({...lookup,text:'run',limit:1});
+  assert.equal(visible.items[0]?.name,'public_run');
+  assert.equal(visible.truncated,false);
+  const run=visible.items[0];
+  assert.equal((await api.query({...key,mode:'callees',symbolId:run.id})).items.length,0);
+  assert.equal((await api.query({...lookup,kind:'question'})).reason,'invalid-query');
+});
 test('query API rejects a matching counter from a previous extension host', async t => {
   const first = hidden(t).workspace.readApi();
   const result = await first.query(lookup);

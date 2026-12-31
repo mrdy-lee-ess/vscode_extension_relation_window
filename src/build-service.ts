@@ -25,7 +25,7 @@ function buildReason(profile: BuildProfile, usable: number) {
 }
 
 const storageKey = 'buildConfiguration-v1';
-export function registerBuildConfigurations(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
+export function registerBuildConfigurations(context: vscode.ExtensionContext, workspace: WorkspaceIndex, selectProfile?:(root?:string)=>Promise<void>) {
   const missing = (error: unknown) => ['FileNotFound', 'ENOENT'].includes((error as { code?: string }).code ?? '');
   const fs: BuildFileSystem = {
     exists: async uri => {
@@ -51,6 +51,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
   let discoveryIssues:BuildIssue[]=[];
   let disposed = false, initialized = false, revision = 0, inputKey = '', timer: ReturnType<typeof setTimeout> | undefined;
   workspace.buildPending = !!selected;
+  if (selected) void selectProfile?.(selected.rootUri);
   const sources = () => workspace.buildSourceUris;
   const changed = () => workspace.changed.fire();
   let usable = 0;
@@ -159,6 +160,7 @@ export function registerBuildConfigurations(context: vscode.ExtensionContext, wo
     }
     selected = entry; current = undefined; inputKey = ''; revision++;
     await context.workspaceState.update(storageKey, selected);
+    await selectProfile?.(selected?.rootUri);
     if (!selected) { await workspace.setBuildProfile(undefined); }
     await refresh(); await report();
   }

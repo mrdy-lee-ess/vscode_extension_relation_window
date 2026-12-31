@@ -911,6 +911,29 @@ are discarded automatically.
 
 The graph displays at most 300 nodes. Recursion stops expansion along that path. Macro and callback analysis is bounded, and compiler-specific syntax may remain unsupported. Missing relationships can therefore also be an analysis limitation.
 
+## Observed C build inputs
+
+Open the trusted local workspace before building as usual in a VS Code Task or integrated terminal with shell integration enabled. Run **Dynsight: Show Observed Build Inputs** to see the last observed target and local C sources and headers per folder. No AI or compilation database is required.
+
+- **captured** saves an input list for an output. **map** matches linker MAP objects to GCC dependency files (`.d`) or Ninja v4 records. **inferred** uses observed objects without a MAP. Shared build directories can cause omissions or extra entries. **Remapped units** counts inferred mappings from a different absolute path, such as a container path.
+- **reused** matches a no-op command to a saved target and checks its output contents. **restored** checks the saved output on reopening the same workspace. A disk change warning lists inputs whose contents have changed since observation. Recompilation is unconfirmed. Absence of a warning does not guarantee that a change took effect.
+- **retained** keeps the previous list after a failed or overlapping command or insufficient evidence. Check the output path and last success time. **candidate** is unconfirmed. **File activity only** cannot establish command success. If the first build did no work or evidence is incomplete, run your usual full build.
+- Local workspace storage keeps up to 32 outputs per folder and include/exclude configuration. These observations cannot establish final linkage, execution or change propagation. A verified MAP observation scopes the local index, Relation and Context to the observed inputs. Explicit Include and Exclude rules still apply. AI and the read API keep their existing file permissions.
+
+## Select the local scope
+
+1. Open **Dynsight: Manage Build Index**. **Automatic** uses a verified MAP target and falls back to the workspace scope without one. A manually selected build configuration has priority for that folder. Local library dependencies require a named GNU archive member and one byte-identical local object.
+2. **Use inferred inputs** opts in for the displayed output only. Review the list for omissions. **Use workspace Include and Exclude** restores the workspace scope.
+3. In Explorer use **Dynsight: Add Local C File or Folder**. Extra files have separate relations and appear as `[Local]` in symbol search. The selection persists in this workspace. Use **Remove** in **Manage Build Index** to undo it.
+
+## Investigate code without a known entry point
+
+1. Run **Dynsight: Ask About Code (Local)**. Enter an identifier or a question such as `Where is the motor voltage limit read at startup?`. The active index ranks up to 30 candidates by identifiers, callers, body terms and a small Korean and English vocabulary. Try project vocabulary if the matches are weak.
+2. Select a result in **Dynsight Investigation** to open source and follow it in Relation and Context. Unlock a pinned root to follow selections. **Possible value paths** pairs writes and reads of a shared symbol. Check the instance and execution order separately.
+3. Alternatively, select a variable or function and run **Dynsight: Trace Symbol and Callbacks**. Inspect assignment inputs, arguments, registrations, indirect calls and direct calls. `?` marks uncertainty. Follow **Trace Related Symbol** and use the back arrow to retrace your steps.
+4. Expand **Test the hypothesis** for branch alternatives, watch expressions and candidate statements before and after a write. Check debug information and optimization for actual stoppable addresses. Review device and volatile reads for side effects. Dynsight does not evaluate expressions, set breakpoints or run the target.
+5. Repeat after a source or target change. Check **Analysis notices** when the index is partial. The investigation runs locally without AI. Closing it clears the in-memory trail.
+
 ## Existing Make build configurations
 
 Open **Build** in the Relation footer to see the current linker MAP and optional compiler settings. Dynsight reads existing files without running a build.

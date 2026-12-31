@@ -665,10 +665,12 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           const scope = request.buildScope ?? { rootUri: request.buildProfile.entry.rootUri, include: [], exclude: [] };
           const match = (pattern: string) => new Minimatch(pattern, { dot: true, nonegate: true, nocomment: true, noext: true, nocase: scope.nocase });
           const includes = scope.include.map(match), excludes = scope.exclude.map(match), root = canonicalBuildUri(scope.rootUri,scope.nocase).replace(/\/$/, '') + '/';
+          const localInputs = scope.files && new Set(scope.files.map(f=>scope.nocase?f.toLowerCase():f));
           const eligibleHeader = (uri: string) => {
             uri=canonicalBuildUri(uri,scope.nocase);
             if (!uri.startsWith(root)) return false;
             const relative = decodeURIComponent(uri.slice(root.length));
+            if (localInputs) return localInputs.has(relative);
             return (!includes.length || includes.some(m => m.match(relative))) && !excludes.some(m => m.match(relative));
           };
           const budget = new AnalysisWorkBudget(undefined, true);
