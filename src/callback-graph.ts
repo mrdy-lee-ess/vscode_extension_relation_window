@@ -6,9 +6,9 @@ import { argumentSite, type FunctionArguments } from './function-arguments';
 
 export const callbackCandidate = 'Flow-insensitive callback candidate. Assignments and callers are joined.';
 // An ordinary fan-in (including cycles with hundreds of distinct callers)
-// should fit. Charge only the extra memberships when wide sets are copied.
-// Keep the candidate budget independent of the representation of each slot.
-const extraMemberships = 1024 * 1024;
+// should fit. Charge extra stored memberships, sharing identical prefixes
+// while keeping graph facts and evaluation counts per slot.
+export const callbackTargetStorageLimit = 1024 * 1024;
 export const callbackTargetLimit = 'Callback target limit: shared storage for wide values exhausted. Some inferred targets may be missing.';
 export function hasSharedCallbackLimit(file: Pick<FileAnalysis, 'issues'>) {
   // A full diagnostic list adds a suffix to the project warning.
@@ -32,7 +32,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
   const storage = new Map<string, Slot>(), functions = new Map<string, {params: Slot[]; result: Slot}>();
   const sites: Site[] = [], calls = new Map<Slot, Site[]>();
   const slots = new CallbackSlots(), queue = new CallbackStack();
-  const uses = new CallbackLinks(), targets = new CallbackLinks(extraMemberships);
+  const uses = new CallbackLinks(), targets = new CallbackLinks(callbackTargetStorageLimit);
   const fields = new CallbackFields(slots);
   const targetIds = new Map<string, number>(), names = [''];
   function targetId(name: string) {
@@ -56,7 +56,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     factsAdded++;
     // A later edge copies existing targets immediately. Later indirect calls
     // are connected before propagation. Only live consumers need queue entries.
-    if (slots.edges(s) || calls.has(s)) queue.push(s, id);
+    if (slots.edges(s) || calls.has(s)) queue.push(s, id, targets.cursor(head));
   }
   function eachTarget(s: Slot, visit: (id: string) => void) {
     targets.each(slots.targets(s), id => visit(names[id]));

@@ -692,7 +692,7 @@ try {
   preview(fixture.graph.root.symbolId);
   await configure({ graph: fixture.graph, mode: 'references' });
   const mapPath = 'file:///p/m7/out/ebsc.map';
-  const mapStatus = { mode:'auto', active:mapPath, linkedSources:7, linkedSymbols:12, verificationIssue:'Stale dependency files', files:[{uri:mapPath, path:'m7/out/ebsc.map', detail:'14 linked symbols', valid:true}] };
+  const mapStatus = { mode:'auto', active:mapPath, linkedSources:7, linkedSymbols:12, compiledSources:9, includedHeaders:15, verificationIssue:'Stale dependency files', files:[{uri:mapPath, path:'m7/out/ebsc.map', detail:'14 linked symbols', valid:true}] };
   await configure({ linkMaps:mapStatus, buildMatch:'ebsc.map · 4 definitions → 1 linked', buildStatus:{
     label:'build_ebsc.sh',state:'partial',candidates:2,resolved:0,unresolved:0,usable:0,reason:'Dynamic shell expression',selected:true } });
   const build = page.locator('footer .build-button');
@@ -704,6 +704,7 @@ try {
   assert.ok(await buildPanel.isVisible());
   assert.match(await buildPanel.textContent(),/No compile commands/i);
   assert.match(await buildPanel.textContent(),/7 verified sources · 12 linked symbols/);
+  assert.match(await buildPanel.textContent(),/9 compiled C files · 15 included headers/);
   assert.match(await buildPanel.textContent(),/Stale dependency files/);
   assert.match(await buildPanel.textContent(),/Dynamic shell expression/);
   assert.match(await buildPanel.textContent(),/m7\/out\/ebsc.map/);
@@ -1772,7 +1773,9 @@ try {
   assert.match(await page.locator('footer pre').textContent(), /first omitted=.*data\[256\]/);
   assert.match(await page.locator('footer pre').textContent(), /update.*runs=\d+.*cache hits=\d+/);
   await page.screenshot({path:'output/playwright/callback-limit-locations.png',fullPage:true});
-  await configure({issues:[],issueCount:0});
+  await configure({inputNotices:17});
+  assert.equal(await page.locator('footer summary').textContent(), 'Analysis notices: 43443 · 17 in verified build inputs');
+  await configure({issues:[],issueCount:0,inputNotices:undefined});
   const MiB = 1024 * 1024, at = Date.now();
   const memory = used => ({ at, heapUsed: used * MiB, heapLimit: 2048 * MiB, external: 128 * MiB });
   const diagnostics = { environment: 'linux x64 · wsl · VS Code test', host: memory(180), worker: {
@@ -1791,6 +1794,13 @@ try {
     await configure({diagnostics:{...diagnostics,index:{deferredUpdate:{at:at+3_600_000,files:3},basicWaitReason,callbackAnalysis:{paused:false,running:false}}}});
     assert.ok(await updateNow.isDisabled(), 'Update now respects '+basicWaitReason);
   }
+  await configure({diagnostics:{...diagnostics,index:{rebuildRequired:'session-files',basicWaitReason:'indexing',
+    deferredUpdate:{at,files:1263},callbackAnalysis:{paused:true,running:false}}}});
+  const repair=page.locator('.local-progress').getByRole('button',{name:'Rebuild index',exact:true});
+  assert.ok(await repair.isVisible());
+  assert.match(await page.locator('.local-summary').innerText(),/Temporary index files.*1263/);
+  await repair.click();
+  assert.equal(await page.evaluate(()=>window.sent.at(-1)?.type),'refresh');
   await configure({diagnostics:{...diagnostics,index:{callbackAnalysis:{
     paused:false,running:false,limited:true,macroFiles:3,callbackFiles:1
   }}}});
@@ -1817,6 +1827,58 @@ try {
   await page.getByRole('button', { name: 'Diagnostics', exact: true }).click();
   const diagnosticDialog = page.getByRole('dialog', { name: 'Memory diagnostics' });
   assert.ok(await diagnosticDialog.isVisible());
+  await configure({ diagnostics, linkMaps:mapStatus, inputNotices:17, issueCount:4001, status: 'Partial index: local analysis paused. Resume local analysis to retry.' });
+  const limitedDiagnostics = {
+    ...diagnostics,
+    host: { ...diagnostics.host, processRss: 655 * MiB },
+    analysisEngine: { at, rss: 722 * MiB }, contextEngine: { at, rss: 1038 * MiB },
+    status: 'Partial index: analysis limits reached. See Analysis notices. · Basic navigation: build membership unknown',
+    build: { label: 'build_ebsc.sh · No usable C commands', state: 'partial', selected: true, candidates: 2, resolved: 0, unresolved: 0, usable: 0, reason: 'Cannot evaluate a Make recipe statically · Makefile:12' },
+    index: { ...diagnostics.index, indexedFiles: 5034, basicReady: true, detailedCurrent: true, callbackAnalysis: {
+      paused: false, running: false, limited: true, macroFiles: 4, callbackFiles: 1, callbackTargetStorageLimit: 1048576
+    } }
+  };
+  await page.evaluate(diagnostics => window.dispatchEvent(new MessageEvent('message', { data: { type: 'diagnostics', diagnostics } })), limitedDiagnostics);
+  const report = await diagnosticDialog.textContent();
+  assert.match(report, /Extension host RSS \(shared\): 655.0 MiB/);
+  assert.match(report, /Analysis engine RSS: 722.0 MiB/);
+  assert.match(report, /AI context engine RSS: 1038.0 MiB/);
+  assert.doesNotMatch(report, /local analysis paused/i);
+  assert.match(report, /5034 indexed files/);
+  assert.match(report, /Macro expansion limited in 4 files/);
+  assert.match(report, /Callback propagation reached the project storage limit of 1,048,576/);
+  assert.match(report, /build_ebsc\.sh.*0 usable commands.*Make recipe statically/);
+  assert.match(report, /MAP \+ \.d.*9 compiled C files.*15 included headers.*7 linked sources.*12 linked symbols/);
+  assert.match(report, /Save the file.*rebuild.*Rescan/);
+  assert.match(report, /Stale dependency files/);
+  assert.match(report, /File notices in verified build inputs: 17 · Total notices: 4001/);
+  const chooseBuild = diagnosticDialog.getByRole('button', { name: 'Choose compiler settings…' });
+  await chooseBuild.focus();
+  await page.evaluate(diagnostics => window.dispatchEvent(new MessageEvent('message', { data: { type: 'diagnostics', diagnostics } })), limitedDiagnostics);
+  assert.ok(await chooseBuild.evaluate(node => document.activeElement === node));
+  await chooseBuild.click();
+  assert.equal(await diagnosticDialog.isVisible(), false);
+  assert.ok(await page.evaluate(() => window.sent.some(message => message.type === 'selectBuildConfiguration')));
+  await configure({ diagnostics, linkMaps:undefined, inputNotices:undefined, issueCount:0, status: 'Index ready' });
+  await page.getByRole('button', { name: 'Diagnostics', exact: true }).click();
+  assert.doesNotMatch(await diagnosticDialog.textContent(),/15 included headers|Stale dependency files/);
+  const queued = { ...diagnostics, index: { ...diagnostics.index, deferredUpdate:{
+    at:at+3_600_000, files:1099, folders:[{folder:'build/review',files:1013},{folder:'build/lab',files:83},{folder:'project/src',files:3}] } } };
+  await configure({diagnostics:queued});
+  assert.match(await diagnosticDialog.textContent(), /build\/review · 1013.*build\/lab · 83.*project\/src · 3/);
+  await diagnosticDialog.getByRole('button', { name:'Review excluded folders…' }).click();
+  assert.equal(await diagnosticDialog.isVisible(),false);
+  assert.ok(await page.evaluate(()=>window.sent.some(message=>message.type==='reviewExclusions')));
+  await configure({diagnostics});
+  await page.getByRole('button',{name:'Diagnostics',exact:true}).click();
+  assert.doesNotMatch(await diagnosticDialog.textContent(), /build\/review/);
+  const interruptedDiagnostics = { ...diagnostics, status: 'Partial index: callback analysis interrupted. See Analysis notices.',
+    index: { ...diagnostics.index, basicReady: true, detailedCurrent: true,
+      callbackAnalysis: { paused: false, running: false, interrupted: true, progress: { outcome: 'completed',
+        stage: 'registrations', elapsedMs: 20, functionsDone: 2, functionsTotal: 2, evaluations: 5 } } } };
+  await page.evaluate(diagnostics => window.dispatchEvent(new MessageEvent('message', { data: { type: 'diagnostics', diagnostics } })), interruptedDiagnostics);
+  assert.match(await diagnosticDialog.textContent(), /Detailed results: current \(partial\).*Local analysis: previous results interrupted/);
+  assert.ok(await page.getByRole('button', { name: 'Retry local', exact: true }).isVisible());
   for (const [basicReady, detailedCurrent, failedSources, limited, basicWaitReason, label, fileLimitReached = false, workerError] of [
     [false, true, 2, false, 'source-failed', 'Basic navigation: blocked · Detailed results: current (partial)'],
     [false, false, 0, false, 'source-update', 'Basic navigation: preparing · Detailed results: pending or partial'],
@@ -1872,7 +1934,7 @@ try {
   diagnostics.worker.phases = { sources: diagnostics.worker.phases.sources, build: { before: memory(240), after: memory(1300) } };
   diagnostics.worker.firstLimit = { phase: 'build', sample: { ...memory(1300), at: at + 1 } };
   await configure({ diagnostics });
-  assert.match(await diagnosticDialog.textContent(), /First budget hit: Build preprocessing/);
+  assert.match(await diagnosticDialog.textContent(), /First Worker heap limit hit: Build preprocessing/);
   assert.match(await diagnosticDialog.getByRole('row').filter({ hasText: 'Build preprocessing' }).textContent(), /1300\.0 MiB/);
   assert.doesNotMatch(await diagnosticDialog.textContent(), /In progress/);
   await diagnosticDialog.getByRole('button', { name: 'Close' }).click();

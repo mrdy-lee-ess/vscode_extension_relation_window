@@ -27,6 +27,7 @@ export function compactIndexFile(file: FileAnalysis): FileAnalysis {
 }
 
 export class AnalysisProcess extends EventEmitter {
+  memory?: { at: number; rss: number };
   private child!: ChildProcess;
   private sequence = 0;
   private replacement?: ChildProcess;
@@ -99,6 +100,8 @@ export class AnalysisProcess extends EventEmitter {
         this.stopWatchdog();
         process.off('exit', this.cleanup);
         this.cleanup();
+        this.memory = undefined;
+        this.emit('close');
       }
       resolve();
     }));
@@ -114,14 +117,17 @@ export class AnalysisProcess extends EventEmitter {
         if (child !== this.replacement) return;
         this.replacement = undefined;
         if (origin !== this.child || this.stopping || sequence !== this.sequence) { child.stdin!.end(); return; }
-        this.child = child; this.closed = closed; this.sequence = 0;
+        this.child = child; this.closed = closed; this.sequence = 0; this.memory = undefined;
         this.postMessage({ type: 'foreground', active: this.foreground });
         origin.stdin!.end();
         return;
       }
       if (child !== this.child || this.stopping) return;
       if (Buffer.isBuffer(message)) this.emit('message', deserialize(message));
-      else if (message.type === 'watchdog-pong') this.emit('watchdog-pong', message.sequence);
+      else if (message.type === 'watchdog-pong') {
+        if (Number.isSafeInteger(message.rss) && message.rss > 0) this.memory = { at: Date.now(), rss: message.rss };
+        this.emit('watchdog-pong', message.sequence);
+      }
       else if (message.type === 'engine-idle-checkpoint') {
         if (message.sequence !== this.sequence || this.replacement) return;
         // Every mutation and navigation request preceding this offer was handled.

@@ -5,7 +5,7 @@ import { fork } from 'node:child_process';
 import { deserialize } from 'node:v8';
 import { inflateRawSync } from 'node:zlib';
 import path from 'node:path';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
@@ -59,6 +59,80 @@ test('large inputs use the current heap allowance and leave the worker usable af
   const retry = await snapshot(worker);
   assert.notEqual(retry.run, partial.run);
   assert.equal(retry.firstLimit, undefined);
+});
+
+test('rejecting a cancelled basic transfer cannot leave stale diagnostics after an independent edit', { timeout: 5000 }, async t => {
+  const assets = path.resolve('dist');
+  const worker = new Worker(path.join(assets, 'analysis-worker.cjs'), { workerData: { isolated: true, assets } });
+  t.after(() => worker.terminate());
+  const first = 'file:///registrations.c', other = 'file:///independent.c';
+  const rejected = [], retried = [];
+  worker.on('message', envelope => {
+    if (!envelope.bytes) return;
+    const message = deserialize(envelope.bytes);
+    if (!['basic-file', 'basic-ready', 'derived-file'].includes(message.type)) return;
+    const accepted = message.requestId !== 3;
+    if (message.file?.uri === first) (accepted ? retried : rejected).push(message.file);
+    worker.postMessage({ type: 'transfer-ack', id: message.requestId, accepted });
+  });
+  const request = data => new Promise(resolve => {
+    const receive = envelope => {
+      if (!envelope.bytes) return;
+      const message = deserialize(envelope.bytes);
+      if (message.id !== data.id) return;
+      worker.off('message', receive);
+      resolve(message.result);
+    };
+    worker.on('message', receive);
+    worker.postMessage(data);
+  });
+  assert.ok(await request({ id: 1, uri: first, text: 'void run(void){}', skip: true }));
+  assert.ok(await request({ id: 2, uri: other, text: 'int unrelated=1;', skip: true }));
+  const cancellation = new SharedArrayBuffer(4);
+  Atomics.store(new Int32Array(cancellation), 0, 1);
+  const interrupted = await request({ id: 3, type: 'derive', versions: [[first, 1, -1], [other, 2, -2]], cancellation });
+  assert.equal(interrupted.discarded, true);
+  assert.ok(rejected.some(file => file.callbackDiagnostics?.some(detail => detail.kind === 'cancelled')));
+
+  assert.ok(await request({ id: 4, uri: other, text: 'int unrelated=2;', skip: true }));
+  const next = await request({ id: 5, type: 'derive', versions: [[first, 1, -1], [other, 4, -4]], buildPending: true });
+  assert.equal(next.stale, false);
+  assert.equal(next.discarded, undefined);
+  assert.ok(retried.every(file => !file.callbackDiagnostics?.some(detail => detail.kind === 'cancelled')));
+});
+
+test('cancelling archived inputs reports the build epoch to the host', { timeout: 6000 }, async t => {
+  const scratch = await mkdtemp(path.join(tmpdir(), 'dynsight-cancelled-archive-'));
+  const referenceDirectory = path.join(scratch, 'pages');
+  await mkdir(referenceDirectory);
+  const assets = path.resolve('dist');
+  const worker = new Worker(path.join(assets, 'analysis-worker.cjs'), {
+    workerData: { isolated: true, assets, scratch, referenceDirectory }
+  });
+  t.after(async () => { await worker.terminate(); await rm(scratch, { recursive: true, force: true }); });
+  const uri = 'file:///archived.c', versions = [[uri, 2, -2]];
+  const request = data => new Promise(resolve => {
+    const receive = envelope => {
+      if (!envelope.bytes) return;
+      const message = deserialize(envelope.bytes);
+      if (message.type === 'derived-file') versions[0][2] = message.stamp;
+      if (['basic-file', 'basic-ready', 'derived-file'].includes(message.type))
+        worker.postMessage({ type: 'transfer-ack', id: message.requestId, accepted: true });
+      if (message.id === data.id) { worker.off('message', receive); resolve(message.result); }
+    };
+    worker.on('message', receive);
+    worker.postMessage(data);
+  });
+  await request({ id: 1, type: 'cache-init', directory: path.join(scratch, 'cache'), key: 'archive' });
+  assert.ok(await request({ id: 2, uri, text: 'void run(void){}', skip: true }));
+  assert.equal((await request({ id: 3, type: 'derive', versions })).stale, false);
+  assert.equal((await request({ id: 4, type: 'cache-save', versions })).saved, true);
+  const buildEpoch = { profileId: 'selected', fingerprint: 'profile', contextRevision: 1, sourceRevision: 1 };
+  const cancellation = new SharedArrayBuffer(4);
+  Atomics.store(new Int32Array(cancellation), 0, 1);
+  const result = await request({ id: 5, type: 'derive', versions, buildPending: true, buildEpoch, cancellation });
+  assert.equal(result.cancelled, true);
+  assert.deepEqual(result.buildEpoch, buildEpoch);
 });
 
 test('build preprocessing failures close their checkpoint and retries start a separate run', async t => {

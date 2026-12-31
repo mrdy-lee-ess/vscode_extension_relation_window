@@ -208,7 +208,7 @@ test('sparse propagation keeps cross-file parameters, local edges and globals in
   }
 });
 
-test('wide sparse joins keep every caller until propagation exhausts shared storage', async () => {
+test('wide sparse joins keep every caller when 2,400 copies share the same candidate order', async () => {
   const parser = await create();
   const functions = Array.from({ length: 512 }, (_, i) => 'target' + i);
   for (const copies of [1, 2400]) {
@@ -224,14 +224,15 @@ test('wide sparse joins keep every caller until propagation exhausts shared stor
     const workBudget = new AnalysisWorkBudget({ functionWork: 100_000, projectWork: 1 }, true);
     const [result] = inferPointerCalls([file], undefined, {}, true, { workBudget });
     const inferred = result.references.filter(ref => ref.callKind === 'inferred');
-    assert.equal(inferred.length, copies === 1 ? 512 : 64);
+    assert.equal(inferred.length, 512);
+    assert.deepEqual(inferred.map(ref => ref.name), functions);
     assert.ok(inferred.every(ref => ref.inference?.incomplete));
     const explicit = result.functionArguments?.filter(ref => !ref.argument?.inferred);
     assert.deepEqual(explicit?.map(ref => ref.name), functions);
-    assert.equal(result.issues.some(issue => issue.includes('Callback target limit')), copies > 1);
+    assert.equal(result.issues.some(issue => issue.includes('Callback target limit')), false);
     const unresolved = result.references.find(ref => ref.callKind === 'indirect' && ref.name === 'copy' + (copies - 1));
     assert.ok(unresolved?.inference?.incomplete);
-    assert.equal(unresolved.inference.reasons.some(reason => /target limit/.test(reason)), copies > 1);
+    assert.equal(unresolved.inference.reasons.some(reason => /target limit/.test(reason)), false);
   }
 });
 
@@ -242,7 +243,9 @@ test('an edit freeing the project target allowance restores an unrelated truncat
     ...Array.from({ length: count }, (_, i) => 'void ' + name + i + '(void){}'),
     'void setup_' + name + '(void){',
     ...Array.from({ length: count }, (_, i) => 'shared_' + name + '=' + name + i + ';'),
-    ...Array.from({ length: copies }, (_, i) => 'CB copy' + i + ' = shared_' + name + ';'),
+    // Different prefixes force distinct storage even with shared tails.
+    ...Array.from({ length: copies }, (_, i) => 'CB copy' + i + '=' + name + (i % count) +
+      '; copy' + i + '=' + name + (count - 1 - Math.floor(i / count)) + '; copy' + i + '=shared_' + name + ';'),
     'shared_' + name + '(); }'
   ].join('\n'));
   const first = source('first', 512, 2400), other = source('other', 70), edited = source('first', 1);
@@ -362,7 +365,67 @@ test('callback links preserve insertion order through promotion and charge only 
   let other = 0;
   for (let n = 1; n <= 64; n++) other = links.add(other, n)!;
   assert.equal(links.add(other, 64), 0);
-  assert.equal(links.add(other, 65), undefined);
+  assert.equal(links.add(other, 65), other, 'an existing sequence can be reused at the limit');
+  assert.equal(links.add(other, 999), undefined);
+  const copy: number[] = [];
+  links.each(other, id => copy.push(id));
+  assert.deepEqual(copy, seen.slice(0,65), 'the shorter copy cannot see later additions');
+});
+
+test('shared wide prefixes fork independently during traversal and preserve duplicates and capacity', () => {
+  const links = new CallbackLinks(6);
+  function list() {
+    let head = 0;
+    for (let id = 1; id <= 65; id++) head = links.add(head, id)!;
+    return head;
+  }
+  const a = list(), b = list(), c = list();
+  assert.equal(links.add(a, 66), a);
+  assert.equal(links.add(a, 67), a);
+  const values: number[] = [];
+  links.each(b, id => {
+    values.push(id);
+    if (id === 65) assert.equal(links.add(b, 67), b);
+    if (id === 67) assert.equal(links.add(b, 68), b);
+  });
+  assert.deepEqual(values.slice(-3), [65,67,68]);
+  assert.equal(links.add(c, 67), c);
+  assert.equal(links.add(c, 67), 0);
+  assert.equal(links.add(c, 68), c);
+  assert.equal(links.add(c, 69), undefined);
+  const original: number[] = [];
+  links.each(a, id => original.push(id));
+  assert.deepEqual(original.slice(-3), [65,66,67]);
+});
+
+test('rejected wide lists do not retain indexes after storage is full', () => {
+  const links = new CallbackLinks(1);
+  for (let n = 0; n < 100; n++) {
+    let head = 0;
+    for (let i = 1; i <= 64; i++) head = links.add(head, (n % 2 ? 0 : n * 64) + i)!;
+    assert.equal(links.add(head, 9999 + n), n ? undefined : head);
+  }
+  assert.equal(links['prefixes'].size, 1);
+  assert.equal(links['wide'].size, 1);
+});
+
+test('consecutive wide copies queue ranges, preserving LIFO order when a pop enqueues more IDs', () => {
+  const links = new CallbackLinks(1000), stack = new CallbackStack();
+  const heads = [0, 0, 0], expected: number[][] = [];
+  const add = (slot: number, id: number) => {
+    const head = heads[slot] = links.add(heads[slot], id)!;
+    assert.ok(head);
+    stack.push(slot, id, links.cursor(head));
+    expected.push([slot, id]);
+  };
+  for (let s = 1; s <= 2; s++) for (let i = 1; i <= 512; i++) add(s, i * 3);
+  assert.equal(stack['length'], 130);
+  let pops = 0;
+  while (stack.pop((slot, target) => {
+    assert.deepEqual([slot, target], expected.pop());
+    if (++pops === 2) { add(2, 1); add(2, 2); add(1, 4); add(1, 5); }
+  })) {}
+  assert.equal(expected.length, 0);
 });
 
 test('slot, edge and LIFO worklist records survive page boundaries and reentrant pushes', () => {
@@ -394,4 +457,19 @@ test('slot, edge and LIFO worklist records survive page boundaries and reentrant
     assert.equal(slots.targets(slot), -slot);
   })) { /* consume the stack */ }
   assert.equal(remaining, 0);
+});
+
+test('namespace blocks in mixed vendor headers never become callable C targets', async () => {
+  const parser = await create();
+  const header = 'namespace std { inline namespace v1 { void inner(void){ real(); } } }\n' +
+    'namespace std _GLIBCXX_VISIBILITY(default) {\n_GLIBCXX_BEGIN_NAMESPACE_VERSION\nnamespace chrono { void tick(void) {} } }\n' +
+    '_GLIBCXX_BEGIN_NAMESPACE_VERSION\nnamespace experimental { void another(void) {} }\n';
+  const file = parser.analyze('file:///vendor.h', header + 'typedef int namespace; namespace ordinary(void){return 0;}');
+  const names = file.symbols.filter(s => s.kind === 'function' && s.definition).map(s => s.name);
+  assert.deepEqual(names, ['inner', 'tick', 'another', 'ordinary']);
+  assert.deepEqual(file.programs?.map(p => file.symbols.find(s => s.id === p.id)?.name), names);
+  assert.equal(parser.calls(file.uri, header).programs.length, 3);
+  const call = parser.analyze('file:///caller.c', '#include "vendor.h"\nvoid (*hook)(void) = std; void run(void){hook();}');
+  const [result] = parser.derive([call, file]);
+  assert.ok(!result.references.some(r => r.callKind === 'inferred' && r.name === 'std'));
 });

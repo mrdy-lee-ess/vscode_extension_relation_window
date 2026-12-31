@@ -196,9 +196,14 @@ export class RelationIndex {
   hasCallbackHints(file: FileAnalysis) { return this.projected.has(file); }
   private search?: SearchView;
   private generation = 0;
+  private inputGeneration = 0;
   private observedVersion = -1;
   get version() { return this.generation; }
+  // Publishing AI and manual targets changes navigation, but does not
+  // create new source or local-analysis input for the next AI pass.
+  get analysisVersion() { return this.inputGeneration; }
   get navigationView() { return this.search?.navigationView; }
+  callbackSnapshot(file: FileAnalysis) { return this.pages!.callbackSnapshot(file); }
   constructor(private mode?: 'paged' | 'bindings', private store?: SearchStore, private observedView?: string) {
     if (mode === 'paged') this.pages = new NavigationPages();
     if (store) this.search = store.newView(this.load, observedView);
@@ -278,7 +283,7 @@ export class RelationIndex {
   clear(prune = true) {
     this.search?.clear(prune);
     this.bindings = undefined;
-    this.generation++;
+    this.inputGeneration = ++this.generation;
     if (this.pages) for (const file of this.files.values()) this.pages.release(file);
     this.files.clear(); this.byName.clear(); this.byId.clear(); this.references.clear();
     this.functionNames.clear(); this.fileOrder.clear(); this.nextOrder = 0; this.targets.clear(); this.outgoing.clear();
@@ -295,6 +300,10 @@ export class RelationIndex {
     this.update(Object.defineProperties({}, descriptors) as FileAnalysis, undefined, current);
   }
   update(file: FileAnalysis, decodedSymbols?: SymbolRecord[], sourceFrom?: FileAnalysis) {
+    this.replace(file, false, decodedSymbols, sourceFrom);
+  }
+  updateCallbackHints(file: FileAnalysis) { this.replace(file, true); }
+  private replace(file: FileAnalysis, projection: boolean, decodedSymbols?: SymbolRecord[], sourceFrom?: FileAnalysis) {
     if (isNavigationPacket(file) && file.navigation.search && this.search?.inFile(fileKey(file)) === file.navigation.search.id) {
       this.store!.accepted(file); return;
     }
@@ -320,6 +329,7 @@ export class RelationIndex {
     this.projected.delete(current);
     this.remember(key, current);
     this.generation++;
+    if (!projection) this.inputGeneration = this.generation;
     const keys = packed?.keys ?? file;
     if (this.search && packed?.search) {
       if (packed.search.hints) this.projected.add(current);
@@ -382,7 +392,7 @@ export class RelationIndex {
     if (!previous) return;
     this.search?.remove(uri);
     this.unindex(previous); this.files.delete(uri); this.fileOrder.delete(uri);
-    this.generation++;
+    this.inputGeneration = ++this.generation;
   }
   private remember(key: string, current: FileAnalysis) {
     this.clearIncludes();

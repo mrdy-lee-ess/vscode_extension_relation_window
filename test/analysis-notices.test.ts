@@ -23,6 +23,13 @@ test('located limits precede syntax notices and project limits have no arbitrary
   assert.match(result[1],/^Project callback analysis: Callback analysis budget/);
   assert.equal(result.filter(s=>s.includes('mutation limit')).length,1);
   assert.ok(result.slice(0,100).some(s=>s.includes('10 seconds')));
+  const moved = [{...files[1],uri:'file:///holder.c'}];
+  assert.equal(analysisNotices(moved,uri=>uri,undefined,undefined,uri=>uri.endsWith('/actual.c')).inputNotices,1);
+  assert.equal(analysisNotices(moved,uri=>uri,undefined,undefined,uri=>uri.endsWith('/holder.c')).inputNotices,0);
+  for (const kind of ['memory','time'] as const) {
+    const budget = [{...files[1],issues:[],callbackDiagnostics:[{...detail,kind}]}];
+    assert.equal(analysisNotices(budget,uri=>uri,undefined,undefined,()=>true).inputNotices,0);
+  }
 });
 
 test('local notices expose storage samples and distinguish cumulative function cost from stop location', () => {
@@ -63,4 +70,23 @@ test('a late limit stays visible without formatting tens of thousands of ordinar
   assert.match(page.issues[2], /last.c: Macro/);
   assert.match(page.issues[99], /first.c: Line 1/);
   assert.equal(source.issues.length, 43440);
+});
+
+test('MAP input syntax stays on the first page behind real limits even after a large SDK header', () => {
+  const files = [
+    { uri:'sdk.h', issues:Array(4000).fill('Syntax notice') },
+    { uri:'linked.c', issues:['Source notice'] },
+    { uri:'dep.h', issues:['Header notice'] },
+    { uri:'tail.h', issues:['Macro token limit reached'] }
+  ] as FileAnalysis[];
+  let paths = 0, checks = 0;
+  const page = analysisNotices(files, uri => { paths++; return uri; }, undefined, undefined,
+    uri => { checks++; return uri === 'linked.c' || uri === 'dep.h'; });
+  assert.deepEqual(page.issues.slice(0,4), [
+    'tail.h: Macro token limit reached','linked.c: Source notice','dep.h: Header notice','sdk.h: Syntax notice'
+  ]);
+  assert.equal(page.issueCount,4003);
+  assert.equal(page.inputNotices,2);
+  assert.ok(checks <= files.length && paths <= 100);
+  assert.equal(analysisNotices(files, uri => uri).inputNotices, undefined);
 });

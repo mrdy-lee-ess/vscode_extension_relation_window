@@ -4,7 +4,7 @@ import { normalizeGuardedBraces } from './split-statements';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { FileAnalysis, FlowExpression, FlowProgram, GlobalInitializer, Location, MacroBranch, MacroDefinition, PreprocessorEvent, ReferenceRecord, SymbolRecord, fileKey, locationKey, symbolRevision } from './model';
 import { identifier, joinTokens, locationIn, tokenizeC } from './c-tokens';
-import { MacroChoice, MacroExpander, macroMemoryLimit } from './macro-expansion';
+import { fitsInitializer, MacroChoice, MacroExpander, macroMemoryLimit } from './macro-expansion';
 import { combineBranches, guardAt, hasNonGuardCondition, outsideBranches } from './preprocessor-branches';
 import { signatureSource } from './signature-macros';
 import { includeSuffix } from './include-path';
@@ -782,7 +782,10 @@ function activeText(file: FileAnalysis, start: number, end: number) {
   const directives = file.splitStatements?.length ? file.directives?.filter(range => !file.splitStatements!.some(group => range.start >= group.start && range.start < group.end)) : file.directives;
   for (const range of [...(file.inactive ?? []), ...(directives ?? [])]) {
     const a = Math.max(0, range.start - start), b = Math.min(text.length, range.end - start);
-    if (b > a) text = text.slice(0, a) + text.slice(a, b).replace(/[^\r\n]/g, ' ') + text.slice(b);
+    if (b <= a) continue;
+    // Preserve the separator inserted between adjacent initializer alternatives.
+    const comma = 'separator' in range && range.separator && range.start >= start;
+    text = text.slice(0, a) + (comma ? ',' : '') + text.slice(a + (comma ? 1 : 0), b).replace(/[^\r\n]/g, ' ') + text.slice(b);
   }
   return text;
 }
@@ -867,10 +870,11 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
     const lookup = environment(events, issues, false, file.context ? undefined : includes.directives);
     const factor = !file.context && dependencies.size > 1 && (events.some(e => e.lookup && e.value.kind === 'include') || events.length > 64 || (file.preprocessor?.length ?? 0) > 32);
     const canFactor = !file.context && !factor && (events.length > 64 || events.some(e => e.lookup));
-    function expand(tokens: ReturnType<typeof tokenizeC>, id: string, limit: number) {
+    function expand(tokens: ReturnType<typeof tokenizeC>, id: string, kind: 'initializer' | 'function') {
+      const limit = kind === 'initializer' ? 64 : 32;
       const run = (join: boolean) => {
         const expander = new MacroExpander(lookup, memoryPressure, shouldCancel, budget, id, limit, join);
-        return { expander, variants: expander.expand(tokens) };
+        return { expander, variants: kind === 'initializer' ? expander.expandInitializer(tokens) : expander.expand(tokens) };
       };
       const result = run(factor);
       // An indexed header can hide many independent feature switches behind
@@ -880,6 +884,10 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
       const joined = run(true);
       // Keep concrete witnesses as well. The joined expression can occur
       // inside a declaration or language extension the C parser cannot parse.
+      // A failed expansion returns the original spelling as a placeholder.
+      // It is not a witness and must never re-enter the factored alternatives.
+      if (kind === 'initializer' && (result.expander.issues.size > 1 || joined.expander.issues.size ||
+        !fitsInitializer([...joined.variants, ...result.variants]))) return joined;
       joined.variants.push(...result.variants);
       return joined;
     }
@@ -926,12 +934,18 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
       // Aggregate initializers combine independent field constants. Keep their
       // finite allowance separate from function bodies; work/heap bounds remain.
       if (!tokens.some(t => identifier.test(t.text) && lookup(t.text, t.location.start).some(c => c.macro))) return init;
-      const { expander, variants } = expand(tokens, init.id, 64);
+      const { expander, variants } = expand(tokens, init.id, 'initializer');
       expander.issues.forEach(issue => issues.add(issue));
       const incomplete = [...expander.issues, ...[...issues].filter(issue => issue.startsWith('Macro environment'))].filter(issue => /limit|budget/.test(issue));
       if (budget?.projectExhausted) return init;
       if (issues.has(macroMemoryLimit) || issues.has(candidateLimit)) return init;
-      if (!variants.some(variant => variant.changed)) return init;
+      if (!variants.some(variant => variant.changed)) {
+        if (!incomplete.length) return init;
+        // Unexpanded identifiers may name a different function after
+        // preprocessing. Never report their raw spelling as an exact target.
+        const value: FlowExpression = { kind: 'unknown', reason: incomplete.join('; '), location: init.location };
+        return { ...init, value };
+      }
       const values = variants.map(variant => {
         if (shouldCancel?.()) { issues.add(macroCancelled); return init.value; }
         if (memoryPressure?.()) { issues.add(macroMemoryLimit); return init.value; }
@@ -946,7 +960,6 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
         if (parsed.issues.length) issues.add('Macro-expanded initializer near line ' + (init.location.line + 1) + ' has unsupported syntax');
         return parsed.value;
       });
-      if (expander.keepSource) values.push(init.value);
       if(incomplete.length)values.push({kind:'unknown',reason:incomplete.join('; '),location:init.location});
       const value: FlowExpression = values.length === 1 ? values[0] : { kind: 'choice', values, location: init.location };
       return { ...init, value };
@@ -967,7 +980,7 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
       if (shouldCancel?.()) return partial(macroCancelled);
       if (memoryPressure?.()) return partial(macroMemoryLimit);
       const tokens = tokenizeC(activeText(file, fn.body.start, fn.body.end), (start, end) => sourceLocation(fn.body.start + start, fn.body.start + end), true);
-      const { expander, variants } = expand(tokens, fn.id, 32);
+      const { expander, variants } = expand(tokens, fn.id, 'function');
       expander.issues.forEach(issue => issues.add(issue));
       const incomplete = [...expander.issues, ...[...issues].filter(issue => issue.startsWith('Macro environment'))].filter(issue => /limit|budget/.test(issue));
       if (budget?.projectExhausted) return partial(macroWorkLimit);

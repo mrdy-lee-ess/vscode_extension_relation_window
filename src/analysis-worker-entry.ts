@@ -94,13 +94,13 @@ if (isMainThread) {
       threadFailed(new Error(`Dynsight navigation worker exited unexpectedly (${code}). Run Rebuild Index to retry.`));
     });
   };
-  function analysisWorker() {
+  function analysisWorker(callbackReader = false) {
     if (worker) return worker;
     const scratch = process.argv[2];
     const pages = scratch && mkdtempSync(path.join(scratch, 'pages-'));
     const current = worker = new Worker(__filename, { resourceLimits: linuxHeap, workerData: {
       assets: path.dirname(__filename), referenceDirectory: pages, scratch, searchPath,
-      navigationEnabled, isolated: true, foreground: foreground.buffer, resume
+      navigationEnabled, callbackReader, isolated: true, foreground: foreground.buffer, resume
     }, transferList: resume ? [resume.buffer as ArrayBuffer] : [] });
     resume = undefined;
     monitor(current, (message: WorkerReply | { workProgress: true }) => {
@@ -140,7 +140,7 @@ if (isMainThread) {
       if (sequence !== undefined && Number.isSafeInteger(sequence) && sequence > received) {
         received = sequence;
         lastPing = Date.now();
-        if (process.connected) process.send!({ type: 'watchdog-pong', sequence });
+        if (process.connected) process.send!({ type: 'watchdog-pong', sequence, rss: process.memoryUsage.rss() });
       }
       return;
     }
@@ -181,7 +181,7 @@ if (isMainThread) {
       return;
     }
     lastRequest = request.id;
-    const target = analysisWorker();
+    const target = analysisWorker(request.type === 'callback-files');
     if (request.type === 'derive' || request.type === 'cache-save') {
       const cancellation = new Int32Array(new SharedArrayBuffer(4));
       analysisWork.start(request.id, cancellation);
@@ -191,6 +191,8 @@ if (isMainThread) {
       target.postMessage(request);
     }
   });
+} else if (workerData.callbackReader) {
+  void import('./callback-context-worker');
 } else if (workerData.navigationReader) {
   void import('./navigation-query-worker');
 } else {

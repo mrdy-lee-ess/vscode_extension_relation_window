@@ -38,7 +38,7 @@ try {
     const rows = page.locator('.code-line');
     const inline = i => rows.nth(i).evaluate(e => {
       const label = e.querySelector('.git-annotation');
-      return label?.getClientRects().length ? label.textContent : 'none';
+      return label?.getClientRects().length ? JSON.parse(getComputedStyle(label, '::before').content) : 'none';
     });
     const blame = { firstRow: 0, lastRow: 8, nameRow: 0, initialHash: previous.hash,
       lines: [previous, previous, commit, commit, commit, previous, commit, added, previous, previous, previous] };
@@ -74,6 +74,21 @@ try {
       return text;
     });
     assert.ok(selection.includes(source[2]) && !selection.includes('ab872b3c'), 'copying code excludes the annotations');
+    assert.doesNotMatch(selection, /(?:^|\n)11[89]|b50c2a24|6830ba52|J Lee/);
+    const copy = partial => page.locator('.code').evaluate((code, partial) => {
+      const selection = window.getSelection();
+      if (partial) {
+        const sources = code.querySelectorAll('.source');
+        selection.setBaseAndExtent(sources[2].firstChild.firstChild, 4, sources[4].firstChild.firstChild, 9);
+      } else selection.selectAllChildren(code);
+      const clipboardData = new DataTransfer();
+      code.dispatchEvent(new ClipboardEvent('copy', { clipboardData, bubbles:true, cancelable:true }));
+      selection.removeAllRanges();
+      return clipboardData.getData('text/plain');
+    }, partial);
+    assert.equal(await copy(false),source.join('\n'), 'copy preserves blank lines and indentation');
+    assert.equal(await copy(true),[source[2].slice(4),source[3],source[4].slice(0,9)].join('\n'));
+    assert.match(await annotation(0).getAttribute('aria-label'), gitOrder);
     await annotation(7).click();
     assert.equal((await requests()).at(-1).hash, added.hash);
     await result('details', { hash: added.hash, details: detail });
@@ -126,7 +141,7 @@ try {
     assert.equal(await inline(4), 'none');
     assert.match(await inline(6), /J Lee.*Adjust current/, 'same commit starts another group after unchanged code');
     assert.match(await inline(7), /Park.*Compare with limit/, 'adjacent commits keep distinct annotations');
-    assert.deepEqual(await page.locator('.git-changed .line-number').allTextContents(), ['120', '121', '122', '124', '125']);
+    assert.deepEqual(await page.locator('.git-changed .line-number').evaluateAll(nodes => nodes.map(e => getComputedStyle(e,'::before').content.slice(1,-1))), ['120', '121', '122', '124', '125']);
     assert.equal(await rows.nth(3).locator('.line-number').evaluate(e => getComputedStyle(e, '::after').width), '2px');
     const markerGap = i => rows.nth(i).evaluate(row => {
       const number = row.querySelector('.line-number');
@@ -269,10 +284,11 @@ try {
     for (const i of [10, 0]) {
       await rows.nth(i).hover();
       const point = await annotation(i).evaluate(label => {
-        const text = document.createRange();
-        text.selectNodeContents(label);
-        const rect = text.getBoundingClientRect();
-        return { x: rect.right + 6, y: rect.top + rect.height / 2 };
+        const rect = label.getBoundingClientRect();
+        const text = document.createElement('canvas').getContext('2d');
+        text.font = getComputedStyle(label, '::before').font;
+        const width = text.measureText(label.getAttribute('aria-label')).width;
+        return { x: rect.left + width + 6, y: rect.top + rect.height / 2 };
       });
       await page.mouse.click(point.x, point.y);
       const sent = await page.evaluate(() => window.sent.at(-1));

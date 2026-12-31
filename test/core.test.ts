@@ -1330,3 +1330,126 @@ test('binding prefixes in a shared header remain specific to each translation un
   const call = header.references.find(ref => ref.name === 'hook')!;
   for (let i = 0; i < 2; i++) assert.deepEqual(index.resolveReference(call).map(s => s.location.uri), [left.uri, external.uri]);
 });
+
+test('definitions inside an enum and an initializer preserve macro order, positions and callback targets', () => {
+  const source = [
+    'enum Mode { START,', '#define FLAG (1 << 2)', 'END = FLAG };',
+    'typedef void (*Fn)(void);', 'void first(void){} void last(void){}',
+    'static Fn entries[] = { first,', '#define ROW(x) \\', '  x', 'ROW(last) };',
+    'void invoke(void){entries[1]();}'
+  ].join('\r\n');
+  const raw = parse(source);
+  assert.deepEqual(raw.issues, []);
+  const definitions = raw.preprocessor?.filter(e => e.kind === 'define');
+  assert.deepEqual(definitions?.map(e => e.macro.name), ['FLAG', 'ROW']);
+  assert.equal(definitions?.[1].macro.location.start, source.indexOf('ROW'));
+  assert.deepEqual(definitions?.[1].macro.parameters, ['x']);
+  assert.equal(raw.initializers?.find(init => source.slice(init.location.start,init.location.end).includes('ROW'))?.location.end, source.indexOf(' };', source.indexOf('ROW(last)')) + 2);
+  const derived = analyzer.derive([raw])[0];
+  assert.deepEqual(derived.issues, []);
+  assert.deepEqual(derived.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['last']);
+});
+
+test('list definitions retain outer conditions and do not hide bad C or invent macros', () => {
+  const source = '#ifdef BOARD\nint table[]={1,\n#define NEXT 2\nNEXT};\n#endif\n';
+  const raw = parse(source);
+  assert.deepEqual(raw.issues, []);
+  const def = raw.preprocessor?.find(item => item.kind === 'define' && item.macro.name === 'NEXT');
+  assert.deepEqual(def?.conditions, ['#ifdef BOARD']);
+  assert.equal(def?.branches?.[0].value, true);
+  assert.equal(parse(source.replace('#ifdef BOARD', '#if 0')).preprocessor?.some(item => item.kind === 'define') ?? false, false);
+  const bad = parse('int t[]={ /*\n#define FAKE yes\n*/\n#define VALUE 2\n VALUE + };');
+  assert.ok(bad.issues.length);
+  assert.ok(!bad.symbols.some(s => s.name === 'FAKE'));
+  assert.ok(parse('int t[]={\n#define ROW(x, ) x\n ROW(2)};').issues.length);
+});
+
+test('a trailing ATTRIBUTE_UNUSED on an initialized array keeps its actual declarator', () => {
+  const source = 'typedef struct { int code; } Item; static const Item items[] ATTRIBUTE_UNUSED = {{1},{2}};';
+  const raw = parse(source);
+  assert.deepEqual(raw.issues, []);
+  assert.ok(raw.symbols.some(s => s.kind === 'variable' && s.name === 'items' && s.location.start === source.indexOf('items')));
+  assert.ok(!raw.symbols.some(s => s.name === 'ATTRIBUTE_UNUSED'));
+  assert.equal(parse('int ATTRIBUTE_UNUSED = 1;').symbols[0].name, 'ATTRIBUTE_UNUSED');
+  assert.ok(parse(source.replace('ATTRIBUTE_UNUSED', 'random_identifier')).issues.length);
+  assert.ok(parse(source.replace('{{1},{2}}', '{1 + }')).issues.length);
+});
+
+for (const list of ['enum Mode { START,', 'int opts[]={0,']) {
+  for (const guard of ['BOARD', '1', '0']) test('conditional list macros keep their branch in ' + list + ' ' + guard, () => {
+    const raw = parse(['typedef void (*Fn)(void); void first(void){} void last(void){}', list,
+      '#if ' + guard, '#define SELECT first', '#else', '#define SELECT last', '#endif',
+      list.startsWith('enum') ? 'END };' : '1};', 'Fn tab[]={SELECT}; void run(void){tab[0]();}'].join('\n'));
+    const derived = analyzer.derive([raw])[0];
+    const calls = derived.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name).sort();
+    assert.deepEqual(calls, guard === 'BOARD' ? ['first', 'last'] : guard === '1' ? ['first'] : ['last']);
+    assert.deepEqual(derived.issues, []);
+  });
+}
+for (const suffix of ['', ' ATTRIBUTE_UNUSED']) test('macro before the first initializer entry' + suffix, () => {
+  const raw = parse('typedef void (*Fn)(void); void first(void){} Fn tab[]' + suffix + '={\n#define SELECT first\nSELECT}; void run(void){tab[0]();}');
+  assert.deepEqual(raw.issues, []);
+  assert.ok(raw.symbols.some(s => s.name === 'tab'));
+  assert.deepEqual(analyzer.derive([raw])[0].references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['first']);
+});
+
+test('undef inside a table prevents a stale callback, including across a trailing array annotation', () => {
+  const raw = parse('typedef void (*Fn)(void); void SELECT(void){} void first(void){} int a[]={0,\n#define SELECT first\n#undef SELECT\n1}; Fn tab[] /*note*/ ATTRIBUTE_UNUSED = {SELECT}; void run(void){tab[0]();}');
+  assert.deepEqual(raw.issues, []);
+  assert.deepEqual(raw.preprocessor?.map(e => e.kind), ['define','undef']);
+  assert.deepEqual(analyzer.derive([raw])[0].references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['SELECT']);
+});
+
+test('mutually exclusive enum members do not count twice after macro recovery', () => {
+  const raw = parse('enum Id { START,\n#define FLAG 1\n#if BOARD\nA,\n#else\nB,\n#endif\nEND };');
+  const values = new Map(raw.enumValues?.[0].entries);
+  assert.equal(values.get('START'), 0);
+  assert.ok(!values.has('END') || values.get('END') === 2);
+});
+
+for (const directive of ['#else', '#elif 1']) test('a cast before an inactive first alternative stays on the active entry ' + directive, () => {
+  const raw = parse(['typedef void (*Fn)(void); void first(void){} void last(void){} Fn tab[]={(Fn)',
+    '#if 0', 'first', directive, 'last', '#endif', ',first}; void run(void){tab[1]();}'].join('\n'));
+  const derived = analyzer.derive([raw])[0];
+  assert.deepEqual(derived.issues, []);
+  assert.deepEqual(derived.references.filter(ref=>ref.callKind==='inferred').map(ref=>ref.name), ['first']);
+});
+
+test('conditional designated entries keep implicit separators on macro re-expansion', () => {
+  const raw = parse('typedef void (*Fn)(void); void first(void){} void last(void){} Fn tab[]={\n#define A first\n#if BOARD\n[0]=A\n#else\n[0]=last\n#endif\n}; void run(void){tab[0]();}');
+  const derived = analyzer.derive([raw])[0];
+  assert.deepEqual(derived.issues, []);
+  assert.deepEqual(derived.references.filter(ref=>ref.callKind==='inferred').map(ref=>ref.name).sort(), ['first','last']);
+});
+
+for (const comment of ['// note','/* note */']) test('a commented undef in a list cancels a prior definition ' + comment, () => {
+  const raw = parse('typedef void (*Fn)(void); void SELECT(void){} void first(void){}\n#define SELECT first\nint a[]={0,\n#undef SELECT ' + comment + '\n1}; Fn tab[]={SELECT}; void run(void){tab[0]();}');
+  assert.deepEqual(raw.issues, []);
+  assert.deepEqual(analyzer.derive([raw])[0].references.filter(ref=>ref.callKind==='inferred').map(ref=>ref.name), ['SELECT']);
+});
+
+test('an object macro can declare more than one enum member', () => {
+  const raw = parse('enum Id { START,\n#define MEMBERS A,B\nMEMBERS,\nEND };');
+  const values = new Map(raw.enumValues?.[0].entries);
+  assert.equal(values.get('START'),0);
+  assert.ok(!values.has('END') || values.get('END') === 3);
+});
+
+test('enum values use only object macros visible at the member declaration', () => {
+  const values = (text: string) => new Map(parse(text).enumValues?.[0].entries);
+  const mixed = values('#define MEMBERS A,B\nenum Id { START,\n#define FLAG 1\nMEMBERS, END };');
+  assert.ok(!mixed.has('END') || mixed.get('END') === 3);
+  assert.equal(values('enum Id { START, VALUE, END }; int a[]={0,\n#define VALUE 0\nVALUE};').get('END'), 2);
+  assert.equal(values('#define VALUE 0\nenum Id { START,\n#undef VALUE\nVALUE, END };').get('END'), 2);
+});
+
+for (const [branches, expected] of [
+  ['[0]=A\n#elif 0\n[0]=other', ['first', 'last']],
+  ['#if B\n[0]=A\n#else\n[0]=other\n#endif', ['first', 'last', 'other']]
+] as const) test('conditional table keeps alternatives across inactive or nested branches ' + expected.length, () => {
+  const raw = parse(['typedef void (*Fn)(void); void first(void){} void last(void){} void other(void){} Fn tab[]={',
+    '#define A first', '#if BOARD', branches, '#else', '[0]=last', '#endif', '}; void run(void){tab[0]();}'].join('\n'));
+  const derived = analyzer.derive([raw])[0];
+  assert.deepEqual(derived.issues, []);
+  assert.deepEqual(derived.references.filter(ref=>ref.callKind==='inferred').map(ref=>ref.name).sort(), expected);
+});

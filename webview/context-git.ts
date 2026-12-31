@@ -131,7 +131,8 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
     else line.dataset.lineTitle = title;
     if (mode !== 'title') {
       line.querySelector('.git-annotation')?.remove();
-      const label = element(commit === 'uncommitted' ? 'span' : 'button', 'git-annotation', inline);
+      const label = element(commit === 'uncommitted' ? 'span' : 'button', 'git-annotation');
+      label.setAttribute('aria-label', inline);
       if (label instanceof HTMLButtonElement && commit !== 'uncommitted') linkCommit(label, commit);
       line.append(label);
     }
@@ -209,6 +210,11 @@ export function createContextGit(gitId: number, code: HTMLElement, send: (type: 
       renderDetails(body, result.details);
       selected.row.scrollIntoView({ block: diff.isConnected ? 'start' : 'nearest', inline: 'nearest' });
       if (bar.scrollHeight > bar.clientHeight) panel.scrollIntoView({ block: 'start' });
+      // Nearest-edge scrolling can round down after the detail pane resizes.
+      if (code.contains(selected.row)) {
+        const bottom = selected.row.getBoundingClientRect().bottom - code.getBoundingClientRect().bottom;
+        if (bottom > 0) code.scrollTop += Math.ceil(bottom);
+      }
     } else if (result.action === 'diff' && diff.isConnected) {
       diff.replaceChildren();
       for (const line of (result.patch || 'Changes unavailable').split('\n')) {

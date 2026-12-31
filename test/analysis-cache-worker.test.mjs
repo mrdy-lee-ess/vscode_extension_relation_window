@@ -503,12 +503,16 @@ test('recovering a dead cache marker keeps the generations named by the manifest
   const child = spawnProcess(process.execPath, ['-e', ''], { stdio: 'ignore' });
   await once(child, 'exit');
   const generations = [published.generation, published.previous];
-  const markers = generations.map(generation => path.join(directory, `pending-${child.pid}-${generation.slice('generation-'.length)}`));
+  const { processOwner } = requireTs(path.resolve('src/scratch-directory.ts'), import.meta.url);
+  const markers = generations.map(generation => path.join(directory, `pending-${processOwner(child.pid)}-${generation.slice('generation-'.length)}`));
+  const foreign = path.join(directory, `pending-${child.pid}-ns1-${published.generation.slice('generation-'.length)}`);
+  await writeFile(foreign, '');
   await Promise.all(markers.map(marker => writeFile(marker, '')));
   const restored = await AnalysisCache.open(directory, versionKey);
   assert.equal((await restored.restore(file, updated, true, false))?.raw.text, updated);
   for (const generation of generations) assert.ok((await stat(path.join(directory, generation))).isDirectory());
   for (const marker of markers) await assert.rejects(stat(marker), { code: 'ENOENT' }, 'published recovery markers should be retired');
+  assert.ok((await stat(foreign)).isFile());
 }));
 
 test('restart completes backup rotation after the publisher dies just after replacing the primary', async () => temporary(async directory => {

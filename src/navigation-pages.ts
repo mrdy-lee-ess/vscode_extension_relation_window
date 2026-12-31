@@ -24,6 +24,7 @@ interface PageFile { filename: string }
 interface Block { file: PageFile; offset: number; bytes: number; portable?: boolean }
 interface Page extends SourceRange, Block { decodedBytes: number }
 interface Table { field: Field; first: number; pages: Page[] }
+export interface CallbackSnapshot { file: FileAnalysis; tables: Table[]; source?: Block }
 
 type SymbolKey = Pick<SymbolRecord, 'id' | 'name' | 'kind' | 'definition' | 'memberOf' | 'anonymousMemberOf'>;
 type RefKey = Pick<ReferenceRecord, 'name' | 'kind' | 'callKind' | 'access' | 'functionId'>;
@@ -210,8 +211,35 @@ export class NavigationPages {
   });
   private cleanup = () => this.dispose();
 
-  get scratchMissing() { return !!this.directory && !existsSync(this.directory); }
+  private damaged = false;
+  get scratchMissing() { return this.damaged || !!this.directory && !existsSync(this.directory); }
+  private readOwnedBlock(block: Block) {
+    try { return readBlock(block); }
+    catch (error) {
+      // A session page can disappear independently of its parent folder.
+      // Keep this distinct from failures reading the user's source on disk.
+      if (this.directory === path.dirname(block.file.filename)) this.damaged = true;
+      throw error;
+    }
+  }
   sourceFor(file: FileAnalysis) { return this.tables.get(file)?.source; }
+
+  // Share the immutable files held by the host snapshot. Don't decode an
+  // entire project just to pass references and symbols to the AI engine.
+  callbackSnapshot(file: FileAnalysis): CallbackSnapshot {
+    const { tables = [], source } = this.tables.get(file) ?? {};
+    const { uri, context, projectScoped, includes, systemIncludes, includeSites, inactive, guard } = file;
+    const selected = tables.filter(t => t.field === 'references' || t.field === 'symbols');
+    return { tables: selected, source, file: { uri, context, projectScoped, includes, systemIncludes, includeSites, inactive, guard,
+      issues: [], text: source ? '' : file.text,
+      symbols: selected.some(t => t.field === 'symbols') ? [] : file.symbols,
+      references: selected.some(t => t.field === 'references') ? [] : file.references } };
+  }
+  openCallbackSnapshot({ file, source, tables }: CallbackSnapshot) {
+    if (source) this.installSource(file, source);
+    for (const table of tables) this.install(file, table.field, table);
+    return file;
+  }
 
   pack(file: FileAnalysis, store?: SearchStore, borrow = false, sourceFrom?: FileAnalysis) {
     const reusedSource = sourceFrom && this.sourceFor(sourceFrom);
@@ -301,7 +329,7 @@ export class NavigationPages {
   }
   private readSource(block: Block): string {
     if (this.cachedSource?.block === block) return this.cachedSource.text;
-    const text = readBlock(block) as string;
+    const text = this.readOwnedBlock(block) as string;
     this.cachedSource = { block, text };
     return text;
   }
@@ -311,12 +339,12 @@ export class NavigationPages {
   }
   removalKeys(file: FileAnalysis): ReturnType<typeof removalKeys> | undefined {
     const entry = this.tables.get(file);
-    return entry?.removal && readBlock(entry.removal);
+    return entry?.removal && this.readOwnedBlock(entry.removal);
   }
   private read(page: Page): Row[] {
     const hit = this.cached.get(page);
     if (hit) { this.cached.delete(page); this.cached.set(page, hit); return hit; }
-    const rows: Row[] = readBlock(page);
+    const rows: Row[] = this.readOwnedBlock(page);
     while (this.cached.size && this.cachedBytes + page.decodedBytes > cacheBytes) {
       const oldest = this.cached.keys().next().value!;
       this.cached.delete(oldest); this.cachedBytes -= oldest.decodedBytes;
@@ -348,10 +376,12 @@ export class NavigationPages {
     if (!entry) return;
     this.releaseTables(entry.tables);
     if (this.cachedSource?.block === entry.source) this.cachedSource = undefined;
-    this.tables.delete(view);
+    // A model picker or an in-flight upload may still hold this exact view.
+    // Its WeakMap entry must live as long as the view's own page getters.
   }
   dispose() {
     process.off('exit', this.cleanup);
+    this.damaged = false;
     this.cachedSource = undefined;
     this.cached.clear(); this.cachedBytes = 0; this.pages.clear();
     if (this.directory) rmSync(this.directory, { recursive: true, force: true });

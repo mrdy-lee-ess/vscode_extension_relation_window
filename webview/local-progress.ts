@@ -10,7 +10,8 @@ export function createLocalProgress(send:(type:string,value?:Record<string,unkno
   const name=document.createElement('button');name.type='button';name.className='function-name-trigger';name.setAttribute('aria-haspopup','dialog');
   const actions=document.createElement('div');actions.className='local-actions';
   const stop=document.createElement('button');stop.type='button';stop.textContent='Stop local';stop.onclick=()=>{stop.disabled=true;stop.textContent='Stopping…';send('localStop');};
-  const retry=document.createElement('button');retry.type='button';retry.textContent='Retry local';retry.onclick=()=>send('localResume');
+  const retry=document.createElement('button');retry.type='button';retry.textContent='Retry local';
+  retry.onclick=()=>send(diagnostics?.index?.rebuildRequired?'refresh':'localResume');
   summary.append(text,name);actions.append(stop,retry);root.append(summary,actions);
   const popup=document.createElement('div');popup.className='function-name-popup';popup.hidden=true;popup.setAttribute('role','dialog');popup.setAttribute('aria-label','Current function');
   const full=document.createElement('div');full.className='full-function-name';
@@ -32,8 +33,20 @@ export function createLocalProgress(send:(type:string,value?:Record<string,unkno
   function update(value?:Diagnostics,tick=false){
     diagnostics=value;const analysis=value?.index?.callbackAnalysis,progress=analysis?.progress,deferred=value?.index?.deferredUpdate;
     if(!tick){const next=JSON.stringify(analysis);if(next!==sample){sample=next;sampledAt=Date.now();}}
-    const fixed=!['cancelled','time','memory'].includes(progress?.outcome??'')&&(analysis?.limited||['work','limited'].includes(progress?.outcome??''));
-    root.hidden=!deferred&&!analysis?.running&&!analysis?.paused&&!analysis?.limited&&!['cancelled','time','memory','work','limited'].includes(progress?.outcome??'');
+    const interrupted=analysis?.interrupted||['cancelled','time','memory'].includes(progress?.outcome??'');
+    const fixed=!interrupted&&(analysis?.limited||['work','limited'].includes(progress?.outcome??''));
+    const rebuild=value?.index?.rebuildRequired;
+    root.hidden=!rebuild&&!deferred&&!analysis?.running&&!analysis?.paused&&!interrupted&&!fixed;
+    if (rebuild && !analysis?.running) {
+      const reason=rebuild==='session-files'?'Temporary index files missing':rebuild==='engine'?'Analysis engine unavailable':'Index rebuild required';
+      text.textContent=reason+(deferred?` · ${deferred.files} pending file(s)`:'');
+      stop.hidden=name.hidden=true;
+      retry.hidden=retry.disabled=false;
+      retry.textContent='Rebuild index';
+      retry.title=summary.title='Rebuild the local index from workspace sources.';
+      close();
+      return;
+    }
     stop.hidden=!analysis?.running;retry.hidden=!!analysis?.running;stop.disabled=!!analysis?.paused;stop.textContent=analysis?.paused?'Stopping…':'Stop local';
     const ms=(progress?.scopeElapsedMs??0)+(analysis?.running?Math.max(0,Date.now()-sampledAt):0);
     text.textContent=analysis?.running?`Local · ${(ms/1000).toFixed(1)}s${ms>=5000?' · Taking longer':''} · `:analysis?.paused?'Local analysis paused':deferred?`Relations pending · ${deferred.files} changed C/H file(s)`:fixed?limitSummary(analysis?.macroFiles,analysis?.callbackFiles):'Local analysis interrupted';

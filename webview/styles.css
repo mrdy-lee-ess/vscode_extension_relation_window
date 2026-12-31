@@ -153,6 +153,9 @@ button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
 .git-diff > span { display: block; padding: 0 10px; min-width: 100%; width: max-content; }
 .git-added { background: var(--vscode-diffEditor-insertedLineBackground, #32ba792b); }
 .git-removed { background: var(--vscode-diffEditor-removedLineBackground, #ef53502b); }
+/* Keep non-source labels out of selection ranges, including Select All. */
+.line-number::before { content: attr(data-line); }
+.git-annotation::before { content: attr(aria-label); }
 .code-line:not(.git-inline, :hover, :focus-within) .git-annotation { display: none; }
 .git-annotation { scroll-margin-block: 4px; overflow: hidden; text-overflow: ellipsis; white-space: pre; text-align: left; border: 0; padding: 0;
   background: transparent; user-select: none; color: var(--muted); font: 11.5px/1.8 var(--vscode-font-family, sans-serif); }

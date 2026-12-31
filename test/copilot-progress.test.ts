@@ -106,3 +106,28 @@ test('failed requests remain unfinished and stale replies cannot publish complet
   assert.equal((await pending).stale,true);assert.equal(progress.length,before);
   assert.equal(progress.at(-1).completed,0);
 });
+
+test('Stop while waiting on the context engine returns and publishes previously completed hints', async t => {
+  const cacheDir = await mkdtemp(path.join(tmpdir(), 'dynsight-engine-stop-'));
+  t.after(() => rm(cacheDir, {recursive:true, force:true}));
+  const {prepareCallbackContexts} = await import('../src/copilot-context');
+  const value = snapshot(2);
+  const local = await prepareCallbackContexts(value.files, () => true);
+  let published = 0, closed = 0;
+  const controller = new CopilotCallbackController({cacheDir, isCurrent: () => true,
+    onHints: hints => { published = hints.length; },
+    provider: {modelKey:'local', complete:async () => noCandidate}});
+  value.prepareContexts = async () => ({
+    sites: local.sites, dispose() { closed++; },
+    async context(site) {
+      if (site === local.sites[0]) return local.context(local.sites[0]);
+      controller.stop();
+      throw new Error('Callback context session closed');
+    }
+  });
+  const result = await controller.analyzeUnresolved(value, {reason:'enabled',automatic:true});
+  assert.equal(result.stopped,true);
+  assert.equal(result.hints.length,1);
+  assert.equal(closed,1);
+  assert.equal(published,1);
+});

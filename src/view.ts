@@ -106,7 +106,7 @@ export class RelationView implements vscode.Disposable {
     this.diagnosticsListener = workspace.diagnosticsChanged.event(() => {
       this.publishSymbolSearchIndex();
       if (!workspace.foreground) return;
-      this.state.diagnostics = workspace.diagnostics;
+      this.state.diagnostics = { ...workspace.diagnostics, status: this.editorStatus() };
       void this.webview?.webview.postMessage({ type: 'diagnostics', diagnostics: this.state.diagnostics });
     });
     this.readPreferences();
@@ -329,19 +329,21 @@ export class RelationView implements vscode.Disposable {
     try { return await this.workspace.navigate(index, operation); }
     catch (error) { console.warn('Dynsight navigation query failed', error); return undefined; }
   }
-  private updateEditorStatus() {
-    this.state.status = this.workspace.status;
+  private editorStatus() {
+    let status = this.workspace.status;
     const activeUri = this.lastEditor?.document.uri.toString();
     if (activeUri) {
       const linked = this.workspace.isLinkedSource?.(activeUri);
       const membership = this.workspace.buildProfile && this.workspace.buildMembership(activeUri);
       if (membership === 'unknown' || membership === 'excluded')
-        this.state.status += ' · Basic navigation: build membership ' + membership;
+        status += ' · Basic navigation: build membership ' + membership;
       else {
-        if (linked) this.state.status += ' · Linked via MAP';
-        if (membership && !this.workspace.skipInactive) this.state.status += ' · All preprocessing branches shown';
+        if (linked) status += ' · Linked via MAP';
+        else if (this.workspace.isBuildDependency?.(activeUri)) status += ' · Build input via MAP + .d';
+        if (membership && !this.workspace.skipInactive) status += ' · All preprocessing branches shown';
       }
     }
+    return status;
   }
   async track(editor: vscode.TextEditor | undefined, explicit = false) {
     const tracking = !this.state.locked && (!this.openingSource || explicit);
@@ -352,10 +354,17 @@ export class RelationView implements vscode.Disposable {
     // A blank line, a pinned root or an unchanged selection can bypass refresh.
     if (switched) {
       const previous = this.state.status;
-      this.updateEditorStatus();
+      this.state.status = this.editorStatus();
+      if (this.state.diagnostics) this.state.diagnostics = { ...this.state.diagnostics, status: this.state.status };
       if (previous !== this.state.status) this.publish();
     }
     if (!tracking) return false;
+    if (this.workspace.isTyping(editor.document.uri)) {
+      // Selection events also fire on each keystroke. The parsed revision
+      // triggers the normal pending selection refresh.
+      this.pendingTrack = true;
+      return false;
+    }
     this.pendingTrack = false;
     const position = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
     const word = editor.document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
@@ -426,16 +435,18 @@ export class RelationView implements vscode.Disposable {
     const index = this.index, version = index.version, files = [...index.files.values()];
     const maps = this.linkMaps?.status;
     const current = () => request === this.refreshRequest && !this.disposed && this.workspace.foreground && this.index === index && index.version === version && maps === this.linkMaps?.status;
-    this.state.diagnostics = this.workspace.diagnostics;
+    this.state.status = this.editorStatus();
+    this.state.diagnostics = { ...this.workspace.diagnostics, status: this.state.status };
     if (this.root || this.callbackFocus || this.state.candidates.length) this.state.unresolvedType = undefined;
     this.state.skipInactive = this.workspace.skipInactive;
-    this.updateEditorStatus();
     this.state.buildStatus = this.workspace.buildStatus && { ...this.workspace.buildStatus, selected: !!this.workspace.buildProfile };
     this.state.fileCount = new Set(files.map(file=>file.uri)).size;
     this.state.callbackDiagnostics = files.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64);
     const notices = analysisNotices(files, uri => vscode.workspace.asRelativePath(vscode.Uri.parse(uri)),
       this.workspace.buildMembershipUnknown && this.state.buildStatus?.state === 'partial' ? this.state.buildStatus.label : undefined,
-      this.workspace.failures);
+      this.workspace.failures, maps?.compiledSources ?
+        uri => this.workspace.isLinkedSource?.(uri) || this.workspace.isBuildDependency?.(uri) : undefined);
+    this.state.inputNotices = notices.inputNotices;
     this.state.issues = notices.issues;
     this.state.issueCount = notices.issueCount;
     if (this.root) {
@@ -915,6 +926,7 @@ export class RelationView implements vscode.Disposable {
       case 'ready': this.publishSymbolSearchIndex(true); await this.refresh(); await this.track(vscode.window.activeTextEditor); this.publishMascotAvailability(); break;
       case 'readyContext': void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context }); break;
       case 'settings': await vscode.commands.executeCommand('dynsight.openSettings'); break;
+      case 'reviewExclusions': await vscode.commands.executeCommand('dynsight.selectExcludeFolders'); break;
       case 'help': await vscode.commands.executeCommand('dynsight.help'); break;
       case 'searchSymbols': {
         const view = this.webview;

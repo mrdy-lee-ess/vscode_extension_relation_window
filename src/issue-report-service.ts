@@ -13,12 +13,19 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
     const mib = (value: number | undefined) => value === undefined ? undefined : Math.round(value / 104857.6) / 10;
     history.record({ at: new Date().toISOString(), event, pid: process.pid, version: context.extension.packageJSON.version,
       status: statusKind(workspace.status), view: { mode: view.state.mode, depth: view.state.depth, pinned: view.state.locked },
-      host: { heapMiB: mib(data.host.heapUsed), limitMiB: mib(data.host.heapLimit), processRssMiB: mib(process.memoryUsage.rss()) },
+      host: { heapMiB: mib(data.host.heapUsed), limitMiB: mib(data.host.heapLimit), processRssMiB: mib(data.host.processRss) },
+      analysisEngine: data.analysisEngine && { sampledAt: data.analysisEngine.at, processRssMiB: mib(data.analysisEngine.rss) },
+      contextEngine: data.contextEngine && { sampledAt: data.contextEngine.at, processRssMiB: mib(data.contextEngine.rss) },
       worker: worker ? { sampledAt: worker.sample.at, phase: worker.phase, run: worker.run,
         heapMiB: mib(worker.sample.heapUsed), limitMiB: mib(worker.sample.heapLimit), peakMiB: mib(worker.peakHeap),
         externalMiB: mib(worker.sample.external), firstLimitPhase: worker.firstLimit?.phase } : undefined,
       index: index ? { sessionStartedAt: index.sessionStartedAt, rebuildCount: index.rebuildCount,
         sourceParses: index.sourceParses, relationPasses: index.relationPasses,
+        basicReady: index.basicReady, detailedCurrent: index.detailedCurrent,
+        rebuildRequired: index.rebuildRequired, pendingFiles: index.deferredUpdate?.files, failedSources: index.failedSources,
+        localPauseReason: index.callbackAnalysis?.pauseReason, localOutcome: index.callbackAnalysis?.progress?.outcome,
+        macroLimitedFiles: index.callbackAnalysis?.macroFiles, callbackLimitedFiles: index.callbackAnalysis?.callbackFiles,
+        callbackTargetStorageLimit: index.callbackAnalysis?.callbackTargetStorageLimit,
         lastRebuild: rebuild ? { number: rebuild.number, at: rebuild.at, finishedAt: rebuild.finishedAt,
           reason: rebuild.reason, outcome: rebuild.outcome,
           files: reportFileCounts(rebuild.files),
@@ -29,6 +36,8 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
   const transition = () => {
     const data = workspace.diagnostics;
     const key = [statusKind(workspace.status), data.worker?.phase, !!data.workerError,
+      data.index?.relationPasses, data.index?.detailedCurrent, data.index?.rebuildRequired,
+      data.index?.callbackAnalysis?.pauseReason, data.index?.callbackAnalysis?.progress?.outcome,
       data.index?.rebuildCount, data.index?.rebuilds.at(-1)?.outcome].join(':');
     if (key !== lastTransition) { lastTransition = key; record('analysis-state'); }
   };
@@ -54,11 +63,13 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
           macroMode: !macro ? 'none' as const : !include.length || include.includes('**') ? 'all' as const : 'selected' as const, macroPatterns: macro ? include.length : 0 };
       });
       record('report-request');
+      const indexed = [...workspace.index.files.values()];
       let content = createIssueReport({ now: Date.now(), version: context.extension.packageJSON.version,
         vscodeVersion: vscode.version, platform: process.platform, arch: process.arch, remoteName: vscode.env.remoteName,
         diagnostics: workspace.diagnostics, scopes,
         state: { ...view.state, status: workspace.status, fileCount: workspace.index.files.size,
-          issues: [...workspace.failures.values(), ...[...workspace.index.files.values()].flatMap(file => file.issues)] } });
+          callbackDiagnostics: indexed.flatMap(file => file.callbackDiagnostics ?? []).slice(0, 64),
+          issues: [...workspace.failures.values(), ...indexed.flatMap(file => file.issues)] } });
       const roots = [os.homedir(), ...(vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath)];
       const evidence = await Promise.allSettled([history.read(), collectHostLogs(context.logUri?.scheme === 'file' ? context.logUri.fsPath : undefined, roots)]);
       content += '\n## Previous runs and recent activity\n\n' + (evidence[0].status === 'fulfilled' ? evidence[0].value : 'Diagnostic history unavailable.') +

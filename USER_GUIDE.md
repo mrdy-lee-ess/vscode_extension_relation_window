@@ -202,7 +202,7 @@ its checksum matches. Recovery or a missing backup can trigger a fresh relation
 pass and save. If **could not be saved** appears, navigation can still work for
 this session. Check free space and write permissions, then run **Resume Local
 Analysis** to retry. Run **Rebuild index** if recovery fails or the session
-database disappears.
+database disappears. **Diagnostics → Refresh** checks the session files. If the panel shows **Temporary index files missing**, choose **Rebuild index**. If **Update now** or **Resume Local Analysis** detects missing session files, it starts a rebuild.
 
 Edits, discarded edits and external changes reparse only changed files. A pending
 relation update refreshes changed files and dependent relationships, reusing unrelated analysis,
@@ -210,14 +210,23 @@ index entries and cache records. Sharing an unchanged header alone does not forc
 other source files to be analyzed. Changes to a shared header, function or callback
 registration can affect several dependent files.
 Unsaved edits remain temporary and are not written into the disk generation.
-While typing, only the changed file's symbols and direct references are updated.
+After a 650 ms pause in typing, Dynsight refreshes the edited file's symbols
+and direct references. A save or disk notification shortens that wait to 100 ms.
+Cursor tracking waits for the parsed file. Compare **Source parses** and
+**Relation passes** under **Diagnostics → Rebuild history and source activity**.
 Automatic project macro/callback analysis runs one hour after the last actual
 source change. Further changes reset the wait and accumulate affected files;
-duplicate save/watch notifications do not extend it. Saving reuses the parsed
+duplicate save/watch notifications do not extend it. Temporary copies that disappear before Dynsight reads them do not count as changes. Deleting an indexed file still schedules an update. Saving reuses the parsed
 buffer and keeps the wait. **Relations pending** shows the changed-file count;
-**Update now** or **Dynsight: Resume Local Analysis** skips the wait without a full
-rebuild. Save all modified C/H files in scope before requesting detail. If the
+**Update now** or **Dynsight: Resume Local Analysis** skips the wait and reuses the active index while its session files are available. Save all modified C/H files in scope before requesting detail. If the
 hour expires while they are unsaved, analysis waits for save or discard.
+When the file count jumps, check **Diagnostics → Most pending files by folder**.
+It shows the three busiest folders by distinct pending files. **Review excluded
+folders…** opens the existing scope picker. Include patterns can also match copies
+of a source tree. To skip copies under top-level `build/copy-*` folders, add
+`build/copy-*/**` to the existing `dynsight.exclude` list. An empty list disables
+the default exclusions.
+
 Workspace storage retains the pending files and deadline across restart. Without
 workspace storage, the wait lasts only for this session. First indexing, deliberate
 analysis setting changes and explicit **Rebuild index** remain immediate.
@@ -852,15 +861,18 @@ the same incident will not keep reopening it.
 
 It shows the environment (including WSL), index status, Worker JS heap used/limit,
 the active analysis guard, sampled peak, external memory, source/macro/callback/transfer
-checkpoints, first budget hit and raw input counts. **Last Worker sample** is
+checkpoints, first Worker heap limit hit and raw input counts. **Last Worker sample** is
 timestamped; a busy Worker may not answer Refresh immediately. **Worker stopped**
 preserves the last available sample rather than presenting it as current memory.
 
-Values use **MiB** (1,048,576 bytes). Extension-host JS memory is shared with other
-extensions and shown separately. Samples include caches and garbage collection;
-stage differences are not exact allocations and these values are not total system
-RAM. Only a bounded summary is held in memory; no source text or automatic upload
-is added. Diagnostics does not change memory limits or analysis results.
+Values use **MiB** (1,048,576 bytes). **Extension host RSS (shared)** includes
+other extensions. **Analysis engine RSS** shows resident memory for the analysis
+process. With disk-backed navigation, a separate process prepares AI callback
+contexts. **AI context engine RSS** shows its resident memory while active.
+Engine samples arrive every five seconds. Click **Refresh** and check each
+timestamp. RSS already includes resident JS memory. Adding heap usage would
+count some memory twice. Diagnostics retains a bounded summary without source
+text or automatic uploads.
 
 From **v0.1.34**, the Worker reserves heap headroom before it exhausts its memory
 limit. Macro expansion and callback propagation can stop with **Partial index:
@@ -908,7 +920,13 @@ Open **Build** in the Relation footer to see the current linker MAP and optional
 - A MAP alone cannot identify a function pointer’s runtime target. If a graph check exceeds 2,048 objects or 16 MiB of dependency files in total, the graph keeps source-based candidates.
 - Unsaved or newer sources, ambiguous paths and missing evidence keep the file chooser available. Rebuild the project and use **Rescan**. Dynsight rechecks the match when the MAP or either dependency file changes. **Disable MAP** suspends matching and **Use automatic selection** restores it.
 
-**Linked via MAP** identifies a C file verified against the active MAP. **Build** shows verified source and linked symbol counts. A missing entry cannot prove exclusion. MAP evidence supplies no compiler flags and leaves confirmed exclusions from a complete compiler configuration in place. Check that both inputs describe the same build.
+**Build** and **Diagnostics** show counts for compiled C files, included headers, linked sources and symbols. **Analysis notices** displays up to 100 rows. Source failures and analysis limits come first, followed by notices for verified inputs. The panel shows the overall total and a separate file notice count for verified inputs. The latter excludes project-wide diagnostics.
+
+- **Linked via MAP** identifies a C file whose live code section and current `.d` record agree. Dynsight uses this evidence to resolve duplicate definitions.
+- **Build input via MAP + .d** identifies a C file or header verified against linker inputs and compiler dependencies. Individual functions may have been discarded.
+- **build membership unknown** means Dynsight lacks current evidence for this file. Save any edits, rebuild the target and use **Build → Rescan**. Ambiguous paths and stale records remain unverified.
+
+A MAP supplies no compiler flags. Choose a compilation database or Make output from the same build to apply preprocessing options. Confirmed exclusions from a complete compiler configuration take precedence.
 
 You can also select an existing **compile_commands.json** using **Dynsight: Select Build Configuration**. Databases are discovered in the indexed sources' parent directories; choose a file manually for a separate build directory. Recorded C compile commands establish membership even if some preprocessing options remain unsupported. The database is read without running its commands. An incremental or stale database can omit files: absent files remain **build membership unknown**, not excluded. Select a current database produced for the same workspace and configuration; paths from another machine or project copy are not guessed or remapped. File changes and response-file changes invalidate the metadata cache. The supported format follows the [Clang compilation database specification](https://clang.llvm.org/docs/JSONCompilationDatabase.html).
 
@@ -916,7 +934,7 @@ If static analysis stops at a dynamic shell expression or Make recipe, compare *
 
 To use previously captured GNU Make output, save it as a UTF-8 `.log` or `.txt` in the compiler working directory. Select it explicitly through **Build → Choose compiler settings… → Choose build entry file…**. This replaces the current compiler selection. Dynsight reads single-line GCC or Diab commands with `-c` and one C source without executing them. Use a current compilation database for recursive builds, mixed working directories, shell expansions or response files.
 
-In **Diagnostics**, **Source parsing** covers source input and **Build preprocessing** covers headers and conditional macros for the selected compile commands. **Failed** counts source failures. If a later relation update fails, check **First budget hit** for the affected stage. Returning focus to VS Code leaves the failed update idle. Use **Update now**, change the source or rebuild to retry.
+In **Diagnostics**, **Source parsing** covers source input and **Build preprocessing** covers headers and conditional macros for the selected compile commands. **Failed** counts source failures. Check **Worker heap limit** for heap pressure and **Local analysis** for macro and callback limits. Returning focus to VS Code leaves a failed update idle. Use **Update now**, change the source or rebuild to retry.
 
 Dynsight reuses a header guard only along paths that already passed it. Each compile command has a budget for repeatedly exploring the same header under uncertain conditions. **Conditional include alternative limit** means some possible relationships may be missing. Direct includes and other commands can still run. Indirect call results for the affected command are marked incomplete.
 
@@ -932,7 +950,7 @@ On large projects, **Callback target limit** means that copying wide sets of pos
 
 **Analysis notices** distinguish header traversal limits, definition candidates per macro name and expanded token counts. Repeated headers with a proven guard can reuse the earlier visit. Conditional guard removal and repeated section mapping headers retain their individual conditions and order.
 
-If the saved analysis cache predates version 33, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
+If the saved analysis cache predates version 37, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
 
 **No usable C commands** means the chosen build provides no usable C command in the current scope. Dynsight suggests a compilation database discovered in the same workspace folder and waits for you to select it. Other JSON files do not enter the C/H index. When the only unknown options are GCC `nano.specs` or `nosys.specs`, Dynsight uses the explicit defines and include paths and marks the command as partial because driver defaults are unknown.
 

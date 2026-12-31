@@ -7,7 +7,7 @@ import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, gzip, gunzipSync } from 'node:zlib';
-import { processHasExited } from './scratch-directory';
+import { processHasExited, processOwner } from './scratch-directory';
 import { largeSourceReservation, maxSourceChars } from './source-encoding';
 import { maxIndexEntries, maxIndexMetadataBytes } from './index-budget';
 
@@ -21,8 +21,8 @@ type StoredRecord = CachedAnalysis & {
 };
 // Bump only when parsing, macro expansion, callback derivation or stored analysis
 // semantics change. UI, packaging and other compatible releases keep this value.
-// Version 34 tracks callback contexts and enum-indexed table selections.
-export const ANALYSIS_CACHE_VERSION = 34;
+// Version 37 preserves visible enum macros and nested initializer alternatives.
+export const ANALYSIS_CACHE_VERSION = 37;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
 export const workerFields = new Set(['packedRegistrations', 'text', 'enumValues', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
@@ -52,7 +52,7 @@ function contextDigest(context: NonNullable<FileAnalysis['context']>) {
 }
 const digestPattern = /^[a-f0-9]{64}$/;
 const generationPattern = /^generation-[a-f0-9-]{36}$/;
-const pendingPattern = /^pending-([1-9][0-9]*)-([a-f0-9-]{36})$/;
+const pendingPattern = /^pending-([1-9][0-9]*(?:-ns\d+)?)-([a-f0-9-]{36})$/;
 class CacheSaveLimitError extends Error {}
 class ExpansionSectionLimitError extends CacheSaveLimitError {}
 // The host also needs legacy policy before it can compute the workspace key.
@@ -264,10 +264,10 @@ function validEntry(entry: Entry) {
   const prefix = hash(entry.uri);
   return entry.name === prefix + '.json' || entry.name === prefix + '.jsonl.gz';
 }
-function pendingSave(directory: string, pid: number, token: string) {
+function pendingSave(directory: string, owner: string, token: string) {
   const generation = `generation-${token}`;
   return { generation, directory: path.join(directory, generation),
-    temporary: path.join(directory, `manifest-${token}.tmp`), marker: path.join(directory, `pending-${pid}-${token}`) };
+    temporary: path.join(directory, `manifest-${token}.tmp`), marker: path.join(directory, `pending-${owner}-${token}`) };
 }
 async function removePendingSave(save: ReturnType<typeof pendingSave>, published: boolean) {
   await rm(save.temporary, { force: true });
@@ -289,7 +289,7 @@ async function reclaimAbandonedSaves(directory: string) {
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
   const abandoned = entries.flatMap(entry => {
     const owner = entry.isFile() && pendingPattern.exec(entry.name);
-    return owner && processHasExited(Number(owner[1])) ? [pendingSave(directory, Number(owner[1]), owner[2])] : [];
+    return owner && processHasExited(owner[1]) ? [pendingSave(directory, owner[1], owner[2])] : [];
   });
   if (!abandoned.length) return;
 
@@ -775,7 +775,7 @@ export class AnalysisCache {
   }
   async save(records: Iterable<CachedAnalysis | { reuse: PinnedRecord }>, reuseUris: ReadonlySet<string> = new Set(),
     checkpoint?: () => void, beforePublish?: () => void): Promise<CacheSaveResult> {
-    const pending = pendingSave(this.directory, process.pid, randomUUID());
+    const pending = pendingSave(this.directory, processOwner(), randomUUID());
     const { generation, directory, temporary, marker } = pending;
     const previous = this.manifest?.generation;
     let retired: string | undefined;

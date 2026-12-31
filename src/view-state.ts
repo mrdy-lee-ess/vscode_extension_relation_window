@@ -1,9 +1,8 @@
 import { CallbackDiagnostic, AccessFilter, CallbackTargets, CalleeSort, CType, GraphData, GraphNode, Location, RelationMode, SymbolRecord } from './model';
 import { SyntaxToken } from './syntax';
-import { Diagnostics } from './diagnostics';
+import type { BuildStatus, Diagnostics } from './diagnostics';
 import type { SlotSummary } from './relation-slots';
 import type { LinkMapStatus } from './link-map';
-import type { BuildStatus } from './workspace';
 
 export function isCallSite(site: GraphNode['sites'][number]) {
   return site.kind === 'call' && !site.argument && !site.access;
@@ -37,7 +36,7 @@ export interface ViewState {
   buildStatus?: BuildStatus & { selected?: boolean };
   linkMaps?: LinkMapStatus;
   buildMatch?: string;
-  status: string; fileCount: number; issues: string[]; issueCount?: number;
+  status: string; fileCount: number; issues: string[]; issueCount?: number; inputNotices?: number;
   mode: RelationMode; accessFilter: AccessFilter; depth: number; locked: boolean; skipInactive: boolean;
   calleeSort: CalleeSort; contextLayout: ContextLayout;
   callGraphDirection: 'callers-left' | 'callees-left';
