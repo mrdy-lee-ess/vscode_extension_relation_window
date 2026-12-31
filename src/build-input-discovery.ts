@@ -82,17 +82,23 @@ function resolveRule(rule: Rule, output: string, local: Set<string>, byName: Map
   if (!absolute && relative.every(item => splitRelative(item).up >= up))
     return relative.map(s => path.resolve(prefix, path.normalize(s).split(path.sep).slice(up).join(path.sep)));
   if (!relative.length) return [];
-  const anchor = relative.find(s => !splitRelative(s).up);
-  if (!anchor) return;
-  const source = path.normalize(anchor);
+  // If every prerequisite climbs out of the compilation directory, work
+  // from the nearest shared ancestor. The actual child directory is immaterial.
+  const anchor = relative.map(splitRelative).reduce((a,b) => a.up <= b.up ? a : b);
+  if (anchor.up > up || absolute && anchor.up) return;
+  const trim = (item:string) => path.normalize(item).split(path.sep).slice(anchor.up).join(path.sep);
   let best: string[] | undefined, score = 0, tie = false;
-  for (const file of byName.get(path.basename(source)) ?? []) {
-    if (!file.endsWith(path.sep + source)) continue;
-    const cwd = file.slice(0,-source.length);
-    if (path.resolve(cwd,rule.target) !== output) continue;
-    const files = relative.map(s => path.resolve(cwd,s));
+  for (const file of byName.get(path.basename(anchor.tail)) ?? []) {
+    if (!file.endsWith(path.sep + anchor.tail)) continue;
+    const cwd = file.slice(0,-anchor.tail.length);
+    if (path.resolve(cwd,trim(rule.target)) !== output) continue;
+    const files = relative.map(s => path.resolve(cwd,trim(s)));
     if (!path.isAbsolute(rule.inputs[0]) && !local.has(files[0])) continue;
-    const found = files.filter(f => local.has(f)).length;
+    // When the object already anchors the source independently of cwd, use
+    // source ancestry only to break equal-scoring sibling header contexts.
+    const sourceInside = !absolute && !path.isAbsolute(rule.inputs[0]) &&
+      splitRelative(rule.inputs[0]).up >= up && files[0].startsWith(cwd);
+    const found = files.filter(f => local.has(f)).length * 2 + Number(sourceInside);
     if (found > score) { best = files; score = found; tie = false; }
     else if (found === score) tie = true;
   }
@@ -100,7 +106,7 @@ function resolveRule(rule: Rule, output: string, local: Set<string>, byName: Map
 }
 
 // Called in a short-lived analysis worker. Never open any path supplied by a dependency record.
-export function scanBuildInputs(window: InputWindow) {
+export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<string,number>, local: ReadonlySet<string>) => Set<string> | undefined) {
   const root = path.resolve(window.root), real = realpathSync(root);
   const local = new Set<string>(), byName = new Map<string,string[]>(), objects = new Map<string,string[]>();
   const files = new Set<string>(), external = new Set<string>(), blocked = new Set<string>();
@@ -110,6 +116,7 @@ export function scanBuildInputs(window: InputWindow) {
   const relativeName = (file: string) => path.relative(root,file).split(path.sep).join('/');
   const rules: Rule[] = [];
   let unresolved = 0, remapped = 0, entries = 0, bytes = 0;
+  const artifacts = new Map<string,number>();
   const pending = [root];
   while (pending.length) {
     const dir = pending.pop()!;
@@ -125,29 +132,55 @@ export function scanBuildInputs(window: InputWindow) {
       }
       if (!entry.isFile()) continue;
       if (/\.[ch]$/.test(entry.name)) { local.add(file); add(byName,entry.name,file); continue; }
-      const ninja = entry.name === '.ninja_deps';
-      if (!ninja && !/\.(?:o|obj|d)$/i.test(entry.name)) continue;
+      if (entry.name !== '.ninja_deps' && !/\.(?:o|obj|d|elf|map|axf|out)$/i.test(entry.name) &&
+          (!select || path.extname(entry.name))) continue;
       if (window.exclude?.length && !metadata.matches(relativeName(file))) continue;
-      try {
-        const stat = statSync(file);
-        if (stat.mtimeMs < window.since || stat.mtimeMs >= window.until + 1) continue;
-        if (/\.(?:o|obj)$/i.test(entry.name)) { add(objects,entry.name,file); continue; }
-        if ((bytes += stat.size) > 32*1024*1024 || stat.size > 8*1024*1024) { unresolved++; continue; }
-        const data = readFileSync(file);
-        if (ninja) rules.push(...ninjaRules(data,dir));
-        else {
-          const rule = makeRule(data);
-          if (rule) rules.push(rule);
-        }
-      } catch { unresolved++; }
+      try { artifacts.set(file,statSync(file).mtimeMs); }
+      catch { unresolved++; }
     }
+  }
+
+  const selection = select?.(artifacts,local);
+  const inWindow = (mtime:number) => mtime >= window.since && mtime < window.until + 1;
+  for (const [file,mtime] of artifacts) {
+    if (selection ? !selection.has(file) : !inWindow(mtime)) continue;
+    if (/\.(?:o|obj)$/i.test(file)) add(objects,path.basename(file),file);
+  }
+  for (const [file,mtime] of artifacts) {
+    const ninja = path.basename(file) === '.ninja_deps';
+    if (!ninja && !file.endsWith('.d')) continue;
+    if (selection ? !selection.size || mtime >= window.until + 1 : !inWindow(mtime)) continue;
+    try {
+      const size = statSync(file).size;
+      if ((bytes += size) > 32*1024*1024 || size > 8*1024*1024) { unresolved++; continue; }
+      const data = readFileSync(file);
+      if (ninja) rules.push(...ninjaRules(data,path.dirname(file)));
+      else {
+        const rule = makeRule(data);
+        if (!rule || !objects.has(path.basename(rule.target))) continue;
+        // Two different targets can both produce build/obj/main.o. Prefer
+        // the output reachable from this dependency file's own ancestors.
+        if (selection && !path.isAbsolute(rule.target) && !splitRelative(rule.target).up) {
+          for (let dir = path.dirname(file); dir.startsWith(root + path.sep) || dir === root; dir = path.dirname(dir)) {
+            const output = path.resolve(dir,rule.target);
+            if (artifacts.has(output)) { rule.cwd = dir; break; }
+            if (dir === root) break;
+          }
+          if (rule.cwd && !selection.has(path.resolve(rule.cwd,rule.target))) continue;
+        }
+        rules.push(rule);
+      }
+    } catch { unresolved++; }
   }
 
   const matches: { rule: Rule; relative: string[]; output: string }[] = [];
   const mounts = new Map<string,Set<string>>();
   for (const rule of rules) {
     const possible = [];
+    let relevant = false;
     for (const output of objects.get(path.basename(rule.target)) ?? []) {
+      if (!rule.cwd && (path.isAbsolute(rule.target) ? rule.target === output :
+          output.endsWith(path.sep + splitRelative(rule.target).tail))) relevant = true;
       const relative = resolveRule(rule,output,local,byName);
       if (!relative) continue;
       // Ninja v4 records nanoseconds on POSIX systems. Reject a replaced object
@@ -158,7 +191,7 @@ export function scanBuildInputs(window: InputWindow) {
       }
       possible.push({rule,relative,output});
     }
-    if (possible.length !== 1) { if (!rule.cwd || possible.length) unresolved++; continue; }
+    if (possible.length !== 1) { if (possible.length || relevant || (!selection && !rule.cwd)) unresolved++; continue; }
     matches.push(possible[0]);
     const src = rule.inputs[0];
     if (rule.cwd || !path.isAbsolute(src) || local.has(src) ||
@@ -197,5 +230,7 @@ export function scanBuildInputs(window: InputWindow) {
     if (inputs[0]) units.push({ object: relativeName(output), source: inputs[0],
       headers: [...new Set(inputs.filter((f): f is string => !!f?.endsWith('.h')))].sort() });
   }
-  return { files: [...files].sort(), units, unresolved, remapped, blocked: blocked.size, external: external.size };
+  const matched = matches.map(m => relativeName(m.output));
+  if (new Set(matched).size !== matched.length) unresolved++;
+  return { files: [...files].sort(), units, matched, unresolved, remapped, blocked: blocked.size, external: external.size };
 }

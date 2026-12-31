@@ -1,19 +1,28 @@
 import * as vscode from 'vscode';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { configured } from './analysis-policy';
 import { auditScope } from './build-input-audit';
-import type { InputWindow, ObservedInputs } from './build-input-discovery';
+import { splitBuildWords } from './build-context';
+import type { BuildRequest, BuildObservation } from './build-input-history';
 import type { WorkspaceIndex } from './workspace';
 
-type Observation = Omit<ObservedInputs,'units'> & {
+type Observation = BuildObservation & {
   since: number; until: number; status: string;
 };
 type Session = {
   folder: vscode.WorkspaceFolder; since: number; running: Set<object>; task: boolean;
-  failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
+  command?:string; failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
 };
+
+const hash = (value:unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function commandId(cwd:string|undefined, command:string|string[]|undefined) {
+  const args = typeof command==='string' ? splitBuildWords(command,process.platform==='win32' ? 'windows':'posix') : command;
+  return args?.length ? hash([cwd,args]) : undefined;
+}
 
 export function registerBuildInputs(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
   const sessions = new Map<string, Session>(), results = new Map<string, Observation>();
@@ -29,30 +38,46 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
   function inspect(s: Session, until: number, status: string) {
     const key = s.folder.uri.toString(), since = s.since;
     const config = vscode.workspace.getConfiguration('dynsight',s.folder.uri);
-    const options: InputWindow = { root:s.folder.uri.fsPath, since, until,
+    const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,
+      event:status==='Restore' ? 'restore' : status==='File activity only' ? 'files' : 'success',
       include:configured<string[]>(config,'include'), exclude:configured<string[]>(config,'exclude') };
+    if (context.storageUri?.scheme==='file') {
+      const id = hash([key,options.include,options.exclude]);
+      options.cache = path.join(context.storageUri.fsPath,'build-inputs',id+'.json');
+    }
+    if (options.event==='restore' && (!options.cache || !existsSync(options.cache))) return;
     const mark = (note: string) => {
       const previous = results.get(key);
-      if (previous) previous.status = note + ' · Previous observation retained';
-      else results.set(key,{ since, until, status:note, files:[], external:0, unresolved:0, remapped:0, blocked:0 });
+      if (previous) { previous.decision='retained'; previous.status = note + ' · Previous observation retained'; }
+      else results.set(key,{ since, until, status:note, decision:'candidate', reason:note, files:[], external:0, unresolved:0, remapped:0, blocked:0 });
     };
     void s.worker?.terminate();
     const worker = s.worker = new Worker(path.join(context.extensionPath,'dist','analysis-worker.cjs'), {
       workerData: {buildInputs:options}, resourceLimits:{maxOldGenerationSizeMb:192}
     });
-    worker.on('message', (data: Omit<ObservedInputs,'units'>) => {
+    worker.on('message', (data: BuildObservation) => {
       if (s.worker !== worker) return;
-      if (!data.files.length && !data.blocked && !data.unresolved) {
-        if (status !== 'File activity only') mark('No new C dependencies');
+      const current=results.get(key);
+      if (current && current.until>=until && current.status.startsWith('Command failed')) {
+        // A fast subsequent failure may finish before the preceding successful scan.
+        if (data.files.length) results.set(key,{...data,since,until:current.until,status:current.status,
+          decision:'retained',reason:'Last successful observation before failure'});
         return;
       }
-      results.set(key,{ ...data, since, until, status });
+      if (!data.files.length && !data.blocked && !data.unresolved) {
+        if (options.event!=='files') mark(data.reason || 'No new C dependencies');
+        return;
+      }
+      if (options.event==='files' && data.decision==='retained') {
+        if (!results.has(key)) results.set(key,{ ...data, since, until, status });
+        else mark('File activity only · exit status unknown');
+      } else results.set(key,{ ...data, since, until, status });
     });
     worker.on('error', () => { if (s.worker === worker) mark('Dependency scan incomplete'); });
     worker.on('exit', () => { if (s.worker === worker) s.worker = undefined; });
   }
 
-  function start(key: object, folder: vscode.WorkspaceFolder | undefined, task = false) {
+  function start(key: object, folder: vscode.WorkspaceFolder | undefined, task = false, command?:string) {
     const s = session(folder);
     // A Task can emit a second shell start and close without a matching shell end.
     if (!s || (!task && s.task && s.running.size)) return;
@@ -60,7 +85,8 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     if (!s.running.size) {
       s.since = Date.now();
       s.failed = s.task = false;
-    }
+      s.command=command;
+    } else s.failed=true;
     s.running.add(key);
     s.task ||= task;
   }
@@ -72,7 +98,14 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       const until = Date.now();
       if (s.failed) {
         const previous = results.get(s.folder.uri.toString());
-        if (previous) previous.status = 'Command failed or interrupted · Previous observation retained';
+        const status='Command failed, overlapped or interrupted';
+        if (previous) {
+          previous.status = status+' · Previous observation retained';
+          previous.decision='retained';
+          previous.reason='No successful update';
+          previous.until=until;
+        } else results.set(s.folder.uri.toString(),{since:s.since,until,status,decision:'candidate',reason:status,
+          files:[],external:0,remapped:0,blocked:0,unresolved:0});
       } else inspect(s,until,s.task ? 'Task exited 0' : 'Shell exited 0');
       s.since = until + 1;
     }
@@ -105,7 +138,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
 
   async function report() {
     const lines = ['Dynsight · Observed C build inputs',
-      'Latest nonempty observation per folder. Incremental builds can show only a subset.',
+      'Last successful observation per target. Inferred and partial results require confirmation.',
       'No proof of final linkage, active target or runtime execution. The search index is unchanged.',''];
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       const r = results.get(folder.uri.toString());
@@ -113,8 +146,14 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       if (!r) { lines.push('  No observed C dependencies yet.',''); continue; }
       const sourceCount = r.files.filter(f => f.endsWith('.c')).length;
       lines.push('  ' + r.status + ' · ' + new Date(r.until).toISOString(),
+        '  ' + (r.target ?? 'Target unconfirmed') + ' · ' + r.decision + ' · ' + (r.basis ?? 'unverified'),
+        '  ' + r.reason + (r.saved ? ' · Last success ' + new Date(r.saved).toISOString() : ''),
         '  C ' + sourceCount + ' · Headers ' + (r.files.length-sourceCount) + ' · Remapped units ' + r.remapped,
         '  External paths ' + r.external + ' · Unresolved ' + r.unresolved + ' · Blocked by settings ' + r.blocked);
+      if (r.changedSince?.length) {
+        lines.push('  Changed on disk since last observation ('+r.changedSince.length+'). Rebuild not confirmed.');
+        for (const name of r.changedSince) lines.push('    '+name);
+      }
       if (workspace.basicReady) {
         const current = workspace.buildSourceUris.filter(uri => vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(uri)) === folder)
           .map(uri => path.relative(folder.uri.fsPath,vscode.Uri.parse(uri).fsPath).split(path.sep).join('/'));
@@ -128,6 +167,10 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     await vscode.window.showTextDocument(doc,{preview:true});
   }
 
+  function restore(folder:vscode.WorkspaceFolder) {
+    const s = session(folder);
+    if (s) inspect(s,Date.now(),'Restore');
+  }
   const watchers = new Map<string,vscode.FileSystemWatcher>();
   function watch(folder: vscode.WorkspaceFolder) {
     if (folder.uri.scheme !== 'file') return;
@@ -135,12 +178,18 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     watchers.set(folder.uri.toString(),watcher);
     watcher.onDidChange(changed);
     watcher.onDidCreate(changed);
+    restore(folder);
   }
   vscode.workspace.workspaceFolders?.forEach(watch);
   context.subscriptions.push(
     vscode.tasks.onDidStartTask(e => {
       const scope = e.execution.task.scope;
-      start(e.execution,typeof scope === 'object' ? scope : undefined,true);
+      const folder = typeof scope==='object' ? scope : vscode.workspace.workspaceFolders?.length===1 ? vscode.workspace.workspaceFolders[0] : undefined;
+      const exec = e.execution.task.execution;
+      const args = exec && 'process' in exec ? [exec.process,...exec.args] :
+        exec && 'commandLine' in exec ? exec.commandLine : undefined;
+      const cwd = exec && 'options' in exec ? exec.options?.cwd : undefined;
+      start(e.execution,folder,true,commandId(cwd ?? folder?.uri.fsPath,args));
     }),
     vscode.tasks.onDidEndTaskProcess(e => finish(e.execution,e.exitCode)),
     vscode.tasks.onDidEndTask(e => finish(e.execution,undefined)),
@@ -149,7 +198,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       if (!/(?:^|[\s/\\'"])(?:g?make|cmake|ninja|build(?:[-_.][\w.-]+)?)(?:\.exe)?(?=$|[\s'"])/i.test(e.execution.commandLine.value)) return;
       const cwd = e.execution.cwd ?? e.shellIntegration.cwd;
       shells.set(e.terminal,e.execution);
-      start(e.execution,cwd && vscode.workspace.getWorkspaceFolder(cwd));
+      start(e.execution,cwd && vscode.workspace.getWorkspaceFolder(cwd),false,commandId(cwd?.fsPath,e.execution.commandLine.value));
     }),
     vscode.window.onDidEndTerminalShellExecution(e => {
       if (shells.get(e.terminal) === e.execution) shells.delete(e.terminal);
@@ -167,9 +216,13 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         watchers.delete(f.uri.toString());
       }
       e.added.forEach(watch);
+      vscode.workspace.workspaceFolders?.filter(f=>!e.added.includes(f)).forEach(restore);
     }),
     vscode.workspace.onDidChangeConfiguration(e => {
-      if (['include','exclude'].some(k => e.affectsConfiguration('dynsight.'+k))) reset();
+      if (['include','exclude'].some(k => e.affectsConfiguration('dynsight.'+k))) {
+        reset();
+        vscode.workspace.workspaceFolders?.forEach(restore);
+      }
     }),
     vscode.commands.registerCommand('dynsight.showBuildInputs',report), {dispose() { reset(); watchers.forEach(w => w.dispose()); }});
   return results;

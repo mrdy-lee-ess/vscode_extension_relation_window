@@ -16,7 +16,15 @@
 
 사용자가 요청한 첫 빌드 자동 식별을 위해 작업 1과 작업 4의 수집 부분을 먼저 연결했다. `build-input-service.ts`가 Task·통합 셸의 실행 구간과 외부 파일 활동을 구분한다. 기존 분석 워커의 별도 실행에서 `build-input-discovery.ts`가 새 오브젝트와 GCC 의존 파일 또는 Ninja v4 기록을 대조한다. 사용자 설정을 덮어쓰지 않는다. 명령 팔레트의 **Dynsight: Show Observed Build Inputs**에서 해당 창의 관측 목록을 확인할 수 있다.
 
-이 결과는 관측 시점의 후보 목록이다. 실행 명령의 종료 상태만으로 특정 최종 출력에 모두 반영됐다고 판정하지 않는다. 작업 4의 대상별 성공 기록 복구와 재사용 검증, 작업 5의 기본 인덱스 변경은 남아 있다. 변경 반영 판정도 이번 범위에서 제외한다.
+실행 명령의 종료 상태만으로 특정 최종 출력에 모두 반영됐다고 판정하지 않는다.
+
+## 2단계 적용 범위
+
+요청한 증분 빌드 관리는 아래 작업 4의 대상별 성공 기록에 해당한다. 별도 워커의 `build-input-history.ts`가 출력 경로별로 마지막 성공 목록을 저장한다. 링크 MAP과 의존 기록을 대조해 재컴파일하지 않은 입력까지 복원한다. MAP이 없으면 추정임을 표시한다. 작업 폴더와 명시적인 포함·제외 설정으로 기록을 분리한다. 실패나 불확실한 파일 활동은 성공으로 저장하지 않는다.
+
+무변경 명령과 재시작 시 출력 지문을 확인한다. 관측 시점 이후 파일 내용이 달라졌다면 경고한다. 이는 컴파일 시점의 바이트와 대조하는 아래 작업 2나 기본 인덱스 변경인 작업 5를 완료한 것은 아니다. 동일한 출력 경로를 공유하는 여러 설정의 이전 이력과 모든 라이브러리 내부 단위까지 분리할 수는 없다.
+
+`test/build-input-history.test.ts`, `test/build-input-discovery.test.ts`, `test/build-input-service.test.ts`와 실제 VS Code Task 및 통합 셸에서 증분 갱신, 실패, 재시작과 대상 전환을 검증했다.
 
 ## 작업 범위와 의존성
 
@@ -149,7 +157,7 @@ export function compareInput(e: Evidence) {
 
 - [ ] `src/build-service.ts`의 `refresh`, `src/build-discovery.ts`, `src/build-output.ts`, `src/build-compilation-database.ts`, `src/link-map.ts`가 제공하는 근거를 각각 구분한다. Task·통합 셸은 실행 경계만 제공한다. 로그나 컴파일 DB가 없는 경우 개별 명령을 추정해 생성하지 않는다.
 - [ ] `test/build-service.test.ts`와 `test/build-discovery.test.ts`에서 첫 무변경 명령, 실패 후 재시작, 동명 출력 두 개, A→B→A, 외부 변경과 Task·셸 중복을 대조한다. 출력과 성공 기록을 묶을 근거가 없을 때 기존 기록이 유지되는지 확인한다.
-- [ ] `node --import tsx --test test/build-service.test.ts test/build-discovery.test.ts test/build-compilation-database.test.ts`를 실행한다. 새 시험과 종전 시험의 실패가 모두 0건이어야 한다. 결과가 없거나 관찰이 불완전한 경우 미확인이어야 한다.
+- [x] `node --import tsx --test test/build-service.test.ts test/build-discovery.test.ts test/build-compilation-database.test.ts`를 실행한다. 새 시험과 종전 시험의 실패가 모두 0건이어야 한다. 결과가 없거나 관찰이 불완전한 경우 미확인이어야 한다.
 
 ### 5. 파일 범위의 실제 적용
 

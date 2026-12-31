@@ -901,12 +901,12 @@ The graph displays at most 300 nodes. Recursion stops expansion along that path.
 
 ## Observed C build inputs
 
-Open a trusted C workspace before building as usual. Run **Dynsight: Show Observed Build Inputs** from the Command Palette to see the last observation per folder. No AI or compilation database is required.
+Open the trusted local workspace before building as usual in a VS Code Task or integrated terminal with shell integration enabled. Run **Dynsight: Show Observed Build Inputs** to see the last observed target and local C sources and headers per folder. No AI or compilation database is required.
 
-- Dynsight checks new objects against GCC dependency files (`.d`) or Ninja v4 dependency records. The list covers local C sources and headers. **Remapped units** counts inferred mappings from a different absolute path, such as a container path.
-- **Task exited 0** and **Shell exited 0** describe command completion. **File activity only** means the exit status is unknown.
-- A partial rebuild or missing dependency data can leave gaps. Use your normal full build for broader coverage. A reload clears observations. Simultaneous builds in one folder may mix inputs.
-- The list cannot establish final linkage, execution or change propagation. It leaves the index, Relation, Context and AI scope unchanged.
+- **captured** saves an input list for an output. **map** matches linker MAP objects to GCC dependency files (`.d`) or Ninja v4 records. **inferred** uses observed objects without a MAP. Shared build directories can cause omissions or extra entries. **Remapped units** counts inferred mappings from a different absolute path, such as a container path.
+- **reused** matches a no-op command to a saved target and checks its output contents. **restored** checks the saved output on reopening the same workspace. A disk change warning lists inputs whose contents have changed since observation. Recompilation is unconfirmed. Absence of a warning does not guarantee that a change took effect.
+- **retained** keeps the previous list after a failed or overlapping command or insufficient evidence. Check the output path and last success time. **candidate** is unconfirmed. **File activity only** cannot establish command success. If the first build did no work or evidence is incomplete, run your usual full build.
+- Local workspace storage keeps up to 32 outputs per folder and include/exclude configuration. These observations cannot establish final linkage, execution or change propagation. The index, Relation, Context and AI scope remain unchanged.
 
 ## Existing Make build configurations
 

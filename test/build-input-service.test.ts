@@ -56,3 +56,12 @@ test('untrusted folders and ordinary shell commands do not trigger scans, closin
   events.emit('start',task); events.emit('exit',task);
   assert.equal(workers.length,1);
 });
+
+test('a delayed worker message cannot replace the status of a subsequent failed command',()=>{
+  const {events,workers,results,task}=observer();
+  events.emit('start',task); events.emit('exit',task);
+  events.emit('start',task); events.emit('exit',{...task,exitCode:1});
+  workers[0].emit('message',{files:['good.c'],decision:'captured',reason:'earlier success'});
+  assert.match(results.get('file:///p').status,/failed/i);
+  assert.equal(results.get('file:///p').files[0],'good.c');
+});

@@ -111,3 +111,19 @@ test('Ninja checks timestamps only for the matching output path, not another obj
   assert.deepEqual(scan().files,['x.c']);
   assert.equal(scan().unresolved,0);
 });
+
+test('where a source path is independently anchored by the object, prefer its enclosing compilation directory',t=>{
+  const {put,scan}=project(t);
+  for (const f of ['src/board/a/cfg.h','src/board/b/cfg.h','src/board/b/mod/x.c','obj/src/board/b/mod/x.o']) put(f);
+  put('obj/x.d','../../../obj/src/board/b/mod/x.o: ../../../src/board/b/mod/x.c cfg.h');
+  assert.deepEqual(scan().files,['src/board/b/cfg.h','src/board/b/mod/x.c']);
+});
+
+test('an unresolved rule for a selected object cannot silently disappear',t=>{
+  const {root,put}=project(t);
+  for (const f of ['a/x.c','b/x.c','obj/x.o']) put(f);
+  put('obj/x.d','../obj/x.o: x.c');
+  const result=scanBuildInputs({root,since:0,until:Date.now()+1000},()=>new Set([path.join(root,'obj/x.o')]));
+  assert.deepEqual(result.files,[]);
+  assert.equal(result.unresolved,1);
+});
