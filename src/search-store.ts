@@ -41,11 +41,15 @@ export class SearchStore {
     }
   };
   private schemaVersion() { return Number(this.db.prepare('PRAGMA schema_version').get()?.schema_version); }
-  usableForRebuild() {
+  get scratchMissing() {
     try {
       const current = statSync(this.filename);
-      if (!this.identity || current.dev !== this.identity.dev || current.ino !== this.identity.ino ||
-          this.schemaVersion() !== this.identity.schema) return false;
+      return !this.identity || current.dev !== this.identity.dev || current.ino !== this.identity.ino;
+    } catch { return true; }
+  }
+  usableForRebuild() {
+    try {
+      if (this.scratchMissing || this.schemaVersion() !== this.identity?.schema) return false;
       return this.db.prepare('PRAGMA quick_check(1)').get()?.quick_check === 'ok';
     } catch { return false; }
   }

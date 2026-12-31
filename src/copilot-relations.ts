@@ -51,6 +51,6 @@ export function applyCallbackHints(index: RelationIndex, hints: readonly Callbac
         callKind:'user-confirmed',manual:{overrideKey:value.record.key,originalTargetId:value.original!.id,originalTargetName:value.original!.name},
         inference:{expression:file.text.slice(site.location.start,site.location.end),incomplete:true,reasons:['User confirmed target; not proof of invocation.'],evidence:[]}});
     }
-    if (added.length || hasPrevious) index.update({ ...file, references: [...references, ...added] });
+    if (added.length || hasPrevious) index.updateCallbackHints({ ...file, references: [...references, ...added] });
   }
 }

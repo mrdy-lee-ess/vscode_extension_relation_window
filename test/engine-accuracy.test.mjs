@@ -271,8 +271,9 @@ test('the watchdog probe bypasses a paused analysis thread', { timeout: 3000 }, 
   send({ type: 'foreground', active: false });
   send({ type: 'diagnostics' });
   send({ type: 'watchdog-ping', sequence: 47 });
-  assert.deepEqual(await receive(message => message?.type === 'watchdog-pong'),
-    { type: 'watchdog-pong', sequence: 47 });
+  const reply = await receive(message => message?.type === 'watchdog-pong');
+  assert.equal(reply.sequence, 47);
+  assert.ok(Number.isSafeInteger(reply.rss) && reply.rss > 0, 'sample engine RSS even while analysis is paused');
 });
 
 test('the watchdog engine exits after host probes stop on an open connection', { timeout: 4000 }, async t => {

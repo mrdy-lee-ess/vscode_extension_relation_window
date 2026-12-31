@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CallbackContext, prepareCallbackContexts, callbackDigest } from './copilot-context';
+import type { ContextSite, EngineContexts } from './callback-context-process';
 export interface CopilotSnapshot { generation: number | string; files: readonly FileAnalysis[]; settingsKey: string;
+  inputsCurrent?: () => boolean;
+  prepareContexts?: (files: readonly FileAnalysis[], signal: AbortSignal, requested?: ReadonlySet<string>) => Promise<EngineContexts> | undefined;
   callsiteUris?: ReadonlySet<string>; scopeRevision?: number; preferredTargetId?: string; callsiteKeys?: ReadonlySet<string>; excludedCallsiteKeys?: ReadonlySet<string> }
 export interface CopilotProvider { readonly modelKey: string; complete(prompt: string, signal: AbortSignal): Promise<string> }
 export interface CallbackHint {
@@ -12,7 +15,7 @@ export interface CallbackHint {
 }
 export interface CopilotProgress { total: number; completed: number; requested: number; cached: number; remaining: number; failures: number; candidates: number; notFound: number; contextLimited: number; excluded?: number }
 export interface CopilotRunResult extends CopilotProgress { hints: CallbackHint[]; stale: boolean; stopped?: boolean }
-interface Options { cacheDir: string; provider: CopilotProvider; isCurrent: (snapshot: CopilotSnapshot) => boolean; onHints?: (hints: CallbackHint[]) => void; onProgress?: (progress: CopilotProgress) => void; maxRequests?: number }
+interface Options { cacheDir: string; provider: CopilotProvider; isCurrent: (snapshot: CopilotSnapshot) => boolean; onHints?: (hints: CallbackHint[], final?: boolean) => void; onProgress?: (progress: CopilotProgress) => void; maxRequests?: number }
 const version = 'copilot-callbacks-3';
 const maxReplyBytes = 64 * 1024;
 interface Reply { status: 'candidates'|'not-found'|'insufficient-context'; missing?: string[]; candidates: {targetId:string; evidenceIds:string[]; reason:string;conditions?:string[];uncertainties?:string[]}[] }
@@ -62,10 +65,26 @@ export class CopilotCallbackController {
   private async run(snapshot: CopilotSnapshot, reason?: 'enabled'|'saved-change'|'force', automatic = false): Promise<CopilotRunResult> {
     this.invalidate(); const revision = this.revision, abort = this.abort = new AbortController();
     const snapshotCurrent = () => !this.disposed && this.revision === revision && this.options.isCurrent(snapshot);
-    const current = () => !abort.signal.aborted && snapshotCurrent();
+    const current = () => !abort.signal.aborted && snapshotCurrent() && (snapshot.inputsCurrent?.() ?? true);
     const result: CopilotRunResult = {hints:[],total:0,completed:0,requested:0,cached:0,remaining:0,failures:0,candidates:0,notFound:0,contextLimited:0,stale:false};
     if (!current()) return {...result,stale:true};
-    const builder = await prepareCallbackContexts(snapshot.files,current,snapshot.preferredTargetId?snapshot.callsiteKeys:undefined);
+    const requested = snapshot.preferredTargetId ? snapshot.callsiteKeys : undefined;
+    let engine: EngineContexts | undefined;
+    try {
+      engine = await snapshot.prepareContexts?.(snapshot.files, abort.signal, requested);
+      if (!current()) throw new Error('Callback analysis cancelled');
+      const builder = engine ?? await prepareCallbackContexts(snapshot.files, current, requested);
+      return await this.processSites(snapshot, reason, automatic, result, abort, current, snapshotCurrent, builder);
+    } catch (error) {
+      if (current()) throw error;
+      const stopped = abort.signal.reason === 'user-stop' && snapshotCurrent() && (snapshot.inputsCurrent?.() ?? true);
+      if (stopped) this.options.onHints?.(result.hints, true);
+      return { ...result, stopped, stale: !stopped, hints: stopped ? result.hints : [] };
+    } finally { engine?.dispose(); }
+  }
+  private async processSites<T extends ContextSite>(snapshot: CopilotSnapshot, reason: string | undefined, automatic: boolean,
+    result: CopilotRunResult, abort: AbortController, current: () => boolean, snapshotCurrent: () => boolean,
+    builder: { sites: T[]; context(site: T, preferred?: string): CallbackContext | Promise<CallbackContext> }): Promise<CopilotRunResult> {
     if (!current()) return {...result,stale:true};
     const scoped = builder.sites.filter(site => (!snapshot.callsiteUris || snapshot.callsiteUris.has(site.file.uri)) && (!snapshot.callsiteKeys || snapshot.callsiteKeys.has(site.key)));
     const sites = scoped.filter(site => !snapshot.excludedCallsiteKeys?.has(site.key));
@@ -107,7 +126,8 @@ export class CopilotCallbackController {
       if (!current()) { result.stale = true; break; }
       // Do not construct prompts for the unrequested remainder or cache misses on startup.
       if (!saved && !canRequest()) continue;
-      const context=builder.context(site,snapshot.preferredTargetId);
+      const context = await builder.context(site,snapshot.preferredTargetId);
+      if (!current()) { result.stale = true; break; }
       const digest = callbackDigest(JSON.stringify([version,this.options.provider.modelKey,snapshot.settingsKey,context.fingerprint]));
       if (saved?.digest === digest) try { reply=validate(saved.reply,context); } catch { /* Invalid evidence is a cache miss. */ }
       if (reply) { result.cached++; accept(hint(context,reply,true)); continue; }
@@ -123,14 +143,17 @@ export class CopilotCallbackController {
         const request=prompt(context);
         if(Buffer.byteLength(request)>64*1024)throw new Error('Context size limit');
         const response = await this.options.provider.complete(request,abort.signal);
-        if (!current()) { result.stale = true; break; }
+        // A local detail pass can finish during a paid request. Keep the
+        // fingerprinted reply for reuse, but only publish to matching inputs.
+        const canCache = () => !abort.signal.aborted && snapshotCurrent();
+        if (!canCache()) { result.stale = true; break; }
         if (Buffer.byteLength(response) > maxReplyBytes) throw new Error('Reply size limit');
         reply = validate(JSON.parse(response),context);
         const temporary = filename + '.' + randomUUID() + '.tmp';
         try {
           await mkdir(this.options.cacheDir,{recursive:true});
           await writeFile(temporary,JSON.stringify({version,digest,reply}),{mode:0o600});
-          if (!current()) { result.stale = true; break; }
+          if (!canCache()) { result.stale = true; break; }
           await rename(temporary,filename);
         } catch { /* A storage failure must not discard a validated in-memory hint. */ }
         finally { await rm(temporary,{force:true}).catch(()=>{}); }
@@ -150,8 +173,8 @@ export class CopilotCallbackController {
         if(/^[a-f0-9]{64}\.json$/.test(name)&&!live.has(name))await rm(path.join(this.options.cacheDir,name),{force:true}).catch(()=>{});
       }
     }
-    if (abort.signal.reason === 'user-stop' && snapshotCurrent()) { result.stopped = true; result.stale = false; }
-    if (current() || result.stopped) this.options.onHints?.(result.hints);
+    if (abort.signal.reason === 'user-stop' && snapshotCurrent() && (snapshot.inputsCurrent?.() ?? true)) { result.stopped = true; result.stale = false; }
+    if (current() || result.stopped) this.options.onHints?.(result.hints, true);
     else { result.stale = true; result.hints = []; }
     return result;
   }

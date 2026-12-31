@@ -1,23 +1,78 @@
-import { Node } from 'web-tree-sitter';
+import { Node, Parser, Tree } from 'web-tree-sitter';
 import { locationIn, tokenizeC } from './c-tokens';
 
 interface Range { start: number; end: number }
+interface Choice { start: number; condition: string; value: boolean }
 export interface InitializerRecovery {
   directives: Range[];
   inactive: Range[];
-  contexts: (Range & { conditions: string[] })[];
+  contexts: (Range & { conditions: string[]; choices: Choice[] })[];
   separators: number[];
+  definitions?: { tree: Tree; nodes: Map<number, Node> };
+}
+
+export function undefName(node: Node) {
+  if (node.type !== 'preproc_call' || !/^#\s*undef$/.test(node.childForFieldName('directive')?.text ?? '')) return;
+  const tokens = tokenizeC(node.text, locationIn(node.text, ''));
+  if (tokens.length === 3 && /^[a-z_]\w*$/i.test(tokens[2].text)) return tokens[2].text;
+}
+
+// The grammar may parse the body of a #define inside a list as more
+// elements. Parse those directives separately at their original offsets.
+// A comment in the C tree marks each definition's position and branch.
+export function recoverListDefinitions(parser: Parser, text: string) {
+  if (!/^[ \t]*#[ \t]*(?:define|undef)\b/m.test(text) || !/(?:=\s*|enum\s*(?:\w+\s*)?)\{/.test(text)) return;
+  // A directive before the first element can prevent the grammar from
+  // producing a list node at all. Ignore braces in macro bodies and literals.
+  const tokens = tokenizeC(text, locationIn(text, ''), true);
+  const ranges: Range[] = [];
+  let depth = 0, previous = '', before = '', until = 0;
+  for (const token of tokens) {
+    if (!token.directive) {
+      if (token.text === '{' && (depth || previous === '=' || previous === 'enum' || before === 'enum')) depth++;
+      if (token.text === '}' && depth) depth--;
+      before = previous; previous = token.text;
+      continue;
+    }
+    const start = token.location.start;
+    if (!depth || start < until || token.text !== '#') continue;
+    let end = text.indexOf('\n', start);
+    while (end >= 0 && /\\\r?$/.test(text.slice(end - 2, end))) end = text.indexOf('\n', end + 1);
+    if (end < 0) break;
+    until = end + 1;
+    const directive = text.slice(start, until);
+    if (/^#[ \t]*(define|undef)\b/.test(directive)) ranges.push({ start, end: until });
+    else if (!/^#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b/.test(directive)) return;
+  }
+  if (!ranges.length) return;
+  const blank = (start: number, end: number) => text.slice(start, end).replace(/[^\r\n]+/g, s => ' '.repeat(s.length));
+  let directives = '', masked = '', cursor = 0;
+  for (const { start, end } of ranges) {
+    directives += blank(cursor, start) + text.slice(start, end);
+    masked += text.slice(cursor, start) + '/**/' + blank(start + 4, end);
+    cursor = end;
+  }
+  const tree = parser.parse(directives);
+  if (!tree) return;
+  const nodes = new Map<number, Node>();
+  for (const node of tree.rootNode.namedChildren)
+    if (node.type === 'preproc_def' || node.type === 'preproc_function_def' ||
+      undefName(node)) nodes.set(node.startIndex, node);
+  if (tree.rootNode.hasError || ranges.some(r => !nodes.has(r.start))) { tree.delete(); return; }
+  return { masked: masked + text.slice(cursor), tree, nodes };
 }
 
 // The C grammar supports directives in declarations, but not initializer lists.
 // Recover only balanced conditional groups fully contained in an initializer.
-export function initializerPreprocessor(root: Node, text: string, skipInactive: boolean, validCondition: (condition: string) => boolean): InitializerRecovery {
+export function initializerPreprocessor(root: Node, text: string, skipInactive: boolean, validCondition: (condition: string) => boolean, definitions?: ReadonlyMap<number, Node>): InitializerRecovery {
   const result: InitializerRecovery = { directives: [], inactive: [], contexts: [], separators: [] };
   if (!/#[\t ]*endif\b/.test(text)) return result;
   const lists: Range[] = [], protectedRanges: Range[] = [], pending = [root];
   while (pending.length) {
     const node = pending.pop()!;
-    if (node.type === 'initializer_list' && node.hasError) lists.push({ start: node.startIndex, end: node.endIndex });
+    if (node.type === 'initializer_list' && node.hasError || node.type === 'enumerator_list' && definitions &&
+      node.descendantsOfType('comment').some(comment => definitions.has(comment.startIndex)))
+      lists.push({ start: node.startIndex, end: node.endIndex });
     else if (['preproc_def', 'preproc_function_def', 'preproc_include', 'preproc_call'].includes(node.type)) protectedRanges.push({ start: node.startIndex, end: node.endIndex });
     else pending.push(...node.namedChildren);
   }
@@ -41,12 +96,15 @@ export function initializerPreprocessor(root: Node, text: string, skipInactive: 
     if (list.start < covered) continue;
     covered = list.end;
     const local: InitializerRecovery = { directives: [], inactive: [], contexts: [], separators: [] };
-    const stack: { excluded: boolean; conditions: string[]; previous: string[]; possible: boolean; seenElse: boolean }[] = [];
-    let cursor = list.start, valid = true;
+    const stack: { start: number; excluded: boolean; choices: Choice[]; previous: Choice[]; possible: boolean; seenElse: boolean }[] = [];
+    let cursor = list.start, valid = true, lastActiveToken: typeof tokens[number] | undefined;
     let tokenCursor = tokens.findIndex(token => token.location.start >= list.start);
     const segment = (end: number) => {
       if (stack.some(frame => frame.excluded)) local.inactive.push({ start: cursor, end });
-      else if (stack.length) local.contexts.push({ start: cursor, end, conditions: stack.flatMap(frame => frame.conditions) });
+      else if (stack.length) {
+        const choices = stack.flatMap(frame => frame.choices);
+        local.contexts.push({ start: cursor, end, conditions: choices.map(item => item.condition), choices });
+      }
     };
     for (const match of text.slice(list.start, list.end).matchAll(/^[\t ]*#[\t ]*(\w+)((?:[^\n]*\\\r?\n)*[^\n]*(?:\n|$))/gm)) {
       const start = list.start + match.index, hash = start + match[0].indexOf('#');
@@ -60,7 +118,7 @@ export function initializerPreprocessor(root: Node, text: string, skipInactive: 
       // flattening those into initializer entries changes their meaning.
       if (content.filter(token => token.text === '(').length !== content.filter(token => token.text === ')').length ||
         content.filter(token => token.text === '[').length !== content.filter(token => token.text === ']').length) { valid = false; break; }
-      const excluded = stack.some(frame => frame.excluded);
+      if (content.length && !stack.some(frame => frame.excluded)) lastActiveToken = content.at(-1);
       segment(start);
       const condition = tokenizeC(match[2], locationIn(match[2], '')).map(token => token.text).join(' ');
       const label = `#${directive}${condition ? ' ' + condition : ''}`;
@@ -70,22 +128,31 @@ export function initializerPreprocessor(root: Node, text: string, skipInactive: 
       while (literal.startsWith('(') && literal.endsWith(')')) literal = literal.slice(1, -1);
       const value = skipInactive && ['if', 'elif'].includes(directive) ? /^0[uUlL]*$/.test(literal) ? false : /^1[uUlL]*$/.test(literal) ? true : undefined : undefined;
       if (['if', 'ifdef', 'ifndef'].includes(directive) && condition) {
-        stack.push({ excluded: value === false, conditions: value === undefined ? [label] : [], previous: value === undefined ? [`else of ${label}`] : [], possible: value !== true, seenElse: false });
+        stack.push({ start, excluded: value === false, choices: value === undefined ? [{ start: hash, condition: label, value: true }] : [],
+          previous: value === undefined ? [{ start: hash, condition: 'else of ' + label, value: false }] : [], possible: value !== true, seenElse: false });
       } else if (['else', 'elif'].includes(directive)) {
         const frame = stack.at(-1);
         if (!frame || frame.seenElse || (directive === 'else' ? !!condition : !condition)) { valid = false; break; }
         frame.excluded = !frame.possible || value === false;
-        frame.conditions = [...frame.previous, ...(directive === 'elif' && value === undefined ? [label] : [])];
-        if (value === undefined && directive === 'elif') frame.previous.push(`else of ${label}`);
+        frame.choices = [...frame.previous];
+        if (value === undefined && directive === 'elif') {
+          frame.choices.push({ start: hash, condition: label, value: true });
+          frame.previous.push({ start: hash, condition: 'else of ' + label, value: false });
+        }
         if (value === true) frame.possible = false;
         if (directive === 'else') frame.seenElse = true;
       } else if (directive === 'endif' && !condition && stack.length) stack.pop();
       else { valid = false; break; }
       // Alternative final entries may legally omit their trailing comma. A
       // separator prevents `.cb=a` and `.cb=b` becoming `.cb=a.cb=b`.
-      const last = content.at(-1)?.text;
-      if (['else', 'elif'].includes(directive) && !excluded && !stack.some(frame => frame.excluded) &&
-        last && (/^(?:[A-Za-z_0-9'\"]|\.\d)/.test(last) || [')', ']', '}', '++', '--'].includes(last))) local.separators.push(start);
+      // Empty segments after a nested #endif or a disabled #elif do not
+      // replace the end of the last entry that survived preprocessing.
+      if (['else', 'elif'].includes(directive) && !stack.some(frame => frame.excluded) &&
+        lastActiveToken && lastActiveToken.location.start > stack.at(-1)!.start &&
+        (/^(?:[A-Za-z_0-9'"]|\.\d)/.test(lastActiveToken.text) || [')', ']', '}', '++', '--'].includes(lastActiveToken.text))) {
+        local.separators.push(start);
+        lastActiveToken = undefined;
+      }
       local.directives.push({ start, end }); cursor = end;
     }
     if (!valid || stack.length || !local.directives.length) continue;

@@ -78,15 +78,18 @@ LOAD out/obj/sdk/service.o
 OUTPUT(out/app elf32-littlearm)
 `;
 
-async function mapHarness() {
+async function mapHarness(root = 'file:///p') {
   const bundle = buildSync({ entryPoints: ['src/link-map.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode'] }).outputFiles[0].text;
   const f = buildFixture({ 'out/app.map': gnuMap, 'out/web.js.map': '{}', 'out/other.map': 'not a linker map',
     'out/obj/task.d': 'out/obj/task.o: \\\n platform/task.c include/a.h',
     'out/obj/sdk/service.d': 'out/obj/sdk/service.o: /work/m7/sdk/service.c include/service.h' });
-  const sources = ['platform/task.c','m7/sdk/service.c','a53/sdk/service.c','unit/main.c','tests/stage.c'].map(p => 'file:///p/' + p);
+  if (root !== 'file:///p') for (const [key, value] of [...f.texts]) {
+    f.texts.delete(key); f.texts.set(key.replace('file:///p',root), value);
+  }
+  const sources = ['platform/task.c','m7/sdk/service.c','a53/sdk/service.c','unit/main.c','tests/stage.c'].map(p => root + '/' + p);
   const candidates = sources.slice(1).map((uri,id) => ({ id, name:'report', kind:'function', storage:'global', definition:true, location:{uri,line:11} }));
   const uri = (value: string) => ({ toString: () => value, path:new URL(value).pathname });
-  const folder = { uri:uri('file:///p'), name:'p' }, saved = new Map(), times = new Map<string,number>();
+  const folder = { uri:uri(root), name:'p' }, saved = new Map(), times = new Map<string,number>();
   const disposable = { dispose() {} }, listen = () => disposable;
   const watchers = new Map<string,(file:ReturnType<typeof uri>)=>void>();
   let edited = (_event:{document:{uri:string;isDirty?:boolean}}) => {}, savedDocument = (_document:{uri:string}) => {}, closed = savedDocument;
@@ -96,8 +99,8 @@ async function mapHarness() {
     onDidOpenTextDocument:(fn:typeof opened)=>{opened=fn;return disposable;},
     onDidSaveTextDocument:(fn:typeof savedDocument)=>{savedDocument=fn;return disposable;},
     onDidCloseTextDocument:(fn:typeof closed)=>{closed=fn;return disposable;},
-    getWorkspaceFolder: (u:any) => u.toString().startsWith('file:///p/') ? folder : undefined,
-    asRelativePath: (u:any) => u.toString().slice('file:///p/'.length),
+    getWorkspaceFolder: (u:any) => u.toString().startsWith(root + '/') ? folder : undefined,
+    asRelativePath: (u:any) => u.toString().slice(root.length + 1),
     findFiles: async (_glob:string, exclude:unknown) => exclude === null ? [...f.texts.keys()].filter(s=>s.endsWith('.map')).map(uri) : [],
     createFileSystemWatcher: (glob:string) => ({...disposable,onDidChange:listen,onDidCreate:listen,
       onDidDelete: (fn:(file:ReturnType<typeof uri>)=>void) => { watchers.set(glob,fn); return disposable; } }),
@@ -112,9 +115,9 @@ async function mapHarness() {
   const context = {subscriptions:[] as any[],workspaceState:{get:(key:string)=>saved.get(key),update:async(key:string,v:any)=>saved.set(key,v)}};
   let sourceChanged = (_reason?:string) => {};
   const listeners = new Set<()=>void>();
-  let included:ReadonlySet<string> = new Set();
+  let included:ReadonlySet<string> = new Set(), inputs:ReadonlySet<string> = new Set();
   const index = { ready:Promise.resolve(), buildSourceUris:sources, generation:1,
-    setLinkedSources(uris:ReadonlySet<string>) { included=uris; },
+    setLinkedSources(uris:ReadonlySet<string>, extra?:ReadonlySet<string>) { included=uris; inputs=extra ?? new Set(); },
     changed:{ event(fn:()=>void) { listeners.add(fn); return { dispose:()=>listeners.delete(fn) }; },
       fire() { for (const fn of listeners) fn(); } },
     sourceChanged:{ event(fn:typeof sourceChanged) { sourceChanged=fn; return disposable; } } };
@@ -123,6 +126,7 @@ async function mapHarness() {
   await service.ready;
   return { ...f, candidates, sources, times, workspace, service, start, index, sourceChanged, edited, savedDocument, closed, opened,
     get included() { return [...included].sort(); },
+    get inputs() { return [...inputs].sort(); },
     async verified() {
       if (!service.status.verifying && !service.status.scanning) return;
       await new Promise<void>(resolve=>{
@@ -746,5 +750,86 @@ test('manual Make output selection is read on demand, with the compiler working 
     assert.match(h.previews.at(-1)!, /cwd: file:\/\/\/p\/App/);
     assert.match(h.previews.at(-1)!, /dryrun\.log:155001/);
     assert.match(h.label, /1 C command usable/);
+  } finally { h.service.dispose(); }
+});
+
+test('LOAD and fresh header dependencies confirm build inputs without promoting them to linked code', async()=>{
+  const h=await mapHarness(), data='file:///p/platform/data.c', header='file:///p/include/a.h', spaced='file:///p/include/two%20words.h';
+  try {
+    h.sources.push(data,header,spaced,'file:///p/other/a.h','file:///p/fake.h','file:///p/comments.h');
+    h.texts.set('file:///p/out/app.map',gnuMap.replace('LOAD out/obj/task.o','LOAD out/obj/data.o\nLOAD out/obj/task.o'));
+    h.texts.set('file:///p/out/obj/data.d','out/obj/data.o: platform/data.c \\\r\n include/two\\ words.h # comments.h\ninclude/a.h: fake.h');
+    await h.service.scan();
+    assert.deepEqual(h.inputs,[data,header,spaced].sort());
+    assert.equal(h.service.status.compiledSources,3);
+    assert.equal(h.service.status.includedHeaders,2);
+    assert.deepEqual(h.included,h.sources.slice(0,2).sort());
+    assert.deepEqual([...(await h.service.graphLinks()).sources].sort(),h.included);
+    assert.equal((await h.service.match(data,h.candidates)).symbol,undefined);
+    const dirty={uri:header,isDirty:true};
+    h.workspace.textDocuments.push(dirty); h.opened(dirty);
+    assert.deepEqual(h.inputs,[]);
+    await h.verified(); assert.deepEqual(h.inputs,[data,spaced].sort());
+    h.workspace.textDocuments.length=0;
+    h.closed(dirty); await h.verified(); assert.deepEqual(h.inputs,[data,header,spaced].sort());
+    h.times.set(header,1001); h.times.set(data,1001); h.sourceChanged();
+    await h.verified(); assert.deepEqual(h.inputs,[]);
+    h.times.clear(); h.sourceChanged();
+    await h.verified(); assert.deepEqual(h.inputs,[data,header,spaced].sort());
+    await h.service.select('off'); assert.deepEqual(h.inputs,[]);
+  } finally { h.service.dispose(); }
+});
+
+test('relative headers require a matching dependency target and a provable base directory',async()=>{
+  const h=await mapHarness();
+  try {
+    const include='file:///p/include/a.h';
+    h.sources.push(include,'file:///p/a.h','file:///p/m7/a.h','file:///p/sdk/a.h');
+    const prefix='../../out/';
+    h.texts.set('file:///p/out/app.map',gnuMap.replaceAll('out/',prefix));
+    h.texts.set('file:///p/out/obj/task.d',prefix+'obj/task.o: /p/platform/task.c ../../include/a.h a.h ../a.h ../..///bad@domain/a.h ../..//p/m7/a.h');
+    h.texts.set('file:///p/out/obj/sdk/service.d',prefix+'obj/other.o: /p/m7/sdk/service.c /p/sdk/a.h');
+    await h.service.scan();
+    assert.deepEqual(h.inputs,[include]);
+    h.workspace.textDocuments.push({uri:'file:///p/out/obj/task.d',isDirty:true});
+    await h.service.scan();
+    assert.deepEqual(h.inputs,[]);
+  } finally { h.service.dispose(); }
+});
+
+test('MAP accepts UNC prerequisites that exactly match the indexed workspace', async()=>{
+  const root='file://server/share/p', h=await mapHarness(root);
+  try {
+    h.sources.push(root+'/include/a.h');
+    h.texts.set(root+'/out/obj/task.d','out/obj/task.o: //server/share/p/platform/task.c //server/share/p/include/a.h');
+    h.texts.set(root+'/out/obj/sdk/service.d','out/obj/sdk/service.o: //server/share/p/m7/sdk/service.c');
+    await h.service.scan();
+    assert.deepEqual([...(await h.service.graphLinks()).sources].sort(), h.sources.slice(0,2).sort());
+    assert.deepEqual(h.inputs,[root+'/include/a.h']);
+  } finally { h.service.dispose(); }
+});
+
+test('an invalid LOAD prerequisite cannot break graph verification for live code',async()=>{
+  const h=await mapHarness();
+  try {
+    h.sources.push('file:///p/platform/data.c','file:///p/include/data.h');
+    h.texts.set('file:///p/out/app.map',gnuMap.replace('LOAD out/obj/task.o','LOAD out/obj/data.o\nLOAD out/obj/task.o'));
+    h.texts.set('file:///p/out/obj/data.d','out/obj/data.o: platform/data.c //bad@domain/a.h //bad[host]/a.h C://Program\\ Files/SDK/include/data.h file:///%YYinval.h include/data.h');
+    await h.service.scan();
+    assert.deepEqual(h.included,h.sources.slice(0,2).sort());
+    assert.deepEqual([...(await h.service.graphLinks()).sources].sort(),h.included);
+    assert.ok(h.inputs.includes('file:///p/include/data.h'));
+  } finally { h.service.dispose(); }
+});
+
+test('a conflicting relative source and target cannot establish membership by suffix',async()=>{
+  const h=await mapHarness();
+  try {
+    h.sources.push('file:///p/vendor/platform/data.c','file:///p/include/data.h');
+    h.texts.set('file:///p/out/app.map',gnuMap.replace('LOAD out/obj/task.o','LOAD out/obj/data.o\nLOAD out/obj/task.o'));
+    h.texts.set('file:///p/out/obj/data.d','out/obj/data.o: platform/data.c include/data.h');
+    await h.service.scan();
+    assert.deepEqual(h.inputs,[]);
+    assert.deepEqual(h.included,h.sources.slice(0,2).sort());
   } finally { h.service.dispose(); }
 });

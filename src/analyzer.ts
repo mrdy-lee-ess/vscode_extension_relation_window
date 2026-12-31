@@ -4,7 +4,7 @@ import { Parser, Language, Node } from 'web-tree-sitter';
 import { CallbackAnalysisOptions, CallbackProgress } from './model';
 import { Access, FileAnalysis, FlowExpression, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { contextualizeFacts } from './build-analysis';
-import { aggregateId, declaredType, declarator, initializerMember, typedExpression } from './type-info';
+import { aggregateId, declaredType, declarator, initializerMember, isNamespaceBlock, typedExpression } from './type-info';
 import { bindIncludedFunctionTypes, bindMacroReferences, clearMacroCache, deriveMacroCalls, environment, includedSignatures } from './project-analysis';
 import { flowFacts } from './flow-parser';
 import { callTarget, genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
@@ -13,7 +13,7 @@ import { suggestPartialCallbacks } from './partial-callbacks';
 import { suggestExplicitCallbacks } from './explicit-callbacks';
 import { locationIn, maskMacroComments, tokenizeC } from './c-tokens';
 import { hasNonGuardCondition } from './preprocessor-branches';
-import { initializerPreprocessor, InitializerRecovery } from './initializer-preprocessor';
+import { initializerPreprocessor, InitializerRecovery, recoverListDefinitions, undefName } from './initializer-preprocessor';
 import { splitStatement, hasUnsupportedSyntax, literalCondition, inactiveSplitHeaders, normalizeGuardedBraces } from './split-statements';
 import { RelationIndex } from './relations';
 import { expandSignatures, Signature, signatureSource } from './signature-macros';
@@ -43,11 +43,19 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const recovered = parser.parse(guarded);
       if (recovered) { tree.delete(); tree = recovered; text = guarded; }
     }
+    const definitions = recovery && recoverListDefinitions(parser, text);
+    if (definitions) {
+      const recovered = parser.parse(definitions.masked);
+      if (recovered) {
+        tree.delete(); tree = recovered; text = definitions.masked;
+        recovery.definitions = { tree: definitions.tree, nodes: definitions.nodes };
+      } else definitions.tree.delete();
+    }
     const splitInactive: {start: number; end: number}[] = [];
     const attributes: { start: number; end: number }[] = [];
     // A malformed expanded expression often contains none of the spellings
     // that this recovery pass can normalize.
-    const inspect = recovery && skipInactive && text.includes('#') || /__attribute|__I|__O|INLINE/.test(text);
+    const inspect = recovery && skipInactive && text.includes('#') || /__attribute|__I|__O|INLINE|ATTRIBUTE_UNUSED/.test(text);
     const pending = inspect ? [tree.rootNode] : [];
     const directives: { start: number; end: number }[] = [];
     while (pending.length) {
@@ -59,6 +67,15 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       // groups it parsed without errors. Malformed groups remain diagnostics.
       if (node.type === 'attribute_specifier' && !node.hasError && /^__attribute__?\s*\(/.test(node.text))
         attributes.push({ start: node.startIndex, end: node.endIndex });
+      else if (node.type === 'init_declarator' && node.childForFieldName('declarator')?.text === 'ATTRIBUTE_UNUSED') {
+        let previous = node.previousNamedSibling;
+        while (previous?.type === 'comment') previous = previous.previousNamedSibling;
+        if (previous?.type === 'ERROR' && previous.lastNamedChild?.type === 'array_declarator') {
+          const annotation = node.childForFieldName('declarator')!;
+          attributes.push({ start: annotation.startIndex, end: annotation.endIndex });
+        }
+        pending.push(...node.namedChildren);
+      }
       else if (node.type === 'type_identifier' && /^(?:__IO|__I|__O|INLINE)$/.test(node.text) &&
         node.parent?.hasError && node.parent.childForFieldName('type')?.id === node.id &&
         ['field_declaration', 'declaration', 'function_definition', 'parameter_declaration'].includes(node.parent.type))
@@ -87,7 +104,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const probe = parser.parse(`#if ${condition}\nint __conditional_probe;\n#endif`);
       const valid = !!probe && !probe.rootNode.hasError;
       probe?.delete(); return valid;
-    });
+    }, definitions?.nodes);
     initializers.inactive.push(...splitInactive);
     if (recovery) Object.assign(recovery, initializers);
     attributes.push(...initializers.directives, ...initializers.inactive);
@@ -125,7 +142,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     if (!tree) throw new Error('C parser returned no tree');
     const file: FileAnalysis = { uri, text, analysisPolicy: policy, expandMacros: policy?.expandMacros, symbols: [], references: [], includes: [], issues: [] };
     const expandMacros = policy?.expandMacros !== false;
-    if (expandMacros && recovery.directives.length) file.directives = recovery.directives.map(r => range(r.start, r.end));
+    if (expandMacros && recovery.directives.length) file.directives = recovery.directives.map(r => {
+      const span = range(r.start, r.end);
+      return recovery.separators.includes(r.start) ? { ...span, separator:true } : span;
+    });
     if (recovery.inactive.length) file.inactive = recovery.inactive.map(r => range(r.start, r.end));
     if (context && skipInactive) file.inactive = [...(file.inactive ?? []), ...context.prepared.inactive];
     const nodes: Node[] = [];
@@ -197,8 +217,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       return 'read';
     }
 
+    const directives: Node[] = [];
     let checkSignatures = false;
     function visit(node: Node, context: string[], choices: import('./model').MacroBranch[] = []) {
+      if (node.type === 'comment') node = recovery.definitions?.nodes.get(node.startIndex) ?? node;
       const nodeType = node.type;
       if (nodeType === 'function_definition') {
         const declaration = node.childForFieldName('declarator');
@@ -229,7 +251,11 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const recovered = recovery.contexts.find(range => node.startIndex >= range.start && node.startIndex < range.end);
       nodes.push(node);
       conditions.set(node.id, recovered ? [...context, ...recovered.conditions] : context);
-      if (['preproc_def', 'preproc_function_def', 'preproc_call', 'preproc_include'].includes(nodeType)) branches.set(node.id, choices);
+      if (['preproc_def', 'preproc_function_def', 'preproc_call', 'preproc_include'].includes(nodeType)) {
+        if (nodeType === 'preproc_def' || nodeType === 'preproc_call') directives.push(node);
+        const local = recovered?.choices.map(({start, value, condition}) => ({key: uri + ':' + range(start, start).start, value, condition}));
+        branches.set(node.id, local?.length ? [...choices, ...local] : choices);
+      }
       if (['preproc_if', 'preproc_elif', 'preproc_ifdef', 'preproc_elifdef'].includes(nodeType)) {
         const split = splitStatement(node, undefined);
         if (split?.embeddedEndif) for (const shared of [split.shared, split.sharedAlternative, ...split.trailing ?? []]) if (shared) sharedContexts.set(shared.id, {context, choices});
@@ -265,6 +291,23 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       }
     }
     visit(tree.rootNode, []);
+    // Enum bodies are processed before their child directives. Walk the
+    // visible directives in source order, including recovered list macros.
+    const objectMacros = new Set<string>();
+    let nextDirective = 0;
+    function possibleObjectMacro(name: Node) {
+      while (nextDirective < directives.length && directives[nextDirective].startIndex < name.startIndex) {
+        const directive = directives[nextDirective++];
+        if (directive.type === 'preproc_def') {
+          const id = directive.childForFieldName('name');
+          if (id) objectMacros.add(id.text);
+        } else {
+          const id = undefName(directive);
+          if (id && !hasNonGuardCondition(file.guard, startOf(directive), conditions.get(directive.id) ?? [])) objectMacros.delete(id);
+        }
+      }
+      return objectMacros.has(name.text);
+    }
     const splitErrors = new Set<number>();
     for (const node of nodes) if (node.type === 'compound_statement') {
       const children = node.namedChildren.filter(child => child.type !== 'comment');
@@ -364,13 +407,14 @@ export async function createAnalyzer(runtime: string, grammar: string) {
             macro: { name: symbol.name, location: symbol.location, body: node.childForFieldName('value')?.text ?? '', parameters, variadic, conditions: symbol.conditions, branches: branches.get(node.id) } });
         }
       }
-      if (nodeType === 'preproc_call' && /^#\s*undef$/.test(node.childForFieldName('directive')?.text ?? '')) {
-        const name = node.childForFieldName('argument')?.text.replace(/\\\r?\n/g, '').split('//', 1)[0].trim();
+      if (nodeType === 'preproc_call') {
+        const name = undefName(node);
         if (name) (file.preprocessor ??= []).push({ kind: 'undef', name, location: location(node), conditions: conditions.get(node.id) ?? [], branches: branches.get(node.id) });
       }
       if (nodeType === 'function_definition') {
         const declaration = node.childForFieldName('declarator');
         const name = declaration && declarator(declaration).name;
+        if (name && isNamespaceBlock(node)) { declarationNames.add(name.id); continue; }
         if (name) {
           const symbol = addSymbol(name, node, 'function', true); functionOwners.set(node.id, symbol.id);
           entryBounds.set(node.id, parameterBounds(ancestor(name, 'function_declarator')?.childForFieldName('parameters')));
@@ -391,7 +435,11 @@ export async function createAnalyzer(runtime: string, grammar: string) {
           for (const entry of node.childForFieldName('body')?.namedChildren ?? []) {
             if (entry.type === 'comment') continue;
             if (entry.type !== 'enumerator') break;
+            // Unknown alternatives cannot be counted as consecutive values.
+            if (recovery.contexts.some(r => r.choices.length && entry.startIndex >= r.start && entry.startIndex < r.end)) break;
             const name = entry.childForFieldName('name'), value = entry.childForFieldName('value');
+            // An object macro may introduce multiple members or an explicit value.
+            if (name && possibleObjectMacro(name)) break;
             if (value) {
               const text = value.text.replace(/[uUlL]+$/, '');
               next = value.type !== 'number_literal' ? NaN : /^0[0-7]+$/.test(text) ? parseInt(text, 8) : Number(text);
@@ -465,6 +513,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       }}));
       const expanded = expandSignatures(parser, source, environment(visible, new Set()));
       if (expanded.length) {
+        recovery.definitions?.tree.delete();
         tree.delete();
         return analyzer.analyze(uri, text, skipInactive, policy, context, expanded);
       }
@@ -544,6 +593,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const facts = flowFacts(tree.rootNode, uri, location, conditions, skipInactive, '', node => conditions.get(node.id) ?? [], policy?.propagateCallbacks === false);
     if(policy?.propagateCallbacks === false) { file.registrationPrograms = facts.programs; file.registrationInitializers = facts.initializers; }
     else Object.assign(file, facts);
+    recovery.definitions?.tree.delete();
     tree.delete();
     // Signature recovery consults the occurrence's macro timeline even when
     // the masked header text is identical across translation units.
@@ -575,6 +625,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         }
         // A function or unevaluated expression owns its subrange. Visit only
         // its evaluated children, then resume in source order after it.
+        if (node.type === 'function_definition' && isNamespaceBlock(node)) continue;
         skipUntil = node.endIndex;
         if (node.type === 'function_definition') {
           const body = node.childForFieldName('body'), name = declarator(node.childForFieldName('declarator')!).name;

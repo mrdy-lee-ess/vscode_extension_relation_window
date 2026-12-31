@@ -11,6 +11,16 @@ export interface CallbackContext {
   build?: BuildMacroSummary & {profileId:string;unitId:string;fingerprint?:string;linkage:'unverified'};
 }
 export interface CallbackSite { key: string; file: FileAnalysis; call: ReferenceRecord; expression: string }
+export function isCallbackSite(file: FileAnalysis, call: ReferenceRecord, bindings: RelationIndex, requested = false) {
+  // Non-evaluated expressions (sizeof, _Generic controls) have no access.
+  if (call.kind !== 'call' || !call.access || call.callKind === 'ai-candidate' || call.callKind === 'user-confirmed') return false;
+  if (call.inference && !call.inference.incomplete && !requested) return false;
+  if (file.inactive?.some(range => call.location.start >= range.start && call.location.start < range.end)) return false;
+  return requested || call.indirect || call.callKind === 'indirect' || call.inference?.incomplete ||
+    bindings.resolveReference(call).some(symbol => symbol.kind === 'variable' &&
+      bindings.layout(symbol).some(type => type.layers[0] === 'function' ||
+        (type.layers[0] === 'pointer' && type.layers[1] === 'function')));
+}
 export const callbackDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 const maxSnippets = 20, maxChars = 20_000, maxKeywords = 32, maxHits = 120;
 const pause = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -29,6 +39,15 @@ export class CallbackContextBuilder {
   private localCandidates = new Map<string, ReferenceRecord[]>();
   private bindings = new RelationIndex('bindings');
   addFile(file: FileAnalysis) {
+    // Strip previous suggestions only where the tables are decoded. Keep
+    // the source and symbol getters lazy even for a file with confirmations.
+    let references = file.references;
+    const projected = (ref: ReferenceRecord) => ref.callKind === 'ai-candidate' || ref.callKind === 'user-confirmed';
+    if (references.some(projected)) {
+      references = references.filter(ref => !projected(ref));
+      file = Object.defineProperties({}, { ...Object.getOwnPropertyDescriptors(file),
+        references: { value: references, enumerable: true } }) as FileAnalysis;
+    }
     this.fileByUri.set(fileKey(file), file);
     const symbols = file.symbols;
     // Binding needs declarations/includes, not another index of every reference.
@@ -40,22 +59,17 @@ export class CallbackContextBuilder {
         const entries = this.definitions.get(symbol.name) ?? []; entries.push(symbol); this.definitions.set(symbol.name,entries);
       }
     }
-    for (const call of file.references) names.add(call.name);
+    for (const call of references) names.add(call.name);
     for (const name of names) {
       const entries = this.filesByName.get(name) ?? new Set<FileAnalysis>(); entries.add(file); this.filesByName.set(name,entries);
     }
   }
   collectSites(file: FileAnalysis, requestedSites?: ReadonlySet<string>) {
+    file = this.fileByUri.get(fileKey(file)) ?? file;
     for (const call of file.references) {
-      // Non-evaluated expressions (sizeof, _Generic controls) have no access.
-      if (call.kind !== 'call' || !call.access) continue;
+      if (call.kind !== 'call') continue;
       const key = `${locationKey(call.location)}:${call.location.start}:${call.location.end}`, requested=requestedSites?.has(key);
-      if (call.inference && !call.inference.incomplete && !requested) continue;
-      if (file.inactive?.some(range => call.location.start >= range.start && call.location.start < range.end)) continue;
-      if (!requested && !call.indirect && call.callKind !== 'indirect' && !call.inference?.incomplete &&
-        !this.bindings.resolveReference(call).some(symbol=>symbol.kind==='variable' &&
-          this.bindings.layout(symbol).some(type=>type.layers[0]==='function' ||
-            (type.layers[0]==='pointer' && type.layers[1]==='function')))) continue;
+      if (!isCallbackSite(file, call, this.bindings, requested)) continue;
       if (call.targetId && call.inference?.evidence.length && ['registered', 'inferred'].includes(call.callKind ?? '')) {
         const candidates = this.localCandidates.get(key) ?? [];
         candidates.push(call); this.localCandidates.set(key, candidates);

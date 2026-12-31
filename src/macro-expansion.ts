@@ -1,10 +1,21 @@
-import { AnalysisWorkBudget } from './analysis-budget';
+import { AnalysisWorkBudget, defaultWorkLimits } from './analysis-budget';
 import { MacroBranch, MacroDefinition } from './model';
 import { CToken, identifier, tokenizeC } from './c-tokens';
 import { combineBranches } from './preprocessor-branches';
+import { maxSourceChars } from './source-encoding';
 
 export interface MacroChoice { macro?: MacroDefinition; branches: MacroBranch[] }
 export interface ExpansionVariant { tokens: CToken[]; changed: boolean; conditions: string[]; branches: MacroBranch[] }
+const initializerLimit = 'Macro initializer expansion limit reached. Some calls remain unexpanded.';
+export function fitsInitializer(variants: ExpansionVariant[]) {
+  let chars = 0, count = 0;
+  for (const part of variants) {
+    count += part.tokens.length;
+    for (const token of part.tokens) chars += token.text.length + 1;
+    if (count > defaultWorkLimits.projectWork || chars > maxSourceChars) return false;
+  }
+  return true;
+}
 interface Arguments { values: CToken[][]; end: number }
 export const macroMemoryLimit = 'Macro analysis memory budget reached; results may be incomplete. Narrow Include/Exclude scope.';
 export function macroArguments(tokens: CToken[], open: number): Arguments | undefined {
@@ -82,7 +93,72 @@ export class MacroExpander {
     return entry;
   }
   keepSource = false;
+  private initializer = false;
   constructor(private lookup: (name: string, offset: number) => MacroChoice[], private memoryPressure?: () => boolean, private shouldCancel?: () => boolean, private budget?: AnalysisWorkBudget, private scope = 'macros', private alternativeLimit = 32, private factor = false) {}
+  // A table can contain thousands of independent macro invocations. Limit the
+  // live replacement list per group, then parse the combined initializer once
+  // so positional fields, designators and source offsets stay in order.
+  expandInitializer(input: CToken[]): ExpansionVariant[] {
+    this.initializer = true;
+    const result = input.length >= 1024 && input[0].text === '{' && (!this.budget || this.budget.progressive)
+      ? this.expandTable(input) : this.expand(input);
+    // Include ordinary and fallback expansions in the parser's input bound.
+    if (fitsInitializer(result)) return result;
+    this.issues.add(initializerLimit);
+    return [{tokens:input, changed:false, conditions:[], branches:[]}];
+  }
+  private expandTable(input: CToken[]): ExpansionVariant[] {
+    type Group = ExpansionVariant & { chars: number };
+    let variants: Group[] = [{ tokens: [], changed: false, conditions: [], branches: [], chars: 0 }];
+    let start = 0, depth = 0, scans = 0;
+    const incomplete = (issue: string): ExpansionVariant[] => {
+      this.issues.add(issue);
+      return [{ tokens: input, changed: false, conditions: [], branches: [] }];
+    };
+    for (let i = 0; i < input.length; i++) {
+      if (input[i].text === '(') depth++;
+      if (input[i].text === ')') depth--;
+      if (i + 1 < input.length && (depth || input[i].text !== ',' || i - start < 32)) continue;
+      const segment = input.slice(start, i + 1);
+      const next: Group[] = [];
+      let emitted = 0, characters = 0;
+      for (const prefix of variants) {
+        const worker = new MacroExpander(this.lookup, this.memoryPressure, this.shouldCancel, this.budget,
+          this.scope + ':group:' + start, this.alternativeLimit, this.factor);
+        worker.initializer = true;
+        worker.templates = this.templates ??= new WeakMap();
+        if (segment.length > 40_000) return this.expand(input);
+        const parts = worker.scan(segment, 0, prefix.branches, input[start - 1]?.text);
+        scans += worker.scans;
+        if (worker.issues.has(macroMemoryLimit) || this.memoryPressure?.()) return incomplete(macroMemoryLimit);
+        if (this.shouldCancel?.()) return incomplete('Macro analysis cancelled; call relationships may be incomplete.');
+        if (next.length + parts.length > this.alternativeLimit || worker.issues.size || !parts.length) return this.expand(input);
+        for (const part of parts) {
+          // A replacement can introduce an opening parenthesis. In that case
+          // a source comma might belong to a call spanning this boundary.
+          const chars = part.tokens.reduce((n, token) => n + token.text.length + 1, prefix.chars);
+          characters += chars;
+          emitted += prefix.tokens.length + part.tokens.length;
+          if (scans > defaultWorkLimits.projectWork || emitted > defaultWorkLimits.projectWork || characters > maxSourceChars)
+            return incomplete(initializerLimit);
+          let balance = 0;
+          const tokens = parts.length === 1 ? prefix.tokens : prefix.tokens.slice();
+          for (const { text, space, location } of part.tokens) {
+            if (text === '(') balance++;
+            if (text === ')' && --balance < 0) return this.expand(input);
+            // The initializer parser consumes only spelling and location.
+            tokens.push({ text, space, location });
+          }
+          if (balance) return this.expand(input);
+          next.push({ tokens, chars, changed: prefix.changed || part.changed, branches: part.branches,
+            conditions: [...new Set([...prefix.conditions, ...part.conditions])] });
+        }
+      }
+      variants = next;
+      start = i + 1;
+    }
+    return variants;
+  }
   expand(input: CToken[], nesting = 0, branches: MacroBranch[] = []): ExpansionVariant[] {
     if (!nesting) this.templates = undefined;
     if (this.shouldCancel?.()) { this.issues.add('Macro analysis cancelled; call relationships may be incomplete.'); return [{ tokens: input, changed: false, conditions: [], branches }]; }
@@ -95,7 +171,7 @@ export class MacroExpander {
     }
     // No macro invocation spans a semicolon outside parentheses. Bound
     // intermediate replacements independently, then parse the joined C once.
-    if (!nesting && this.factor && input.length >= 256) {
+    if (!nesting && !this.initializer && this.factor && input.length >= 256) {
       let start = 0, depth = 0;
       const output: ExpansionVariant = { tokens: [], changed:false, conditions:[], branches:[] };
       for (let i = 0; i < input.length; i++) {
@@ -120,7 +196,7 @@ export class MacroExpander {
     }
     return this.scan(input, nesting, branches);
   }
-  private scan(input: CToken[], nesting: number, branches: MacroBranch[]): ExpansionVariant[] {
+  private scan(input: CToken[], nesting: number, branches: MacroBranch[], preceding?: string): ExpansionVariant[] {
     const pending = [{ tokens: [...input], changed: false, conditions: branches.map(branch => branch.condition), branches, index: 0 }];
     const output: ExpansionVariant[] = [];
     while (pending.length && output.length < this.alternativeLimit) {
@@ -170,7 +246,9 @@ export class MacroExpander {
           // Exact aggregate variants can reuse the same visible definition on later
           // uses. A representative of several equivalent choices cannot constrain them.
           const keepBranches = hasInitializer && distinct.size === choices.length && !distinct.has('');
-          if (distinct.size > 1 && distinct.has('')) { this.keepSource = true; distinct.delete(''); }
+          // An initializer needs the original operand at this position only.
+          // Reusing the entire table would undo unrelated definite macros.
+          if (!this.initializer && distinct.size > 1 && distinct.has('')) { this.keepSource = true; distinct.delete(''); }
           choices = [...distinct.values()];
           if (!keepBranches) choices = choices.map(c => ({...c,branches:[]}));
           if (choices.length === 1 && !choices[0].macro) { variant.index++; continue; }
@@ -227,7 +305,7 @@ export class MacroExpander {
           // Factor independent replacements as choices in the flow IR.
           // Preserve raw argument spellings through nested # and ##.
           const joined: CToken[] = [];
-          const before = variant.tokens[variant.index - 1]?.text;
+          const before = variant.tokens[variant.index - 1]?.text ?? preceding;
           const valueSite = !before ? end === variant.tokens.length : before === 'return' || before === 'case' ||
             ['(', '[', ',', '?', ':'].includes(before) || /^[-+*/%&|^<>!=~]+$/.test(before);
           const forms = parts.map(part => replacementForm(part, valueSite));

@@ -10,6 +10,8 @@ export class SourceInventory {
 
   constructor(private readonly limit = maxIndexMetadataBytes) {}
 
+  has(uri: string) { return this.paths.has(uri); }
+
   reserve(uri: string) {
     if (this.paths.has(uri)) return true;
     const cost = bookkeepingBytes + Buffer.byteLength(uri);

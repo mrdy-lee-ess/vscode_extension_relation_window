@@ -531,6 +531,8 @@ test('a new workspace reclaims scratch left by a killed host and preserves a liv
   const abandoned = (await readdir(temporaryDirectory)).filter(name => /^dynsight-(search|navigation|worker)-/.test(name));
   assert.equal(abandoned.length, 3);
   const retained = [`dynsight-worker-${peer.pid}-Abc123`, 'dynsight-search-Old123', 'unrelated'];
+  if (process.platform === 'linux') retained.push(
+    'dynsight-worker-2147483647-Abc123', 'dynsight-search-2147483647-ns1-Def456');
   for (const name of retained) await mkdir(path.join(temporaryDirectory, name));
   owner.kill('SIGKILL'); await bounded(exited);
   for (let i = 0; i < 100; i++) {
@@ -784,6 +786,56 @@ for (const startup of [false, true]) test(`foreground replay ${startup ? 'during
   await bounded(workspace.whenIdle());
   assert.equal(peakReads, 1);
   assert.equal(workspace.index.files.size, fileCount);
+});
+
+for (const hidden of [false, true]) test(`unparsed temporary sources do not defer relations or interrupt a run (hidden=${hidden})`, async t => {
+  const clock = idleClock(), file = uri('existing.c');
+  const { workspace, created, deleted, changed } = fixture(t, [file], { clock });
+  await bounded(workspace.ready);
+  const revision = workspace.revision, removals = [], invalidations = [];
+  const send = workspace.worker.postMessage.bind(workspace.worker);
+  workspace.worker.postMessage = message => { if (message.type === 'remove') removals.push(message.uri); send(message); };
+  workspace.sourceChanged.event(kind => invalidations.push(kind));
+  if (hidden) workspace.setForeground(false);
+  for (let i = 0; i < 30; i++) {
+    const copy = uri('build/scratch/' + i + '.c');
+    created.fire(copy); changed.fire(copy); deleted.fire(copy);
+  }
+  if (hidden) workspace.setForeground(true);
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.revision, revision);
+  assert.deepEqual(removals, []);
+  assert.deepEqual(invalidations, []);
+  assert.equal(workspace.diagnostics.index.deferredUpdate, undefined);
+  assert.equal(workspace.stable, true);
+  deleted.fire(file); await bounded(workspace.whenIdle());
+  const due = workspace.diagnostics.index.deferredUpdate.at;
+  clock.advance(500);
+  deleted.fire(file); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.deferredUpdate.at, due);
+  assert.deepEqual(removals, [file.toString()]);
+});
+
+test('an unread creation during basic transfer cannot discard the active relation pass', async t => {
+  const file = uri('caller.c'), scratch = uri('build/copy.c');
+  const { workspace, created, deleted } = fixture(t, [file], { sources: new Map([[file.toString(),latest]]) });
+  await bounded(workspace.ready);
+  const passes = workspace.diagnostics.index.relationPasses;
+  let pending = false, accepted;
+  workspace.worker.prependListener('message', message => {
+    if (message.type === 'basic-ready' && accepted === undefined) { pending = true; created.fire(scratch); }
+  });
+  const send = workspace.worker.postMessage.bind(workspace.worker);
+  workspace.worker.postMessage = message => {
+    if (pending && message.type === 'transfer-ack') {
+      accepted = message.accepted; pending = false; deleted.fire(scratch);
+    }
+    send(message);
+  };
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(accepted, true);
+  assert.equal(workspace.diagnostics.index.relationPasses, passes + 1);
+  assert.equal(workspace.status, 'Index ready');
 });
 
 test('hidden deletes defer index changes and persist one snapshot on replay', async t => {
@@ -1331,6 +1383,8 @@ for (const expired of [false, true]) test('one-hour idle update restores pending
   assert.equal(next.diagnostics.index.relationPasses, expired ? 1 : 0);
   if (!expired) {
     assert.equal(next.diagnostics.index.deferredUpdate.at, clock.now + 1_800_000);
+    assert.equal(next.diagnostics.index.deferredUpdate.folders[0].folder, '.');
+    assert.equal(next.diagnostics.index.deferredUpdate.folders[0].files, 1);
     clock.advance(1_800_000); await bounded(next.whenIdle());
     assert.equal(next.diagnostics.index.relationPasses, 1);
   }
@@ -1375,6 +1429,12 @@ test('selected unresolved Build exposes the same basic callback index used by na
   assert.ok(workspace.index.files.get(file.toString()).references.some(ref=>ref.callKind==='inferred'&&ref.name==='new_target'),'detailed callback analysis must remain available');
   assert.ok(workspace.callbackIndexes?.includes(basic),'AI must see the same basic index as fallback navigation');
   assert.equal(workspace.buildMembership(file.toString()),'unknown');
+  workspace.setLinkedSources(new Set(),new Set([file.toString()]));
+  assert.equal(workspace.buildMembership(file.toString()),'included');
+  assert.equal(workspace.isLinkedSource(file.toString()),false);
+  workspace.setLinkedSources(new Set());
+  assert.equal(workspace.buildMembership(file.toString()),'unknown');
+  workspace.setLinkedSources(new Set(),new Set([file.toString()]));
   await workspace.setBuildProfile({...workspace.buildProfile,fingerprint:'verified-empty',coverage:'complete'});
   assert.equal(workspace.index.files.size,0,'a verified empty build remains an empty projection');
   assert.equal(workspace.buildMembership(file.toString()),'excluded');
@@ -1500,6 +1560,7 @@ test('engine-initiated cancellation keeps the index partial until Resume complet
   assert.equal(interrupted, true);
   assert.equal(workspace.stable, false);
   assert.equal(workspace.diagnostics.index.detailedCurrent, false);
+  assert.equal(workspace.diagnostics.index.callbackAnalysis.pauseReason, 'engine');
   assert.equal(workspace.copilotWaitReason, 'analysis-paused');
   assert.match(workspace.status, /Resume local analysis/);
   const manifest = path.join(storage, 'analysis-cache', 'manifest.json');
@@ -1511,6 +1572,75 @@ test('engine-initiated cancellation keeps the index partial until Resume complet
   assert.equal(workspace.worker, engine);
   assert.equal(workspace.diagnostics.index.sourceParses, parses);
   assert.equal(JSON.parse(await readFile(manifest, 'utf8')).entries.length, 1);
+});
+
+test('Resume after an independent edit refreshes previously cancelled callback results', { timeout: 15000 }, async t => {
+  const file = uri('stopped-callback.c'), other = uri('independent.c');
+  const source = 'typedef void(*CB)(void);void target(void){}static CB cb=target;void run(void){cb();}void busy(void){int i=0;' + 'i++;'.repeat(20000) + '}';
+  const sources = new Map([[file.toString(), source], [other.toString(), 'int unrelated=1;']]);
+  const { workspace, adapter, changed } = fixture(t, [file, other], { sources, clock: idleClock() });
+  let stopped = false;
+  const subscription = workspace.diagnosticsChanged.event(() => {
+    const analysis = workspace.diagnostics.index.callbackAnalysis;
+    if (!stopped && analysis.running && analysis.progress?.symbol === 'busy') {
+      stopped = true;
+      workspace.stopAnalysis();
+    }
+  });
+  t.after(() => subscription.dispose());
+  await workspace.ready;
+  assert.ok(stopped);
+  assert.equal(workspace.diagnostics.index.callbackAnalysis.pauseReason, 'user');
+  assert.ok(workspace.index.files.get(file.toString()).callbackDiagnostics.some(detail => detail.kind === 'cancelled'));
+
+  const document = { uri: other, isDirty: true, getText: () => 'int unrelated=2;' };
+  adapter.textDocuments = [document];
+  await workspace.resumeAnalysis();
+  assert.equal(workspace.diagnostics.index.callbackAnalysis.paused, false);
+  assert.match(workspace.status, /^Unsaved changes/);
+  document.isDirty = false;
+  sources.set(other.toString(), 'int unrelated=2;');
+  changed.fire(other);
+  await workspace.resumeAnalysis();
+  await workspace.whenIdle();
+  assert.equal(workspace.index.files.get(other.toString()).text, 'int unrelated=2;');
+  assert.equal(workspace.diagnostics.index.callbackAnalysis.paused, false);
+  assert.equal(workspace.diagnostics.index.detailedCurrent, true);
+  assert.equal(workspace.status, 'Index ready');
+  assert.equal(workspace.index.callbackAt(file.toString(), source.indexOf('cb();') + 1).incomplete, false);
+});
+
+test('a successful pass replaces an accepted cancelled patch even if the raw file was unchanged', async t => {
+  const file = uri('cancelled-basic.c');
+  const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), 'void ready(void){}']]) });
+  const engine = workspace.worker, send = engine.postMessage.bind(engine);
+  let cancelled, rejectReady = false, acceptedCancelledPatch = false;
+  engine.prependListener('message', message => {
+    if (message.requestId !== cancelled) return;
+    if (message.type === 'basic-file') acceptedCancelledPatch ||= message.file.callbackDiagnostics?.some(detail => detail.kind === 'cancelled');
+    if (message.type === 'basic-ready') rejectReady = true;
+  });
+  engine.postMessage = message => {
+    if (message.type === 'derive' && cancelled === undefined) {
+      cancelled = message.id;
+      send({ type: 'foreground', active: false });
+      send(message);
+      send({ type: 'cancel', id: cancelled });
+      send({ type: 'foreground', active: true });
+      return;
+    }
+    if (message.type === 'transfer-ack' && message.id === cancelled && rejectReady) {
+      send({ ...message, accepted: false });
+      return;
+    }
+    send(message);
+  };
+  await bounded(workspace.ready);
+  assert.ok(acceptedCancelledPatch);
+  assert.ok(rejectReady);
+  assert.equal(workspace.diagnostics.index.relationPasses, 2);
+  assert.equal(workspace.status, 'Index ready');
+  assert.equal(workspace.index.files.get(file.toString()).callbackDiagnostics, undefined);
 });
 
 test('startup migrates fixed-deadline derived cache without reparsing unchanged sources', async t => {
@@ -1993,17 +2123,30 @@ test('unchanged closes and watcher notifications reuse completed call analysis',
   adapter.fs.readFile = async () => Buffer.from(latest);
   await workspace.enqueue(file); await bounded(workspace.whenIdle());
   const revision = workspace.revision, indexed = workspace.index.files.get(file.toString());
+  const invalidations = [];
+  workspace.sourceChanged.event(kind => invalidations.push(kind));
   const messages = [], request = workspace.request;
   workspace.request = function (message) { messages.push(message); return request.call(this, message); };
   for (let i = 0; i < 3; i++) {
     closed.fire({ uri: file, isClosed: true });
     await bounded(workspace.whenIdle());
   }
-  changed.fire(file); await bounded(workspace.whenIdle());
+  changed.fire(file);
+  assert.equal(workspace.copilotSnapshotReady, false, 'a new analysis waits for disk verification');
+  assert.equal(workspace.copilotSnapshotCurrent, true, 'an existing analysis survives the pending check');
+  await bounded(workspace.whenIdle());
+  workspace.setForeground(false);
+  closed.fire({uri: file, isClosed: true});
+  workspace.setForeground(true); await bounded(workspace.whenIdle());
   assert.equal(messages.length, 0, 'unchanged source must not parse or derive again');
   assert.equal(workspace.revision, revision);
   assert.equal(workspace.index.files.get(file.toString()), indexed, 'retain derived callback results');
   assert.equal(workspace.status, 'Index ready');
+  assert.deepEqual(invalidations, [], 'unchanged disk notifications should retain AI results and MAP evidence');
+  adapter.fs.readFile = async () => Buffer.from('int replacement;');
+  changed.fire(file); await bounded(workspace.whenIdle());
+  assert.deepEqual(invalidations, ['file-change']);
+  assert.equal(workspace.sourceFiles.get(file.toString()).text, 'int replacement;');
 });
 
 test('edits, discarded unsaved edits and external disk changes update callers', async t => {
@@ -2623,10 +2766,93 @@ test('Rebuild replaces a missing session database and restores navigation', asyn
     t.after(() => rm(directory + '-moved', { recursive: true, force: true }));
   }
   assert.equal(workspace.search.usableForRebuild(), false);
+  workspace.refreshDiagnostics();
+  assert.equal(workspace.diagnostics.index.rebuildRequired, 'session-files');
+  assert.equal(workspace.diagnostics.index.detailedCurrent, false);
   await bounded(workspace.reindex());
   assert.notEqual(workspace.search.filename, before);
   assert.equal(workspace.index.findFunctions('lookup', 1)[0]?.name, 'lookup');
   assert.equal(workspace.status, 'Index ready');
+});
+
+for (const kind of ['worker', 'search', 'navigation']) test('Resume repairs a missing session store once: ' + kind,
+    { skip: process.platform === 'win32' }, async t => {
+  const file = uri('lookup.c'), sources = new Map([[file.toString(), 'void lookup(void){}']]);
+  const { workspace, changed } = fixture(t, [file], { sources });
+  await bounded(workspace.ready);
+  sources.set(file.toString(), 'void updated(void){}');
+  changed.fire(file); await bounded(workspace.whenIdle());
+  const directory = kind === 'search' ? path.dirname(workspace.search.filename)
+    : kind === 'worker' ? workspace.worker.directory : workspace.basicIndex.pages.directory;
+  await nodeFs.rename(directory, directory + '-moved');
+  t.after(() => rm(directory + '-moved', { recursive: true, force: true }));
+  const rebuilds = workspace.diagnostics.index.rebuildCount;
+  await bounded(Promise.all([workspace.resumeAnalysis(), workspace.resumeAnalysis()]));
+  assert.equal(workspace.diagnostics.index.rebuildCount, rebuilds + 1);
+  assert.equal(workspace.status, 'Index ready');
+  assert.equal(workspace.diagnostics.index.deferredUpdate, undefined);
+  assert.equal(workspace.index.findFunctions('updated', 1)[0]?.name, 'updated');
+});
+
+test('source failure after session store loss offers a rebuild and preserves the last source', { skip: process.platform === 'win32' }, async t => {
+  const file = uri('lookup.c'), sources = new Map([[file.toString(), 'void lookup(void){}']]);
+  const { workspace, changed } = fixture(t, [file], { sources });
+  await bounded(workspace.ready);
+  const directory = path.dirname(workspace.search.filename);
+  await nodeFs.rename(directory, directory + '-moved');
+  t.after(() => rm(directory + '-moved', { recursive: true, force: true }));
+  sources.set(file.toString(), 'void updated(void){}');
+  changed.fire(file); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.rebuildRequired, 'session-files');
+  assert.match(workspace.status, /temporary.*Rebuild Index/i);
+  assert.equal(workspace.sourceFiles.has(file.toString()), true);
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(workspace.index.findFunctions('updated', 1)[0]?.name, 'updated');
+  assert.equal(workspace.diagnostics.index.rebuildRequired, undefined);
+  assert.equal(workspace.status, 'Index ready');
+});
+
+test('losing one navigation page cannot turn a valid source into a source read failure', async t => {
+  const file = uri('paged.c'), sources = new Map([[file.toString(), '/*'+'x'.repeat(5000)+'*/ void before(void){}']]);
+  const {workspace, changed} = fixture(t,[file],{sources});
+  await bounded(workspace.ready);
+  const previous = workspace.sourceFiles.get(file.toString());
+  const pages = workspace.basicIndex.pages;
+  await nodeFs.unlink(pages.sourceFor(previous).file.filename);
+  sources.set(file.toString(), 'void after(void){}');
+  changed.fire(file); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.rebuildRequired, 'session-files');
+  assert.equal(workspace.diagnostics.index.failedSources, 0);
+  assert.equal(workspace.sourceFiles.get(file.toString()),previous);
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(workspace.index.findFunctions('after',1)[0]?.name,'after');
+  assert.equal(workspace.status,'Index ready');
+});
+
+test('Update now repairs lost pinned inputs after restore even if the worker folder still exists', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-lost-inputs-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const files = ['callee.h','caller.c','callee.c'].map(uri);
+  const sources = new Map([[files[0].toString(),'extern void run(void);'],
+    [files[1].toString(),'#include "callee.h"\nvoid task(void){run();}'],[files[2].toString(),'void run(void){}']]);
+  const seed = fixture(t,files,{storage,sources}).workspace;
+  await bounded(seed.ready); await seed.dispose();
+  const { workspace,changed } = fixture(t,files,{storage,sources});
+  await bounded(workspace.ready);
+  assert.equal(workspace.diagnostics.index.cache.restored,3);
+  sources.set(files[1].toString(),'#include "callee.h"\nvoid changed_task(void){run();}');
+  changed.fire(files[1]); await bounded(workspace.whenIdle());
+  const parent = workspace.worker.directory;
+  const snapshot = (await readdir(parent)).find(name=>name.startsWith('snapshot-'));
+  assert.ok(snapshot);
+  await nodeFs.rename(path.join(parent,snapshot),path.join(parent,'moved'));
+  assert.equal(workspace.worker.scratchMissing,false);
+  await bounded(workspace.resumeAnalysis());
+  assert.equal(workspace.status,'Index ready');
+  assert.equal(workspace.diagnostics.index.rebuildCount,1);
+  assert.equal(workspace.diagnostics.index.deferredUpdate,undefined);
+  assert.equal(workspace.index.findFunctions('changed_task',1)[0]?.name,'changed_task');
+  assert.equal(workspace.failures.size,0);
 });
 
 test('ordinary cache write failures stay visible until a successful retry', async t => {
@@ -2854,4 +3080,111 @@ test('status bar follows the live detailed pass and does not carry a phase into 
   assert.match(workspace.indexProgress, /^Indexing C sources/);
   workspace.activeAnalysis = undefined;
   workspace.indexWork = 0;
+});
+
+test('typing pauses shorter than half a second coalesce into one source update and save flushes the burst', async t => {
+  const file = uri('burst.c'), sources = new Map([[file.toString(), 'int v0;']]);
+  const { workspace, adapter, edited, saved, changed } = fixture(t, [file], { sources });
+  await workspace.ready;
+  let text = '', invalidations = 0;
+  const doc = { uri:file, isDirty:true, isClosed:false, getText:()=>text };
+  adapter.textDocuments = [doc];
+  workspace.sourceChanged.event(kind => { if (kind === 'editor-change') invalidations++; });
+  const before = workspace.diagnostics.index;
+  for (let n = 1; n <= 4; n++) {
+    text = 'int v' + n + ';';
+    edited.fire({ document:doc, contentChanges:[{}] });
+    if (n === 1) assert.equal(invalidations, 1, 'immediate invalidation on first edit');
+    await new Promise(r => setTimeout(r, 200));
+  }
+  assert.equal(workspace.diagnostics.index.sourceParses, before.sourceParses);
+  assert.equal(invalidations, 1);
+  const dispatched = deferred(), release = deferred();
+  const request = workspace.request.bind(workspace);
+  workspace.request = message => {
+    const result = request(message);
+    if (message.text !== text) return result;
+    dispatched.resolve();
+    return { ...result, promise: Promise.all([result.promise, release.promise]).then(([answer]) => answer) };
+  };
+  doc.isDirty = false;
+  saved.fire(doc); changed.fire(file);
+  assert.ok(workspace.isTyping(file), 'save must not allow a stale selection to replace the pending one');
+  await bounded(dispatched.promise);
+  assert.ok(workspace.isTyping(file), 'keep selection pending while the engine is parsing');
+  release.resolve();
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.isTyping(file), false);
+  assert.equal(workspace.diagnostics.index.sourceParses, before.sourceParses + 1);
+  assert.equal(workspace.diagnostics.index.relationPasses, before.relationPasses);
+  assert.equal(workspace.sourceFiles.get(file.toString()).text, text);
+  doc.isDirty = true;
+  edited.fire({ document:doc, contentChanges:[{}] });
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.isTyping(file), false, 'undo to identical text also releases selection');
+  assert.equal(workspace.diagnostics.index.sourceParses, before.sourceParses + 1);
+});
+
+test('callback context preparation runs in the engine, preserving pinned facts through a later edit and abort', async t => {
+  const file = uri('context.c'), sources = new Map([[file.toString(),
+    'void hit(void){} typedef void(*CB)(void); void run(CB cb){cb();} void start(void){run(hit);}']]);
+  const { workspace, changed } = fixture(t, [file], { sources });
+  await workspace.ready;
+  const original = [...workspace.sourceFiles.values()];
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const module = {exports:{}};
+  const source = buildSync({entryPoints:['src/copilot-context.ts'],bundle:true,write:false,platform:'node',format:'cjs'}).outputFiles[0].text;
+  runInNewContext(source, {module, require, setImmediate});
+  const {prepareCallbackContexts} = module.exports;
+  const local = await prepareCallbackContexts(original, () => true, new Set(original[0].references.filter(r=>r.name==='cb').map(r=>r.location.uri+':'+r.location.start+':'+r.location.end)));
+  const site = local.sites.find(s => s.expression.includes('cb'));
+  assert.ok(site);
+  const expected = local.context(site);
+  const projected = { ...site.call, id: 'projected', callKind: 'ai-candidate', name: 'other' };
+  workspace.sourceIndex.update({ ...original[0], references: [...original[0].references, projected] });
+  const pinned = [...workspace.sourceFiles.values()];
+  assert.ok(workspace.sourceIndex.hasCallbackHints(pinned[0]));
+  sources.set(file.toString(), 'int unrelated;'); changed.fire(file); await bounded(workspace.whenIdle());
+  for (const field of ['symbols','references']) {
+    assert.ok(Object.getOwnPropertyDescriptor(pinned[0], field).get);
+    Object.defineProperty(pinned[0], field, { get() { throw new Error('Host decoded ' + field); } });
+  }
+  const remote = await workspace.prepareEngineContexts(pinned, controller.signal, new Set([site.key]));
+  assert.ok(remote);
+  const engine = [...workspace.contextEngines.keys()][0];
+  assert.ok(engine);
+  const pong = once(engine, 'watchdog-pong');
+  engine.postMessage({type: 'watchdog-ping', sequence: 1});
+  await bounded(pong);
+  assert.ok(workspace.diagnostics.contextEngine?.rss > 0);
+  assert.ok(workspace.diagnostics.host.processRss > 0);
+  assert.deepEqual(Array.from(remote.sites, s => s.key), Array.from(local.sites, s => s.key));
+  assert.deepEqual(JSON.parse(JSON.stringify(await remote.context(site))), JSON.parse(JSON.stringify(expected)));
+  controller.abort();
+  await assert.rejects(remote.context(site), /closed|cancel/i);
+  await workspace.dispose();
+  assert.equal(workspace.diagnostics.contextEngine, undefined);
+});
+
+test('pending diagnostics count distinct sources under the busiest workspace folders and clear after update', async t=>{
+  const clock=idleClock();
+  const files=['build/copy/lab/a.c','build/copy/lib/b.c','product/ebsc/c.c','build/next/d.c','root.c'].map(uri);
+  const sources=new Map(files.map((file,i)=>[file.toString(),'int value'+i+';']));
+  const {workspace,changed}=fixture(t,files,{clock,sources});
+  await workspace.ready; await bounded(workspace.whenIdle());
+  for(const file of files){sources.set(file.toString(),sources.get(file.toString())+' ');changed.fire(file);}
+  await bounded(workspace.whenIdle());
+  const again=files[0];
+  sources.set(again.toString(),'int value0=42;');changed.fire(again);await bounded(workspace.whenIdle());
+  const pending=workspace.diagnostics.index.deferredUpdate;
+  assert.equal(pending.files,5);
+  assert.equal(pending.folders.length,3);
+  assert.equal(pending.folders[0].folder,'build/copy');
+  assert.equal(pending.folders[0].files,2);
+  assert.ok(pending.folders.every(row=>!row.folder.includes('review')&&!row.folder.endsWith('.c')));
+  await workspace.resumeAnalysis(); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.deferredUpdate,undefined);
+  sources.set(again.toString(),'int value0=7;');changed.fire(again);await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.deferredUpdate.folders[0].files,1);
 });

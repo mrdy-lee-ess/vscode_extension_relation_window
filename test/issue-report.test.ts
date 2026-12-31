@@ -21,6 +21,16 @@ test('large file rejections remain identifiable without including paths', () => 
   value.state.issues = ['secret/device.h: File exceeds the 8,000,000 character analysis limit'];
   assert.match(createIssueReport(value), /"file-size-limit": 1/);
 });
+test('shared host and distinct engine RSS samples stay separate from JS heap measurements', () => {
+  const value = input();
+  value.diagnostics.host = {...sample, processRss: 655 * 1048576};
+  value.diagnostics.analysisEngine = { at: now, rss: 722 * 1048576 };
+  value.diagnostics.contextEngine = { at: now, rss: 1038 * 1048576 };
+  const report = createIssueReport(value);
+  assert.match(report, /"sharedExtensionHost": \{[^}]*"processRssMiB": 655/);
+  assert.match(report, /"analysisEngine": \{[^}]*"processRssMiB": 722/);
+  assert.match(report, /"contextEngine": \{[^}]*"processRssMiB": 1038/);
+});
 test('report contains actionable version, state, counts and memory checkpoints', () => {
   const report = createIssueReport(input());
   for (const text of ['0.1.40', '1.105.0', 'wsl', '1820', '256', '1024', 'callbacks', 'memory-budget', 'syntax', 'worker-out-of-memory', 'sampleAgeSeconds', 'Reproduction steps']) assert.ok(report.includes(text), text);
@@ -63,6 +73,8 @@ test('report projects allowed fields instead of leaking source, paths, symbols o
   value.state.context = { text: 'SECRET_SOURCE', path: 'SECRET_PATH' } as any;
   (value.scopes[0] as any).patterns = ['SECRET_INCLUDE'];
   value.state.issues.push('SECRET_UNKNOWN_ERROR');
+  value.diagnostics.build = { state: 'partial', selected: true, label: 'SECRET_BUILD_LABEL',
+    reason: 'SECRET_BUILD_EXPRESSION', candidates: 2, resolved: 0, unresolved: 0, usable: 0 };
   value.state.callbackDiagnostics = [{kind:'mutation',stage:'propagation',message:'Callback mutation limit',
     elapsedMs:1,scopeElapsedMs:1,evaluations:1,scopeEvaluations:1,
     storage:{operation:'write',retained:256,omitted:'SECRET_STORAGE',sample:['SECRET_RETAINED']},
@@ -70,6 +82,8 @@ test('report projects allowed fields instead of leaking source, paths, symbols o
       location:{uri:'file:///SECRET_PATH',start:0,end:1,line:0,column:0,endLine:0,endColumn:1}}]}];
   const report = createIssueReport(value);
   assert.doesNotMatch(report, /secret|SECRET/);
+  const data = JSON.parse(report.split('```json\n')[1].split('\n```')[0]);
+  assert.deepEqual(data.build, { state: 'partial', selected: true, usableCommands: 0 });
   assert.match(report, /other/);
   value.state.status = 'Index error: SECRET_EXCEPTION';
   assert.doesNotMatch(createIssueReport(value), /SECRET/);
@@ -126,11 +140,14 @@ test('report includes bounded rebuild reasons without source details or arbitrar
   const value = input();
   (value.diagnostics as any).index = { sessionStartedAt: now - 10000, rebuildCount: 12, sourceParses: 20, relationPasses: 3,
     lastSourceEvent: { at: now - 1000, kind: 'editor-close', uri: 'SECRET_SOURCE' },
+    rebuildRequired:'session-files', deferredUpdate: { at:now, files:5, folders:[{folder:'SECRET_DIR',files:5}] },
     rebuilds: Array.from({ length: 12 }, (_, i) => ({ number: i + 1, at: now - 2000, finishedAt: now - 1000,
       reason: i === 11 ? 'configuration' : 'SECRET_REASON', settings: ['include', 'SECRET_PATTERN'], outcome: 'completed', rawError: 'SECRET_ERROR' })) };
   const report = createIssueReport(value), data = JSON.parse(report.split('```json\n')[1].split('\n```')[0]);
   assert.ok(data.index, 'report must include rebuild diagnostics');
   assert.equal(data.index.rebuildCount, 12);
+  assert.equal(data.index.rebuildRequired, 'session-files');
+  assert.equal(data.index.pendingFiles, 5);
   assert.equal(data.index.rebuilds.length, 5);
   assert.equal(data.index.rebuilds.at(-1).reason, 'configuration');
   assert.deepEqual(data.index.rebuilds.at(-1).settings, ['include']);

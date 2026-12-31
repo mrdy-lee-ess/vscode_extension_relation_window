@@ -6,7 +6,7 @@ export const heartbeatTimeoutMs = 30_000;
 const workTimeoutMs = 180_000;
 const cancellationTimeoutMs = 30_000;
 
-export type WatchdogPong = { type: 'watchdog-pong'; sequence: number };
+export type WatchdogPong = { type: 'watchdog-pong'; sequence: number; rss: number };
 export interface EngineFailure {
   type?: never;
   error: string;

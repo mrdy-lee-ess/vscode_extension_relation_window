@@ -16,12 +16,22 @@ class Rows {
   reset() { this.length = 0; this.pages.length = 0; }
 }
 
-// The first ID fits directly in the slot as a negative number. For multiple
-// IDs use a linked list in insertion order. Keep a hash index only for long
-// lists, where the cost of repeatedly searching a linear list dominates.
+// Keep 64 inline memberships per list. Wide target lists often have the
+// same insertion order across thousands of assignments. Each head owns a
+// cursor into an append-only sequence and can only see its accepted prefix.
+const inlineCount = 64;
+interface Tail {
+  ids: number[];
+  positions: Map<number, number>;
+  forks?: Map<string, Tail>;
+}
+interface Prefix { first: Set<number>; tail: Tail }
+interface Cursor extends Prefix { length: number }
+
 export class CallbackLinks {
   private readonly links = new Rows(2);
-  private readonly wide = new Map<number, { ids: Set<number>; last: number }>();
+  private readonly wide = new Map<number, Cursor>();
+  private readonly prefixes = new Map<string, Prefix>();
   private extra = 0;
   constructor(private readonly allowance = Infinity) {}
 
@@ -29,6 +39,47 @@ export class CallbackLinks {
     const row = this.links.add();
     this.links.set(row, 0, id);
     return row;
+  }
+
+  private promote(head: number) {
+    const ids: number[] = [];
+    this.each(head, id => ids.push(id));
+    // Edges have no target budget and do not need a shared prefix table.
+    const key = this.allowance === Infinity ? undefined : ids.join(',');
+    let prefix = key === undefined ? undefined : this.prefixes.get(key);
+    if (!prefix) {
+      if (this.extra === this.allowance) return;
+      prefix = { first: new Set(ids), tail: { ids: [], positions: new Map() } };
+      if (key !== undefined) this.prefixes.set(key, prefix);
+    }
+    return { ...prefix, length: 0 };
+  }
+
+  private append(head: number, cursor: Cursor, id: number) {
+    let { tail, length } = cursor;
+    if (cursor.first.has(id) || (tail.positions.get(id) ?? Infinity) < length) return 0;
+    if (length < tail.ids.length && tail.ids[length] !== id) {
+      // A different order must not leak IDs into a sibling list. Charge
+      // the copied entries too, and never publish a partially accepted fork.
+      const key = length + ':' + id;
+      let fork = tail.forks?.get(key);
+      if (!fork) {
+        if (this.extra + length + 1 > this.allowance) return;
+        const ids = tail.ids.slice(0, length);
+        fork = { ids, positions: new Map(ids.map((value, i) => [value, i])) };
+        (tail.forks ??= new Map()).set(key, fork);
+        this.extra += length;
+      }
+      cursor.tail = tail = fork;
+    }
+    if (length === tail.ids.length) {
+      if (this.extra === this.allowance) return;
+      this.extra++;
+      tail.positions.set(id, length);
+      tail.ids.push(id);
+    }
+    cursor.length++;
+    return head;
   }
 
   // Return the new head on success, zero on duplicate, undefined on budget exhaustion.
@@ -40,17 +91,8 @@ export class CallbackLinks {
       this.links.set(first, 1, this.link(id));
       return first;
     }
-    const set = this.wide.get(head);
-    if (set) {
-      if (set.ids.has(id)) return 0;
-      if (this.extra === this.allowance) return;
-      this.extra++;
-      set.ids.add(id);
-      const next = this.link(id);
-      this.links.set(set.last, 1, next);
-      set.last = next;
-      return head;
-    }
+    const cursor = this.wide.get(head);
+    if (cursor) return this.append(head, cursor, id);
     let last = head, size = 1;
     for (;;) {
       if (this.links.get(last, 0) === id) return 0;
@@ -59,28 +101,26 @@ export class CallbackLinks {
       last = next;
       size++;
     }
-    if (size >= 64) {
-      if (this.extra === this.allowance) return;
-      this.extra++;
+    if (size === inlineCount) {
+      const promoted = this.promote(head);
+      const added = promoted && this.append(head, promoted, id);
+      if (promoted && added) this.wide.set(head, promoted);
+      return added;
     }
-    // When promoting a list, finish the old chain as well. A visitor can
-    // add more IDs while iterating and must see them in the same pass.
-    const next = this.link(id);
-    this.links.set(last, 1, next);
-    if (size === 127) {
-      const entries = new Set<number>();
-      this.each(head, value => entries.add(value));
-      this.wide.set(head, { ids: entries, last: next });
-    }
+    this.links.set(last, 1, this.link(id));
     return head;
   }
 
+  cursor(head: number) { return this.wide.get(head); }
   each(head: number, visit: (id: number) => void) {
     if (head < 0) { visit(-head); return; }
     if (!head) return;
     for (let row = head; row; row = this.links.get(row, 1)) visit(this.links.get(row, 0));
+    // A visitor can promote or fork this very list during iteration.
+    const cursor = this.wide.get(head);
+    if (cursor) for (let i = 0; i < cursor.length; i++) visit(cursor.tail.ids[i]);
   }
-  clear() { this.wide.clear(); this.links.reset(); this.extra = 0; }
+  clear() { this.wide.clear(); this.prefixes.clear(); this.links.reset(); this.extra = 0; }
 }
 
 export class CallbackSlots {
@@ -182,7 +222,21 @@ export class CallbackFields {
 export class CallbackStack {
   private pages: Uint32Array[] = [];
   private length = 0;
-  push(slot: number, target: number) {
+  private runs = new Map<number, { cursor: Cursor; first: number; end: number }>();
+  push(slot: number, target: number, cursor?: Cursor) {
+    // Copying a wide value to a consumer emits consecutive pushes. Store
+    // the range in the shared tail, retaining ordinary pairs for sparse work.
+    if (cursor && cursor.length > 1 && this.length) {
+      const i = this.length - 1, page = this.pages[i >>> shift], offset = 2 * (i & mask);
+      if (page[offset] === slot) {
+        const run = this.runs.get(i);
+        if (run && run.end === cursor.length - 1 && run.cursor === cursor) { run.end++; return; }
+        if (!run && page[offset + 1] === cursor.tail.ids[cursor.length - 2]) {
+          this.runs.set(i, { cursor, first: cursor.length - 2, end: cursor.length });
+          return;
+        }
+      }
+    }
     const i = this.length++, page = this.pages[i >>> shift] ??= new Uint32Array(2 * block);
     const offset = 2 * (i & mask);
     page[offset] = slot;
@@ -190,9 +244,15 @@ export class CallbackStack {
   }
   pop(visit: (slot: number, target: number) => void) {
     if (!this.length) return false;
-    const i = --this.length, page = this.pages[i >>> shift], offset = 2 * (i & mask);
-    visit(page[offset], page[offset + 1]);
+    const i = this.length - 1, page = this.pages[i >>> shift], offset = 2 * (i & mask);
+    const run = this.runs.get(i);
+    const target = run ? run.cursor.tail.ids[--run.end] : page[offset + 1];
+    if (!run || run.first === run.end) {
+      if (run) this.runs.delete(i);
+      this.length--;
+    }
+    visit(page[offset], target);
     return true;
   }
-  clear() { this.pages.length = 0; this.length = 0; }
+  clear() { this.runs.clear(); this.pages.length = 0; this.length = 0; }
 }

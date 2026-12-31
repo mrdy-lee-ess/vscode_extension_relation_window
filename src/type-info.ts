@@ -1,6 +1,24 @@
 import { Node } from 'web-tree-sitter';
 import { CType, Location, TypedExpression, locationKey } from './model';
 
+// The C grammar accepts "namespace name { ... }" as a function definition
+// without a parameter list. A real C function returning a typedef named
+// namespace has a function declarator and must still be indexed.
+export function isNamespaceBlock(node: Node) {
+  const declaration = node.childForFieldName('declarator');
+  if (!declaration) return false;
+  // Visibility attributes can be parsed as the function and the actual
+  // namespace name as an error. A preceding macro can also become the type.
+  if (declaration.type === 'identifier') {
+    const previous = declaration.previousNamedSibling;
+    return node.childForFieldName('type')?.text === 'namespace' ||
+      (previous?.type === 'ERROR' && previous.text === 'namespace') ||
+      (declaration.text === 'namespace' && declaration.nextNamedSibling?.type === 'ERROR');
+  }
+  return node.hasError && node.childForFieldName('type')?.text === 'namespace' &&
+    declaration.previousNamedSibling?.type === 'ERROR';
+}
+
 export function declarator(node: Node): { name?: Node; functionLike: boolean; pointer: boolean } {
   const chain: Node[] = [];
   let current: Node | null = node;

@@ -56,7 +56,7 @@ export type RelationTransfer = { requestId: number; buildEpoch?: BuildEpoch } & 
   { type: 'basic-ready' } |
   { type: 'derived-file' | 'build-file'; file: FileAnalysis; stamp: number }
 );
-export type RelationResult = { stale: boolean; buildCacheFailed?: boolean; discarded?: boolean; cancelled?: boolean; buildVersions?: [string, number][]; buildEpoch?: BuildEpoch };
+export type RelationResult = { stale: boolean; sessionFilesMissing?: boolean; buildCacheFailed?: boolean; discarded?: boolean; cancelled?: boolean; buildVersions?: [string, number][]; buildEpoch?: BuildEpoch };
 let transferAck: { id: number; resolve: (accepted: boolean) => void } | undefined;
 async function transfer(message: RelationTransfer) {
   // Wait until the host has consumed this file before serializing the next one.
@@ -355,6 +355,9 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
     }
     if (request.type === 'remove') { remove(request.uri); report(request.deferred); return; }
     let cleanup: (() => void) | undefined;
+    const deriveCancellation = request.type === 'derive' && request.cancellation
+      ? new Int32Array(request.cancellation) : undefined;
+    const deriveCancelled = () => !!deriveCancellation && Atomics.load(deriveCancellation, 0) !== 0;
     try {
       const parser = await analyzer;
       if (request.type === 'reset') { await archive.clear(); buildActive = false; raw.clear(); restored.clear(); savedVersions.clear(); derivedSnapshot = undefined; basicIncremental.clear(); incremental.clear(); buildAnalysis.clear(); buildIncremental.clear(); referenceStore?.clear(); parser.reset(); diagnostics = freshDiagnostics(); report(true); return; }
@@ -528,8 +531,6 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           send({ id: request.id, result: { stale: false, discarded: true } });
           phase('idle');
         };
-        const cancellation = request.cancellation && new Int32Array(request.cancellation);
-        const isCancelled = () => !!cancellation && Atomics.load(cancellation, 0) !== 0;
         diagnostics.callbacks = undefined;
         const control = {
           // Whole-project diagnostic tables can export hundreds of exact slots.
@@ -539,7 +540,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           now: () => performance.now() - pausedMs,
           shouldCancel: () => {
             waitForForeground();
-            return isCancelled();
+            return deriveCancelled();
           },
           onProgress: (progress: NonNullable<WorkerDiagnostics['callbacks']>) => {
             if (referenceStore?.compactCallbackScratch && progress.stage === 'registrations' && diagnostics.callbacks?.stage !== 'registrations')
@@ -560,7 +561,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         }
         callbacks = request.analyzeCallbacks !== false;
         const cancelRestore = () => {
-          send({ id: request.id, result: { stale: false, cancelled: true, files: [] } });
+          send({ id: request.id, result: { stale: false, cancelled: true, buildEpoch: request.buildEpoch } });
           phase('idle');
         };
         const [single] = raw.values();
@@ -684,8 +685,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           }
           else buildFiles = derive(prepared, buildIncremental, budget);
           if (!control.shouldCancel() && !memoryPressure()) {
-            const saved = await buildAnalysis.save(prepared, buildFiles, workCheckpoint, isCancelled);
-            buildCacheFailed = saved?.saved === false && !isCancelled();
+            const saved = await buildAnalysis.save(prepared, buildFiles, workCheckpoint, deriveCancelled);
+            buildCacheFailed = saved?.saved === false && !deriveCancelled();
           }
         }
         let derived = privateResult ? [privateResult] : basic && (buildFiles?.length || request.buildPending) ? basic : derive(files, incremental);
@@ -759,11 +760,23 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
     } catch (error) {
       if (diagnostics.phase === 'idle') report(true);
       else phase('idle');
-      if (request.type !== 'reset') send({ id: request.id, error: String(error) });
+      // The parent directory can survive deletion of an individual pinned
+      // snapshot. Only classify missing engine-owned files as session loss.
+      const failure = error as NodeJS.ErrnoException;
+      if (request.type === 'derive' && scratch && failure?.code === 'ENOENT' && failure.path?.startsWith(scratch + path.sep)) {
+        send({ id: request.id, result: { stale: false, sessionFilesMissing: true, buildEpoch: request.buildEpoch } });
+      } else if (request.type !== 'reset') send({ id: request.id, error: String(error) });
     } finally {
       // Keep raw pages and the accepted snapshot for cache-save. Do not pin
       // the previous graphs while the next source edit is being parsed.
       cleanup?.();
+      if (deriveCancelled()) {
+        // A cancelled pass can publish partial facts for navigation. Discard
+        // its reusable components even if the host rejects an early transfer.
+        basicIncremental.clear();
+        incremental.clear();
+        buildIncremental.clear();
+      }
     }
   });
 });

@@ -1,4 +1,4 @@
-import type { Diagnostics, MemorySample, RebuildRecord } from './diagnostics';
+import type { Diagnostics, EngineMemory, MemorySample, RebuildRecord } from './diagnostics';
 import { analysisPhases, copilotWaitMessages } from './diagnostics';
 import type { ViewState } from './view-state';
 
@@ -53,13 +53,15 @@ export function createIssueReport(input: IssueReportInput): string {
   const worker = diagnostics.worker;
   const index = diagnostics.index;
   const age = (at: number) => number(Math.max(0, Math.round((now - at) / 1000)));
+  const rss = (value?: number) => value === undefined ? undefined : number(Math.round(value / 104857.6) / 10);
+  const engineMemory = (sample?: EngineMemory) => sample && { sampleAgeSeconds: age(sample.at), processRssMiB: rss(sample.rss) };
   // Explicitly project fields: state and diagnostics contain source identifiers and raw errors.
   const summary = {
     reportSchema: 1, capturedAt: new Date(now).toISOString(),
     extensionVersion: version(input.version), vscodeVersion: version(input.vscodeVersion),
     platform: choice(input.platform, ['win32', 'darwin', 'linux']), arch: choice(input.arch, ['x64', 'arm64', 'ia32', 'arm']),
     remote: choice(input.remoteName ?? 'local', ['local', 'wsl', 'ssh-remote', 'dev-container', 'attached-container', 'codespaces']),
-    status: statusKind(state.status), indexedFiles: number(state.fileCount),
+    status: statusKind(state.status), indexedFiles: number(index?.indexedFiles ?? state.fileCount),
     view: {
       mode: choice(state.mode, ['references', 'callers', 'callees', 'both']), depth: number(state.depth),
       pinned: !!state.locked, skipInactive: !!state.skipInactive, includeFunctionArguments: !!state.includeFunctionArguments,
@@ -73,6 +75,10 @@ export function createIssueReport(input: IssueReportInput): string {
       excludePatternCount: scopes.reduce((n, s) => n + s.exclude, 0), macroPatternCount: scopes.reduce((n, s) => n + s.macroPatterns, 0),
       macroFolderModes: Object.fromEntries(['all', 'selected', 'none'].map(mode => [mode, scopes.filter(s => s.macroMode === mode).length])) },
     noticeCount: state.issues.length, notices,
+    build: diagnostics.build ? {
+      state: choice(diagnostics.build.state, ['discovering', 'ready', 'partial', 'error']),
+      selected: !!diagnostics.build.selected, usableCommands: number(diagnostics.build.usable)
+    } : null,
     callbackLimits: (state.callbackDiagnostics ?? []).slice(0, 64).map(detail => ({
       kind: choice(detail.kind, ['memory', 'time', 'work', 'mutation', 'loop', 'array', 'propagation', 'cancelled']),
       stage: choice(detail.stage, ['setup', 'initializers', 'propagation', 'registrations']), located: !!detail.location,
@@ -80,13 +86,16 @@ export function createIssueReport(input: IssueReportInput): string {
       evaluations: number(detail.evaluations), scopeEvaluations: number(detail.scopeEvaluations), slots: number(detail.slots)
     })),
     localAnalysis: index?.callbackAnalysis ? {
-      paused: index.callbackAnalysis.paused, running: index.callbackAnalysis.running,
+      paused: index.callbackAnalysis.paused, running: index.callbackAnalysis.running, interrupted: !!index.callbackAnalysis.interrupted,
+      pauseReason: index.callbackAnalysis.pauseReason ?? null,
       macroFiles: number(index.callbackAnalysis.macroFiles), callbackFiles: number(index.callbackAnalysis.callbackFiles),
+      callbackTargetStorageLimit: number(index.callbackAnalysis.callbackTargetStorageLimit),
       stage: choice(index.callbackAnalysis.progress?.stage ?? '', ['setup', 'initializers', 'propagation', 'registrations']),
-      outcome: choice(index.callbackAnalysis.progress?.outcome ?? '', ['completed', 'memory', 'work', 'cancelled', 'limited']),
+      outcome: choice(index.callbackAnalysis.progress?.outcome ?? '', ['completed', 'time', 'memory', 'work', 'cancelled', 'limited']),
       elapsedMs: number(index.callbackAnalysis.progress?.elapsedMs),
       scopeElapsedMs: number(index.callbackAnalysis.progress?.scopeElapsedMs),
       scopeEvaluations: number(index.callbackAnalysis.progress?.scopeEvaluations),
+      evaluations: number(index.callbackAnalysis.progress?.evaluations),
       round: number(index.callbackAnalysis.progress?.round), functionsDone: number(index.callbackAnalysis.progress?.functionsDone),
       functionsTotal: number(index.callbackAnalysis.progress?.functionsTotal)
     } : null,
@@ -102,6 +111,8 @@ export function createIssueReport(input: IssueReportInput): string {
     index: index ? {
       sessionAgeSeconds: age(index.sessionStartedAt), rebuildCount: number(index.rebuildCount),
       sourceParses: number(index.sourceParses), relationPasses: number(index.relationPasses),
+      rebuildRequired: index.rebuildRequired ? choice(index.rebuildRequired, ['session-files', 'cache', 'engine']) : null,
+      pendingFiles: number(index.deferredUpdate?.files ?? 0), failedSources: number(index.failedSources ?? 0),
       lastSourceEvent: index.lastSourceEvent ? { ageSeconds: age(index.lastSourceEvent.at),
         kind: choice(index.lastSourceEvent.kind, ['editor-change', 'editor-save', 'editor-close', 'file-create', 'file-change', 'file-delete']) } : null,
       rebuilds: index.rebuilds.slice(-5).map(record => ({ number: number(record.number), ageSeconds: age(record.at),
@@ -122,7 +133,9 @@ export function createIssueReport(input: IssueReportInput): string {
       })),
       firstLimit: worker.firstLimit ? { phase: choice(worker.firstLimit.phase, phases), ...memory(worker.firstLimit.sample) } : null
     } : 'unavailable',
-    sharedExtensionHost: memory(diagnostics.host)
+    sharedExtensionHost: { ...memory(diagnostics.host), processRssMiB: rss(diagnostics.host.processRss) },
+    analysisEngine: engineMemory(diagnostics.analysisEngine),
+    contextEngine: engineMemory(diagnostics.contextEngine)
   };
   return `# Dynsight problem report
 

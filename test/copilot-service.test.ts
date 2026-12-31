@@ -395,6 +395,103 @@ test('enabling Copilot automatically processes all sites and startup, save and r
   await h.commands.get('dynsight.selectCopilotModel')!();await settle();
   assert.equal(h.calls.length,8);assert.equal(h.config.get('copilotInclude') instanceof Array,true);
 });
+test('repeated settled notifications keep the current automatic AI snapshot without a second preparation', async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.config.set('copilotCallbacks', true); h.config.set('copilotModel', 'model-a');
+  let preparations = 0;
+  Object.assign(h.workspace, { prepareEngineContexts() { preparations++; } });
+  await h.start().ready;
+  assert.equal(preparations, 1);
+  h.workspace.settled.fire(); await settle();
+  assert.equal(preparations, 1);
+  h.workspace.sourceChanged.fire('configuration'); h.workspace.settled.fire(); await settle();
+  assert.equal(preparations, 2, 'a configuration change is an invalidation even at the same generation');
+});
+
+for (const changed of [true, false]) test(`settled during a provider request rechecks only a new detail snapshot (changed=${changed})`, async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.config.set('copilotCallbacks', true); h.config.set('copilotModel', 'model-a');
+  let preparations = 0;
+  Object.assign(h.workspace, { prepareEngineContexts() { preparations++; } });
+  const held = h.holdNext('model-a'), api = h.start();
+  await held.started;
+  if (changed) {
+    const generation = h.workspace.generation;
+    h.addFile('file:///example.c', 'struct Ops{void(*cb_complete)(void);};void run(struct Ops*p){p->cb_complete();p->cb_complete();}');
+    h.workspace.generation = generation;
+  }
+  h.workspace.settled.fire();
+  if (changed) await settle(); // The scheduled check has fired while the first snapshot is still running.
+  held.release(); await api.ready;
+  if (changed) await until(() => h.workspace.copilotDiagnostics.state === 'ready' && h.workspace.copilotDiagnostics.completed === 2);
+  else await settle();
+  assert.equal(preparations, changed ? 2 : 1);
+  assert.equal(h.workspace.copilotDiagnostics.completed, changed ? 2 : 1);
+  assert.equal(h.workspace.copilotDiagnostics.state, 'ready');
+});
+
+test('a new detail snapshot arriving during a manual callback request still triggers automatic analysis', async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.config.set('copilotCallbacks', true); h.config.set('copilotModel', 'model-a');
+  const api = h.start(); await api.ready;
+  const held = h.holdNext('model-a');
+  const pending = api.actions.analyze(firstSite(h), true);
+  await held.started;
+  const generation = h.workspace.generation;
+  h.addFile('file:///example.c', 'struct Ops{void(*cb_complete)(void);};void run(struct Ops*p){p->cb_complete();p->cb_complete();}');
+  h.workspace.generation = generation;
+  h.workspace.settled.fire(); await settle();
+  held.release();
+  await assert.rejects(pending, /changed/);
+  await until(() => h.workspace.copilotDiagnostics.state === 'ready' && h.workspace.copilotDiagnostics.completed === 2);
+  assert.equal(h.workspace.copilotDiagnostics.state, 'ready');
+  assert.equal(h.workspace.copilotDiagnostics.completed, 2);
+});
+
+for (const inFlight of [true, false]) test(`a complete local target supersedes an earlier AI candidate (in-flight=${inFlight})`, async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.config.set('copilotCallbacks', true); h.config.set('copilotModel', 'model-a');
+  h.addFile('file:///targets.c', 'struct Ops{void(*cb_complete)(void);};void old(void){}void resolved(void){}struct Ops config={.cb_complete=old};');
+  h.setReply(prompt => {
+    const context = JSON.parse(prompt.split('CONTEXT_JSON\n')[1]);
+    const target = context.targets.find((item: any) => item.name === 'old');
+    return JSON.stringify({status:'candidates', candidates:[{targetId:target.id, evidenceIds:target.evidenceIds, reason:'Registration'}]});
+  });
+  const held = h.holdNext('model-a'), api = h.start();
+  await held.started;
+  if (!inFlight) { held.release(); await api.ready; }
+  const index = h.workspace.index, file = index.files.get('file:///example.c')!;
+  const target = index.symbols().find(item => item.name === 'resolved')!;
+  const hasAI = () => index.files.get(file.uri)!.references.some(ref => ref.callKind === 'ai-candidate');
+  assert.equal(hasAI(), !inFlight);
+  index.update({...file, references: file.references.filter(ref => ref.callKind !== 'ai-candidate').map(ref =>
+    ref.kind !== 'call' ? ref : {...ref, targetId:target.id, indirect:false, callKind:'inferred',
+      inference:{expression:'p->cb_complete', incomplete:false, reasons:[], evidence:[]}})});
+  let stalePublications = 0;
+  h.workspace.changed.event(() => { if (hasAI()) stalePublications++; });
+  h.workspace.settled.fire();
+  if (inFlight) { held.release(); await api.ready; }
+  await until(() => h.workspace.copilotDiagnostics.state === 'ready' && h.workspace.copilotDiagnostics.total === 0);
+  assert.equal(h.calls.length, 1);
+  assert.equal(stalePublications, 0);
+  assert.equal(hasAI(), false);
+  assert.ok(index.files.get(file.uri)!.references.some(ref => ref.targetId === target.id));
+});
+
+for (const automatic of [true, false]) test(`a pending disk comparison does not discard an in-flight AI response (automatic=${automatic})`, async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.config.set('copilotCallbacks', true); h.config.set('copilotModel', 'model-a');
+  const held = h.holdNext('model-a');
+  const work = automatic ? h.start().ready : (await h.startPaused()).actions.analyze(firstSite(h), true);
+  await held.started;
+  Object.assign(h.workspace, {copilotSnapshotReady: false, copilotSnapshotCurrent: true});
+  held.release(); await work;
+  Object.assign(h.workspace, {copilotSnapshotReady: true});
+  h.workspace.settled.fire(); await settle();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.workspace.copilotDiagnostics.state, 'ready');
+});
+
 test('enabled startup uses the configured model and continues beyond five requests',async t=>{
   const h=await harness(false,undefined,8);t.after(h.dispose);h.config.set('copilotCallbacks',true);h.config.set('copilotModel','model-a');
   const held=h.holdNext('model-a'),api=h.start();await until(()=>h.calls.length===1);await held.started;
@@ -616,4 +713,43 @@ test('permission errors and unavailable chosen models never fall back or retry',
   const api=await h.startPaused();await assert.rejects(api.actions.analyze(firstSite(h),true));
   assert.equal(h.calls.length,1);await settle();assert.equal(h.calls.length,1);
   h.available(['model-b']);await assert.rejects(api.actions.analyze(firstSite(h),true));assert.equal(h.calls.length,1);
+});
+
+test('Stop during manual model discovery prevents a late provider request', async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.config.set('copilotCallbacks', true); h.config.set('copilotModel', 'model-a');
+  const api = await h.startPaused(), held = h.holdNext('model-a', 'discovery');
+  t.after(held.release);
+  const pending = api.actions.analyze(firstSite(h), true);
+  await held.started;
+  api.actions.cancel();
+  held.release();
+  await assert.rejects(pending);
+  assert.equal(h.workspace.copilotDiagnostics.state, 'stopped');
+  assert.equal(h.calls.length, 0);
+});
+
+test('a failed manual callback engine preparation clears the analyzing state without a provider request', async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.config.set('copilotCallbacks', true); h.config.set('copilotModel', 'model-a');
+  const api = await h.startPaused();
+  Object.assign(h.workspace, { prepareEngineContexts: async () => { throw new Error('Callback engine unavailable'); } });
+  await assert.rejects(api.actions.analyze(firstSite(h), true), /engine unavailable/);
+  assert.equal(h.workspace.copilotDiagnostics.state, 'request-failed');
+  assert.equal(h.calls.length, 0);
+});
+
+test('manual function search does not materialize the project callback context', async t => {
+  const h = await harness(); t.after(h.dispose);
+  h.addFile('file:///unrelated.c', Array.from({length: 50}, (_, i) => 'void other' + i + '(void){}').join('\n'));
+  const api = await h.startPaused(), action = firstSite(h);
+  const other = h.workspace.index.files.get('file:///unrelated.c')!;
+  const index = h.workspace.index, hasHints = index.hasCallbackHints.bind(index);
+  index.hasCallbackHints = file => file === other || hasHints(file);
+  Object.defineProperty(other, 'references', { get() { throw new Error('decoded unrelated references'); } });
+  const owner = index.files.get('file:///example.c')!, references = owner.references;
+  let reads = 0;
+  Object.defineProperty(owner, 'references', { get() { reads++; return references; } });
+  assert.equal((await api.actions.search(action, 'other')).length, 50);
+  assert.equal(reads, 1, 'decode the source references only once per search');
 });

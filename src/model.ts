@@ -125,7 +125,7 @@ export interface FileAnalysis {
   pendingSignatures?: { skipInactive: boolean };
   splitStatements?: {start: number; end: number}[];
   inactive?: { start: number; end: number }[];
-  directives?: { start: number; end: number }[];
+  directives?: { start: number; end: number; separator?: true }[];
   guard?: { name: string; condition: string; end?: number };
   projectScoped?: boolean;
   expandMacros?: boolean;

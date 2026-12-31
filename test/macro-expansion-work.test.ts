@@ -545,3 +545,99 @@ test('macro expansion identifies the exhausted token budget independently of nes
   nested.expand([token],32);
   assert.deepEqual([...nested.issues],['Macro expansion limit: 32 nested expansions']);
 });
+
+test('large initializer pages preserve the last callback, nested arguments and correlated definitions', async () => {
+  const { AnalysisWorkBudget } = await import('../src/analysis-budget');
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const text = [
+    'typedef void (*CB)(void); void first(void); void last(void); void other(void);',
+    '#define ROW ' + '0,'.repeat(48) + '0',
+    '#define SECOND(x,y) y',
+    '#if FEATURE', '#define START first', '#define FINISH last',
+    '#else', '#define START other', '#define FINISH other', '#endif',
+    'CB table[] = { START, ' + 'ROW, '.repeat(1100) + 'SECOND(first, FINISH) };'
+  ].join('\n');
+  const raw = parser.analyze('file:///large-table.h', text);
+  const [file] = parser.expand([raw], undefined, true, { workBudget: new AnalysisWorkBudget(undefined, true) });
+  assert.deepEqual(file.issues.filter(issue => /limit|budget|syntax/.test(issue)), []);
+  const value = file.initializers![0].value;
+  assert.equal(value.kind, 'choice');
+  const pairs = value.values.map(row => {
+    assert.equal(row.kind, 'initializer');
+    const names = row.entries.flatMap(({ value }) => value.kind === 'name' ? [value.name] : []);
+    assert.equal(row.entries.at(-1)!.value.location.start, text.lastIndexOf('FINISH'));
+    return names;
+  });
+  assert.deepEqual(pairs.sort(), [['first', 'last'], ['other', 'other']]);
+});
+
+test('aggregate initializer work accounts for emitted text and repeated branch prefixes', async () => {
+  const { MacroExpander } = await import('../src/macro-expansion');
+  const { tokenizeC, locationIn } = await import('../src/c-tokens');
+  const uri = 'file:///huge.h', location = locationIn('ROW', uri)(0, 3);
+  for (const branches of [false, true]) {
+    const body = branches ? '0,'.repeat(48) + '0' : '"' + 'a'.repeat(10_000) + '"';
+    const source = '{' + 'ROW,'.repeat(1100) + (branches ? 'B1,B2,B3,B4,B5,B6' : '0') + '}';
+    const row = { name: 'ROW', body, location, conditions: [] };
+    const expander = new MacroExpander(name => name === 'ROW' ? [{ macro: row, branches: [] }] :
+      [true, false].map(value => ({ macro: { ...row, name, body: value ? '1' : '0' },
+        branches: [{ key: name, condition: name, value }] })), undefined, undefined, undefined, 'table', 64);
+    const [result] = expander.expandInitializer(tokenizeC(source, locationIn(source, uri)));
+    assert.ok([...expander.issues].some(issue => /limit/.test(issue)));
+    assert.equal(result.changed, false);
+  }
+});
+
+test('a compound literal at a macro group boundary remains in value position', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const headers = ['a', 'b'].map(k => parser.analyze('file:///' + k + '/choice.h', '#define VALUE() &(struct S){ .x = next_' + k + ' }'));
+  const padding = Array.from({length:33}, (_, n) => '#define PAD' + n + ' 0').join('\n');
+  const raw = parser.analyze('file:///table.c', '#include <choice.h>\n' + padding +
+    '\ntypedef void (*CB)(void); void next_a(void); void next_b(void); struct S { CB x; }; struct S *table[] = {' +
+    '0,'.repeat(16) + 'VALUE(),' + '0,'.repeat(510) + '0};');
+  const [file] = parser.expand([raw,...headers]);
+  assert.deepEqual(file.issues, []);
+  const table = file.initializers![0].value;
+  assert.equal(table.kind, 'initializer');
+  assert.equal(table.entries.length, 528);
+});
+
+test('fallback for a macro spanning groups still bounds initializer text', async () => {
+  const { MacroExpander } = await import('../src/macro-expansion');
+  const { tokenizeC, locationIn } = await import('../src/c-tokens');
+  const uri = 'file:///fallback.h', location = locationIn('ROW', uri)(0, 3);
+  const bodies = new Map([['OPEN','('],['CLOSE',')'],['ROW','0'.repeat(10_000)]]);
+  const source = '{' + '0,'.repeat(15) + 'OPEN 0,0 CLOSE,' + 'ROW,'.repeat(810) + '0}';
+  const expander = new MacroExpander(name => bodies.has(name)
+    ? [{ macro: { name, body: bodies.get(name)!, location, conditions: [] }, branches: [] }] : []);
+  const [result] = expander.expandInitializer(tokenizeC(source, locationIn(source, uri)));
+  assert.ok([...expander.issues].some(issue => /Macro initializer expansion limit/.test(issue)));
+  assert.equal(result.changed, false);
+});
+
+test('an exhausted table expansion cannot publish a shadowed function as an exact target', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const raw = parser.analyze('file:///shadow.c',
+    'typedef void (*CB)(void); void wrong(void){} void right(void){}\n#define wrong right\n#define ROW ' +
+    '0'.repeat(10_000) + '\nstatic CB table[] = {wrong,' + 'ROW,'.repeat(810) + '0}; void run(void){table[0]();}');
+  const [file] = parser.derive([raw]);
+  assert.ok(file.issues.some(issue => /Macro initializer expansion limit/.test(issue)));
+  assert.ok(!file.references.some(ref => ref.callKind === 'inferred' && ref.name === 'wrong'));
+  assert.ok(file.references.some(ref => ref.callKind === 'indirect' && ref.inference?.incomplete));
+});
+
+for (const optional of [false, true]) test('factoring an over-budget initializer never revives the unexpanded spelling, optional=' + optional, async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = [
+    'typedef void (*CB)(void); void wrong(void){} void right(void){}',
+    'enum {C0=0,C1=0,C2=0,C3=0,C4=0,C5=0,C6=0};',
+    ...Array.from({length:70}, (_, n) => '#define PAD' + n + ' 0'),
+    ...Array.from({length:7}, (_, n) => '#if FEAT' + n + '\n#define C' + n + ' 0' +
+      (optional ? '' : '\n#else\n#define C' + n + ' 1') + '\n#endif'),
+    '#define wrong right', '#define ROW ' + '0'.repeat(205),
+    'static CB table[] = {wrong,' + 'ROW,'.repeat(814) + 'C0,C1,C2,C3,C4,C5,C6}; void run(void){table[0]();}'
+  ].join('\n');
+  const [file] = parser.derive([parser.analyze('file:///factored.c', source)]);
+  assert.ok(file.references.some(ref => ref.callKind === 'inferred' && ref.name === 'right'));
+  assert.ok(!file.references.some(ref => ref.callKind === 'inferred' && ref.name === 'wrong'));
+});

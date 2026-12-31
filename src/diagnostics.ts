@@ -21,7 +21,12 @@ export type CopilotWaitReason = keyof typeof copilotWaitMessages;
 export function copilotWaitMessage(reason?: CopilotWaitReason) {
   return reason ? copilotWaitMessages[reason] : 'Waiting for the saved source index to become ready.';
 }
-export interface MemorySample { at: number; heapUsed: number; heapLimit: number; analysisGuard?: number; external: number }
+export interface MemorySample { at: number; heapUsed: number; heapLimit: number; analysisGuard?: number; external: number; processRss?: number }
+export interface EngineMemory { at: number; rss: number }
+export interface BuildStatus {
+  label: string; state: 'discovering' | 'ready' | 'partial' | 'error';
+  candidates: number; resolved: number; unresolved: number; usable?: number; reason?: string;
+}
 export type RebuildReason = 'startup' | 'configuration' | 'workspace-folders' | 'command' | 'toolbar';
 export type SourceEvent = 'editor-change' | 'editor-save' | 'editor-close' | 'file-create' | 'file-change' | 'file-delete';
 export interface RebuildRecord {
@@ -33,10 +38,15 @@ export interface RebuildRecord {
   };
 }
 export interface IndexDiagnostics {
+  indexedFiles?: number;
   basicReady?: boolean; detailedCurrent?: boolean;
-  deferredUpdate?: { at: number; files: number; persistenceError?: boolean };
+  rebuildRequired?: 'session-files' | 'cache' | 'engine';
+  deferredUpdate?: { at: number; files: number; persistenceError?: boolean; folders?: { folder: string; files: number }[] };
   failedSources?: number; basicWaitReason?: CopilotWaitReason; fileLimitReached?: boolean;
-  callbackAnalysis?: { paused: boolean; running: boolean; limited?: boolean; macroFiles?: number; callbackFiles?: number; progress?: CallbackProgress };
+  callbackAnalysis?: {
+    paused: boolean; running: boolean; pauseReason?: 'user' | 'engine';
+    interrupted?: boolean; limited?: boolean; macroFiles?: number; callbackFiles?: number; callbackTargetStorageLimit?: number; progress?: CallbackProgress;
+  };
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
   cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'partial' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error';
@@ -55,7 +65,11 @@ export interface WorkerDiagnostics {
 }
 export interface Diagnostics {
   environment: string;
+  status?: string;
+  build?: BuildStatus & { selected?: boolean };
   host: MemorySample;
+  analysisEngine?: EngineMemory;
+  contextEngine?: EngineMemory;
   worker?: WorkerDiagnostics;
   workerError?: string;
   index?: IndexDiagnostics;

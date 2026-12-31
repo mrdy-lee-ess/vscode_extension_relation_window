@@ -13,40 +13,90 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = '', className 
   const node = document.createElement(tag); node.textContent = text; node.className = className; return node;
 }
 
-export function createDiagnostics(version: string, refresh: () => void, reportIssue: () => void) {
+export function createDiagnostics(version: string, refresh: () => void, reportIssue: () => void, chooseBuild: () => void,
+  reviewExclusions: () => void) {
   const dialog = el('dialog', '', 'memory-diagnostics');
   dialog.setAttribute('aria-label', 'Memory diagnostics');
   const header = el('div', '', 'diagnostics-heading');
   header.append(el('strong', `Dynsight v${version} · Diagnostics`));
   const report = el('button', 'Report issue'), refreshButton = el('button', 'Refresh'), close = el('button', 'Close');
-  report.type = refreshButton.type = close.type = 'button';
+  const choose = el('button', 'Choose compiler settings…');
+  const exclude = el('button', 'Review excluded folders…');
+  exclude.type = 'button';
+  exclude.onclick = () => { dialog.close(); reviewExclusions(); };
+  report.type = refreshButton.type = close.type = choose.type = 'button';
   report.title = 'Prepare a local report to review before sharing on GitHub';
   report.onclick = reportIssue;
   refreshButton.onclick = refresh; close.onclick = () => dialog.close();
+  choose.onclick = () => { dialog.close(); chooseBuild(); };
   header.append(report, refreshButton, close);
   const body = el('div'); dialog.append(header, body); document.body.append(dialog);
   let data: Diagnostics | undefined, state: ViewState | undefined, lastIncident = '';
   function render() {
     const historyOpen = body.querySelector('details')?.open ?? false;
+    const focused = [choose, exclude].find(button => document.activeElement === button);
     body.replaceChildren();
     if (!data) { body.append(el('p', 'Waiting for analysis measurements…')); return; }
     const worker = data.worker;
     body.append(el('div', data.environment + (data.index ? ` · Session started: ${time(data.index.sessionStartedAt)}` : ''), 'muted'));
-    body.append(el('div', data.workerError ? `Worker stopped: ${data.workerError}` : state?.status ?? 'Preparing C index…', 'diagnostics-status'));
-    body.append(el('div', `${state?.mode ?? 'references'} · ${state?.graph?.root.name ?? 'No symbol selected'} · ${state?.fileCount ?? 0} indexed files`, 'diagnostics-selection'));
+    body.append(el('div', data.workerError ? `Worker stopped: ${data.workerError}` : data.status ?? state?.status ?? 'Preparing C index…', 'diagnostics-status'));
+    body.append(el('div', `${state?.mode ?? 'references'} · ${state?.graph?.root.name ?? 'No symbol selected'} · ${data.index?.indexedFiles ?? state?.fileCount ?? 0} indexed files`, 'diagnostics-selection'));
     if (data.index) {
       const index = data.index;
       const outcome = index.callbackAnalysis?.progress?.outcome;
-      const partial = !!data.workerError || !!index.failedSources || index.fileLimitReached || index.callbackAnalysis?.limited || index.callbackAnalysis?.paused || (outcome && outcome !== 'completed');
-      const blocked = data.workerError || (index.basicWaitReason && !['indexing', 'source-update', 'relations', 'analysis-deferred'].includes(index.basicWaitReason));
+      const partial = !!data.workerError || !!index.failedSources || index.fileLimitReached || index.callbackAnalysis?.limited ||
+        index.callbackAnalysis?.paused || index.callbackAnalysis?.interrupted || (outcome && outcome !== 'completed');
+      const blocked = index.rebuildRequired || data.workerError || (index.basicWaitReason && !['indexing', 'source-update', 'relations', 'analysis-deferred'].includes(index.basicWaitReason));
       const basic = index.basicReady ? 'ready' : blocked ? 'blocked' : 'preparing';
       if(index.basicReady !== undefined)body.append(el('div',`Basic navigation: ${basic} · Detailed results: ${index.detailedCurrent ? partial ? 'current (partial)' : 'current' : 'pending or partial'}`));
       if (index.failedSources) body.append(el('div', `Source failures: ${index.failedSources}. Check Analysis notices for affected files.`, 'warning'));
-      if (index.basicReady === false && index.basicWaitReason) body.append(el('div', copilotWaitMessage(index.basicWaitReason)));
-      if (index.deferredUpdate) body.append(el('div', `Pending relation update: ${index.deferredUpdate.files} changed C/H file(s) · ${time(index.deferredUpdate.at)}${index.deferredUpdate.persistenceError ? ' · Could not save the pending update for restart.' : ''}`));
+      if (index.rebuildRequired === 'session-files') body.append(el('div', 'Temporary index files are missing. Rebuild index recreates the search database and analysis engine.', 'warning'));
+      else if (index.basicReady === false && index.basicWaitReason) body.append(el('div', copilotWaitMessage(index.basicWaitReason)));
+      if (index.deferredUpdate) {
+        const when = index.rebuildRequired ? 'Waiting for Rebuild index' : index.callbackAnalysis?.paused ? 'Waiting for Resume local' :
+          index.deferredUpdate.at > Date.now() ? time(index.deferredUpdate.at) : 'Delay elapsed';
+        body.append(el('div', `Pending relation update: ${index.deferredUpdate.files} changed C/H file(s) · ${when}${index.deferredUpdate.persistenceError ? ' · Could not save the pending update for restart.' : ''}`));
+      }
+      if (index.deferredUpdate?.folders?.length) {
+        const folders = el('div', 'Most pending files by folder', 'diagnostics-selection');
+        for (const { folder, files } of index.deferredUpdate.folders)
+          folders.append(el('div', folder + ' · ' + files, 'muted'));
+        folders.append(exclude);
+        body.append(folders);
+      }
       if (index.callbackAnalysis) {
         const analysis = index.callbackAnalysis, progress = analysis.progress;
-        body.append(el('div', `Local analysis: ${analysis.paused ? 'paused' : analysis.running ? 'running' : progress?.outcome ?? 'idle'}${progress ? ` · Total ${progress.elapsedMs}ms · ${progress.stage === 'registrations' ? 'Registration candidates' : `Round ${progress.round}/${progress.maxRounds}`} · Functions ${progress.functionsDone}/${progress.functionsTotal} · ${progress.stage === 'registrations' ? 'Checks' : 'Evaluations'} ${progress.evaluations}${progress.symbol ? ` · Current ${progress.symbol}: ${progress.scopeElapsedMs}ms / ${progress.scopeEvaluations}` : ''}` : ''}`));
+        const paused = analysis.pauseReason === 'user' ? 'paused by Stop' : analysis.pauseReason === 'engine' ? 'interrupted by the analysis engine' : 'paused';
+        const outcome = analysis.paused ? paused : analysis.running ? 'running' : analysis.interrupted ? 'previous results interrupted'
+          : analysis.limited && (!progress?.outcome || progress.outcome === 'completed') ? 'limited' : progress?.outcome ?? 'idle';
+        body.append(el('div', `Local analysis: ${outcome}${progress ? ` · ${progress.elapsedMs}ms elapsed · ${progress.stage === 'registrations' ? 'Registration candidates' : `Round ${progress.round}/${progress.maxRounds}`} · Functions ${progress.functionsDone}/${progress.functionsTotal} · ${progress.stage === 'registrations' ? 'Checks' : 'Evaluations'} ${progress.evaluations}${progress.symbol ? ` · Current ${progress.symbol}: ${progress.scopeElapsedMs}ms / ${progress.scopeEvaluations}` : ''}` : ''}`));
+        if (analysis.callbackTargetStorageLimit) body.append(el('div', `Callback propagation reached the project storage limit of ${analysis.callbackTargetStorageLimit.toLocaleString('en-US')} additional stored candidates. Some targets may be missing.`, 'warning'));
+        else if (analysis.callbackFiles) body.append(el('div', `Callback analysis limited in ${analysis.callbackFiles} file${analysis.callbackFiles === 1 ? '' : 's'}. See Analysis notices.`, 'warning'));
+        if (analysis.macroFiles) body.append(el('div', `Macro expansion limited in ${analysis.macroFiles} file${analysis.macroFiles === 1 ? '' : 's'}. See Analysis notices.`, 'warning'));
+      }
+      const build = data.build;
+      if (build) {
+        const count = build.usable === undefined ? '' : ` · ${build.usable} usable commands`;
+        const result = el('div', `Build: ${build.label}${count}${build.reason ? ' · ' + build.reason : ''}`, 'diagnostics-selection');
+        if (build.selected && build.usable === 0) {
+          result.append(' ', choose);
+        }
+        body.append(result);
+      }
+      const map = state?.linkMaps;
+      if (map?.active && map.compiledSources !== undefined) {
+        body.append(el('div', `MAP + .d · ${map.compiledSources} compiled C files · ${map.includedHeaders} included headers · ${map.linkedSources} linked sources · ${map.linkedSymbols} linked symbols`));
+        if (state?.inputNotices !== undefined) body.append(el('div',
+          `File notices in verified build inputs: ${state.inputNotices} · Total notices: ${state.issueCount ?? state.issues.length}`));
+        if (map.verificationIssue) body.append(el('div', map.verificationIssue, 'muted'));
+        if (build?.usable === 0 && map.compiledSources)
+          body.append(el('div', 'The MAP identifies build inputs. Compiler flags still require a matching compile_commands.json or saved Make output.', 'muted'));
+      }
+      if ((data.status ?? state?.status)?.includes('build membership unknown')) {
+        const message = map?.scanning || map?.verifying ? 'Checking build inputs…' : map?.active ?
+          'No current build evidence for this file. Save the file, rebuild the target and use Build → Rescan.' :
+          'Choose a MAP for this target or matching compiler settings in Build.';
+        body.append(el('div', message, 'diagnostics-note'));
       }
       if (index.cache) {
         const cache = index.cache;
@@ -114,14 +164,22 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
       }
       body.append(table);
       const hit = worker.firstLimit;
-      body.append(el('div', hit ? `First budget hit: ${phaseNames[hit.phase]} · ${mib(hit.sample.heapUsed)} / guard ${mib(hit.sample.analysisGuard ?? hit.sample.heapLimit * 0.6)} · ${time(hit.sample.at)}`
-        : 'First budget hit: none recorded in this run', hit ? 'diagnostics-incident warning' : 'diagnostics-incident'));
+      body.append(el('div', hit ? `First Worker heap limit hit: ${phaseNames[hit.phase]} · ${mib(hit.sample.heapUsed)} / guard ${mib(hit.sample.analysisGuard ?? hit.sample.heapLimit * 0.6)} · ${time(hit.sample.at)}`
+        : 'Worker heap limit: no hit recorded in this run', hit ? 'diagnostics-incident warning' : 'diagnostics-incident'));
       const counts = worker.counts;
       body.append(el('div', `Worker inputs: ${counts.files.toLocaleString('en-US')} files · ${(counts.sourceChars / 1e6).toFixed(2)} M source characters · ${counts.macroFiles.toLocaleString('en-US')} macro-enabled files`));
       body.append(el('div', `Raw references: ${counts.references.toLocaleString('en-US')} · Flow programs: ${counts.programs.toLocaleString('en-US')}`));
     } else body.append(el('p', 'Worker sample not received yet.'));
     body.append(el('div', `Extension host JS (shared): ${mib(data.host.heapUsed)} · sampled ${time(data.host.at)}`, 'diagnostics-host'));
+    if (data.host.processRss !== undefined) {
+      body.append(el('div', `Extension host RSS (shared): ${mib(data.host.processRss)} · sampled ${time(data.host.at)}`));
+      for (const [label, sample] of [['Analysis engine', data.analysisEngine], ['AI context engine', data.contextEngine]] as const) {
+        if (sample) body.append(el('div', `${label} RSS: ${mib(sample.rss)} · sampled ${time(sample.at)}`));
+      }
+      body.append(el('div', 'RSS includes resident JS and native memory. The extension host includes other extensions. Engines sample every 5 seconds. Use Refresh for the latest values.', 'diagnostics-note muted'));
+    }
     (body.querySelector('details') ?? body).append(el('div', 'MiB = 1,048,576 bytes. Samples include caches and garbage collection; they are not total system RAM or exact stage allocations. Refresh waits for a busy Worker.', 'diagnostics-note muted'));
+    if (focused) (focused.isConnected ? focused : close).focus();
   }
   function show() { render(); if (!dialog.open) dialog.showModal(); }
   return {
@@ -130,7 +188,7 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
       data = next; if (nextState) state = nextState;
       const hit = data?.worker?.firstLimit;
       const incident = data?.workerError ? `${data.worker?.run}:error:${data.workerError}` : hit ? `${data?.worker?.run}:${hit.sample.at}`
-        : state?.status.includes('memory budget') ? `${data?.worker?.run}:partial` : '';
+        : (data?.status ?? state?.status)?.includes('memory budget') ? `${data?.worker?.run}:partial` : '';
       if (incident && incident !== lastIncident) { lastIncident = incident; show(); }
       else if (dialog.open) render();
     }

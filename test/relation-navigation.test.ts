@@ -48,7 +48,7 @@ async function harness(saved = new Map<string, unknown>()) {
   const module = { exports: {} as any };
   runInNewContext(bundle, { module, exports: module.exports, process, Buffer, URL, setTimeout, clearTimeout,
     require: (name: string) => name === 'vscode' ? vscode : require(name) });
-  const workspace = { foreground: true, setForeground(active: boolean) { this.foreground = active; },
+  const workspace = { foreground: true, setForeground(active: boolean) { this.foreground = active; }, isTyping: () => false,
     index, basicIndex: index, indexFor: (_uri: string) => index, changed, diagnosticsChanged, failures: new Map(), skipInactive: true,
     analyzeCallbacks: true, status: 'Index ready', buildMembership: () => 'included', buildProfile: undefined as any,
     navigate: async <Q extends NavigationQuery>(target: RelationIndex, query: Q) => ({ value: runNavigation(target, query) }) };
@@ -680,6 +680,23 @@ test(`selecting an ambiguous ${prefix.trim() || 'typedef'} name offers only visi
     h.workspace.changed.fire();
     await new Promise(resolve => setTimeout(resolve, 120));
     assert.equal(h.view.state.context.location.uri, 'file:///b.h');
+  } finally { h.view.dispose(); }
+});
+
+test('a cursor move during typing follows the replacement function once its source arrives', async () => {
+  const h = await harness();
+  try {
+    const offset = source.indexOf('B(void)');
+    const editor = { document: { uri: { path: '/navigation.c', toString: () => uri },
+      getWordRangeAtPosition: () => ({ start: offset }), offsetAt: () => offset }, selection: { isEmpty: true, active: offset } };
+    h.workspace.isTyping = () => true;
+    await h.view.track(editor);
+    assert.equal(h.view.state.graph.root.name, 'A');
+    h.index.update(analyzer.analyze(uri, source.replace('B(void)', 'replacement(void)')));
+    h.workspace.isTyping = () => false;
+    h.workspace.changed.fire();
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(h.view.state.graph.root.name, 'replacement');
   } finally { h.view.dispose(); }
 });
 
@@ -1734,6 +1751,11 @@ test('editor status identifies a verified MAP source even when the script has no
     assert.match(h.view.state.status, /Linked via MAP/);
     assert.doesNotMatch(h.view.state.status, /membership unknown/);
     workspace.isLinkedSource = () => false;
+    workspace.isBuildDependency = (name: string) => name === uri;
+    await h.view.refresh();
+    assert.match(h.view.state.status, /Build input via MAP \+ \.d/);
+    assert.doesNotMatch(h.view.state.status, /Linked via MAP/);
+    workspace.isBuildDependency = () => false;
     workspace.buildMembership = () => 'unknown';
     await h.view.refresh();
     assert.match(h.view.state.status, /build membership unknown/);

@@ -1224,6 +1224,33 @@ export async function run() {
   assert.ok(savedProgress.length && savedProgress.every(progress => progress.functionsTotal <= 2), 'native save analyzes only the changed file and its header context');
   assert.equal(savedProgress.some(progress => /saved_beta|save_beta_target/.test(progress.symbol ?? '')), false);
   console.log('Incremental native save passed: one source parse, two related functions, unrelated shared-header consumer retained');
+  // Use the actual VS Code filesystem, document events and MAP watcher.
+  const mapOutput = vscode.Uri.joinPath(root, 'map-fixture');
+  const writeArtifact = (file: string, data: string) => vscode.workspace.fs.writeFile(vscode.Uri.joinPath(mapOutput, file), Buffer.from(data));
+  const makePath = (file: vscode.Uri) => file.fsPath.replace(/\\/g,'/').replace(/ /g,'\\ ');
+  await vscode.workspace.fs.createDirectory(mapOutput);
+  await writeArtifact('alpha.d', 'map-fixture/alpha.o: ' + makePath(savedAlpha) + ' ' + makePath(savedHeader));
+  await writeArtifact('beta.d', 'map-fixture/beta.o: ' + makePath(savedBeta) + ' ' + makePath(savedHeader));
+  await writeArtifact('demo.map', [
+    'Linker script and memory map', 'LOAD map-fixture/alpha.o', 'LOAD map-fixture/beta.o',
+    ' .text 0x1000 0x10 map-fixture/alpha.o', ' 0x1000 saved_alpha', 'OUTPUT(map-fixture/demo elf32-littlearm)'
+  ].join('\n'));
+  await api.view.linkMaps.scan();
+  await waitFor(() => api.workspace.isBuildDependency(savedHeader.toString()), 'the MAP confirms the header');
+  assert.ok(api.workspace.isLinkedSource(savedAlpha.toString()));
+  assert.ok(api.workspace.isBuildDependency(savedBeta.toString()));
+  assert.equal(api.workspace.isLinkedSource(savedBeta.toString()), false);
+  const headerEditor = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(savedHeader));
+  await api.view.track(headerEditor);
+  await waitFor(() => api.view.state.status.includes('Build input via MAP + .d'), 'header evidence reaches the editor');
+  await headerEditor.edit(edit => edit.insert(new vscode.Position(0,0), '/* unsaved */\n'));
+  await waitFor(() => !api.workspace.isBuildDependency(savedHeader.toString()), 'unsaved header loses membership');
+  await vscode.commands.executeCommand('workbench.action.files.revert');
+  await waitFor(() => api.workspace.isBuildDependency(savedHeader.toString()), 'reverting the header restores membership');
+  await vscode.workspace.fs.delete(vscode.Uri.joinPath(mapOutput, 'demo.map'));
+  await waitFor(() => !api.workspace.isBuildDependency(savedBeta.toString()), 'removing the MAP revokes input evidence');
+  await updateRelations();
+  console.log('Native MAP input, header edit, revert and removal passed');
   if(process.env.DYNSIGHT_AI_SETUP_TEST==='1') {
     const config=vscode.workspace.getConfiguration('dynsight');
     const currentConfig=()=>vscode.workspace.getConfiguration('dynsight');

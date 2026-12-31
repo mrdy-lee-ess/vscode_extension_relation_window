@@ -18,7 +18,8 @@ const api = acquireVsCodeApi();
 const send = (type: string, rest = {}) => api.postMessage({ type, ...rest });
 const app = document.getElementById('app')!;
 const contextOnly = document.body.dataset.view === 'context';
-const diagnostics = contextOnly ? undefined : createDiagnostics(__EXTENSION_VERSION__, () => send('diagnostics'), () => send('reportIssue'));
+const diagnostics = contextOnly ? undefined : createDiagnostics(__EXTENSION_VERSION__, () => send('diagnostics'),
+  () => send('reportIssue'), () => send('selectBuildConfiguration'), () => send('reviewExclusions'));
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = '') {
   const node = document.createElement(tag); node.className = className; node.textContent = text; return node;
 }
@@ -94,10 +95,12 @@ function renderBuild(state: ViewState) {
       (maps.linkedSources === undefined ? undefined :
         `${maps.linkedSources} verified sources · ${maps.linkedSymbols} linked symbols`);
     if (verification) buildBody.append(el('div', 'build-evidence', verification));
+    if (maps.compiledSources !== undefined) buildBody.append(el('div', 'build-evidence',
+      `${maps.compiledSources} compiled C files · ${maps.includedHeaders} included headers (.d)`));
     if (maps.verificationIssue) buildBody.append(el('div', 'muted', maps.verificationIssue));
   }
   if (state.buildMatch) buildBody.append(el('div', 'build-evidence', state.buildMatch));
-  buildBody.append(el('p', 'muted', 'A GNU ld MAP and matching .d files identify linked sources and resolve duplicate definitions. They do not supply compiler settings.'));
+  buildBody.append(el('p', 'muted', 'A GNU ld MAP and matching .d files identify build inputs. Only linked code resolves duplicate definitions. They do not supply compiler settings.'));
   const actions = el('div', 'build-actions');
   actions.append(button('Browse MAP…', () => select('browse')), button('Rescan', () => send('rescanLinkMaps')));
   if (maps?.mode !== 'auto') actions.append(button('Use automatic selection', () => select('auto')));
@@ -782,6 +785,26 @@ toolbar.append(brand, symbolSearch, controls);
 let variableMode: boolean | undefined;
 let candidateSignature: string | undefined;
 let contextGit: ReturnType<typeof createContextGit> | undefined;
+// A wrapped Git button can add a line break to Chromium's selection text.
+// Copy only the selected slices of source, including intentional empty lines.
+function copySource(code: HTMLElement, event: ClipboardEvent) {
+  const selection = window.getSelection();
+  if (!event.clipboardData || !selection?.rangeCount || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  if (!code.contains(range.commonAncestorContainer)) return;
+  const lines: string[] = [];
+  for (const source of Array.from(code.querySelectorAll('.source'))) {
+    if (!range.intersectsNode(source)) continue;
+    const part = document.createRange();
+    part.selectNodeContents(source);
+    if (source.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
+    if (source.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
+    lines.push(source.hasAttribute('data-empty') ? '' : part.toString().replace(/\r$/, ''));
+  }
+  if (!lines.length) return;
+  event.clipboardData.setData('text/plain', lines.join('\n'));
+  event.preventDefault();
+}
 function renderContext(preview: ViewState['context'], reveal: boolean) {
   const previewNext = JSON.stringify(preview);
   const changed = previewNext !== previewSignature;
@@ -792,17 +815,21 @@ function renderContext(preview: ViewState['context'], reveal: boolean) {
     context.append(heading);
     if (preview) {
       const code = el('div', 'code');
+      code.oncopy = event => copySource(code, event);
       preview.text.split('\n').forEach((text, i) => {
         const line = el('div', 'code-line'); const number = i + preview.firstLine;
         if (number === preview.location.line) line.classList.add('highlight');
-        line.append(el('span', 'line-number', String(number + 1)));
+        const gutter = el('span', 'line-number');
+        gutter.dataset.line = String(number + 1);
+        gutter.setAttribute('aria-hidden', 'true');
+        line.append(gutter);
         const source = el('span', 'source');
         let column = 0;
         for (const token of preview.tokens[i] ?? [{ text, kind: 'plain' }]) {
           const span = el('span', `syntax-${token.kind}`, token.text);
           span.dataset.column = String(column); column += token.text.length; source.append(span);
         }
-        if (!text) source.append(document.createTextNode(' '));
+        if (!text) { source.dataset.empty = ''; source.append(document.createTextNode(' ')); }
         line.onclick = event => {
           if (window.getSelection()?.isCollapsed === false) return;
           const token = (event.target as HTMLElement).closest<HTMLElement>('[data-column]');
@@ -1021,7 +1048,11 @@ function render(state: ViewState, revealContext: boolean) {
   footer.append(copilotProgress); renderCopilot(state.diagnostics?.copilot);
   diagnostics?.update(state.diagnostics, state);
   if (state.issues.length) {
-    const details = el('details', 'warning'); details.append(el('summary', '', `Analysis notices: ${state.issueCount ?? state.issues.length}`), el('pre', '', state.issues.slice(0, 100).join('\n'))); footer.append(details);
+    const details = el('details', 'warning');
+    const included = state.inputNotices === undefined ? '' : ` · ${state.inputNotices} in verified build inputs`;
+    details.append(el('summary', '', `Analysis notices: ${state.issueCount ?? state.issues.length}${included}`),
+      el('pre', '', state.issues.slice(0, 100).join('\n')));
+    footer.append(details);
   }
   if (state.graph?.truncated) {
     const omitted = state.graph.omittedDirect;

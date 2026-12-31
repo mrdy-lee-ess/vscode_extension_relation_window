@@ -1,7 +1,7 @@
 import { Node } from 'web-tree-sitter';
 import { FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement as Statement, GlobalInitializer, Location, locationKey } from './model';
 import { literalCondition, splitStatement, SplitStatement } from './split-statements';
-import { declaredType, declarator } from './type-info';
+import { declaredType, declarator, isNamespaceBlock } from './type-info';
 import { builtinTypeKeyword } from './c-tokens';
 import { genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
 
@@ -123,7 +123,7 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
   const unmaskedUnit = !active && root.type === 'translation_unit';
   function collect(node: Node) {
     if (!present(node)) return;
-    if (node.type === 'function_definition') {
+    if (node.type === 'function_definition' && !isNamespaceBlock(node)) {
       const name = declarator(node.childForFieldName('declarator')!).name, body=node.childForFieldName('body'); if(!name||!body)return;
       const id=`${locationKey(locate(name))}#${locate(name).start}`, locals:FlowLocal[]=[], ranges=new Map<string,{start:number;end:number; declaration:number}>(), params:string[]=[];
       const outerParams=ancestor(name,'function_declarator')?.childForFieldName('parameters');
@@ -341,7 +341,7 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     let functionEnd = -1;
     for (const node of root.descendantsOfType(['function_definition', 'declaration'])) {
       if (node.startIndex < functionEnd) continue;
-      if (node.type === 'function_definition') functionEnd = node.endIndex;
+      if (node.type === 'function_definition' && !isNamespaceBlock(node)) functionEnd = node.endIndex;
       collect(node);
     }
   } else collect(root);
