@@ -106,3 +106,24 @@ test('conditional but uniquely resolved struct fields carry an uncertainty marke
   const result=runNavigation(index,{kind:'question',question:'motor NV valve'});
   assert.equal(result.links[0]?.conditional,true);
 });
+
+test('a numbered peripheral and an ISR using both devices outrank enabling a single interrupt',()=>{
+  const index=project('void spi_disable_tx_interrupt(void){}\nvoid spi2_isr(void){ gpio_toggle(); spi_send(); }');
+  const r=runNavigation(index,{kind:'question',question:'SPI 인터럽트로 전송 GPIO'});
+  assert.equal(r.hits[0]?.name,'spi2_isr');
+});
+test('a caller combining startup, hardware and worker evidence is visible even if its name has no search term',()=>{
+  const index=project('void deviceInit(void){}\nvoid Worker2(void){}\nvoid bootloader(void){deviceInit(); launch(Worker2);}');
+  const r=runNavigation(index,{kind:'question',question:'worker 시작 device init'});
+  assert.ok(r.hits.slice(0,3).some(h=>h.name==='bootloader' && h.bodyMatches.includes('worker')));
+});
+
+test('an external SDK can be searched by call names and macros in local code even without SDK definitions',()=>{
+  const index=project('void unrelated(void){ /* UART buffer */ }\nvoid handler(void){ uart_write(BUFFER_EMPTY); }');
+  assert.equal(runNavigation(index,{kind:'question',question:'UART buffer'}).hits[0]?.name,'handler');
+  assert.equal(runNavigation(index,{kind:'question',question:'UART'}).hits[0]?.name,'handler');
+});
+test('interrupt synonyms work in both directions while preserving the original identifier for exact matches',()=>{
+  const index=project('void uart1_isr(void){gpio_set(); uart_recv(); uart_send();}');
+  assert.equal(runNavigation(index,{kind:'question',question:'수신한 뒤 보내는 IRQ GPIO'}).hits[0]?.name,'uart1_isr');
+});

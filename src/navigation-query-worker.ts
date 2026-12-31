@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { observationParser, observations } from './source-observations';
 import { parentPort, workerData } from 'node:worker_threads';
 import { serialize } from 'node:v8';
 import { runNavigation, type NavigationReply, type NavigationRequest } from './navigation-query';
@@ -8,7 +10,8 @@ const store = new SearchStore(workerData.searchPath, undefined, true);
 const foreground = new Int32Array(workerData.foreground);
 const indexes = new Map<string, RelationIndex>();
 
-function query(request: NavigationRequest): NavigationReply {
+let parser:ReturnType<typeof observationParser> | undefined;
+function query(request: NavigationRequest, syntax?:Awaited<ReturnType<typeof observationParser>>): NavigationReply {
   const { view, operation } = request;
   if (!Atomics.load(foreground, 0)) return { stale: true };
   store.db.exec('BEGIN');
@@ -20,13 +23,24 @@ function query(request: NavigationRequest): NavigationReply {
       indexes.set(view.id, index);
     }
     index.observeNavigation(view.version);
+    if (operation.kind==='investigate' && syntax) {
+      const value=runNavigation(index,operation);
+      if (value) value.observations=observations(syntax,index,value);
+      return {value};
+    }
     return { value: runNavigation(index, operation) };
   } finally { store.db.exec('ROLLBACK'); }
 }
 
-parentPort!.on('message', (request: NavigationRequest) => {
+parentPort!.on('message', async (request: NavigationRequest) => {
   let reply;
-  try { reply = { id: request.id, result: query(request) }; }
+  try {
+    // Load the C grammar only for an explicit investigation, before opening
+    // the database snapshot. Ordinary navigation pays no parsing cost.
+    const syntax=request.operation.kind==='investigate' ?
+      await (parser ??= observationParser(path.join(__dirname,'web-tree-sitter.wasm'),path.join(__dirname,'tree-sitter-c.wasm'))) : undefined;
+    reply = { id: request.id, result: query(request,syntax) };
+  }
   catch (error) {
     // A replaced revision can retire a page after the SQLite read snapshot started.
     if (store.navigationVersion(request.view.id) !== request.view.version) reply = { id: request.id, result: { stale: true } };

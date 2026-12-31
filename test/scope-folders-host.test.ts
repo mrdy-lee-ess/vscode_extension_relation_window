@@ -19,6 +19,7 @@ export async function run() {
   await vscode.commands.executeCommand(row.command.command,...row.command.arguments);
   assert.ok(vscode.window.activeTextEditor?.document.getText().includes('scope_test'));
   assert.ok(tree.rows().some((item:vscode.TreeItem)=>item.label==='Definition'));
+  assert.ok(tree.rows().some((item:vscode.TreeItem)=>item.label==='Test the hypothesis'));
   await vscode.commands.executeCommand('dynsight.investigationBack');
   assert.ok(tree.rows().some((item:vscode.TreeItem)=>item.label==='scope_test'));
   const target=vscode.Uri.joinPath(first.uri,'App','main.c').toString();
@@ -29,6 +30,12 @@ export async function run() {
   assert.ok(w.index.files.has(target) && !w.index.files.has(other));
   assert.ok(!tree.rows().some((item:vscode.TreeItem)=>item.command),'old results cannot navigate after a scope change');
   assert.ok(w.index.files.has(vscode.Uri.joinPath(second.uri,'App','alternate.c').toString()));
+  await scope.selectProfile(first.uri.toString());
+  await w.whenIdle();
+  assert.ok(w.index.files.has(target) && w.index.files.has(other),'manual configuration takes precedence over observed inputs');
+  await scope.selectProfile(undefined);
+  await w.whenIdle();
+  assert.ok(w.index.files.has(target) && !w.index.files.has(other),'returning to automatic mode restores the observed scope');
   const version=w.index.version;
   await scope.save(first,{additions:['App','App/alternate.c','sub/App']});
   await w.extraReady;

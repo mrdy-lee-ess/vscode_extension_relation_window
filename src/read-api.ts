@@ -25,7 +25,7 @@ export function parseQuery(input: unknown): Query | undefined {
     return { kind: q.kind, projectUri: q.projectUri, symbolId: q.symbolId, revision: q.revision, mode: q.mode, limit: q.limit };
 }
 
-export async function readIndex(q: Query, revision: string, navigate: Navigate, partial: boolean, allowed:(uri:string)=>boolean=()=>true) {
+export async function readIndex(q: Query, revision: string, navigate: Navigate, partial: boolean, allowed:(uri:string)=>boolean, excludeUris?:string[]) {
   const limit = q.limit ?? 20;
   const location = (loc: Location) => {
     if (!loc.uri.startsWith(q.projectUri.replace(/\/$/, '') + '/')) throw new Error('Outside query project');
@@ -37,7 +37,7 @@ export async function readIndex(q: Query, revision: string, navigate: Navigate, 
     storage: s.storage, conditions: [...s.conditions], ...location(s.location) });
   const common = { status: 'ok' as const, projectUri: q.projectUri, revision, partial };
   if (q.kind === 'symbols') {
-    const reply = await navigate({ kind: 'symbols', text: q.text, limit: limit + 1 });
+    const reply = await navigate({ kind: 'symbols', text: q.text, limit: limit + 1, excludeUris });
     if (!reply) return unavailable('stale');
     const visible = reply.value.filter(s=>allowed(s.location.uri));
     return { ...common, items: visible.slice(0, limit).map(symbol), truncated: reply.value.length > limit };

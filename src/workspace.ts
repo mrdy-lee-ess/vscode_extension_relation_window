@@ -1120,7 +1120,13 @@ export class WorkspaceIndex implements vscode.Disposable {
       const revision = version();
       const current = () => this.queries.has(interrupt) && !blocked() && this.stable && !this.failures.size &&
         this.index === index && version() === revision;
-      const result = await readIndex(q, revision, operation => this.navigate(index, operation, current), this.fileLimitReached || this.buildMembershipUnknown, uri=>this.shareable(vscode.Uri.parse(uri)));
+      const allowed=(uri:string)=>this.shareable(vscode.Uri.parse(uri));
+      // Filter local-only paths before ranking. Hidden SDK names must not
+      // exhaust a small public search limit or displace an allowed match.
+      const excludeUris = this.inputs && q.kind==='symbols'
+        ? [...new Set([...index.files.values()].map(f=>f.uri))].filter(uri=>!allowed(uri)) : undefined;
+      const result = await readIndex(q, revision, operation => this.navigate(index, operation, current),
+        this.fileLimitReached || this.buildMembershipUnknown, allowed, excludeUris);
       return current() ? result : unavailable(blocked() ?? 'stale');
     };
     try { return await Promise.race([interrupted, run()]); }

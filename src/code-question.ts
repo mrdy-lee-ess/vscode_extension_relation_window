@@ -17,14 +17,14 @@ const vocabulary:Record<string,string>={
   '시작':'start','기동':'start','초기화':'init','읽':'read','저장':'save','쓰':'write','기록':'write',
   '열기':'open','닫':'close','투입':'close','차단':'stop','정지':'stop','실패':'fail','지연':'delay',
   '콜백':'callback','호출':'call','타이머':'timer','타임아웃':'timeout','인터럽트':'interrupt',
-  '전송':'send','송신':'send','수신':'receive','전압':'voltage','전류':'current','온도':'temperature',
+  '전송':'send','보내':'send','송신':'send','수신':'receive','전압':'voltage','전류':'current','온도':'temperature',
   '모터':'motor','속도':'speed','한계':'limit','설정':'config','제어':'control','충전':'charge',
   '방전':'discharge','배터리':'battery','접촉기':'contactor','컨택터':'contactor','랙':'rack'
 };
 const synonyms:Record<string,string[]>={
   nv:['nvm','nvram','flash','eeprom','nonvolatile'], config:['cfg','settings','configuration'],
-  control:['ctrl'],read:['load','get'],save:['write','store'],send:['tx','transmit'],receive:['rx','recv'],
-  start:['init','startup','boot'], voltage:['volt'],temperature:['temp'], interrupt:['irq','isr'],
+  control:['ctrl'],read:['load'],save:['write','store'],send:['tx','transmit','sendto'],receive:['rx','recv','recvfrom'],address:['addr'],
+  start:['init','startup','boot'], voltage:['volt'],temperature:['temp'], interrupt:['irq','isr'],irq:['interrupt','isr'],isr:['interrupt','irq'],
   callback:['cb','handler'], error:['err','fault'], fail:['error','fault','failed']
 };
 const stop=new Set('a an when if how which is it from for what to did why this and then on the where value do does of with my that can i in code function variable'.split(' '));
@@ -44,6 +44,7 @@ function extract(question:string) {
 function matches(name:string, terms:string[]) {
   const parts=words(name);
   const initials=parts.map(s=>s[0]).join('');
+  for (const word of [...parts]) if (/\d$/.test(word)) parts.push(word.replace(/\d+$/,''));
   return terms.filter(term=>parts.includes(term) || (term.length>=3 && term.length<=5 && initials.includes(term)) ||
     (Object.hasOwn(synonyms,term) && synonyms[term].some(s=>parts.includes(s))));
 }
@@ -72,10 +73,32 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
     return [{symbol,direct,body:new Set<string>(),score:(exact?500:0)+direct.length*16+(symbol.definition?4:-20)+(symbol.storage==='local'?-3:0)}];
   });
   ranked.sort((a,b)=>b.score-a.score);
+  // A dispatcher may have no descriptive name. Check only direct callers
+  // of the best matching definitions, and require several terms in their body.
+  const callers=new Map<string,SymbolRecord>(), named=new Set(ranked.map(row=>row.symbol.id));
+  if (terms.length>1 && ranked[0]?.score<500) {
+    for (const {symbol} of ranked.filter(r=>r.symbol.definition && r.symbol.kind==='function').slice(0,12)) {
+      for (const {symbol:caller} of index.relations(symbol.id,'callers','all','source',true,true)) {
+        if (!caller || caller.kind!=='function' || named.has(caller.id)) continue;
+        callers.set(caller.id,caller);
+        if (callers.size>=24) break;
+      }
+      if (callers.size>=24) { result.truncated=true; break; }
+    }
+  }
+  // An SDK function or a macro may only appear at a call site. If name
+  // search finds nothing, inspect a bounded sample of local functions.
+  if (!ranked.length) {
+    const functions=index.findFunctions('',161);
+    if (functions.length>160) result.truncated=true;
+    for (const fn of functions.slice(0,160)) callers.set(fn.id,fn);
+  }
+  const bodyOnly=!ranked.length;
+  const parents=[...callers.values()].map(symbol=>({symbol,direct:[] as string[],body:new Set<string>(),score:0}));
   // Read a bounded number of indexed function bodies in the navigation worker.
   // cIdentifierNames skips comments and literal strings.
   let checked=0;
-  for (const row of ranked) {
+  for (const row of [...parents,...ranked]) {
     const {symbol:s,direct,body}=row;
     if (s.kind!=='function' || !s.definition || direct.length===terms.length) continue;
     if (++checked>160) { result.truncated=true; break; }
@@ -86,9 +109,13 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
     const rest=terms.filter(t=>!direct.includes(t));
     for (const name of cIdentifierNames(file.text.slice(s.extent.start,end)))
       for (const term of matches(name,rest)) body.add(term);
-    row.score+=body.size*6;
+    row.score+=body.size*(direct.length>=2?9:8);
+    if (!direct.length && body.size>=(bodyOnly?Math.min(2,terms.length):2)) {
+      if (body.size===terms.length && body.size>=3) row.score+=body.size*6;
+      ranked.push(row);
+    }
   }
-  ranked.sort((a,b)=>b.score-a.score || a.symbol.name.localeCompare(b.symbol.name) ||
+  ranked.sort((a,b)=>b.score-a.score || b.direct.length-a.direct.length || a.symbol.name.localeCompare(b.symbol.name) ||
     a.symbol.location.uri.localeCompare(b.symbol.location.uri) || a.symbol.location.start-b.symbol.location.start);
   // Look for shared variables between matching functions. The same field
   // can refer to different instances, so these remain candidates.
@@ -101,6 +128,8 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
       if (!file) continue;
       const writes=file.references.filter(ref=>ref.functionId===s.id && ref.access==='write');
       for (const ref of writes) {
+        const source=sourceLine(file.text,ref.location.start);
+        if (![...cIdentifierNames(source)].some(name=>matches(name,terms).length)) continue;
         const resolved=index.resolveReference(ref), v=resolved[0];
         if (resolved.length!==1 || v.kind!=='variable' || v.storage==='local' || visited.has(v.id)) continue;
         if (visited.size>=16 || result.links.length>=8) { result.truncated=true; break outer; }
@@ -111,7 +140,7 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
           const read=group.sites.find(site=>site.candidates.length===1 && site.candidates[0]===v.id && site.access==='read');
           if (!read || !reader || reader.symbol.id===s.id || !reader.direct.some(t=>!direct.includes(t))) continue;
           result.links.push({name:v.name,id:v.id,from:s.name,to:reader.symbol.name,write:ref.location,
-            read:read.location,conditional:read.ambiguous || !!ref.conditions.length || !!read.conditions.length,source:sourceLine(file.text,ref.location.start)});
+            read:read.location,conditional:read.ambiguous || !!ref.conditions.length || !!read.conditions.length,source});
           if (!promoted.has(reader.symbol.id)) { reader.score+=14; promoted.add(reader.symbol.id); }
           break;
         }

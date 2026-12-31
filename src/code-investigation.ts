@@ -1,5 +1,6 @@
 import { locationIn, tokenizeC } from './c-tokens';
 import type { FileAnalysis, Location, ReferenceRecord, SymbolRecord } from './model';
+import type { Observations } from './source-observations';
 import type { RelationIndex } from './relations';
 
 export type EvidenceKind = 'definition' | 'declaration' | 'write' | 'elementWrite' | 'input' | 'read' | 'address' |
@@ -8,7 +9,7 @@ export interface Evidence {
   kind: EvidenceKind; name: string; location: Location; source: string; candidate: boolean;
   conditions: string[]; next?: string; via?: string;
 }
-export interface Investigation { name: string; items: Evidence[]; truncated: boolean }
+export interface Investigation { name: string; items: Evidence[]; truncated: boolean; observations?: Observations }
 
 export function sourceLine(text:string, start:number) {
   const end=text.indexOf('\n',start);

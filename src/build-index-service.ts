@@ -13,6 +13,7 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
   const records=new Map<string,BuildObservation>();
   const choices=(folder:vscode.WorkspaceFolder)=>context.workspaceState.get<IndexChoice>('localScope:'+folder.uri.toString(),{});
   const folders=()=>vscode.workspace.workspaceFolders ?? [];
+  let profileRoot:string|undefined;
   let generation=0, timer:NodeJS.Timeout|undefined;
   async function apply() {
     const revision=++generation;
@@ -23,7 +24,7 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
       if (folder.uri.scheme!=='file' || !vscode.workspace.isTrusted) continue;
       const choice=choices(folder), permit=allowed(folder);
       const names=chooseInputs(records.get(key),choice);
-      if (names?.every(permit)) targets.set(key,new Set(names));
+      if (profileRoot!==key && names?.every(permit)) targets.set(key,new Set(names));
       if (choice.additions?.length) {
         const added=await expandAdditions(folder.uri.fsPath,choice.additions,permit);
         const active=targets.get(key);
@@ -88,7 +89,8 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
   }
   function describe(folder:vscode.WorkspaceFolder) {
     const record=records.get(folder.uri.toString()), choice=choices(folder);
-    const mode=chooseInputs(record,choice) ? 'Build · '+record!.basis : choice.workspace?'Workspace':'Workspace · awaiting evidence or selection';
+    const mode=profileRoot===folder.uri.toString()?'Manual build configuration':
+      chooseInputs(record,choice) ? 'Build · '+record!.basis : choice.workspace?'Workspace':'Workspace · awaiting evidence or selection';
     return mode+' · '+(choice.additions?.length ?? 0)+' local selections';
   }
   function refresh(uri:vscode.Uri) {
@@ -103,6 +105,11 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
     vscode.commands.registerCommand('dynsight.manageBuildIndex',manage),
     {dispose(){generation++;clearTimeout(timer);}});
   return {apply,describe,choices,save,reset(){ records.clear(); void apply(); },
+    async selectProfile(root?:string) {
+      if (root===profileRoot) return;
+      profileRoot=root;
+      await apply();
+    },
     async update(folder:vscode.WorkspaceFolder,data:BuildObservation) {
       if (!['captured','reused','restored'].includes(data.decision)) return;
       records.set(folder.uri.toString(),data);

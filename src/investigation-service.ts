@@ -10,12 +10,36 @@ const titles: Record<EvidenceKind,string> = {
   read:'Read', address:'Address', caller:'Caller', call:'Call', argument:'Passed as argument',
   registration:'Callback registration', indirect:'Indirect call', reference:'Reference'
 };
-type Entry = { label:string; description?:string; source?:string; location?:Location; next?:string; select?:boolean; children?:Entry[] };
+type Focus = { write:Location; read:Location };
+type Entry = { focus?:Focus; label:string; description?:string; source?:string; location?:Location; next?:string; select?:boolean; children?:Entry[] };
 type Page = { title:string; entries:Entry[]; index:RelationIndex; version:number };
 type Row = vscode.TreeItem & { entry:Entry; children?:Row[] };
 const pathAt=(p:Location)=>vscode.workspace.asRelativePath(vscode.Uri.parse(p.uri))+' · '+(p.line+1);
 
-function evidenceEntries(report:Investigation) {
+function checks(report:Investigation,focus?:Focus):Entry {
+  const obs=report.observations, children:Entry[]=[];
+  if (!obs?.points.length) children.push({label:'No distinct source stop found',description:'Check the selected build and source manually.'});
+  const title={branch:'Which path?',switch:'Which case?',write:'Does the value change?',callback:'Is this site reached?',use:'Is this statement reached?'};
+  const points=obs?.points ?? [];
+  function rank(p:typeof points[number]) {
+    const at=(loc:Location)=>p.sites.some(site=>site.uri===loc.uri && site.context===loc.context && site.start===loc.start);
+    if (focus && at(focus.write)) return p.kind==='write'?0:1;
+    return focus && at(focus.read)?2:3;
+  }
+  if (focus) children.push({label:'Compare the same instance',description:'Verify the address, value and units at both sites.'});
+  for (const p of [...points].sort((a,b)=>rank(a)-rank(b))) {
+    const details:Entry[]=[{label:'Inspect before execution',description:p.source,location:p.location,source:p.source}];
+    if (p.watches.length) details.push({label:'Watch',description:p.watches.join(' · ')});
+    if (p.condition) details.push({label:'Condition candidate',description:p.condition});
+    for (const arm of p.outcomes) details.push({...arm,label:arm.label+' → '+pathAt(arm.location),description:arm.source});
+    if (p.after) details.push({label:'Compare after Step Over · '+pathAt(p.after.location),description:p.after.source,...p.after});
+    children.push({label:title[p.kind]+' · '+pathAt(p.location),description:p.source,children:details});
+  }
+  if (obs?.limited) children.push({label:'Partial coverage. Inspect other sites manually.'});
+  return {label:'Test the hypothesis',description:'Source candidates · verify on target',children};
+}
+
+function evidenceEntries(report:Investigation,focus?:Focus) {
   const entries:Entry[]=[];
   for (const kind of Object.keys(titles) as EvidenceKind[]) {
     const rows=report.items.filter(t=>t.kind===kind);
@@ -28,6 +52,7 @@ function evidenceEntries(report:Investigation) {
     if (kind==='definition' || kind==='declaration') entries.push({...children[0],label:titles[kind]});
     else entries.push({label:titles[kind],description:String(children.length),children});
   }
+  entries.splice(1,0,checks(report,focus));
   if (report.truncated) entries.push({label:'Result limit reached. Trace a narrower symbol.'});
   return entries;
 }
@@ -57,7 +82,8 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
   function render(message?:string) {
     links.clear();
     const current=stack.at(-1);
-    tree.message=message ?? (current && [current.title,w.status].join('\n'));
+    const question=[...stack].reverse().find(p=>p.title.endsWith(' · candidates'));
+    tree.message=message ?? (current && [question!==current?question?.title:undefined,current.title,w.status].filter(Boolean).join('\n'));
     rows=(current?.entries ?? []).map(row);
     void command('setContext','dynsight.canGoBack',stack.length>1);
     changed.fire();
@@ -78,12 +104,12 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     await command('setContext','dynsight.hasInvestigation',true);
     await command('dynsight.investigation.focus',{preserveFocus:true});
   }
-  async function trace(index:RelationIndex,id:string) {
+  async function trace(index:RelationIndex,id:string,focus?:Focus) {
     const ticket=++generation, version=index.version;
     const result=(await w.navigate(index,{kind:'investigate',id}))?.value;
     if (ticket!==generation) return;
     if (!result) return invalidate();
-    await present({title:result.name+' · static evidence',index,version,entries:evidenceEntries(result)});
+    await present({title:result.name+' · static evidence',index,version,entries:evidenceEntries(result,focus)});
   }
   async function open(key:number) {
     const entry=links.get(key)?.entry, location=entry?.location, page=stack.at(-1);
@@ -97,7 +123,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     const editor=await vscode.window.showTextDocument(doc,{selection,preview:true});
     if (stack.at(-1)!==page || !valid(page)) return;
     await view.track(editor,true);
-    if (entry.select && entry.next && stack.at(-1)===page && valid(page)) await trace(page.index,entry.next);
+    if (entry.select && entry.next && stack.at(-1)===page && valid(page)) await trace(page.index,entry.next,entry.focus);
   }
   async function start() {
     await command('dynsight.explorer.focus',{preserveFocus:true});
@@ -123,7 +149,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
         hit.bodyMatches.length?'body · '+hit.bodyMatches.join(', '):''].filter(Boolean).join(' · ')
     }));
     if (result.links.length) entries.unshift({label:'Possible value paths',description:'write → read · verify instance',
-      children:result.links.map(link=>({label:(link.conditional?'? ':'')+link.name,location:link.write,source:link.source,next:link.id,select:true,
+      children:result.links.map(link=>({label:(link.conditional?'? ':'')+link.name,location:link.write,focus:link,source:link.source,next:link.id,select:true,
         description:link.from+' L'+(link.write.line+1)+' → '+link.to+' L'+(link.read.line+1)}))});
     if (!entries.length) entries.push({label:'No matching symbol. Try an identifier or a shorter question.'});
     if (result.truncated) entries.push({label:'Limited results. Refine the question.'});

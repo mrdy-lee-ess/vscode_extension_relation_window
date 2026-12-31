@@ -39,7 +39,7 @@ export async function activate(context: vscode.ExtensionContext) {
   });
   const buildIndex = registerBuildIndex(context,workspace);
   const buildInputs = registerBuildInputs(context, workspace, buildIndex);
-  registerBuildConfigurations(context, workspace);
+  registerBuildConfigurations(context, workspace, buildIndex.selectProfile);
   const copilot = registerCopilotCallbacks(context, workspace);
   const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState, registerLinkMaps(context, workspace));
   const investigation = registerInvestigation(context,workspace,view);
