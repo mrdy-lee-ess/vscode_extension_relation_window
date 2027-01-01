@@ -7,7 +7,7 @@ import { BuildProfile, canUseCompileOptions, fingerprintBuildInput, normalizeCom
 import type { ObservedInputs } from './build-input-discovery';
 
 type Unit = ObservedInputs['units'][number];
-type Origin = 'terminal'|'database'|'ninja'|'process'|'peer'|'repeat';
+type Origin = 'terminal'|'database'|'ninja'|'process'|'peer'|'repeat'|'define'|'include';
 export type Compilation = {
   object:string; source:string; stamp:string;
   argv?:string[]; cwd?:string; origin?:Origin;
@@ -39,6 +39,7 @@ function supported(argv:string[]) {
   return argv.length<=4096 && gcc.test(path.basename(argv[0]??'')) &&
     argv.filter(a=>a==='-o').length===1 && argv.every(a=>!/^[@#]|^-(?:E|S|M|MM)$|[*?\[\]{}\0\r\n]/.test(a));
 }
+export { supported as supportedCompilerCommand };
 function output(argv:string[]) {return argv[argv.indexOf('-o')+1];}
 
 // The caller has already matched the source, output and working directory.

@@ -51,7 +51,7 @@ function primaryName(data:Buffer,index:number) {
   }
 }
 
-function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:string,undef:boolean)=>void) {
+function armSections(obj:Buffer) {
   check(obj.readUInt32LE(0)===0x464c457f && obj[4]===1 && obj[5]===1 &&
     obj.readUInt16LE(16)===1 && obj.readUInt16LE(18)===40 && obj.readUInt16LE(46)===40);
   const offset=obj.readUInt32LE(32), count=obj.readUInt16LE(48);
@@ -65,6 +65,57 @@ function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:stri
   };
   const strings=section(obj.readUInt16LE(50));
   const name=(i:number)=>stringAt(strings,field(i,0));
+  return {count,field,section,name};
+}
+
+// Release objects may lack DW_AT_producer. These two sections identify
+// a compatible toolchain and ABI but cannot establish the missing flags.
+export function releaseCompiler(obj:Buffer) {
+  const {count,field,section,name}=armSections(obj);
+  let compiler:Buffer|undefined,abi:Buffer|undefined;
+  for(let i=1;i<count;i++) {
+    const label=name(i);
+    if(label==='.comment') {
+      if(compiler || field(i,4)!==1 || field(i,20)>4096)return;
+      compiler=section(i);
+    } else if(label==='.ARM.attributes') {
+      if(abi || field(i,4)!==0x70000003 || field(i,20)>4096)return;
+      abi=section(i);
+    } else if(label==='.debug_info' || label==='.debug_macro')return;
+  }
+  if(compiler && /^\0?GCC: [^\0]*\d+\.\d+[^\0]*\0$/.test(compiler.toString('ascii')) &&
+      abi && abi[0]===65 && abi.readUInt32LE(1)===abi.length-1 && abi.toString('ascii',5,11)==='aeabi\0') {
+    return createHash('sha256').update(compiler).update(abi).digest('hex');
+  }
+}
+
+// Check a literal from the build files only against allocated, read-only
+// string data. Debug text and unrelated partial strings are not evidence.
+export function objectLiteral(obj:Buffer,prefix:string) {
+  const {count,field,section}=armSections(obj);
+  const text=Buffer.from(prefix);
+  let found:string|undefined,bytes=0;
+  for(let i=1;i<count;i++) {
+    if(field(i,4)!==1 || (field(i,8)&0x27)!==0x22)continue;
+    const data=section(i);
+    if((bytes+=data.length)>8*1024*1024)return;
+    for(let start=0;start<data.length;) {
+      const end=data.indexOf(0,start);
+      if(end<0)return;
+      if(data.subarray(start,start+text.length).equals(text)){
+        if(end-start>text.length+128)return;
+        const value=data.toString('utf8',start+text.length,end);
+        if(!/^[A-Za-z0-9_.+-]+$/.test(value) || found!==undefined && found!==value)return;
+        found=value;
+      }
+      start=end+1;
+    }
+  }
+  return found;
+}
+
+function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:string,undef:boolean)=>void) {
+  const {count,field,section,name}=armSections(obj);
   const rel=new Map<number,number>();
   let main=0,lines:Buffer|undefined;
   for(let i=1;i<count;i++) {

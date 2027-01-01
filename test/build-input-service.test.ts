@@ -259,3 +259,16 @@ test('estimated flags stay visible as provisional even when all objects can be i
   assert.match(report(),/Estimated.*z.c → z.o/);
   assert.match(report(),/Matched compiler commands 0\/1/);
 });
+
+test('the report separates per-file estimates from observed commands without printing macro values',()=>{
+  const {events,workers,task,report}=observer();
+  events.emit('start',task);events.emit('exit',task);
+  workers[0].emit('message',{decision:'captured',files:['one.c','two.c'],target:'app',basis:'map',
+    compilation:[{source:'one.c',object:'one.o',origin:'define',argv:['gcc','-DTAG=private']},
+      {source:'two.c',object:'two.o',origin:'include',argv:['gcc','-Igen']}],
+    commandAudit:{expected:2,matched:0,fresh:2,freshMatched:0,missing:[],estimated:2}});
+  events.emit('dynsight.showBuildInputs');
+  assert.match(report(),/Estimated.*-D.*one.c → one.o/);
+  assert.match(report(),/Estimated.*-I.*two.c → two.o/);
+  assert.doesNotMatch(report(),/private/);
+});

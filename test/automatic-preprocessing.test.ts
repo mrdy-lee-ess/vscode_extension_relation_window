@@ -122,6 +122,10 @@ function macroFixture(value='3') {
     ['.rel.debug_macro',Buffer.from([3,0,0,0,2,3,0,0,31,0,0,0,2,1,0,0]),9,2],
     ['.rel.debug_macro',Buffer.from([5,0,0,0,2,2,0,0]),9,3]
   ];
+  return armObject(sections);
+}
+
+function armObject(sections:[string,Buffer,number?,number?][]) {
   const names=sections.map(s=>s[0]+'\0').join('');
   sections[1][1]=Buffer.from(names);
   const hdr=Buffer.alloc(52+40*sections.length);
@@ -133,6 +137,7 @@ function macroFixture(value='3') {
     if(!i)return;
     const h=52+i*40;
     hdr.writeUInt32LE(names.indexOf(name+'\0'),h);hdr.writeUInt32LE(type,h+4);
+    if(name==='.rodata.str1.1')hdr.writeUInt32LE(0x32,h+8);
     hdr.writeUInt32LE(offset,h+16);hdr.writeUInt32LE(buf.length,h+20);
     if(target){hdr.writeUInt32LE(6,h+24);hdr.writeUInt32LE(target,h+28);hdr.writeUInt32LE(8,h+36);}
     if(type===2)hdr.writeUInt32LE(16,h+36);
@@ -249,4 +254,100 @@ test('cross-directory recovery requires matching startup macros, even if include
   changed.write('13',changed.indexOf('__GNUC__ 12')+9);
   put('a.o',changed);
   assert.equal((await build())?.argv,undefined);
+});
+
+test('a missing command can recover one file-only string define or generated include from independent build evidence',
+  {skip:process.platform==='win32'}, async t=>{
+  const base=mkdtempSync(path.join(os.tmpdir(),'cpp-file-flags-')),root=path.join(base,'tree'),bin=path.join(base,'bin');
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  for (const dir of ['app/out','app/gen','lib/io','lib']) mkdirSync(path.join(root,dir),{recursive:true});
+  mkdirSync(bin);
+  const put=(file:string,data:string|Buffer)=>writeFileSync(path.join(root,file),data);
+  const rule=String.raw`LABEL_FLAG = -DBANNER_NAME=\"Demo-42\"`;
+  const print='puts("Firmware " BANNER_NAME "\\n");';
+  const producer=Buffer.from('\0GNU C17 11.2 -mcpu=test -ggdb\0');
+  const object=(value='Demo-42')=>armObject([
+    ['',Buffer.alloc(0)],['.shstrtab',Buffer.alloc(0)],['.debug_str',producer],
+    ['.rodata.str1.1',Buffer.from('Firmware '+value+'\0')]
+  ]);
+  const names=['a','b','id','version'];
+  const build=(cache?:string,commands=names.slice(0,2).map(n=>'gcc -ggdb -I. -MT out/'+n+'.o -MMD -c ../lib/io/'+n+'.c -o out/'+n+'.o'))=>
+    observeBuild({root,cache,since:1,until:Date.now()+1,preprocessorPath:bin,commands,event:'success'});
+  const find=(result:Awaited<ReturnType<typeof build>>,key:string)=>result.compilation!.find(x=>x.object==='app/out/'+key+'.o')!;
+  put('Makefile.flags',rule);put('app/gen/id.h','#define X 1');
+  for(const n of names) {
+    const input='lib/'+(n==='version'?'':'io/')+n+'.c';
+    put(input,n==='version'?print:n==='id'?'#include "id.h"\nint x=X;':'int x;');
+    put('app/out/'+n+'.d','out/'+n+'.o: ../'+input+(n==='id'?' gen/id.h':''));
+    put('app/out/'+n+'.o',object(n==='version'?'Demo-42':'other'));
+  }
+  put('app/app.elf','linked');
+  put('app/app.map',names.map(n=>'LOAD out/'+n+'.o\n').join('')+'OUTPUT(app.elf elf)\n');
+  writeFileSync(path.join(bin,'gcc'),'#!/bin/sh\nexit 2\n',{mode:0o755});
+  writeFileSync(path.join(bin,'cpp'),String.raw`#!/bin/sh
+for s in "$@"; do :; done
+case "$s" in
+  *id.c) case " $* " in
+    *' -Igen '*) body='int x=1;'; deps=' gen/id.h' ;;
+    *) echo "$s:1:10: fatal error: id.h: No such file or directory" >&2; exit 1;;
+  esac;;
+  *version.c) case " $* " in
+    *' -DBANNER_NAME="Demo-42" '*) body='puts("Firmware " "Demo-42" "\n");';;
+    *) body='puts("Firmware " BANNER_NAME "\n");';;
+  esac;;
+  *) body='int x;';;
+esac
+printf '# 0 "%s"\n# 1 "%s"\n%s\n__dynsight__: %s%s\n' "$s" "$s" "$body" "$s" "$deps"
+`,{mode:0o755});
+  const r=await build();
+  assert.deepEqual(find(r,'version').argv,['gcc','-ggdb','-I.','-DBANNER_NAME="Demo-42"','-MT','out/version.o','-MMD','-c','../lib/version.c','-o','out/version.o']);
+  assert.deepEqual(find(r,'id').argv,['gcc','-ggdb','-I.','-Igen','-MT','out/id.o','-MMD','-c','../lib/io/id.c','-o','out/id.o']);
+  assert.equal(r.commandAudit?.estimated,2);
+  assert.equal(r.commandAudit?.matched,2);
+  for(const n of ['id','version'])assert.deepEqual(find(r,n).emitted,[1,1]);
+  // For a release build the version and ABI alone cannot recover a command.
+  const release=(abi='abi-v1')=>armObject([
+    ['',Buffer.alloc(0)],['.shstrtab',Buffer.alloc(0)],
+    ['.comment',Buffer.from('\0GCC: (toolchain) 11.2.1\0')],
+    ['.ARM.attributes',Buffer.from('A\x10\0\0\0aeabi\0'+abi),0x70000003],
+    ['.rodata.str1.1',Buffer.from('Firmware Demo-42\0')]
+  ]);
+  const normal=names.slice(0,2).map(n=>'gcc -I. -MT out/'+n+'.o -MMD -c ../lib/io/'+n+'.c -o out/'+n+'.o');
+  for (const n of names)put('app/out/'+n+'.o',release());
+  const production=await build(undefined,normal);
+  for(const n of ['id','version'])assert.deepEqual(find(production,n).argv,find(r,n).argv!.filter(arg=>arg!=='-ggdb'));
+  put('app/out/id.o',release('abi-v2'));
+  assert.equal(find(await build(undefined,normal),'id').argv,undefined);
+  put('app/out/id.o',release('bad'));
+  assert.equal(find(await build(undefined,normal),'id').argv,undefined);
+  for(const n of names)put('app/out/'+n+'.o',object(n==='version'?'Demo-42':'other'));
+  const cache=path.join(base,'history');
+  await build(cache);
+  const again=await build(cache);
+  for(const n of ['id','version'])assert.deepEqual(find(again,n).argv,find(r,n).argv);
+  assert.equal(again.commandAudit?.estimated,2);
+  const restored=await observeBuild({root,cache,event:'restore',since:0,until:0,preprocessorPath:bin});
+  assert.equal(restored.commandAudit?.estimated,2);
+  const noReplay=await observeBuild({root,cache,event:'restore',since:0,until:0});
+  assert.equal(noReplay.commandAudit?.missing.length,2);
+  const cpp=path.join(bin,'cpp'), good=readFileSync(cpp,'utf8');
+  const expanded=print.replace('BANNER_NAME','"Demo-42"');
+  writeFileSync(cpp,good.replace(expanded,'# 1 "decoy.h" 1\n'+expanded+'\n# 1 "../lib/version.c" 2\n'+print));
+  assert.equal(find(await build(),'version').argv,undefined);
+  writeFileSync(cpp,good.replace('int x=1;',print));
+  assert.equal(find(await build(),'id').argv,undefined);
+  writeFileSync(cpp,good.replaceAll('BANNER_NAME','ACCESS_TOKEN'));
+  put('Makefile.flags',rule.replace('BANNER_NAME','ACCESS_TOKEN'));put('app/out/version.o',object());
+  assert.equal(find(await build(),'version').argv,undefined);
+  writeFileSync(cpp,good);put('Makefile.flags',rule);
+  put('app/out/version.o',object('Mismatch'));
+  assert.equal(find(await build(),'version').argv,undefined);
+  put('Makefile.flags','# '+rule);put('app/out/version.o',object());
+  assert.equal(find(await build(),'version').argv,undefined);
+  put('Makefile.flags','readme:\n\t@echo '+rule);put('app/out/version.o',object());
+  assert.equal(find(await build(),'version').argv,undefined);
+  put('Makefile.flags',rule);put('app/out/version.o',object('Demo-42\0Firmware Other'));
+  assert.equal(find(await build(),'version').argv,undefined);
+  put('app/id.h','');put('app/out/id.d','out/id.o: ../lib/io/id.c gen/id.h id.h');put('app/out/id.o',object());
+  assert.equal(find(await build(),'id').argv,undefined);
 });

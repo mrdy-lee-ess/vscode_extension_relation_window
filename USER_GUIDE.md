@@ -969,9 +969,11 @@ Click **⚠ Dynsight · 5/6 commands** in the status bar to open **Dynsight: Sho
 
 - **Recovered from live compiler** uses GCC arguments observed during a direct CMake build or Ninja invocation on macOS when a rule is unavailable. The fresh Ninja dependency record must agree with the object.
 - **Estimated from this build** uses at least two agreeing C commands from the current build, the fresh dependency file and compatible GCC information. For different source directories, recorded startup macros must also match.
+- **Estimated -I from compiler dependencies** retries preprocessing with one directory when the missing header uniquely matches a fresh dependency under the working directory.
+- **Estimated -D from build text and object string** checks an unexpanded string macro against a literal Make flag and a read-only string in the Arm ELF32 object. With no peers in the source directory, this check requires at least two agreeing commands from child directories with the same output directory. Make expressions and recipes are never executed.
 - **Estimated from identical rebuild** uses previously observed options only for the same target and build invocation with unchanged local inputs and identical object contents.
 
-Estimates require either local preprocessing with matching dependencies or supported object macro records. File-specific defines or include paths may still differ. Confirm the original command before relying on a provisional result. Estimates do not count toward matched commands.
+For Arm ELF32 objects without debug information, both the GCC version and Arm ABI records must agree. These alone cannot establish an option. Dynsight tries one file-specific flag at most. The local dependency set must match the build and a corrected macro must expand in the primary source. For other estimates, Dynsight requires either local preprocessing with matching dependencies or supported object macro records. File-specific defines or include paths may still differ. Confirm the original command before relying on a provisional result. Estimates do not count toward matched commands.
 
 The warning persists across no-op builds and restarts. Rebuild the affected files with verbose output or refresh matching build metadata. The warning clears when every command matches. **Coverage unknown** means current evidence is insufficient to verify the target. Even when all commands match, check preprocessing and link evidence separately.
 

@@ -1,10 +1,12 @@
 import path from 'node:path';
+import { availableParallelism } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { objectConditions } from './object-conditions';
 import { emittedSourceLines } from './compiler-lines';
-import type { Compilation } from './observed-compiler';
+import { supportedCompilerCommand, type Compilation } from './observed-compiler';
+import { missingInclude, primaryStrings, stringDefine } from './file-options';
 
 // Only use a toolchain already on the extension host's PATH. A build log,
 // compilation database or workspace cannot specify an executable to launch.
@@ -71,7 +73,7 @@ export function verifiedLines(root:string,cwd:string,source:string,inputs:string
 }
 
 const run=promisify(execFile);
-export type PreprocessJob={row:Compilation;inputs:string[];mounted?:string;time:number};
+export type PreprocessJob={row:Compilation;inputs:string[];mounted?:string;time:number;probe?:'define'|'file'|'optional'};
 
 // Run in the build-observation worker, with a bounded number of local CPP children.
 export async function preprocessBuild(root:string,search:string,jobs:PreprocessJob[]) {
@@ -80,7 +82,8 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
   // Object decoding is synchronous. Reuse storage across all translation units.
   let buffer=Buffer.alloc(0);
   const deadline=Date.now()+20000;
-  async function processOne({row,inputs,mounted,time}:PreprocessJob) {
+  async function processOne(job:PreprocessJob) {
+    const {row,inputs,mounted,time,probe}=job;
     if (!row.argv || row.cwd===undefined || Date.now()>=deadline || bytes>=128*1024*1024) return;
     const driver=row.argv[0],cwd=path.resolve(root,row.cwd);
     const source=row.argv.find(arg=>arg===mounted || (arg.endsWith('.c') && canonical(path.resolve(cwd,arg))===path.join(root,row.source)));
@@ -90,6 +93,7 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
     if (!tools.has(driver)) tools.set(driver,localPreprocessor(root,driver,search));
     const exe=tools.get(driver);
     if (!exe) {
+      if(probe && probe!=='optional')return;
       const file=path.join(root,row.object),src=path.join(root,row.source);
       const size=statSync(file).size;
       if (size>8*1024*1024 || statSync(src).size>2*1024*1024 || (bytes+=size)>128*1024*1024) return;
@@ -104,11 +108,46 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
       return;
     }
     if (source===mounted) args[args.length-1]=path.join(root,row.source);
-    const {stdout}=await run(exe,args,{cwd,env:{PATH:path.dirname(exe),LC_ALL:'C'},timeout:2000,
-      maxBuffer:8*1024*1024,encoding:'buffer'});
-    bytes+=stdout.length;
-    if (bytes>128*1024*1024) return;
-    const lines=verifiedLines(root,cwd,args.at(-1)!,inputs,stdout.toString('utf8'));
+    const preprocess=async(options:string[])=>{
+      const {stdout}=await run(exe,options,{cwd,env:{PATH:path.dirname(exe),LC_ALL:'C'},timeout:2000,
+        maxBuffer:8*1024*1024,encoding:'buffer'});
+      bytes+=stdout.length;
+      if(bytes>128*1024*1024)throw Error('Preprocessing limit');
+      return stdout.toString('utf8');
+    };
+    let output:string|undefined,flag:string|undefined,expanded:string|undefined;
+    try { output=await preprocess(args); }
+    catch(error) {
+      const failure=error as {code?:number;stderr?:Buffer};
+      if(!probe || probe==='define' || failure.code!==1 || !failure.stderr)return;
+      flag=missingInclude(root,cwd,inputs,failure.stderr.toString());
+      if(!flag)return;
+    }
+    if(probe && output) {
+      const {gap}=primaryStrings(output,source);
+      if(gap) {
+        const define=stringDefine(root,cwd,row.object,time,gap);
+        if(!define)return;
+        ({flag,expanded}=define);
+      } else if(probe!=='optional')return;
+    }
+    // A single extra option is allowed. Check its effect with the same
+    // restricted local CPP and verify the entire dependency set below.
+    if(flag) {
+      if(Date.now()>=deadline || row.argv.includes(flag))return;
+      const candidate=row.argv.slice();
+      const at=candidate.findIndex(a=>/^-M(?:MD|D|[FQT])/.test(a) || a==='-c');
+      if(at<1)return;
+      candidate.splice(at,0,flag);
+      const retry=preprocessingArgs(candidate,source);
+      if(!retry || !supportedCompilerCommand(candidate))return;
+      output=await preprocess(retry);
+      const check=primaryStrings(output,source,expanded);
+      if(check.gap || expanded && !check.expanded)return;
+      row.argv=candidate;
+      row.origin=expanded?'define':'include';
+    }
+    const lines=output && verifiedLines(root,cwd,args.at(-1)!,inputs,output);
     if (!lines || statSync(path.join(root,row.object)).mtimeMs!==time ||
         inputs.some(name=>statSync(path.join(root,name)).mtimeMs>time)) return;
     row.emitted=lines;
@@ -120,5 +159,7 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
       catch { /* Missing tool, moved input, timeout or preprocessing error: keep static analysis. */ }
     }
   }
-  await Promise.all([drain(),drain(),drain()]);
+  // A fourth CPP slot shortens long startup queues on larger hosts.
+  const slots=availableParallelism()>=8 ? 4 : 3;
+  await Promise.all(Array.from({length:slots},drain));
 }

@@ -356,8 +356,13 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     }
     if (jobs.length) return preprocessBuild(root,request.preprocessorPath,jobs).then(()=>{
       for (const {row} of jobs) {
-        if (estimated(row) && !row.emitted && !row.macroConditions) {
+        if (!estimated(row)) continue;
+        // Compare the complete proposal, including any per-file flag recovered by CPP.
+        const prior=byObject.get(row.object)?.argv;
+        if ((!row.emitted && !row.macroConditions) || prior && (prior.length!==row.argv?.length ||
+            prior.some((arg,i)=>arg!==row.argv![i]))) {
           delete row.argv; delete row.origin; delete row.cwd;
+          delete row.emitted; delete row.lineOrigin; delete row.macroConditions;
         }
       }
       return publish();

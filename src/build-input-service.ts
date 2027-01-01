@@ -276,6 +276,8 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         if (audit?.estimated) lines.push('  Estimated options are provisional. File-specific defines or include paths can differ.');
         for (const row of r.compilation) {
           const label=row.origin==='repeat'?'Estimated from identical rebuild':row.origin==='peer'?'Estimated from this build':
+            row.origin==='define'?'Estimated -D from build text and object string':
+            row.origin==='include'?'Estimated -I from compiler dependencies':
             row.origin==='process'?'Recovered from live compiler':undefined;
           if (label) lines.push('  '+label+' · '+row.source+' → '+row.object);
         }
