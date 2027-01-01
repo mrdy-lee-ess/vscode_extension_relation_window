@@ -2,6 +2,7 @@ import { maxIndexEntries, maxIndexMetadataBytes, SourceInventory } from './index
 import * as vscode from 'vscode';
 import { isNavigationPacket, recordsFromPacket } from './navigation-pages';
 import { SearchStore } from './search-store';
+import type { HeaderIndexRef } from './build-input-history';
 import { inProject, parseQuery, readIndex, unavailable } from './read-api';
 import { reclaimAbandonedScratchDirectories } from './scratch-directory';
 import { AnalysisProcess, compactIndexFile } from './analysis-process';
@@ -45,13 +46,24 @@ export class WorkspaceIndex implements vscode.Disposable {
   buildStatus?: BuildStatus;
   private inputs?: Map<string,ReadonlySet<string>>;
   private inputsKey?: string;
+  private headerIndex?: HeaderIndexRef;
   inputStartup?: Promise<unknown>;
   private additions?: WorkspaceIndex;
   get extraIndex() { return this.additions?.basicIndex; }
   get extraReady() { return this.additions?.ready; }
   isAdditional(uri:string) { return this.extraIndex?.files.has(uri) ?? false; }
-  async applyInputs(inputs:Map<string,ReadonlySet<string>>, extra?:Map<string,ReadonlySet<string>>, observed?:BuildProfile) {
+  // Paths are relative to the one active automatic build. An unavailable
+  // object is different from a verified object with no local headers.
+  buildHeaders(source:string, object:string) {
+    return this.headerIndex && this.search?.buildHeaders(this.headerIndex.key,source,object);
+  }
+  async applyInputs(inputs:Map<string,ReadonlySet<string>>, extra?:Map<string,ReadonlySet<string>>, observed?:BuildProfile,
+    headers?:HeaderIndexRef) {
     if (this.disposed) return;
+    if (headers?.key !== this.headerIndex?.key) {
+      this.headerIndex=headers;
+      this.worker?.postMessage({type:'build-headers',headers});
+    }
     const key = inputs.size ? createHash('sha256').update(JSON.stringify([...inputs].map(([k,v])=>[k,[...v]]))).digest('hex') : undefined;
     const changed = key !== this.inputsKey;
     this.inputs = inputs.size ? inputs : undefined;
@@ -558,6 +570,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     };
     worker.on('error', failed);
     worker.on('exit', code => failed(new Error(`Analysis Worker exited unexpectedly (${code}). Rebuild index to retry.`)));
+    if (this.headerIndex) worker.postMessage({type:'build-headers',headers:this.headerIndex});
   }
   private async receiveRelationFile(worker: AnalysisProcess, message: RelationTransfer) {
     const { requestId, buildEpoch } = message;

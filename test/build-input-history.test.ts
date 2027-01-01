@@ -1,9 +1,11 @@
 import { test, type TestContext } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, statSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observeBuild, type BuildRequest } from '../src/build-input-history';
+import { observeBuild, readBuildHeaders, type BuildRequest } from '../src/build-input-history';
+import { SearchStore } from '../src/search-store';
 
 function project(t: TestContext) {
   const temp = mkdtempSync(path.join(os.tmpdir(),'input-history-'));
@@ -35,6 +37,99 @@ function project(t: TestContext) {
   function initial() {compile('one','main','a.h'); compile('one','aux','b.h'); link('one'); return observe();}
   return {put,observe,compile,link,initial,cache};
 }
+
+test('search stores the observed header set per object across incremental builds, targets and restart', {skip:!SearchStore.supported}, t => {
+  const {initial,compile,link,observe,cache}=project(t);
+  const store=SearchStore.temporary();
+  t.after(()=>store.cleanup());
+  const index=(r:ReturnType<typeof observe>)=>{
+    assert.ok(r.headerIndex);
+    assert.ok(!('headerIds' in r));
+    store.indexBuildHeaders(r.headerIndex,readBuildHeaders);
+    return (base:string)=>store.buildHeaders(r.headerIndex!.key,'one/'+base+'.c','one/build/obj/'+base+'.o');
+  };
+  const first=initial(), prior=index(first);
+  assert.deepEqual(prior('main'),['one/a.h']);
+  assert.deepEqual(prior('aux'),['one/b.h']);
+  assert.ok(!JSON.stringify(first.headerIndex).includes('one/a.h'));
+  compile('one','main','c.h'); link('one');
+  const changed=observe(), current=index(changed);
+  assert.equal(prior('main'),undefined);
+  assert.equal(readBuildHeaders(first.headerIndex!),undefined);
+  assert.deepEqual(current('main'),['one/c.h']);
+  assert.deepEqual(current('aux'),['one/b.h']);
+  assert.equal(observe().headerIndex?.key,changed.headerIndex?.key);
+  compile('two','main','a.h'); link('two',['main']);
+  index(observe('B'));
+  assert.equal(current('main'),undefined);
+  assert.deepEqual(index(observe('A'))('main'),['one/c.h']);
+  store.indexBuildHeaders(undefined,readBuildHeaders);
+  assert.equal(current('main'),undefined);
+  assert.deepEqual(index(observe('','restore'))('aux'),['one/b.h']);
+  link('one',['main']);
+  assert.equal(index(observe())('aux'),undefined);
+  writeFileSync(cache,'{}');
+  assert.equal(readBuildHeaders(changed.headerIndex!),undefined);
+});
+
+test('two outputs of one C keep distinct dependencies, repeated paths collapse and empty sets stay known', {skip:!SearchStore.supported}, t=>{
+  const {put,compile,link,observe}=project(t);
+  compile('one','main','a.h');
+  put('one/.dep/main.d','build/obj/main.o: main.c a.h a.h');
+  put('one/build/obj/alt.o');
+  put('one/.dep/alt.d','build/obj/alt.o: main.c');
+  link('one',['main','alt']);
+  const data=observe(), store=SearchStore.temporary();
+  t.after(()=>store.cleanup());
+  assert.ok(data.headerIndex);
+  store.indexBuildHeaders(data.headerIndex,readBuildHeaders);
+  const headers=(base:string)=>store.buildHeaders(data.headerIndex!.key,'one/main.c','one/build/obj/'+base+'.o');
+  assert.deepEqual(headers('main'),['one/a.h']);
+  assert.deepEqual(headers('alt'),[]);
+  assert.equal(headers('unlinked'),undefined);
+});
+
+test('a no-op build upgrades a prior snapshot only from matching original dependency files', t=>{
+  for (const changed of [false,true]) {
+    const {initial,put,observe,cache}=project(t);
+    const original=initial().headerIndex!;
+    const old=JSON.parse(readFileSync(cache,'utf8'));
+    delete old.history.records[0].headerIds;
+    old.digest=createHash('sha256').update(JSON.stringify(old.history)).digest('hex');
+    writeFileSync(cache,JSON.stringify(old));
+    if (changed) put('one/.dep/main.d','build/obj/main.o: main.c b.h');
+    observe('','restore');
+    const result=observe();
+    assert.equal(result.decision,'reused');
+    if (changed) assert.equal(result.headerIndex,undefined);
+    else {
+      assert.equal(result.headerIndex?.key,original.key);
+      assert.deepEqual(readBuildHeaders(observe('','restore').headerIndex!),readBuildHeaders(original));
+    }
+  }
+});
+
+test('replacing one object cannot publish its old header evidence after restart', t=>{
+  const {initial,put,observe}=project(t);
+  const prior=initial().headerIndex!;
+  put('one/build/obj/main.o','different');
+  const ref=observe('','restore').headerIndex!;
+  assert.notEqual(ref.key,prior.key);
+  assert.deepEqual(readBuildHeaders(ref)?.units.map(u=>u.source),['one/aux.c']);
+});
+
+test('a rewritten depfile cannot move a header to an object which was not rebuilt', t=>{
+  const {initial,put,observe,compile,link}=project(t);
+  initial();
+  put('one/.dep/aux.d','build/obj/aux.o: aux.c a.h');
+  compile('one','main','b.h'); link('one');
+  for (const r of [observe(),observe('','restore')]) {
+    const data=readBuildHeaders(r.headerIndex!)!;
+    assert.deepEqual(data.units.map(u=>[u.source,u.headers.map(id=>data.files[id])]),[['one/main.c',['one/b.h']]]);
+  }
+  compile('one','aux','a.h'); link('one');
+  assert.equal(readBuildHeaders(observe().headerIndex!)?.units.length,2);
+});
 
 test('partial recompile replaces header edges, reuses siblings, drops unlinked objects and restores after reload', t => {
   const {initial,compile,link,observe} = project(t);

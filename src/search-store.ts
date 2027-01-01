@@ -5,6 +5,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { navigationFields, type NavigationKeys } from './navigation-pages';
 import { FileAnalysis, ReferenceRecord, SymbolRecord } from './model';
 import { createScratchDirectory } from './scratch-directory';
+import type { HeaderIndexRef, readBuildHeaders } from './build-input-history';
 
 type SearchField = typeof navigationFields[number];
 export interface SearchRevision { id: number; hints: boolean; paged?: string }
@@ -101,12 +102,42 @@ export class SearchStore {
         file_key TEXT, packet TEXT, PRIMARY KEY(view,rev)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS active_revision ON active(rev);
       CREATE TABLE IF NOT EXISTS navigation_versions(view TEXT PRIMARY KEY, version INTEGER) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS build_snapshot(key TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS build_files(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS build_headers(source TEXT, object TEXT, ids TEXT NOT NULL,
+        PRIMARY KEY(source,object)) WITHOUT ROWID;
     `);
   }
   statement(sql: string) {
     let statement = this.statements.get(sql);
     if (!statement) { statement = this.db.prepare(sql); this.statements.set(sql, statement); }
     return statement;
+  }
+  // A dependency describes compiler membership, not a direct include site or
+  // a macro definition. Never merge it into the parsed include graph.
+  indexBuildHeaders(ref: HeaderIndexRef | undefined, read: typeof readBuildHeaders) {
+    const current = this.statement('SELECT key FROM build_snapshot').get()?.key;
+    if (current === ref?.key) return;
+    const data = ref && read(ref);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DELETE FROM build_snapshot; DELETE FROM build_files; DELETE FROM build_headers');
+      if (ref && data) {
+        const file = this.statement('INSERT INTO build_files VALUES(?,?)');
+        data.files.forEach((name, id) => file.run(id, name));
+        const unit = this.statement('INSERT INTO build_headers VALUES(?,?,?)');
+        for (const {source,object,headers} of data.units) unit.run(source, object, JSON.stringify(headers));
+        this.statement('INSERT INTO build_snapshot VALUES(?)').run(ref.key);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) { this.rollback(); throw error; }
+  }
+  buildHeaders(key: string, source: string, object: string): string[] | undefined {
+    const rows = this.statement(`SELECT f.name FROM build_headers h
+      LEFT JOIN json_each(h.ids) j ON TRUE LEFT JOIN build_files f ON f.id=j.value
+      WHERE h.source=? AND h.object=? AND EXISTS(SELECT 1 FROM build_snapshot WHERE key=?)
+      ORDER BY j.key`).all(source, object, key);
+    return rows.length ? rows.flatMap(row => typeof row.name === 'string' ? [row.name] : []) : undefined;
   }
   // Canonical source IDs repeat a long URI followed by a numeric byte offset.
   // Keep one URI per file and fit both components into an exact JS integer.

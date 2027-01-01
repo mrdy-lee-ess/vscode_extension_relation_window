@@ -16,6 +16,7 @@ import { FileAnalysis, ReferenceRecord, SymbolRecord, fileKey, symbolRevision } 
 import { AnalysisPhase, WorkerDiagnostics } from './diagnostics';
 import { AnalysisCache, CachedAnalysis, CacheSaveResult, maxGenerationBytes, PinnedRecord } from './analysis-cache';
 import { SearchStore } from './search-store';
+import { readBuildHeaders, type HeaderIndexRef } from './build-input-history';
 import { encodeNavigation, shouldPage, isNavigationPacket, type NavigationPacket, type PublishedSymbolPages } from './navigation-pages';
 import { packRegistrations } from './registration-storage';
 import { IncrementalAnalysis } from './incremental-analysis';
@@ -97,6 +98,7 @@ type SourceRequest = { sourceEpoch?: number; deferred?: boolean } & (
   | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'remove'; uri: string } | { type: 'reset' });
 type Request = SourceRequest
+  | { type: 'build-headers'; headers?: HeaderIndexRef }
   | { type: 'navigation-preview'; id: number; uri: string; encoding: string; digest: string; skip: boolean; unit?: CompileUnitContext }
   | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][]; restoreLimitedBuild?: boolean; skipBuildCacheSave?: boolean }
   | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[]; includeOrder?: boolean }
@@ -356,6 +358,11 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
       activeBuildEpoch = undefined;
     }
     if (request.type === 'remove') { remove(request.uri); report(request.deferred); return; }
+    if (request.type === 'build-headers') {
+      try { searchStore?.indexBuildHeaders(request.headers,readBuildHeaders); }
+      catch (error) { console.warn('Build header index unavailable', error); }
+      return;
+    }
     let cleanup: (() => void) | undefined;
     const deriveCancellation = request.type === 'derive' && request.cancellation
       ? new Int32Array(request.cancellation) : undefined;
