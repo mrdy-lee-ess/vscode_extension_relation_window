@@ -1,4 +1,4 @@
-"""Read GCC invocations only below the PID supplied by the active Make session."""
+"""Read GCC invocations only below the PID supplied by the active build session."""
 import ctypes as C
 import os
 import select
@@ -28,7 +28,7 @@ def compilers(root):
             if exe == b'gcc' or exe.endswith(b'-gcc'):
                 if retry_parent.get(pid, parent) == parent:
                     yield pid, parent
-            elif exe in (b'make', b'gmake', b'gnumake', b'sh', b'bash', b'zsh', b'dash', b'env'):
+            elif exe in (b'make', b'gmake', b'gnumake', b'cmake', b'ninja', b'sh', b'bash', b'zsh', b'dash', b'env'):
                 pending.append(pid)
 
 

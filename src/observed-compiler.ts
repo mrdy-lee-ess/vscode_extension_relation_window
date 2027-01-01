@@ -7,7 +7,7 @@ import { BuildProfile, canUseCompileOptions, fingerprintBuildInput, normalizeCom
 import type { ObservedInputs } from './build-input-discovery';
 
 type Unit = ObservedInputs['units'][number];
-type Origin = 'terminal'|'database'|'ninja';
+type Origin = 'terminal'|'database'|'ninja'|'process'|'peer'|'repeat';
 export type Compilation = {
   object:string; source:string; stamp:string;
   argv?:string[]; cwd?:string; origin?:Origin;
@@ -108,7 +108,8 @@ function ninja(text:string,rules:string,cwd:string,time:number,objects:Set<strin
   }
 }
 
-export function matchCompilers(root:string,units:Unit[],artifacts:Map<string,number>,lines:readonly string[]) {
+export function matchCompilers(root:string,units:Unit[],artifacts:Map<string,number>,lines:readonly string[],
+    ninjaCommands:readonly string[]=[]) {
   const objects=new Set(units.map(u=>path.join(root,u.object)));
   const commands=new Map<string,Command[]>(), anchors=new Set<string>();
   const add=(c:Command)=>{
@@ -139,12 +140,20 @@ export function matchCompilers(root:string,units:Unit[],artifacts:Map<string,num
   if(bytes>80*1024*1024) {
     for (const [key,list] of commands) commands.set(key,list.filter(c=>c.origin==='terminal'));
   }
+  // Only a direct Ninja build has a second process channel. Prefer its
+  // unflattened recipe. A sample cannot resolve conflicting recipes.
+  const known=new Set(commands.keys());
+  for (const line of ninjaCommands) {
+    const argv=splitBuildWords(line,'posix',true);
+    if (argv && supported(argv) && !known.has(path.basename(output(argv)??''))) add({origin:'process',argv});
+  }
   const candidates:{u:Unit;c:Command;src:string;out:string;dirs:string[]}[]=[];
   let comparisons=0;
   for(const u of units) {
     const file=path.join(root,u.source), object=path.join(root,u.object);
     for(const c of commands.get(path.basename(object))??[]) {
-      if (++comparisons>100000) return new Map<string,Command>();
+      if (++comparisons>100000) return;
+      if (c.origin==='process' && !u.ninjaCwd) continue;
       const parsed=compileArguments(c.argv);
       if(!parsed.compile || parsed.ambiguous || parsed.inputs.size!==1 || c.time && c.time>artifacts.get(object)!) continue;
       const src=[...parsed.inputs][0],out=output(c.argv);
@@ -172,11 +181,11 @@ export function matchCompilers(root:string,units:Unit[],artifacts:Map<string,num
   const found=new Map<string,Command>(),conflicts=new Set<string>();
   for(const {u,c,src,out,dirs} of candidates) {
     if(!c.cwd && !dirs.length)for(const dir of anchors) {
-      if (++comparisons>250000) return new Map<string,Command>();
+      if (++comparisons>250000) return;
       if(resolve(dir,out)===path.join(root,u.object) && (resolve(dir,src)===path.join(root,u.source)||
           src===u.mountedSource)) dirs.push(dir);
     }
-    if(dirs.length!==1)continue;
+    if(dirs.length!==1 || c.origin==='process' && dirs[0]!==u.ninjaCwd)continue;
     const bound=bindings.get(c);
     if(bound && bound!==u.object) {
       conflicts.add(bound);
@@ -190,7 +199,7 @@ export function matchCompilers(root:string,units:Unit[],artifacts:Map<string,num
     found.set(u.object,{...c,cwd:dirs[0]});
   }
   for(const key of conflicts)found.delete(key);
-  return found;
+  return {found,known};
 }
 
 // Only consume intermediates witnessed in this build, in the same directory

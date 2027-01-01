@@ -494,3 +494,23 @@ test('a fresh Ninja dependency record can confirm a direct rule after a missed c
   assert.equal(recovered.commandAudit?.matched,1);
   assert.ok(recovered.compilation?.[0].argv?.includes('-DGOOD=1'));
 });
+
+test('a process sample may fill a missing Ninja edge for the same fresh object only',{skip:process.platform==='win32'},t=>{
+  const {put,cache}=project(t),root=path.join(path.dirname(cache),'src');
+  put('x.c');
+  const stamp=statSync(put('x.o'),{bigint:true}).mtimeNs;
+  put('app.elf');put('app.map','LOAD x.o\nOUTPUT(app.elf elf)\n');
+  function build(offset:bigint,commands:string[]=[]) {
+    const log=Buffer.alloc(16);
+    log.writeBigUInt64LE(stamp+offset,4);log.writeUInt32LE(1,12);
+    put('.ninja_deps',Buffer.concat([Buffer.from('# ninjadeps\n'),
+      Buffer.from([4,0,0,0,8,0,0,0]),Buffer.from('x.o\0'),
+      Buffer.from([255,255,255,255,8,0,0,0]),Buffer.from('x.c\0'),
+      Buffer.from([254,255,255,255,16,0,0,128]),log]));
+    return observeBuild({root,event:'success',since:99999990,until:100000010,commands,
+      ninjaCommands:['gcc -DFRESH -c x.c -o x.o']}).compilation?.[0];
+  }
+  assert.equal(build(1n)?.argv,undefined);
+  assert.equal(build(0n)?.origin,'process');
+  assert.equal(build(0n,['gcc -DPRINT -c x.c -o x.o'])?.origin,'terminal');
+});

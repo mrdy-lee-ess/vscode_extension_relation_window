@@ -4,14 +4,16 @@ import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSyn
 import path from 'node:path';
 import { explicitLink, matchCompilers, readCompilerLines, sameCompilerOptions, type Compilation } from './observed-compiler';
 import { preprocessBuild, type PreprocessJob } from './automatic-preprocessing';
+import { estimateCommands, estimated } from './command-recovery';
 import { linkedObjects } from './build-archive';
 import { scanBuildInputs, type InputWindow, type ObservedInputs } from './build-input-discovery';
 
 export type BuildRequest = InputWindow & {
-  event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[]; preprocessorPath?:string;
+  event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[]; ninjaCommands?:string[]; preprocessorPath?:string;
 };
 type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]; compilation?:Compilation[]};
 type Snapshot = Summary & {
+  invocation?:string;
   target: string; basis:'map'|'inferred'|'link'; fingerprint:string; objects:string[]; hashes?:string[]; saved:number;
 };
 type History = { active:string; records:Snapshot[]; commands:Record<string,string> };
@@ -121,14 +123,15 @@ function auditCommands(expected:Pick<Compilation,'source'|'object'>[], rows:Comp
   if (!expected.length) return;
   const byObject=new Map(rows.map(row=>[row.object,row]));
   const missing:{source:string;object:string;fresh:boolean}[]=[];
-  let rebuilt=0,freshMatched=0;
+  let rebuilt=0,freshMatched=0,estimates=0;
   for (const {source,object} of expected) {
     const row=byObject.get(object), built=fresh?.(object)??false;
     if (built) rebuilt++;
     if (!row?.stamp || row.source!==source || !row.argv?.length) missing.push({source,object,fresh:built});
+    else if (estimated(row)) estimates++;
     else if (built) freshMatched++;
   }
-  return {expected:expected.length,matched:expected.length-missing.length,fresh:rebuilt,freshMatched,missing};
+  return {expected:expected.length,matched:expected.length-missing.length-estimates,...(estimates?{estimated:estimates}:{}),fresh:rebuilt,freshMatched,missing};
 }
 
 export function observeBuild(request:BuildRequest & {preprocessorPath?:undefined}):BuildObservation;
@@ -136,7 +139,8 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
 export function observeBuild(request:BuildRequest):BuildObservation|Promise<BuildObservation> {
   const history = load(request.cache);
   if (!request.preprocessorPath) for (const record of history.records) {
-    for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.macroConditions) {
+    for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.macroConditions || estimated(row)) {
+      if (estimated(row)) { delete row.argv; delete row.origin; delete row.cwd; }
       delete row.macroConditions;
       delete row.emitted;
       delete row.lineOrigin;
@@ -270,7 +274,8 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   const current=new Map(inputs.map((n,i)=>[n,hashes?.[i]]));
   const prior=new Map([...previous?.files??[],...previous?.libraryFiles??[]].map((n,i)=>[n,previous?.hashes?.[i]]));
   const byObject=new Map(previous?.compilation?.map(c=>[c.object,c]));
-  const commands=matchCompilers(root,units,inventory,request.commands??[]);
+  const matches=matchCompilers(root,units,inventory,request.commands??[],request.ninjaCommands);
+  const commands=matches?.found;
   const rebuilt:string[]=[], optionsChanged:string[]=[], unverified:string[]=[];
   const pending=new Set<string>(), compiled=new Set<string>();
   const versions=new Map<string,string>();
@@ -281,7 +286,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   };
   summary.compilation=units.map(u=>{
     const file=path.join(root,u.object), stamp=objectStamp(file,inventory);
-    const old=byObject.get(u.object),command=commands.get(u.object);
+    const old=byObject.get(u.object),command=commands?.get(u.object);
     const deps=[u.source,...u.headers], built=fresh(inventory.get(file)!);
     const reuseObject=!built && stamp && old?.stamp===stamp && old.source===u.source;
     const row:Compilation=reuseObject ? {...old} : {source:u.source,object:u.object,stamp};
@@ -301,7 +306,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
       if (!versions.has(name)) versions.set(name,version);
       else if (versions.get(name)!==version) (row.inputOverrides??=[]).push([name,version]);
     }
-    if (reuseObject || !stamp || !command || (!built && command.origin==='terminal')) return row;
+    if (reuseObject || !stamp || !command || (!built && (command.origin==='terminal'||command.origin==='process'))) return row;
     const cwd=relative(command.cwd!);
     const agrees=old?.argv && old.source===u.source && old.cwd===cwd && sameCompilerOptions(old.argv,command.argv);
     // Old metadata cannot override a later, different live compile.
@@ -321,7 +326,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     return row;
   });
   if (hashes) inputs.forEach((name,i)=>{hashes[i]=versions.get(name)??hashes[i];});
-  const record:Snapshot = {...summary,target,objects:matched,hashes,basis:selected.basis,fingerprint,saved:request.until};
+  const record:Snapshot = {...summary,target,invocation:request.command,objects:matched,hashes,basis:selected.basis,fingerprint,saved:request.until};
   history.active=target;
   history.records=[record,...history.records.filter(r=>r.target!==target)].slice(0,32);
   if (request.command) history.commands[request.command]=target;
@@ -342,8 +347,21 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     return {...view(record,'captured',reason),rebuilt,builtInputs,optionsChanged,unverified,conditionInputs,commandAudit,
       changedSince:hashes?[...pending]:undefined};
   };
-  if (request.preprocessorPath && selected.basis!=='inferred' && jobs.length && !pending.size && !unverified.length) {
-    return preprocessBuild(root,request.preprocessorPath,jobs).then(publish);
+  if (request.preprocessorPath && selected.basis!=='inferred' && hashes && !pending.size && !unverified.length) {
+    if (matches && summary.compilation.some(r=>!r.argv)) {
+      const repeat=request.command && previous?.invocation===request.command && previous.hashes &&
+        inputs.length===prior.size && inputs.every(name=>prior.get(name)===current.get(name));
+      const candidates=estimateCommands(root,units,summary.compilation,matches.known,inventory,fresh,byObject,!!repeat);
+      jobs.push(...candidates);
+    }
+    if (jobs.length) return preprocessBuild(root,request.preprocessorPath,jobs).then(()=>{
+      for (const {row} of jobs) {
+        if (estimated(row) && !row.emitted && !row.macroConditions) {
+          delete row.argv; delete row.origin; delete row.cwd;
+        }
+      }
+      return publish();
+    });
   }
   return publish();
 }

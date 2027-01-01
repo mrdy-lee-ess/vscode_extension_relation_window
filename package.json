@@ -553,7 +553,7 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "description": "In a trusted single-folder workspace, estimate C conditions after successful builds using the local GNU preprocessor or GCC macro records in supported Arm objects when the preprocessor is unavailable. On macOS, also observe GCC arguments in the active Make terminal. No build settings are changed."
+          "description": "In a trusted single-folder workspace, estimate C conditions after successful builds using the local GNU preprocessor or GCC macro records in supported Arm objects when the preprocessor is unavailable. Missing options may be estimated from matching artifacts and are labeled in the build report. On macOS, also observe GCC arguments under direct Make, CMake build and Ninja invocations. No build settings are changed."
         },
         "dynsight.automaticUpdates": {
           "order": 90,

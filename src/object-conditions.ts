@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { locationIn, tokenizeC } from './c-tokens';
 import { integerCondition } from './preprocessor-context';
 
@@ -136,6 +137,21 @@ function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:stri
   check(main);
   visit(main);
   check(started && !depth);
+}
+
+// Compare definitions before the first source file, including implicit
+// builtins and per-file -D/-U changes. Never persist the macro text.
+export function startupMacros(obj:Buffer,source:string) {
+  try {
+    const hash=createHash('sha256');
+    let gcc=false;
+    macroEvents(obj,source,(line,text,undef)=>{
+      if (line) return;
+      if (text.startsWith('__GNUC__ ')) gcc=true;
+      hash.update(undef?'U':'D').update(text).update('\0');
+    });
+    if (gcc) return hash.digest('hex');
+  } catch { return undefined; }
 }
 
 // A replacement such as (A) || (B) is not one grouped operand.

@@ -18,7 +18,7 @@ type Observation = BuildObservation & {
 };
 type Session = {
   folder: vscode.WorkspaceFolder; since: number; running: Set<object>; task: boolean;
-  buildCommand?:boolean; make?:boolean; stopSampling?:ReturnType<typeof watchBuildProcesses>; output?:Promise<string[]>; command?:string; failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
+  buildCommand?:boolean; make?:boolean; ninja?:boolean; stopSampling?:ReturnType<typeof watchBuildProcesses>; output?:Promise<string[]>; command?:string; failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
 };
 
 async function readCommands(execution:vscode.TerminalShellExecution) {
@@ -64,13 +64,15 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       result.commandAudit=prior?.commandAudit;
     }
     results.set(key,result);
-    const gaps=[...results.values()].filter(r=>r.commandAudit?.missing.length);
+    const gaps=[...results.values()].filter(r=>r.commandAudit?.missing.length || r.commandAudit?.estimated);
     if (!gaps.length) { warning.hide(); return; }
     const first=gaps[0].commandAudit!;
-    warning.text='$(warning) Dynsight · '+(gaps.length===1 ? first.matched+'/'+first.expected+' commands' :
-      gaps.length+' builds with missing commands');
+    warning.text='$(warning) Dynsight · '+(gaps.length===1 ? first.matched+'/'+first.expected+' commands'+
+      (first.estimated?' · '+first.estimated+' estimated':'') :
+      gaps.length+' builds with unconfirmed commands');
     warning.tooltip=gaps.map(r=>(r.decision==='retained'?'Previous observation · ':'')+
-      r.target+' · unmatched C objects: '+r.commandAudit!.missing.length).join('\n')+
+      r.target+' · unmatched C objects: '+r.commandAudit!.missing.length+
+      (r.commandAudit!.estimated?' · estimated options: '+r.commandAudit!.estimated:'')).join('\n')+
       '\nOpen the build input report to check affected files and #if conditions.';
     warning.show();
   }
@@ -89,10 +91,10 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       vscode.workspace.getConfiguration('dynsight').get?.<boolean>('automaticPreprocessing',true)!==false;
   }
 
-  function inspect(s: Session, until: number, status: string, commands?:string[], started=s.since) {
+  function inspect(s: Session, until: number, status: string, commands?:string[], started=s.since, ninjaCommands?:string[]) {
     const key = s.folder.uri.toString(), since = started, before = results.get(key);
     const config = vscode.workspace.getConfiguration('dynsight',s.folder.uri);
-    const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,commands,
+    const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,commands,ninjaCommands,
       event:status==='Restore' ? 'restore' : status==='File activity only' ? 'files' : 'success',
       include:configured<string[]>(config,'include'), exclude:configured<string[]>(config,'exclude') };
     if (automatic(s) && process.platform!=='win32' && (options.event==='restore' || (options.event==='success' && s.buildCommand))) {
@@ -141,9 +143,10 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
 
   const buildTool=/(?:^|[\s/\\'"])(?:(?:g|gnu)?make|cmake|ninja|build(?:[-_.][\w.-]+)?)(?:\.exe)?(?=$|[\s'"])/i;
   const directMake=/^(?:\S*\/)?(?:g|gnu)?make(?:\s|$)/;
+  const directNinja=/^(?:\S*\/)?(?:ninja(?:\s|$)|cmake\s+--build\s)/;
   let waiting:ReturnType<typeof prepareObserver>;
   function sample(s:Session | undefined,pid:PromiseLike<number|undefined>) {
-    if (s?.make && !s.failed && !s.stopSampling && process.platform==='darwin' && pid && automatic(s)) {
+    if ((s?.make || s?.ninja) && !s.failed && !s.stopSampling && process.platform==='darwin' && pid && automatic(s)) {
       s.stopSampling=watchBuildProcesses(context.extensionPath,pid,waiting);
       waiting=undefined;
     }
@@ -156,6 +159,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     if (!task && s.task && s.running.size) {
       s.buildCommand ||= buildTool.test(text);
       s.make ||= directMake.test(text);
+      s.ninja ||= directNinja.test(text);
       return;
     }
     clearTimeout(s.timer);
@@ -165,6 +169,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       s.command=command;
       s.buildCommand=buildTool.test(text);
       s.make=directMake.test(text);
+      s.ninja=directNinja.test(text);
       s.output=undefined;
     } else s.failed=true;
     s.running.add(key);
@@ -192,12 +197,17 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         else {
           const printed=output ? Promise.race([output,new Promise<undefined>(done=>setTimeout(done,500))]) : undefined;
           // Bind this drain to one build, including process Tasks without a shell stream.
-          const pending=s.output=Promise.all([printed,sampled]).then(([commands,observed])=>
-            mergeBuildCommands(commands??[],observed??[]));
+          const ninja=s.ninja && !s.make;
+          let backup:string[]|undefined;
+          const pending=s.output=Promise.all([printed,sampled]).then(([commands,observed])=>{
+            if (!ninja) return mergeBuildCommands(commands??[],observed??[]);
+            backup=observed;
+            return commands??[];
+          });
           void pending.then(commands=>{
             if(s.output!==pending || sessions.get(s.folder.uri.toString())!==s || s.running.size) return;
             s.output=undefined;
-            inspect(s,until,status,commands,started);
+            inspect(s,until,status,commands,started,backup);
           });
         }
       }
@@ -263,6 +273,12 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         lines.push('  Matched compiler commands '+(audit?.matched??seen.length)+'/'+(audit?.expected??r.compilation.length)+
           (r.decision==='retained'?' · last successful build only':
             ' · '+fresh+' · '+(r.optionsChanged?.length??0)+' changed commands'));
+        if (audit?.estimated) lines.push('  Estimated options are provisional. File-specific defines or include paths can differ.');
+        for (const row of r.compilation) {
+          const label=row.origin==='repeat'?'Estimated from identical rebuild':row.origin==='peer'?'Estimated from this build':
+            row.origin==='process'?'Recovered from live compiler':undefined;
+          if (label) lines.push('  '+label+' · '+row.source+' → '+row.object);
+        }
         if (audit?.missing.length) {
           lines.push('  Missing options · verify #if conditions and relations in these files. Rebuild with verbose output or matching compile_commands.json.');
           for (const m of audit.missing) lines.push('  No matched compiler options · '+

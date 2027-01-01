@@ -5,7 +5,8 @@ import { analysisScope } from './analysis-policy';
 export type InputWindow = {
   root: string; since: number; until: number; include?: string[]; exclude?: string[];
 };
-type Rule = { target: string; inputs: string[]; cwd?: string; mtime?: bigint };
+type Dependency = { input:string; output:string; file:string };
+type Rule = { dep?: Dependency; target: string; inputs: string[]; cwd?: string; mtime?: bigint };
 export type ObservedInputs = ReturnType<typeof scanBuildInputs>;
 
 function words(line: string) {
@@ -169,6 +170,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
           }
           if (rule.cwd && !selection.has(path.resolve(rule.cwd,rule.target))) continue;
         }
+        if (inWindow(mtime)) rule.dep={input:rule.inputs[0],output:rule.target,file};
         rules.push(rule);
       }
     } catch { unresolved++; }
@@ -208,7 +210,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
   }
   // An external SDK header or a single basename is never enough to infer a container mount.
   const prefixes = [...mounts].filter(([,set]) => set.size >= 2).map(([prefix]) => prefix);
-  const units: { object: string; source: string; mountedSource?:string; ninjaCwd?:string; headers: string[] }[] = [];
+  const units: { object: string; source: string; dep?:Dependency; mountedSource?:string; ninjaCwd?:string; headers: string[] }[] = [];
   for (const {rule,relative,output,ninjaCwd} of matches) {
     let i = 0, mapped = false;
     const inputs = rule.inputs.filter(s => /\.[ch]$/.test(s)).map(item => {
@@ -230,7 +232,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
       return name;
     });
     if (mapped) remapped++;
-    if (inputs[0]) units.push({ object: relativeName(output), source: inputs[0],ninjaCwd,
+    if (inputs[0]) units.push({ object: relativeName(output), source: inputs[0],ninjaCwd,dep:rule.dep,
       mountedSource:mapped && path.isAbsolute(rule.inputs[0]) ? rule.inputs[0] : undefined,
       headers: [...new Set(inputs.filter((f): f is string => !!f?.endsWith('.h')))].sort() });
   }

@@ -226,3 +226,36 @@ test('the command report includes verified local archive sources and headers in 
   assert.match(report(),/C 2 · Headers 2/);
   assert.match(report(),/Matched compiler commands 2\/2/);
 });
+
+test('direct CMake builds and Ninja expose an independent, scoped compiler sample',async()=>{
+  for(const text of ['cmake --build build -j4','/usr/bin/ninja -C out']){
+    const {events,workers,shell,readers}=makeObserver();
+    shell.execution.commandLine.value=text;
+    events.emit('shell',shell);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(readers.length,1);
+    events.emit('end',shell);
+    readers[0].end('ready\n42 gcc -DFLAG -c b.c -o b.o\n');
+    await new Promise(resolve=>setImmediate(resolve));
+    const req=(workers[0] as any).options.workerData.buildInputs;
+    assert.deepEqual(Array.from(req.ninjaCommands),['gcc -DFLAG -c b.c -o b.o']);
+    assert.deepEqual(Array.from(req.commands),[]);
+  }
+  const {events,shell,readers}=makeObserver();
+  shell.execution.commandLine.value='cmake -S . -B build';
+  events.emit('shell',shell); events.emit('end',shell);
+  assert.equal(readers.length,0);
+});
+
+test('estimated flags stay visible as provisional even when all objects can be indexed',()=>{
+  const {events,workers,task,badge,report}=observer();
+  events.emit('start',task);events.emit('exit',task);
+  workers[0].emit('message',{decision:'captured',files:['z.c'],target:'app',basis:'map',
+    compilation:[{source:'z.c',object:'z.o',origin:'peer',argv:['gcc']}],
+    commandAudit:{expected:1,matched:0,fresh:1,freshMatched:0,missing:[],estimated:1}});
+  assert.equal(badge.visible,true);
+  assert.match(badge.text,/1 estimated/);
+  events.emit('dynsight.showBuildInputs');
+  assert.match(report(),/Estimated.*z.c → z.o/);
+  assert.match(report(),/Matched compiler commands 0\/1/);
+});

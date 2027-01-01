@@ -179,3 +179,74 @@ test('recorded signed values resolve comparisons with zero but not unsigned conv
   assert.deepEqual(objectConditions(macroFixture('(-1U)'),'a.c',text),[]);
   assert.deepEqual(objectConditions(macroFixture('(-4294967295)'),'a.c',text),[]);
 });
+
+test('a missing compile can use agreeing live peers with matching compiler and dependency evidence', {skip:process.platform==='win32'},async t=>{
+  const base=mkdtempSync(path.join(os.tmpdir(),'cpp-peers-')),root=path.join(base,'src'),bin=path.join(base,'bin');
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  mkdirSync(bin);mkdirSync(path.join(root,'obj'),{recursive:true});
+  const put=(file:string,body:string)=>writeFileSync(path.join(root,file),body);
+  const command=(n:string)=>'gcc -ggdb -MD -MTobj/'+n+'.o -MF obj/'+n+'.d -Wa,-alms=out/'+n+'.lst -DA=1 -c '+n+'.c -o obj/'+n+'.o';
+  const object='\x7fELF\x01\x01\x01'+'\0'.repeat(50)+'GNU C17 11.2 -mcpu=test -ggdb\0';
+  for(const n of ['a','b','c']){
+    put(n+'.c','int ok;');put('obj/'+n+'.d','obj/'+n+'.o: '+n+'.c');put('obj/'+n+'.o',object);
+  }
+  put('obj/app.elf','test');put('obj/app.map','LOAD obj/a.o\nLOAD obj/b.o\nLOAD obj/c.o\nOUTPUT(obj/app.elf elf)\n');
+  writeFileSync(path.join(bin,'gcc'),'#!/bin/sh\nexit 2\n',{mode:0o755});
+  const cpp=(deps:string)=>writeFileSync(path.join(bin,'cpp'),'#!/bin/sh\nprintf \'# 0 "c.c"\\n# 1 "c.c"\\nint ok;\\n__dynsight__: '+deps+'\\n\'\n',{mode:0o755});
+  cpp('c.c');
+  const live=[command('a'),command('b')];
+  const build=(commands=live,cache?:string,command='build')=>observeBuild({root,since:1,until:Date.now()+5,command,
+    preprocessorPath:bin,cache,commands,event:'success'});
+  const unit=(r:Awaited<ReturnType<typeof build>>)=>r.compilation!.find(u=>u.source==='c.c')!;
+  const found=await build();
+  assert.deepEqual(unit(found).argv,command('c').split(' '));
+  assert.equal(unit(found).origin,'peer');
+  assert.equal(found.commandAudit?.matched,2);
+  assert.equal(found.commandAudit?.estimated,1);
+  mkdirSync(path.join(root,'lib'));
+  for (const n of ['a','b']) {
+    put('lib/'+n+'.c','int ok;');put('obj/'+n+'.o',object);
+    put('obj/'+n+'.d','obj/'+n+'.o: lib/'+n+'.c');
+  }
+  assert.equal(unit(await build(live.map(s=>s.replace('-c ','-c lib/')))).argv,undefined);
+  for (const n of ['a','b']) put('obj/'+n+'.d','obj/'+n+'.o: '+n+'.c');
+  assert.equal(unit(await build([live[0]])).argv,undefined);
+  assert.equal(unit(await build([live[0],live[1].replace('-DA=1','-DA=2')])).argv,undefined);
+  assert.equal(unit(await build([...live,command('c'),command('c').replace('-DA=1','-DA=2')])).argv,undefined);
+  cpp('c.c extra.h');
+  assert.equal(unit(await build()).argv,undefined);
+  cpp('c.c');put('obj/c.o',object.replace('mcpu=test','mcpu=other'));
+  assert.equal(unit(await build()).argv,undefined);
+  put('obj/c.o',object);
+  const cache=path.join(base,'cache');
+  await build([...live,command('c')],cache);
+  assert.equal(unit(await build([],cache)).origin,'repeat');
+  assert.equal(unit(await build([],cache,'other')).argv,undefined);
+  await build([...live,command('c')],cache);
+  put('c.c','int changed;');put('obj/c.o',object);
+  assert.equal(unit(await build([],cache)).argv,undefined);
+});
+
+test('cross-directory recovery requires matching startup macros, even if includes match', async t=>{
+  const root=mkdtempSync(path.join(os.tmpdir(),'recovery-cross-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  mkdirSync(path.join(root,'lib'));
+  const put=(file:string,data:string|Buffer)=>writeFileSync(path.join(root,file),data);
+  const obj=(n:string)=>{
+    const data=macroFixture();
+    data.write(n+'.c',data.indexOf('a.c\0'));
+    return Buffer.concat([data,Buffer.from('\0GNU C17 12.0 -ggdb3\0')]);
+  };
+  for(const n of ['a','b','c']){
+    const source=(n==='a'?'':'lib/')+n+'.c';
+    put(source,'int ok;');put(n+'.d',n+'.o: '+source);put(n+'.o',obj(n));
+  }
+  put('app.elf','linked');put('app.map','LOAD a.o\nLOAD b.o\nLOAD c.o\nOUTPUT(app.elf elf)\n');
+  const build=async()=>(await observeBuild({root,since:1,until:Date.now()+5,preprocessorPath:'/missing',
+    commands:['b','c'].map(n=>'gcc -ggdb3 -c lib/'+n+'.c -o '+n+'.o'),event:'success'})).compilation!.find(x=>x.object==='a.o');
+  assert.equal((await build())?.origin,'peer');
+  const changed=obj('a');
+  changed.write('13',changed.indexOf('__GNUC__ 12')+9);
+  put('a.o',changed);
+  assert.equal((await build())?.argv,undefined);
+});
