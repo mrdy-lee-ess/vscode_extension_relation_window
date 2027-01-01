@@ -403,6 +403,10 @@ popup, and keyboard Tab reaches Copy.
 
 ## Navigate Relation and Context
 
+Context starts in **코드** (code). Choose **흐름도** (diagram) to locate the function containing the preview. **현재** marks that function. Callers appear above it and direct callees below it. Select a name to open its definition or **호출 L…** to open a call site.
+
+The diagram follows a unique caller up to four levels. Competing callers share a level. Each level shows up to six functions. **?** marks a candidate that needs verification, for example because of conditional code or incomplete build information. This static view uses the local index. Verify runtime order and entry points separately. Inspect indirect calls and callback registrations in Relation.
+
 - Type a name in **Search functions or variables**. Check the definition or declaration, file path and line number to distinguish matches. Select a result with **↑ / ↓** and open it with **Enter**. **Esc** closes the list and keeps the text. Press **↓** to reopen it.
 - With **Following selection** active, opening a new function centers it vertically in the Relation pane if the graph is taller than the pane. The view starts at the left edge and scrolls horizontally only if needed to reveal the function. As indexing adds results, the view keeps the function centered until you scroll or drag the graph.
 - With **Pinned · Follow paused** active, a search result opens in the editor while Relation keeps the pinned function.

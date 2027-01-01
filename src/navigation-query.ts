@@ -1,4 +1,5 @@
 import type { AccessFilter, CallbackTargets, CalleeSort, GraphData, GraphLinks, Location, RelationMode, SymbolRecord } from './model';
+import { contextFlow } from './context-flow';
 import { askCode, type QuestionResult } from './code-question';
 import type { EvidenceResult } from './evidence-search';
 import { investigate, type Investigation } from './code-investigation';
@@ -6,6 +7,7 @@ import type { RelationIndex } from './relations';
 import type { NavigationViewVersion } from './search-store';
 
 export type NavigationQuery =
+  | { kind: 'contextFlow'; location: Location; links?: GraphLinks }
   | { kind: 'evidence'; question: string; answers?: string[] }
   | { kind: 'question'; question: string }
   | { kind: 'investigate'; id: string }
@@ -18,6 +20,7 @@ export type NavigationQuery =
   | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] };
 
 interface NavigationResults {
+  contextFlow: ReturnType<typeof contextFlow>;
   evidence: EvidenceResult | undefined;
   question: QuestionResult;
   investigate: Investigation | undefined;
@@ -47,6 +50,7 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
   switch (query.kind) {
     // Never materialize a second row index on the extension host during fallback.
     case 'evidence': return undefined;
+    case 'contextFlow': return contextFlow(index,query.location,query.links);
     case 'question': return askCode(index, query.question);
     case 'investigate': return investigate(index, query.id);
     case 'selection': {

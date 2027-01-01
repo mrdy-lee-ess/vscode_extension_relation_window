@@ -416,3 +416,27 @@ footer { flex-wrap: nowrap; }
 .callback-target-choices button { display: block; width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
 .callback-target-choices [aria-selected=true] { outline: 1px solid var(--vscode-focusBorder, #79c9ed); }
 .user-confirmed { color: var(--vscode-charts-green, #89d185); }
+.context-tabs { margin-left:auto; display:flex; gap:2px; flex:none }
+.context-tabs button { padding:1px 6px; font-size:11px; background:transparent; border-color:transparent; color:var(--muted) }
+.context-tabs button[aria-pressed=true] { background:var(--selection); border-color:var(--accent); color:var(--fg) }
+.context-flow { flex:1; overflow:auto; padding:5px 10px; font-size:12px }
+.context:has(.context-flow:not([hidden])) .context-git { display:none }
+.flow-note { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; padding:3px 4px }
+.flow-level { position:relative; padding-block:2px; --flow-color:var(--caller) }
+.flow-level.child { --flow-color:var(--callee) }
+.flow-level:not(:last-child)::after { content:''; position:absolute; bottom:-2px; left:16px; height:4px; border-left:1px solid var(--flow-color) }
+.flow-row { display:flex; align-items:center; border-radius:5px; border:1px solid var(--border); background:var(--surface) }
+.flow-row + .flow-row { margin-top:2px }
+.flow-row:hover { border-color:var(--flow-color) }
+.here .flow-row { background:var(--selection); border-color:var(--caller) }
+.flow-row button { display:flex; align-items:center; text-align:left; padding:4px 3px; border:0; background:none }
+.flow-row button:first-child { flex:1; min-width:0 }
+.flow-row button:hover { text-decoration:underline }
+.flow-dot { text-align:center; flex:none; width:27px; font-size:11px; margin-right:3px; color:var(--flow-color) }
+.here .flow-dot { color:var(--fg); font-weight:600 }
+.flow-name { font:12px var(--vscode-editor-font-family,monospace); overflow-wrap:anywhere; min-width:0 }
+.flow-line { flex:none; margin:0 4px; font-size:11px; color:var(--muted) }
+button.flow-line { color:var(--vscode-textLink-foreground,var(--caller)) }
+.flow-uncertain { color:var(--candidate); font-size:11px; flex:none }
+@container context (max-width:435px) { .flow-name { font-size:11px } }
+@container context (max-width:255px) { .context .pane-heading strong { display:none } }

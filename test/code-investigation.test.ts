@@ -127,3 +127,43 @@ test('interrupt synonyms work in both directions while preserving the original i
   const index=project('void uart1_isr(void){gpio_set(); uart_recv(); uart_send();}');
   assert.equal(runNavigation(index,{kind:'question',question:'수신한 뒤 보내는 IRQ GPIO'}).hits[0]?.name,'uart1_isr');
 });
+
+test('context diagram traces the enclosing function, keeps siblings together and stops at competing callers',()=>{
+  const index=project([
+    'static int sink(int a) { return a; }',
+    'static int gate(int a) { int local=a; return sink(local); }',
+    'static void run(void) { gate(1); }',
+    'void first(void) { run(); }',
+    'void second(void) { run(); }',
+    'void start(void) { first(); }'
+  ].join('\n'),'static void gate(void) {} void wrong(void) { gate(); }');
+  const local=index.symbolsNamed('gate').find(s=>s.location.uri.endsWith('0.c'))!;
+  const location={...local.location,start:local.location.start+18};
+  const flow=runNavigation(index,{kind:'contextFlow',location})!;
+  assert.deepEqual(flow.parents.map(level=>level.map(n=>n.name).sort()),[['first','second'],['run']]);
+  assert.equal(flow.parents[1][0].site?.line,2);
+  assert.equal(flow.current.name,'gate');
+  assert.deepEqual(flow.children.map(n=>n.name),['sink']);
+  assert.equal(flow.children[0].site?.line,1);
+  assert.equal(runNavigation(index,{kind:'contextFlow',location:{...location,uri:'file:///missing.c'}}),undefined);
+});
+
+test('context diagram bounds recursion and never draws a callback argument as a direct call',()=>{
+  const index=project('void again(void) { again(); }\nvoid attach(void (*cb)(void)){}\nvoid reg(void){ attach(again); }');
+  const location=index.symbolsNamed('again')[0].location;
+  const flow=runNavigation(index,{kind:'contextFlow',location})!;
+  assert.equal(flow.stop,'cycle');
+  assert.equal(flow.parents.length,0);
+  assert.deepEqual(flow.children.map(n=>n.name),['again']);
+});
+
+test('context diagram retains uncertain direct edges and marks them without inventing an entry point',()=>{
+  const index=project('void gate(void) {}\nvoid pass(void) { gate(); }\nvoid run(void){ pass(); }');
+  const actual=index.guideRelations.bind(index);
+  index.guideRelations=(...args)=>actual(...args).map(g=>({...g,sites:g.sites.map(s=>({...s,ambiguous:true}))}));
+  const location=index.symbolsNamed('gate')[0].location;
+  const flow=runNavigation(index,{kind:'contextFlow',location})!;
+  assert.deepEqual(flow.parents.flat().map(n=>[n.name,n.candidate]),[['run',true],['pass',true]]);
+  assert.equal(flow.parents[1][0].site?.line,1);
+  assert.equal(flow.parents[1][0].location.line,1);
+});
