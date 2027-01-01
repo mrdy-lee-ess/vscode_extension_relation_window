@@ -3749,6 +3749,30 @@ test('a build cannot release an unrelated pending edit or a mismatched delayed s
   assert.equal(workspace.relationsWaiting,true);
 });
 
+test('saved build validation publishes compiler-filtered navigation before restoring source rows', async t => {
+  const { workspace } = fixture(t);
+  await workspace.ready;
+  const file = uri('saved.c');
+  file.scheme = 'file';
+  workspace.selectedBuild = { observed:true, units:[], conditionInputs:[[file.toString(),'digest']] };
+  workspace.initCache = async () => ({ cache:{restored:0}, initialized:{state:'ready'} });
+  workspace.discover = async () => ({uris:[file]});
+  const requests = [];
+  let visible = false;
+  workspace.request = message => {
+    requests.push(message.type);
+    if (message.type==='navigation-preview') return {promise:Promise.resolve({
+      uri:message.uri, text:'', symbols:[], references:[], includes:[], issues:[]
+    })};
+    visible = workspace.navigationPreview?.files.has(file.toString());
+    return {promise:Promise.resolve({invalid:true})};
+  };
+  await workspace.restoreCache();
+  assert.deepEqual(requests,['navigation-preview','cache-restore']);
+  assert.equal(visible,true);
+  assert.equal(workspace.navigationPreview,undefined);
+});
+
 test('source navigation is published atomically, invalidated on edits and never marks analysis complete', async t => {
   const { workspace } = fixture(t);
   await workspace.ready;

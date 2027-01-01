@@ -856,6 +856,10 @@ export class WorkspaceIndex implements vscode.Disposable {
       }
       const { uris } = await this.discover(epoch, initialized.order);
       if (this.disposed || epoch !== this.epoch || this.stopForSourceLimit()) return;
+      // Cached source rows may still contain both arms of a build condition.
+      // Publish the same verified preview as a fresh scan before exposing them.
+      await this.prepareNavigation(uris, epoch);
+      if (this.disposed || epoch !== this.epoch) return;
       for (const uri of uris) {
         if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
         if (this.disposed || epoch !== this.epoch) return;
@@ -916,7 +920,10 @@ export class WorkspaceIndex implements vscode.Disposable {
       if (this.workerError) return;
       this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = 'Saved index could not be loaded. Run Rebuild Index.';
     }
-    finally { if (epoch === this.epoch) this.indexing = false; this.changed.fire(); this.settled.fire(); }
+    finally {
+      if (epoch === this.epoch) { this.clearPreview(); this.indexing = false; }
+      this.changed.fire(); this.settled.fire();
+    }
   }
   private workerVersions() {
     const versions: [string, number, number][] = [];
