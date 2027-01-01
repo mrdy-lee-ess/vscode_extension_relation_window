@@ -10,9 +10,12 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
   const history = new DiagnosticHistory(context.storageUri?.scheme === 'file' ? path.join(context.storageUri.fsPath, 'diagnostics') : undefined);
   const record = (event: string) => {
     const data = workspace.diagnostics, worker = data.worker, index = data.index, rebuild = index?.rebuilds.at(-1);
+    const nav = data.navigation;
     const mib = (value: number | undefined) => value === undefined ? undefined : Math.round(value / 104857.6) / 10;
     history.record({ at: new Date().toISOString(), event, pid: process.pid, version: context.extension.packageJSON.version,
       status: statusKind(workspace.status), view: { mode: view.state.mode, depth: view.state.depth, pinned: view.state.locked },
+      navigation: nav && { pending: nav.pending, oldestKind: nav.oldestKind, oldestMs: nav.oldestMs,
+        lastGraphMs: nav.lastGraphMs, lastSelectionMs: nav.lastSelectionMs, maxGraphMs: nav.maxGraphMs },
       host: { heapMiB: mib(data.host.heapUsed), limitMiB: mib(data.host.heapLimit), processRssMiB: mib(data.host.processRss) },
       analysisEngine: data.analysisEngine && { sampledAt: data.analysisEngine.at, processRssMiB: mib(data.analysisEngine.rss) },
       contextEngine: data.contextEngine && { sampledAt: data.contextEngine.at, processRssMiB: mib(data.contextEngine.rss) },

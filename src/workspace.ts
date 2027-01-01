@@ -230,8 +230,9 @@ export class WorkspaceIndex implements vscode.Disposable {
     return this.jobs.size || this.timers.size !== this.pendingAdditions.size || this.deferredSources.size;
   }
   private readonly pendingEdits = new Set<string>();
-  isTyping(uri: vscode.Uri) {
+  isTyping(uri: vscode.Uri): boolean {
     const key = uri.toString();
+    if (this.additions && this.isAdditional(key)) return this.additions.isTyping(uri);
     // Hot-exit buffers can precede activation and have no edit event. Cache
     // restoration validates disk first and applies unsaved overlays last.
     return this.pendingEdits.has(key) || (this.restoringCache && vscode.workspace.textDocuments.some(
@@ -430,6 +431,21 @@ export class WorkspaceIndex implements vscode.Disposable {
     return this.limits = { index, version: index.version, indexedFiles: buildUris?.size ?? index.files.size,
       macroFiles: macros.size, callbackFiles: callbacks.size, callbackTargetStorageLimited, interrupted };
   }
+  private pendingNavigation = new Set<{ kind: NavigationQuery['kind']; start: number }>();
+  private navigationTimer?: ReturnType<typeof setTimeout>;
+  private navigationWaitReported = false;
+  private lastGraphMs?: number;
+  private lastSelectionMs?: number;
+  private maxGraphMs?: number;
+  get navigationDiagnostics() {
+    const oldest = this.pendingNavigation.values().next().value;
+    // A pin can publish a wait and then discard the outstanding graph.
+    // Only send a final idle notification if a wait was actually sampled.
+    if (oldest) this.navigationWaitReported = true;
+    return { pending: this.pendingNavigation.size, oldestKind: oldest?.kind,
+      oldestMs: oldest && Math.max(0, Date.now() - oldest.start),
+      lastGraphMs: this.lastGraphMs, lastSelectionMs: this.lastSelectionMs, maxGraphMs: this.maxGraphMs };
+  }
   get diagnostics(): Diagnostics {
     const heap = getHeapStatistics();
     const { indexedFiles, macroFiles, callbackFiles, callbackTargetStorageLimited, interrupted } = this.analysisLimits();
@@ -440,6 +456,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       status: this.status, build: this.buildStatus && { ...this.buildStatus, selected: !!this.selectedBuild },
       host: { at: Date.now(), heapUsed: heap.used_heap_size, heapLimit: heap.heap_size_limit,
         external: heap.external_memory, processRss: process.memoryUsage.rss() },
+      navigation: this.navigationDiagnostics,
       analysisEngine: this.worker?.memory, contextEngine: [...this.contextEngines.keys()].at(-1)?.memory,
       copilot: this.copilotDiagnostics?.state === 'waiting-for-saved-index'
         ? { ...this.copilotDiagnostics, waitReason: this.copilotWaitReason } : this.copilotDiagnostics,
@@ -1306,6 +1323,34 @@ export class WorkspaceIndex implements vscode.Disposable {
   }
   async navigate<Q extends NavigationQuery>(index: RelationIndex, operation: Q, allowed = () => this.foreground): Promise<{ value: NavigationResult<Q> } | undefined> {
     if (this.disposed || !allowed()) return;
+    // Measure the wait seen by the caller, including time behind another graph.
+    // Retain only kind and time, never the operation's source or symbol payload.
+    const sample = { kind: operation.kind, start: Date.now() };
+    if (!this.pendingNavigation.size) {
+      this.navigationTimer = setTimeout(() => this.diagnosticsChanged.fire(), 1000);
+      this.navigationTimer.unref?.();
+    }
+    this.pendingNavigation.add(sample);
+    try {
+      return await this.executeNavigation(index, operation, allowed);
+    } finally {
+      this.pendingNavigation.delete(sample);
+      const ms = Math.max(0, Date.now() - sample.start);
+      if (sample.kind === 'selection') this.lastSelectionMs = ms;
+      if (sample.kind === 'graph') {
+        this.lastGraphMs = ms;
+        this.maxGraphMs = Math.max(ms, this.maxGraphMs ?? 0);
+      }
+      if (!this.pendingNavigation.size) {
+        clearTimeout(this.navigationTimer);
+        if (this.navigationWaitReported && !this.disposed) {
+          this.navigationWaitReported = false;
+          this.diagnosticsChanged.fire();
+        }
+      }
+    }
+  }
+  private async executeNavigation<Q extends NavigationQuery>(index: RelationIndex, operation: Q, allowed: () => boolean): Promise<{ value: NavigationResult<Q> } | undefined> {
     if (this.additions && index === this.extraIndex) return this.additions.navigate(index,operation,allowed);
     const view = index.navigationView;
     // The host retains its accepted, paged view even if the engine stops.
@@ -1780,6 +1825,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     for (const interrupt of this.queries) interrupt('closed');
     this.engineAbort.abort();
     this.foregroundWait?.resume(); this.analysisWait?.resume(); this.deferredSources.clear();
+    clearTimeout(this.navigationTimer);
     clearTimeout(this.relationTimer);
     for (const timer of this.timers.values()) clearTimeout(timer);
     for (const request of this.requests.values()) request.reject(new Error('Analysis disposed'));

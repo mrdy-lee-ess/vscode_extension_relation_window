@@ -12,6 +12,32 @@ import { runNavigation } from '../src/navigation-query';
 
 const options = { skip: !SearchStore.supported };
 
+test('paged member graphs read a shared tag once while preserving file scope and header updates', options, async t => {
+  const store = SearchStore.temporary('portable'), index = new RelationIndex('paged', store);
+  t.after(() => { index.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const header = 'file:///one.h', declaration = 'struct Frame { int status; };';
+  index.update(parser.analyze(header, declaration));
+  index.update(parser.analyze('file:///two.h', declaration));
+  for (const name of ['one', 'two']) {
+    const text = `#include "${name}.h"\nvoid ${name}(struct Frame *Frame) {` + 'Frame->status++;'.repeat(150) + '}';
+    index.update(parser.analyze(`file:///${name}.c`, text));
+  }
+  const [field] = index.resolveAt(header, declaration.indexOf('status'));
+  const reads = t.mock.method(index, 'symbolsNamed');
+  const children = index.graph(field.id, 'both', 1)!.root.children;
+  assert.deepEqual(children.map(node => [node.name, node.sites.length]), [['one', 150]]);
+  assert.equal(reads.mock.calls.filter(call => call.arguments[0] === 'Frame').length, 1);
+
+  const moved = 'struct Other { int ignored; }; ' + declaration;
+  index.update(parser.analyze(header, moved));
+  const [replacement] = index.resolveAt(header, moved.indexOf('status'));
+  assert.notEqual(field.id, replacement.id);
+  assert.deepEqual(index.relations(replacement.id, 'references').map(group => group.name), ['one']);
+  index.remove(header);
+  assert.deepEqual(index.relations(replacement.id, 'references'), []);
+});
+
 test('symbol search prioritizes case-exact C identifiers before other case variants', options, async t => {
   const store = SearchStore.temporary(), paged = new RelationIndex('paged', store), memory = new RelationIndex();
   t.after(() => { paged.dispose(); memory.dispose(); store.cleanup(); });

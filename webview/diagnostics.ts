@@ -44,6 +44,13 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
     body.append(el('div', data.environment + (data.index ? ` · Session started: ${time(data.index.sessionStartedAt)}` : ''), 'muted'));
     body.append(el('div', data.workerError ? `Worker stopped: ${data.workerError}` : data.status ?? state?.status ?? 'Preparing C index…', 'diagnostics-status'));
     body.append(el('div', `${state?.mode ?? 'references'} · ${state?.graph?.root.name ?? 'No symbol selected'} · ${data.index?.indexedFiles ?? state?.fileCount ?? 0} indexed files`, 'diagnostics-selection'));
+    const nav = data.navigation;
+    if (nav) {
+      const duration = (ms?: number) => ms === undefined ? '—' : `${ms} ms`;
+      const oldest = nav.oldestKind ? ` · Oldest ${nav.oldestKind} ${duration(nav.oldestMs)}` : '';
+      body.append(el('div', `Navigation · ${nav.pending} pending${oldest} · Last graph ${duration(nav.lastGraphMs)} · Last selection ${duration(nav.lastSelectionMs)} · Longest graph ${duration(nav.maxGraphMs)}`,
+        'diagnostics-navigation' + ((nav.oldestMs ?? 0) >= 1000 ? ' warning' : '')));
+    }
     if (data.index) {
       const index = data.index;
       const outcome = index.callbackAnalysis?.progress?.outcome;

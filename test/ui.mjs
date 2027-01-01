@@ -1849,6 +1849,9 @@ try {
   await page.getByRole('button', { name: 'Diagnostics', exact: true }).click();
   const diagnosticDialog = page.getByRole('dialog', { name: 'Memory diagnostics' });
   assert.ok(await diagnosticDialog.isVisible());
+  await configure({ diagnostics: { ...diagnostics,
+    navigation: { pending: 2, oldestKind: 'graph', oldestMs: 2200, lastGraphMs: 80, lastSelectionMs: 15, maxGraphMs: 4100 } } });
+  assert.match(await diagnosticDialog.textContent(), /2 pending.*graph.*2200 ms.*80 ms.*15 ms.*4100 ms/);
   await configure({ diagnostics, linkMaps:mapStatus, inputNotices:17, issueCount:4001, status: 'Partial index: local analysis paused. Resume local analysis to retry.' });
   const limitedDiagnostics = {
     ...diagnostics,

@@ -9,6 +9,7 @@ import { BindingSymbols } from './binding-symbols';
 import { hasWorkerSymbolPages } from './worker-references';
 
 const maxPrefixEntries = 4_096;
+const maxPagedTypeEntries = 4_096;
 type DeclarationLimits = Map<string, { end: number; conditional: boolean }>;
 
 const callsiteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
@@ -242,10 +243,17 @@ export class RelationIndex {
   private includeEdges = new Map<string, { key: string; start: number; conditional?: boolean }[]>();
   private includers?: Map<string, Set<string>>;
   private prefix?: { root: string; key: string; lower: number; upper: number; limits: DeclarationLimits };
-  private clearIncludes() {
+  private pagedTypes = new Map<string, SymbolRecord[]>();
+  private cachedTypeEntries = 0;
+  private clearResolutionCaches() {
     this.includers = undefined; this.includeEdges.clear();
     this.visibility.clear(); this.cachedVisibility = 0;
     this.prefix = undefined;
+    this.pagedTypes.clear(); this.cachedTypeEntries = 0;
+    this.cachedTargets = this.cachedFields = 0;
+    this.targets.clear();
+    this.layoutFields.clear();
+    this.layouts = new WeakMap();
   }
   // A flow page's temporary locals must not outlive the decoded program.
   private layouts = new WeakMap<SymbolRecord, { type: SymbolRecord['type']; value: ReturnType<MemberResolver['layout']> }>();
@@ -265,9 +273,26 @@ export class RelationIndex {
     }
     return rows;
   }
+  private typeCandidates(name: string) {
+    if (!this.pages) return this.symbolsNamed(name);
+    const cached = this.pagedTypes.get(name);
+    if (cached) return cached;
+    // A common tag can share its spelling with hundreds of parameters on
+    // different pages. Only reuse declarations. Visibility and shadowing
+    // still depend on the particular reference and translation unit.
+    const types = this.symbolsNamed(name).filter(symbol => symbol.kind === 'type' && !symbol.memberOf);
+    const cost = 1 + types.length;
+    if (cost <= maxPagedTypeEntries) {
+      if (this.cachedTypeEntries + cost > maxPagedTypeEntries) {
+        this.pagedTypes.clear(); this.cachedTypeEntries = 0;
+      }
+      this.pagedTypes.set(name, types); this.cachedTypeEntries += cost;
+    }
+    return types;
+  }
   private memberResolver = new MemberResolver({
     symbols: (name, declaration, root) =>
-      this.bindings?.typesNamed(name, declaration, root, () => this.visibleFiles(root)) ?? this.symbolsNamed(name),
+      this.bindings?.typesNamed(name, declaration, root, () => this.visibleFiles(root)) ?? this.typeCandidates(name),
     symbol: id => this.symbol(id),
     fields: (id, name) => this.fieldsFor(id, name),
     anonymous: id => this.search ? this.search.anonymous(id) : this.bindings?.fields(id, undefined, true) ?? (this.anonymousMembers.get(id) ?? []).map(this.load),
@@ -286,13 +311,11 @@ export class RelationIndex {
     this.inputGeneration = ++this.generation;
     if (this.pages) for (const file of this.files.values()) this.pages.release(file);
     this.files.clear(); this.byName.clear(); this.byId.clear(); this.references.clear();
-    this.functionNames.clear(); this.fileOrder.clear(); this.nextOrder = 0; this.targets.clear(); this.outgoing.clear();
+    this.functionNames.clear(); this.fileOrder.clear(); this.nextOrder = 0; this.outgoing.clear();
     this.functionArguments.clear(); this.outgoingArguments.clear();
     this.callbackRegistrations.clear();
     this.members.clear(); this.anonymousMembers.clear(); this.filesByName.clear();
-    this.clearIncludes();
-    this.layoutFields.clear();
-    this.layouts = new WeakMap();
+    this.clearResolutionCaches();
   }
   updateRelations(current: FileAnalysis, patch: Partial<Omit<FileAnalysis, 'text'>>) {
     const descriptors = { ...Object.getOwnPropertyDescriptors(current), ...Object.getOwnPropertyDescriptors(patch) };
@@ -395,13 +418,9 @@ export class RelationIndex {
     this.inputGeneration = ++this.generation;
   }
   private remember(key: string, current: FileAnalysis) {
-    this.clearIncludes();
-    this.cachedTargets = this.cachedFields = 0;
-    this.targets.clear();
     const previous = this.files.get(key);
     if (previous) this.unindex(previous);
-    this.layoutFields.clear();
-    this.layouts = new WeakMap();
+    else this.clearResolutionCaches();
     this.files.set(key, current);
     const basename = current.uri.split('/').pop()!;
     let paths = this.filesByName.get(basename);
@@ -427,11 +446,7 @@ export class RelationIndex {
     this.observedVersion = version;
   }
   private unindex(file: FileAnalysis) {
-    this.clearIncludes();
-    this.cachedTargets = this.cachedFields = 0;
-    this.targets.clear();
-    this.layoutFields.clear();
-    this.layouts = new WeakMap();
+    this.clearResolutionCaches();
     const basename = file.uri.split('/').pop()!;
     const paths = this.filesByName.get(basename);
     paths?.delete(fileKey(file));

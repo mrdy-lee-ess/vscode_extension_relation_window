@@ -76,12 +76,13 @@ export class RelationView implements vscode.Disposable {
   private openingSource?: object;
   private lastEditor?: vscode.TextEditor;
   private pendingTrack?: 'selection' | 'dependencies';
+  private pendingPin?: number;
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
   private gitId = 0;
   private contextGit?: { controller: AbortController; source: ReturnType<typeof openContextGit>; hashes: Set<string> };
   private panelLayout = Promise.resolve();
   private graphSnapshot?: {
-    key: string; index: WorkspaceIndex['index']; version: number; graph?: GraphData; maps?: ViewState['linkMaps'];
+    key: string; root: GraphQuery['root']; index: WorkspaceIndex['index']; version: number; graph?: GraphData; maps?: ViewState['linkMaps'];
     options: SlotViewOptions; expanded: Record<string, number>;
   };
   private pendingGraph?: {
@@ -157,6 +158,9 @@ export class RelationView implements vscode.Disposable {
       if (!workspace.foreground) return;
       this.refreshTimer = setTimeout(() => {
         this.refreshTimer = undefined;
+        // A status-only change (e.g. a cache save) must not supersede a
+        // user pin. A new editor selection or index revision still can.
+        if (this.pendingPin === this.selectionRequest && this.displayedGraph()) return;
         if (this.pendingTrack) void this.trackOrRefresh(this.lastEditor);
         else void this.refresh();
       }, 70);
@@ -487,11 +491,14 @@ export class RelationView implements vscode.Disposable {
     this.state.candidates = candidates; return this.refresh();
   }
   private setRoot(symbol: SymbolRecord, evidence?: string) {
+    return this.showRoot({ id: symbol.id, name: symbol.name, uri: symbol.location.uri }, evidence);
+  }
+  private showRoot(root: GraphQuery['root'], evidence?: string) {
     this.state.buildMatch = evidence;
     this.selectionRequest++;
     this.callbackFocus = undefined; this.state.callback = undefined;
-    if (symbol.id !== this.root?.id) { this.expanded = {}; this.selection = symbol.id; this.selectedNodeKey = undefined; }
-    this.root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
+    if (root.id !== this.root?.id) this.expanded = {};
+    this.root = root;
     this.state.candidates = []; return this.refresh();
   }
   async refresh(publish = true, selectedCallback?: ViewState['callback']) {
@@ -534,11 +541,17 @@ export class RelationView implements vscode.Disposable {
         const { symbol, graph } = reply?.value ?? {};
         if (symbol && symbol.id !== root.id) {
           this.root = { ...root, id: symbol.id };
-          this.expanded = {}; this.selection = symbol.id;
+          this.expanded = {};
           operation.expanded = {};
         }
+        // Keep the selection with the visible graph until its replacement
+        // arrives. Other actions may publish the toolbar in the meantime.
+        if (previous?.root.id !== this.root.id) {
+          this.selection = this.root.id;
+          this.selectedNodeKey = undefined;
+        }
         this.state.graph = graph;
-        this.graphSnapshot = reply && { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), index, version, graph, maps,
+        this.graphSnapshot = reply && { key: JSON.stringify(this.graphQuery(this.root, options, operation.expanded)), root: this.root, index, version, graph, maps,
           options, expanded: operation.expanded };
         if (!symbol) this.clearContext();
       }
@@ -635,6 +648,7 @@ export class RelationView implements vscode.Disposable {
   }
   private publish(revealContext = false) {
     if (!this.workspace.foreground) return;
+    if (this.state.diagnostics) this.state.diagnostics.navigation = this.workspace.navigationDiagnostics;
     const snapshot = this.graphSnapshot;
     if (this.salguRequest && this.salguRequest.snapshot !== snapshot) {
       const { requestId, rootId } = this.salguRequest;
@@ -647,11 +661,15 @@ export class RelationView implements vscode.Disposable {
     void this.webview?.webview.postMessage({ type: 'state', state: this.state, revealContext });
     void this.contextView?.webview.postMessage({ type: 'context', context: this.state.context, revealContext });
   }
-  private currentGraph() {
+  private displayedGraph() {
     const snapshot = this.graphSnapshot;
-    if (snapshot?.graph && snapshot.graph === this.state.graph && snapshot.graph.root.symbolId === this.root?.id &&
-        snapshot.index === this.index && snapshot.version === snapshot.index.version && snapshot.maps === this.linkMaps?.status)
+    if (snapshot?.graph && snapshot.graph === this.state.graph && snapshot.graph.root.symbolId === snapshot.root.id &&
+        snapshot.index === this.workspace.indexFor(snapshot.root.uri) && snapshot.version === snapshot.index.version && snapshot.maps === this.linkMaps?.status)
       return snapshot;
+  }
+  private currentGraph() {
+    const snapshot = this.displayedGraph();
+    return snapshot?.root.id === this.root?.id && snapshot?.index === this.index ? snapshot : undefined;
   }
   private nodeTarget(node: GraphNode) {
     if (node.kind === 'function' && node.definitionCandidates?.length) {
@@ -663,16 +681,53 @@ export class RelationView implements vscode.Disposable {
     if (node.symbolId) return { id: node.symbolId, location: node.location };
   }
   private async pinNode(key: string | undefined) {
+    if (this.disposed || !this.workspace.foreground) return;
+    const snapshot = this.displayedGraph();
+    const stale = () => {
+      if (key) void vscode.window.showInformationMessage('The displayed relation is out of date. Pin it again after the graph refreshes.');
+    };
+    if (!snapshot) return stale();
     const node = key && this.nodes.get(key);
-    const snapshot = this.currentGraph(), target = snapshot && node && this.nodeTarget(node);
+    const target = node && this.nodeTarget(node);
     if (!target) return;
-    const symbol = (await this.query(snapshot.index, { kind: 'symbol', id: target.id }))?.value;
-    if (!symbol || this.disposed || !this.workspace.foreground || this.currentGraph() !== snapshot) return;
-    this.state.locked = true;
+    const editing = () => this.workspace.isTyping(vscode.Uri.parse(snapshot.root.uri)) ||
+      this.workspace.isTyping(vscode.Uri.parse(target.location.uri));
+    if (editing()) return stale();
+    // The next editor selection may already be building a different graph.
+    // Keep the displayed tree until the pin has its own root. An older
+    // response must not displace the child the user selected in that tree.
+    let root = snapshot.root;
+    if (target.id !== root.id) {
+      this.refreshRequest++;
+      const request = this.pendingPin = ++this.selectionRequest;
+      const current = () => !this.disposed && this.workspace.foreground && request === this.selectionRequest;
+      const rejectPin = () => {
+        if (this.pendingTrack && !this.refreshTimer) void this.trackOrRefresh(this.lastEditor);
+        stale();
+      };
+      try {
+        const symbol = (await this.query(snapshot.index, { kind: 'symbol', id: target.id }))?.value;
+        if (!current()) return;
+        if (!symbol || this.displayedGraph() !== snapshot || editing()) return rejectPin();
+        root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
+        const options = this.slotOptions(), operation = this.graphQuery(root, options, {});
+        const graph = (await this.queryWithMap(snapshot.index, operation))?.value.graph;
+        if (!current()) return;
+        if (graph?.root.symbolId !== root.id || this.displayedGraph() !== snapshot || editing()) return rejectPin();
+        this.graphSnapshot = { ...snapshot, key: JSON.stringify(operation), root, graph, options, expanded: {} };
+        this.expanded = {};
+      } finally {
+        if (this.pendingPin === request) this.pendingPin = undefined;
+      }
+    } else if (this.root?.id !== root.id) {
+      this.root = snapshot.root;
+      this.expanded = { ...snapshot.expanded };
+    }
     this.pendingTrack = undefined;
-    this.selection = symbol.id;
+    this.state.locked = true;
+    this.selection = root.id;
     this.selectedNodeKey = undefined;
-    await this.setRoot(symbol);
+    await this.showRoot(root);
   }
   private slotSummaries() {
     this.state.slots = this.savedSlots.map((slot, n) => ({ slot: n, name: slot?.target.name, kind: slot?.target.kind, locked: slot?.locked ?? false }));
@@ -829,7 +884,7 @@ export class RelationView implements vscode.Disposable {
     this.callbackFocus = undefined;
     this.root = { id: symbol.id, name: symbol.name, uri: symbol.location.uri };
     this.expanded = expanded; this.selection = (selected ?? symbol).id; this.selectedNodeKey = selectedNodeKey;
-    this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, slot.options, expanded)), index, version, graph, maps,
+    this.graphSnapshot = { key: JSON.stringify(this.graphQuery(this.root, slot.options, expanded)), root: this.root, index, version, graph, maps,
       options: { ...slot.options }, expanded: { ...expanded } };
     await this.refresh(false);
     if (!current()) return;

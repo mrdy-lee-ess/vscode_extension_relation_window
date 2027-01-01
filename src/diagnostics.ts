@@ -66,6 +66,10 @@ export interface WorkerDiagnostics {
 }
 export interface Diagnostics {
   environment: string;
+  navigation?: {
+    pending: number; oldestKind?: string; oldestMs?: number;
+    lastGraphMs?: number; lastSelectionMs?: number; maxGraphMs?: number;
+  };
   status?: string;
   build?: BuildStatus & { selected?: boolean };
   host: MemorySample;

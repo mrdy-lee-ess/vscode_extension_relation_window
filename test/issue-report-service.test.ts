@@ -35,7 +35,8 @@ function fixture() {
   const sample = { at: Date.now(), heapUsed: 100, heapLimit: 1000, external: 0 };
   module.exports.registerIssueReporting({ subscriptions: [], extension: { packageJSON: { version: '0.1.40' } } }, {
     changed: emitter, diagnosticsChanged: emitter,
-    diagnostics: { host: sample, workerError: 'ERR_WORKER_OUT_OF_MEMORY PRIVATE', index: { rebuilds: [{ number: 1, at: 1, reason: 'startup', outcome: 'completed', settings: ['include', 'PRIVATE_PATTERN'], rawError: 'PRIVATE',
+    diagnostics: { host: sample, navigation: { pending: 2, oldestKind: 'graph', oldestMs: 2200, maxGraphMs: 4400, name: 'PRIVATE' },
+      workerError: 'ERR_WORKER_OUT_OF_MEMORY PRIVATE', index: { rebuilds: [{ number: 1, at: 1, reason: 'startup', outcome: 'completed', settings: ['include', 'PRIVATE_PATTERN'], rawError: 'PRIVATE',
       files: { searchResults: 1800, selected: 1800, discoveryComplete: true, indexed: 297, failed: 1503, missing: 0, paths: ['PRIVATE'] }
     }], fileLimitReached: true, metadataLimitBytes: 33554432,
       cache: { state: 'blocked', reason: 'source-metadata-limit', version: 38, savedVersion: 34, saved: 0, path: 'PRIVATE' },
@@ -117,6 +118,8 @@ test('report includes saved history and host evidence without asking the Worker'
   assert.match(f.document.text, /previous-run evidence/);
   assert.match(f.document.text, /host-exit evidence/);
   assert.ok(f.records.length > 0);
+  assert.equal(f.records[0].navigation?.oldestKind, 'graph');
+  assert.equal(f.records[0].navigation.maxGraphMs, 4400);
   assert.equal(f.records[0].index.lastRebuild.files.selected, 1800);
   assert.equal(f.records[0].index.lastRebuild.files.indexed, 297);
   assert.equal(f.records[0].index.fileLimitReached, true);

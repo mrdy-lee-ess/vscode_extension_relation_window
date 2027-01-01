@@ -849,6 +849,145 @@ test('a late engine selection cannot replace the latest cursor result', async ()
   } finally { unblock(); await earlier; h.view.dispose(); }
 });
 
+test('the toolbar pins the displayed root while a new selection is still building its graph', async () => {
+  const h = await harness(), navigate = h.workspace.navigate;
+  await h.view.handleMessage({ type: 'expand', key: h.node('B').key });
+  const expanded = graph(h.view);
+  let enter!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { enter = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const calls: string[] = [];
+  h.workspace.navigate = async (index, query) => {
+    calls.push(query.kind);
+    if (query.kind === 'graph' && query.root.name === 'D') { enter(); await held; }
+    return navigate(index, query);
+  };
+  const loading = h.view.track(selectedFunction('D'));
+  try {
+    await started;
+    assert.equal(h.view.state.graph.root.name, 'A');
+    await h.view.handleMessage({ type: 'lock' });
+    assert.equal(h.view.state.locked, true);
+    assert.deepEqual(calls, ['selection', 'graph'], 'pinning the visible root must not wait behind the graph');
+    release(); await loading;
+    assert.equal(graph(h.view), expanded);
+    assert.equal(h.view.state.graph.root.name, 'A');
+    assert.equal(h.view.state.context.label, 'A');
+    await h.view.handleMessage({ type: 'lock' });
+    assert.equal(h.view.state.graph.root.name, 'D');
+    assert.equal(h.view.state.context.label, 'D');
+  } finally { release(); await loading; h.view.dispose(); }
+});
+
+test('pinning the same root during a depth change does not reinstate the old collapsed tree', async () => {
+  const h = await harness();
+  try {
+    await h.view.handleMessage({ type: 'collapse', key: h.node('A').key });
+    assert.equal(h.node('B'), undefined);
+    const changing = h.view.handleMessage({ type: 'depth', value: 2 });
+    await Promise.all([changing, h.view.handleMessage({ type: 'lock' })]);
+    assert.equal(h.view.state.locked, true);
+    assert.ok(h.node('B'));
+    assert.ok(h.node('C'));
+  } finally { h.view.dispose(); }
+});
+
+test('the toolbar keeps the visible child as pin target even when the next graph finishes before symbol lookup', async () => {
+  const h = await harness(), navigate = h.workspace.navigate;
+  let start!: () => void, release!: () => void, lookup!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const graphReply = new Promise<void>(resolve => { release = resolve; });
+  const symbolReply = new Promise<void>(resolve => { lookup = resolve; });
+  try {
+    await h.view.handleMessage({ type: 'selectNode', key: h.node('B').key });
+    assert.equal(h.view.state.context.label, 'B');
+    h.workspace.navigate = async (index, query) => {
+      if (query.kind === 'graph' && query.root.name === 'D') { start(); await graphReply; }
+      if (query.kind === 'symbol') await symbolReply;
+      return navigate(index, query);
+    };
+    const loading = h.view.track(selectedFunction('D'));
+    await started;
+    h.preference('callGraphDirection', 'callees-left');
+    const pin = h.view.handleMessage({ type: 'lock' });
+    release(); await loading;
+    h.workspace.changed.fire(); // Cache-save status without a new index revision.
+    await new Promise(resolve => setTimeout(resolve, 125));
+    lookup(); await pin;
+    assert.equal(h.view.state.locked, true);
+    assert.equal(h.view.state.graph.root.name, 'B');
+    assert.equal(h.view.state.context.label, 'B');
+  } finally { release(); lookup(); h.view.dispose(); }
+});
+
+test('a MAP change rejecting a child pin keeps the latest editor selection eligible for retry', async () => {
+  const h = await harness(), navigate = h.workspace.navigate;
+  let release!: () => void, start!: () => void;
+  const graphReply = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { start = resolve; });
+  try {
+    await h.view.handleMessage({ type: 'selectNode', key: h.node('B').key });
+    h.workspace.navigate = async (index, query) => {
+      if (query.kind === 'graph' && query.root.name === 'D') { start(); await graphReply; }
+      return navigate(index, query);
+    };
+    const loading = h.view.track(selectedFunction('D'));
+    await started;
+    const pin = h.view.handleMessage({ type: 'lock' });
+    h.view.linkMaps = { status: { active: undefined } };
+    h.workspace.changed.fire();
+    release(); await Promise.all([pin, loading]);
+    assert.equal(h.view.state.locked, false);
+    await new Promise(resolve => setTimeout(resolve, 125));
+    assert.equal(h.view.state.graph.root.name, 'D');
+    assert.equal(h.view.state.context.label, 'D');
+  } finally { release(); h.view.dispose(); }
+});
+
+test('a pin cannot use a source awaiting reparse before the index version advances', async () => {
+  const h = await harness();
+  try {
+    h.workspace.isTyping = () => true;
+    await h.view.track(selectedFunction('D'));
+    await h.view.handleMessage({ type: 'lock' });
+    assert.equal(h.view.state.locked, false);
+    assert.match(h.notices.at(-1)!, /refresh/);
+    h.workspace.isTyping = () => false;
+    const pin = h.view.handleMessage({ type: 'pinNode', key: h.node('B').key });
+    h.workspace.isTyping = () => true;
+    await pin;
+    assert.equal(h.view.state.locked, false);
+  } finally { h.view.dispose(); }
+});
+
+test('a failed child graph does not lock a different root or lose the selected child', async () => {
+  const h = await harness(), navigate = h.workspace.navigate;
+  try {
+    await h.view.handleMessage({ type: 'selectNode', key: h.node('B').key });
+    h.workspace.navigate = async (index, query) => {
+      if (query.kind === 'graph' && query.root.name === 'B') throw new Error('graph unavailable');
+      return navigate(index, query);
+    };
+    await h.view.handleMessage({ type: 'lock' });
+    assert.equal(h.view.state.locked, false);
+    assert.equal(h.view.state.graph.root.name, 'A');
+    assert.equal(h.view.state.context.label, 'B');
+    h.workspace.navigate = navigate;
+    await h.view.handleMessage({ type: 'lock' });
+    assert.equal(h.view.state.locked, true);
+    assert.equal(h.view.state.graph.root.name, 'B');
+  } finally { h.view.dispose(); }
+});
+
+test('the toolbar cannot pin an obsolete root after a source replacement', async () => {
+  const h = await harness();
+  try {
+    h.index.update(analyzer.analyze(uri, 'void replacement(void) {}'));
+    await h.view.handleMessage({ type: 'lock' });
+    assert.equal(h.view.state.locked, false);
+  } finally { h.view.dispose(); }
+});
+
 test('an older graph reply cannot overwrite the graph after changing directions', async () => {
   const h = await harness();
   let unblock!: () => void;
@@ -1603,6 +1742,23 @@ for (const [mode, name] of [['callers','before'],['callees','after']]) test('gro
     assert.equal(h.view.state.graph.root.name, 'A');
     assert.equal(h.opened.at(-1).uri, h.paths[1]);
     assert.equal(h.view.state.selectedNodeKey, key);
+  } finally { h.view.dispose(); }
+});
+
+test('republishing the toolbar during loading preserves the explicitly opened grouped candidate', async () => {
+  const h = await mapGraph();
+  try {
+    h.maps.status = { active: undefined };
+    await h.view.refresh();
+    const { key, definitionCandidates } = h.node('after');
+    await h.view.handleMessage({ type: 'open', key, id: definitionCandidates[1].id });
+    const loading = h.root('before');
+    h.preference('callGraphDirection', 'callees-left');
+    const pin = h.view.handleMessage({ type: 'lock' });
+    await Promise.all([loading, pin]);
+    assert.equal(h.view.state.locked, true);
+    assert.equal(h.view.state.graph.root.location.uri, h.paths[1]);
+    assert.equal(h.view.state.graph.root.name, 'after');
   } finally { h.view.dispose(); }
 });
 

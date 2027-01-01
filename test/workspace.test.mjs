@@ -1849,6 +1849,58 @@ test('overlapping editor selections share a deadline and release publication on 
   assert.equal(workspace.editorRead, undefined);
 });
 
+test('editor tracking sees pending edits to a file in the separate local additions index', async t => {
+  const main = uri('main.c'), other = uri('alternate.c'), source = 'void original(void){}';
+  const { workspace, adapter, edited } = fixture(t, [main, other], { sources: new Map([[other.toString(), source]]) });
+  const inputs = name => new Map([[lookup.projectUri, new Set([name])]]);
+  await workspace.applyInputs(inputs('main.c'), inputs('alternate.c'));
+  await bounded(workspace.extraReady);
+  assert.equal(workspace.indexFor(other.toString()), workspace.extraIndex);
+  const document = { uri: other, isDirty: true, getText: () => source + ' int changed;' };
+  adapter.textDocuments = [document];
+  edited.fire({ document, contentChanges: [{}] });
+  assert.equal(workspace.isTyping(other), true);
+  assert.equal(workspace.isTyping(main), false);
+  await bounded(workspace.additions.whenIdle());
+  assert.equal(workspace.isTyping(other), false);
+});
+
+test('diagnostics distinguish a slow relation graph from a selection waiting behind it', async t => {
+  const clock = idleClock(), file = uri('latency.c'), source = 'void target(void){}';
+  const { workspace } = fixture(t, [file], { clock, sources: new Map([[file.toString(), source]]) });
+  await bounded(workspace.ready);
+  const index = workspace.index, worker = workspace.worker, send = worker.postMessage;
+  const symbol = index.findFunctions('target', 1)[0];
+  const held = [], notifications = [];
+  workspace.diagnosticsChanged.event(() => notifications.push(workspace.diagnostics.navigation));
+  worker.postMessage = message => message.type === 'navigation' ? held.push(message) : send.call(worker, message);
+  const graph = workspace.navigate(index, { kind: 'graph', root: { id: symbol.id, name: symbol.name, uri: file.toString() },
+    mode: 'both', depth: 1, expanded: {}, filter: 'all', sort: 'name', includeFunctionArguments: false });
+  clock.advance(200);
+  const selection = workspace.navigate(index, { kind: 'selection', uri: file.toString(), key: file.toString(), offset: 5 });
+  clock.advance(2000);
+  const pending = workspace.diagnostics.navigation;
+  assert.equal(pending?.pending, 2);
+  assert.equal(pending.oldestKind, 'graph');
+  assert.equal(pending.oldestMs, 2200);
+  assert.doesNotMatch(JSON.stringify(pending), /target|latency/);
+  assert.ok(notifications.some(nav => nav.pending === 2 && nav.oldestKind === 'graph'), 'notify during a slow graph');
+  for (const message of held) send.call(worker, message);
+  await bounded(Promise.all([graph, selection]));
+  const done = workspace.diagnostics.navigation;
+  assert.equal(done.pending, 0);
+  assert.equal(done.oldestKind, undefined);
+  assert.equal(done.lastGraphMs, 2200);
+  assert.equal(done.lastSelectionMs, 2000);
+  assert.equal(done.maxGraphMs, 2200);
+  assert.equal(notifications.at(-1)?.pending, 0, 'even a discarded graph must clear the wait indicator');
+  assert.equal(notifications.at(-1).lastSelectionMs, 2000);
+  notifications.length = 0;
+  worker.postMessage = send;
+  await workspace.navigate(index, { kind: 'symbol', id: symbol.id });
+  assert.deepEqual(notifications, [], 'fast navigation should not trigger extra diagnostics renders');
+});
+
 test('the accepted index serves pending and new navigation after an engine exit', async t => {
   const file = uri('accepted.c'), source = 'void callee(void){} void ready_before_exit(void){callee();}';
   const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), source]]) });
