@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerQuestionPanel } from './question-panel';
 import type { EvidenceKind, Investigation } from './code-investigation';
 import type { Location } from './model';
 import type { RelationIndex } from './relations';
@@ -62,6 +63,7 @@ function evidenceEntries(report:Investigation,focus?:Focus) {
 export function registerInvestigation(context:vscode.ExtensionContext,w:WorkspaceIndex,view:RelationView,questionProvider:ReturnType<typeof registerCopilotCallbacks>['questionProvider']) {
   const changed=new vscode.EventEmitter<void>();
   const stack:Page[]=[];
+  const panel=registerQuestionPanel(context,ask);
   let rows:Row[]=[], generation=0, serial=0;
   let active:AbortController|undefined;
   function cancel() { active?.abort(); active=undefined; generation++; }
@@ -70,6 +72,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     onDidChangeTreeData:changed.event,
     getTreeItem:item=>item, getChildren:item=>item ? item.children ?? [] : rows
   }});
+  tree.title='Dynsight Investigation';
   const command=vscode.commands.executeCommand;
   function row(entry:Entry):Row {
     const item=Object.assign(new vscode.TreeItem(entry.label,entry.children?vscode.TreeItemCollapsibleState.Collapsed:0),{entry}) as Row;
@@ -93,7 +96,8 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
   function render(message?:string) {
     links.clear();
     const current=stack.at(-1);
-    const question=[...stack].reverse().find(p=>p.title.endsWith(' · candidates'));
+    const question=[...stack].reverse().find(p=>p.question);
+    panel.show(question?.question);
     const result=current?.evidence;
     const evidence=result?.items.map(evidenceRow) ?? [];
     const first=evidence.slice(0,3);
@@ -101,7 +105,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     const guards=result?.directives?.map(evidenceRow);
     if (guards?.length) first.push({label:'#if · Build conditions',description:String(guards.length),children:guards});
     tree.description=current?.question ? current.note : undefined;
-    tree.message=message ?? (current?.question ? result?.answer || current.question :
+    tree.message=message ?? (current?.question ? result?.answer || (panel.visible ? undefined : current.question) :
       current && [question?.title,current.title,w.status].filter(Boolean).join('\n'));
     rows=[...first,...(current?.entries ?? []).filter(entry=>!entry.empty || !evidence.length)].map(row);
     const verified=result?.status==='supported' ? result.items.slice(0,3) : [];
@@ -165,9 +169,8 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     return true;
   }
   async function ask(text?:string) {
-    const question=typeof text==='string'?text.trim():(await vscode.window.showInputBox({
-      title:'Ask about local C code',prompt:'Describe a symptom or type a symbol. Searches the active index without AI.',
-      validateInput:s=>s.trim().length>512?'Use at most 512 characters.':undefined}))?.trim();
+    if (typeof text!=='string') return panel.focus();
+    const question=text.trim();
     if (!question || question.length>512 || !await start()) return;
     cancel();
     const ticket=generation,index=w.index,version=index.version;
@@ -195,6 +198,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     page.note=!page.evidence || page.evidence.status==='limited' ? 'Symbol search only'
       : page.evidence.items.length ? 'Local' : undefined;
     render();
+    return true;
   }
   async function explain() {
     const page=stack.at(-1);

@@ -1,0 +1,48 @@
+* { box-sizing:border-box }
+body { margin:0; padding:8px 10px 5px; height:100vh; display:flex; flex-direction:column; gap:8px; color:var(--vscode-foreground,#d2d6de); font:var(--vscode-font-size,13px)/1.4 var(--vscode-font-family,sans-serif); }
+button,textarea { border:0; color:inherit; background:none; font:inherit; padding:0; min-width:0 }
+button { cursor:pointer; display:inline-flex; align-items:center; justify-content:center; border-radius:4px; width:25px; height:25px; flex:none }
+button:focus-visible { outline:1px solid var(--vscode-focusBorder,#2897ee); outline-offset:-1px }
+button:hover { background:var(--vscode-toolbar-hoverBackground,#ffffff15) }
+svg { width:15px; height:15px; stroke:currentColor; stroke-width:1.8; stroke-linejoin:round; stroke-linecap:round; fill:none; flex:none }
+.composer { display:flex; align-items:center; padding:3px 4px 3px 9px; gap:5px; border:1px solid var(--vscode-input-border,var(--vscode-widget-border,#7f879355)); border-radius:6px; background:var(--vscode-input-background,#30343b); color:var(--vscode-input-foreground); }
+.composer:focus-within { border-color:var(--vscode-focusBorder,#2897ee) }
+textarea { flex:1; resize:none; outline:none; min-height:21px; field-sizing:content; max-height:3.3em; overflow:auto; line-height:1.5 }
+textarea::placeholder { color:var(--vscode-input-placeholderForeground,#9ba2ad) }
+.search { color:var(--vscode-button-foreground,white); background:var(--vscode-button-background,#0078d4) }
+.search:hover { background:var(--vscode-button-hoverBackground,#1387e4) }
+.search:disabled { opacity:.55; cursor:default }
+.label { display:flex; align-items:center; gap:5px; font-size:11px; font-weight:600; color:var(--vscode-descriptionForeground,#adb4c0); min-height:16px }
+.label span { font-weight:400; font-size:11px }
+.label .active,.label .saved { margin-left:auto }
+.label .active { color:var(--vscode-textLink-foreground,#73c2ff) }
+.label svg { width:13px; height:13px }
+.row { display:flex; align-items:center; min-width:0; gap:1px }
+.text { display:block; flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; text-align:left; min-height:24px; padding:2px 1px; width:auto }
+.current .text { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--vscode-textLink-foreground,#80c5fe); height:auto; font-weight:500 }
+.empty { color:var(--vscode-descriptionForeground,#adb4c0); padding:3px 0; font-size:12px }
+.recent:not([hidden]) { display:flex; flex-direction:column; border-top:1px solid var(--vscode-sideBarSectionHeader-border,#80808035); padding-top:6px; gap:2px; min-height:49px }
+.history { overflow-y:auto; min-height:26px }
+.history .row { gap:2px }
+.history .row:hover { background:var(--vscode-list-hoverBackground) }
+.history .row:not(:hover,:focus-within) button:not(.text) { opacity:.6 }
+.feedback:empty { display:none }
+.feedback { font-size:12px; color:var(--vscode-descriptionForeground,#adb4c0) }
+@media (max-height:200px) {
+  body { padding:4px 7px; gap:4px }
+  .current .text { -webkit-line-clamp:2 }
+  .recent:not([hidden]) { padding-top:3px }
+}
+@media (max-height:155px) {
+  body { padding:3px 7px; gap:2px }
+  .composer { padding-block:1px }
+  textarea { max-height:23px }
+  .recent:not([hidden]) { flex-direction:row; align-items:start; min-height:26px; padding-top:1px }
+  .recent .label { font-size:0; gap:0; min-height:25px }
+  .count { display:none }
+  .history { flex:1; min-width:0; max-height:100% }
+  .current .text { padding-block:0 }
+}
+@media (min-height:201px) {
+  .history .text { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; white-space:normal; overflow-wrap:anywhere; height:auto; padding-block:3px }
+}
