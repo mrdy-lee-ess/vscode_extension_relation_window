@@ -671,7 +671,7 @@ export class RelationView implements vscode.Disposable {
   private displayedGraph() {
     const snapshot = this.graphSnapshot;
     if (snapshot?.graph && snapshot.graph === this.state.graph && snapshot.graph.root.symbolId === snapshot.root.id &&
-        snapshot.index === this.workspace.indexFor(snapshot.root.uri) && snapshot.version === snapshot.index.version && snapshot.maps === this.linkMaps?.status)
+        snapshot.index === this.navigationFor(snapshot.root.uri) && snapshot.version === snapshot.index.version && snapshot.maps === this.linkMaps?.status)
       return snapshot;
   }
   private currentGraph() {

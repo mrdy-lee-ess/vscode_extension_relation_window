@@ -2110,3 +2110,17 @@ test('a pin protects graph and Context and a later selection wins over a pending
     assert.equal(h.view.state.graph.root.name,'C');
   } finally { h.view.dispose(); }
 });
+
+test('pinning the displayed preview follows its own index until the detailed graph replaces it', async () => {
+  const h = await harness();
+  try {
+    const detailed = new RelationIndex();
+    h.workspace.indexFor = () => detailed;
+    Object.assign(h.workspace, { navigationPreview: h.index });
+    await h.view.handleMessage({ type: 'pinNode', key: h.node('B').key });
+    assert.equal(h.view.state.graph.root.name, 'B');
+    assert.equal(h.view.state.locked, true);
+    Object.assign(h.workspace, { navigationPreview: undefined });
+    assert.equal(h.view.displayedGraph(), undefined);
+  } finally { h.view.dispose(); }
+});
