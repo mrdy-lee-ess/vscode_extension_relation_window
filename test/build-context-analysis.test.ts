@@ -686,6 +686,33 @@ test('automatic header cutoff is reusable only while its input and dependencies 
   assert.ok(updated.symbols.some(s=>s.name==='chosen') && !updated.symbols.some(s=>s.name==='wrong'));
 });
 
+test('a nested header after a cutoff stays linked and invalidates the cached source on edit', async () => {
+  const f = buildFixture({
+    'a.c': '#include "wrapper.h"\n#if MODE\nint on;\n#else\nint off;\n#endif',
+    'wrapper.h': '#include "sdk.h"\n#include "mode.h"\n',
+    'sdk.h': ' '.repeat(65537) + '\n#define OTHER 1\n',
+    'mode.h': '#define MODE 1\n'
+  });
+  const raw = [...f.texts].map(([uri,text]) => parser.analyze(uri,text));
+  const unit = await normalizeCompileContext({ profileId:'A', sourceUri:'file:///p/a.c', cwdUri:'file:///p',
+    dialect:'posix', evidence:[], argv:['gcc','-c','a.c'] }, f.fs);
+  const profile = { ...(await fixture()).profile, observed:true, units:[unit] };
+  const analysis = new BuildAnalysis();
+  const prepare = () => analysis.prepare(parser, raw, profile, new AnalysisWorkBudget());
+  const first = await prepare();
+  const wrapper = first.find(file => file.uri.endsWith('/wrapper.h'))!;
+  const mode = first.find(file => file.uri.endsWith('/mode.h'))!;
+  assert.deepEqual(wrapper.context!.prepared.resolvedIncludes.map(i => i.key), [mode.context!.key]);
+  const source = (files: FileAnalysis[]) => files.find(file => file.uri === unit.sourceUri)!;
+  assert.deepEqual(source(first).symbols.map(s => s.name), ['on']);
+  assert.equal(source(await prepare()), source(first));
+  const index = raw.findIndex(file => file.uri === mode.uri);
+  raw[index] = parser.analyze(mode.uri, '#define MODE 0\n');
+  const second = await prepare();
+  assert.deepEqual(source(second).symbols.map(s => s.name), ['off']);
+  assert.ok(source(second).issues.some(s => s.includes('Automatic header traversal limit')));
+});
+
 test('observed GCC accepts object-relative saved intermediates without changing command macros',async()=>{
   const f=buildFixture({'a.c':'#include "cfg.h"\n#if FOO\nint chosen;\n#endif'});
   const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',

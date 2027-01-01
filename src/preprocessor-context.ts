@@ -165,8 +165,8 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     const covered = (path: MacroBranch[]) => path.every(b => pathConditions.some(other => b.key === other.key && b.value === other.value));
     const visits = knownGuard ? guarded.get(knownGuard)?.filter(v => v.uri === uri) : undefined;
     const skipped = once.get(uri)?.some(covered) || visits?.some(v => covered(v.path));
-    if (!skipped && uri!==unit.sourceUri && control.headerCharacters!==undefined &&
-        (headerCharacters+=source.length)>control.headerCharacters) {
+    const headerCost = !skipped && uri !== unit.sourceUri ? source.length : 0;
+    if (control.headerCharacters !== undefined && headerCost > control.headerCharacters - headerCharacters) {
       addIssue('automatic-header-limit','Automatic header traversal limit. Later conditions may be unresolved.');
       opaque(env);
       return null;
@@ -223,6 +223,9 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     if (stack.has(uri + ':' + entryEnvironmentFingerprint)) {
       addIssue('preprocessor-limit', `Preprocessor traversal stopped at ${uri}`); opaque(env); return;
     }
+    // Only admitted expansions spend the allowance. A large SDK header or a
+    // rejected conditional replay must leave room for later includes.
+    headerCharacters += headerCost;
     expandedUris.add(uri);
     let guardBranch: MacroBranch | undefined;
     const guardOpaqueVersion = opaqueVersion;

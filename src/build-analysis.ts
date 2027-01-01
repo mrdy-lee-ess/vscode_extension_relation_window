@@ -73,7 +73,7 @@ export class BuildAnalysis {
   private disk?: AnalysisCache;
   private restored = new Map<string, { raw: FileAnalysis; derived: FileAnalysis }>();
   async setCache(directory: string, key: string) {
-    this.disk = await AnalysisCache.open(directory, fingerprintBuildInput([key, 'conditional-includes-v5']));
+    this.disk = await AnalysisCache.open(directory, fingerprintBuildInput([key, 'conditional-includes-v6']));
     this.restored.clear();
   }
   cachedDerived(files: FileAnalysis[], restoreLimited = false) {
