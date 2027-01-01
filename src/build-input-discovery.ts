@@ -234,7 +234,9 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
     if (mapped) remapped++;
     if (inputs[0]) units.push({ object: relativeName(output), source: inputs[0],ninjaCwd,dep:rule.dep,
       mountedSource:mapped && path.isAbsolute(rule.inputs[0]) ? rule.inputs[0] : undefined,
-      headers: [...new Set(inputs.filter((f): f is string => !!f?.endsWith('.h')))].sort() });
+      // A recovered -I can select a different header even with the same
+      // dependency set. Preserve GCC's encounter order and repeated paths.
+      headers: inputs.filter((f): f is string => !!f?.endsWith('.h')) });
   }
   const matched = matches.map(m => relativeName(m.output));
   if (new Set(matched).size !== matched.length) unresolved++;

@@ -22,6 +22,13 @@ const gcc = /^(?:[\w.+-]+-)?gcc(?:\.exe)?$/i;
 const local = (file:string) => process.platform==='darwin' && file.startsWith('/tmp/') ? '/private'+file : file;
 const resolve = (dir:string,file:string) => local(path.resolve(dir,file));
 
+// The worker receives an invocation hash, never the shell transcript.
+export function usesDefaultMake(command:string) {
+  const words=splitBuildWords(command,'posix',true);
+  return !!words?.length && /^(?:g|gnu)?make$/.test(path.basename(words[0])) &&
+    !words.slice(1).some(arg=>/^(?:--(?:file|makefile|eval|directory)|-[^-]*[fCE]|MAKEFILES?=|MAKEFLAGS=)/.test(arg));
+}
+
 export function compilerLine(line:string) {
   // Retain just a complete invocation. Never save arbitrary terminal output.
   if (line.length>65536 || !line.includes('gcc')) return;

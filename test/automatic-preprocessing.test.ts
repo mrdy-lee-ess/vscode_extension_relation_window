@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -20,6 +21,9 @@ test('a replay must reference the same local C and exact header set, even with e
   const output='# 0 "a.c"\n# 1 "foo.h" 1\nint x;\n# 7 "a.c" 2\nint y;\n__dynsight__: a.c ../foo.h \\\n ../with\\ space.h /opt/sdk/a.h\n';
   const inputs=['src/a.c','foo.h','with space.h'];
   assert.deepEqual(verifiedLines(root,cwd,'a.c',inputs,output),[7,7]);
+  const reversed=['src/a.c','with space.h','foo.h'];
+  assert.equal(verifiedLines(root,cwd,'a.c',reversed,output,true),undefined);
+  assert.equal(verifiedLines(root,cwd,'a.c',inputs,output.replace(' /opt/sdk',' ../foo.h /opt/sdk'),true),undefined);
   for(const bad of [output.replace('foo.h \\','other.h \\'),output.replace('a.c ../foo','b.c ../foo'),output.replace('__dynsight__:','bad:'),output.replace('../foo.h ','../foo.h ../another.h '),output.replace('# 0 "a.c"','# 0 "other.c"')]) {
     assert.equal(verifiedLines(root,cwd,'a.c',inputs,bad),undefined);
   }
@@ -108,8 +112,9 @@ test('a missing host compiler can use the linked object’s macro history withou
 
 // A small ELF32 relocatable with a main file, a nested include, an imported
 // definition from .debug_str and an inline #undef in the main file.
-function macroFixture(value='3') {
-  const main=Buffer.from([4,0,2,0,0,0,0,1,0,...Buffer.from('__GNUC__ 12\0'),3,0,1,3,4,2,3,1,3,7,0,0,0,0,4,4,2,10,77,79,68,69,0,4,0]);
+function macroFixture(value='3',extra:string[]=[]) {
+  const startup=extra.flatMap(text=>[1,0,...Buffer.from(text+'\0')]);
+  const main=Buffer.from([4,0,2,0,0,0,0,1,0,...Buffer.from('__GNUC__ 12\0'),...startup,3,0,1,3,4,2,3,1,3,7,0,0,0,0,4,4,2,10,77,79,68,69,0,4,0]);
   const group=Buffer.from([4,0,0,5,1,0,0,0,0,0]);
   const line=Buffer.alloc(26);line.writeUInt32LE(22);line.writeUInt16LE(3,4);line.writeUInt32LE(16,6);
   line[13]=1;line.write('a.c',15);
@@ -119,7 +124,7 @@ function macroFixture(value='3') {
   const sections:[string,Buffer,number?,number?][]=[
     ['',Buffer.alloc(0)],['.shstrtab',Buffer.alloc(0)],['.debug_macro',main],['.debug_macro',group],
     ['.debug_line',line],['.debug_str',defs],['.symtab',sym,2],
-    ['.rel.debug_macro',Buffer.from([3,0,0,0,2,3,0,0,31,0,0,0,2,1,0,0]),9,2],
+    ['.rel.debug_macro',Buffer.from([3,0,0,0,2,3,0,0,31+startup.length,0,0,0,2,1,0,0]),9,2],
     ['.rel.debug_macro',Buffer.from([5,0,0,0,2,2,0,0]),9,3]
   ];
   return armObject(sections);
@@ -138,6 +143,7 @@ function armObject(sections:[string,Buffer,number?,number?][]) {
     const h=52+i*40;
     hdr.writeUInt32LE(names.indexOf(name+'\0'),h);hdr.writeUInt32LE(type,h+4);
     if(name==='.rodata.str1.1')hdr.writeUInt32LE(0x32,h+8);
+    if(name==='.rodata')hdr.writeUInt32LE(2,h+8);
     hdr.writeUInt32LE(offset,h+16);hdr.writeUInt32LE(buf.length,h+20);
     if(target){hdr.writeUInt32LE(6,h+24);hdr.writeUInt32LE(target,h+28);hdr.writeUInt32LE(8,h+36);}
     if(type===2)hdr.writeUInt32LE(16,h+36);
@@ -145,6 +151,17 @@ function armObject(sections:[string,Buffer,number?,number?][]) {
   });
   return Buffer.concat([hdr,...sections.map(s=>s[1])]);
 }
+
+test('a debug build may differ by exactly the recovered startup definition',async()=>{
+  const {startupMacros}=await import('../src/object-conditions');
+  const key='BANNER_NAME "Demo-42"', peers=startupMacros(macroFixture(),'a.c');
+  assert.ok(peers);
+  const omit=(extra:string[])=>startupMacros(macroFixture('3',extra),'a.c',key);
+  assert.equal(omit([key]),peers);
+  assert.equal(omit([]),undefined);
+  assert.equal(omit([key,key]),undefined);
+  assert.notEqual(omit([key,'PRO 1']),peers);
+});
 
 test('an incomplete, foreign or remapped object must not supply any branch choices',async()=>{
   const {objectConditions}=await import('../src/object-conditions');
@@ -208,6 +225,9 @@ test('a missing compile can use agreeing live peers with matching compiler and d
   assert.equal(unit(found).origin,'peer');
   assert.equal(found.commandAudit?.matched,2);
   assert.equal(found.commandAudit?.estimated,1);
+  put('Makefile','obj/c.o: CFLAGS += -DPRO=1\nobj/%.o: %.c\n\t$(CC) $(CFLAGS) -c $< -o $@\n');
+  put('obj/c.o',object);
+  assert.equal(unit(await build(live,undefined,'make')).argv,undefined);
   mkdirSync(path.join(root,'lib'));
   for (const n of ['a','b']) {
     put('lib/'+n+'.c','int ok;');put('obj/'+n+'.o',object);
@@ -272,9 +292,11 @@ test('a missing command can recover one file-only string define or generated inc
   ]);
   const names=['a','b','id','version'];
   const build=(cache?:string,commands=names.slice(0,2).map(n=>'gcc -ggdb -I. -MT out/'+n+'.o -MMD -c ../lib/io/'+n+'.c -o out/'+n+'.o'))=>
-    observeBuild({root,cache,since:1,until:Date.now()+1,preprocessorPath:bin,commands,event:'success'});
+    observeBuild({root,cache,since:1,until:Date.now()+1,preprocessorPath:bin,commands,event:'success',command:'make'});
   const find=(result:Awaited<ReturnType<typeof build>>,key:string)=>result.compilation!.find(x=>x.object==='app/out/'+key+'.o')!;
-  put('Makefile.flags',rule);put('app/gen/id.h','#define X 1');
+  const recipe='out/%.o: %.c\n\t$(CC) $(FLAGS) -c $< -o $@\n';
+  const make='include ../Makefile.flags\nout/version.o: FLAGS += $(LABEL_FLAG)\n'+recipe;
+  put('app/Makefile',make);put('Makefile.flags',rule);put('app/gen/id.h','#define X 1');
   for(const n of names) {
     const input='lib/'+(n==='version'?'':'io/')+n+'.c';
     put(input,n==='version'?print:n==='id'?'#include "id.h"\nint x=X;':'int x;');
@@ -305,6 +327,10 @@ printf '# 0 "%s"\n# 1 "%s"\n%s\n__dynsight__: %s%s\n' "$s" "$s" "$body" "$s" "$d
   assert.equal(r.commandAudit?.estimated,2);
   assert.equal(r.commandAudit?.matched,2);
   for(const n of ['id','version'])assert.deepEqual(find(r,n).emitted,[1,1]);
+  put('app/Makefile',make+'out/id.o: FLAGS += -Igen -DPRO=1\n');
+  put('app/out/id.o',object());
+  assert.equal(find(await build(),'id').argv,undefined);
+  put('app/Makefile',make);put('app/out/id.o',object());
   // For a release build the version and ABI alone cannot recover a command.
   const release=(abi='abi-v1')=>armObject([
     ['',Buffer.alloc(0)],['.shstrtab',Buffer.alloc(0)],
@@ -330,8 +356,75 @@ printf '# 0 "%s"\n# 1 "%s"\n%s\n__dynsight__: %s%s\n' "$s" "$s" "$body" "$s" "$d
   assert.equal(restored.commandAudit?.estimated,2);
   const noReplay=await observeBuild({root,cache,event:'restore',since:0,until:0});
   assert.equal(noReplay.commandAudit?.missing.length,2);
+  const legacy=JSON.parse(readFileSync(cache,'utf8'));
+  legacy.version=1;
+  legacy.digest=createHash('sha256').update(JSON.stringify(legacy.history)).digest('hex');
+  writeFileSync(cache,JSON.stringify(legacy));
+  const old=await observeBuild({root,cache,event:'restore',since:0,until:0,preprocessorPath:bin});
+  assert.equal(old.commandAudit?.matched,2);
+  assert.equal(old.commandAudit?.missing.length,2);
+  for(const n of ['id','version']) {
+    assert.equal(find(old,n).argv,undefined);
+    assert.equal(find(old,n).emitted,undefined);
+  }
+  const tryMake=async(text:string)=>{
+    put('app/Makefile',text);put('app/out/version.o',object());
+    return find(await build(),'version').origin;
+  };
+  for(const bad of [recipe,make.replace('version.o','other.o'),make.replace('$(FLAGS)','$(OTHER)'),
+    make.replace('$(LABEL_FLAG)','-DPRO=1 $(LABEL_FLAG)'),make.replace('out/version.o','ifeq (0,1)\nout/version.o').replace(recipe,'endif\n'+recipe),
+    make.replace('include ../Makefile.flags','ifdef DISABLED\ninclude ../Makefile.flags\nendif'),
+    make.replace('include ../Makefile.flags',rule).replace('$(LABEL_FLAG)','-DPRO=1')]) {
+    assert.equal(await tryMake(bad),undefined,bad);
+  }
+  assert.equal(await tryMake('out/version.o: FLAGS = -I. '+rule.split(' = ')[1]+'\n'+recipe),'define');
+  const list='DIR = out\nFILES += version.c\nOBJS = $(FILES:%.c=$(DIR)/%.o)\n';
+  const fromList=make.replace('out/version.o',list+'$(OBJS)').replace('out/%.o','$(DIR)/%.o');
+  assert.equal(await tryMake(fromList),'define');
+  assert.equal(await tryMake(fromList.replace('version.c','other.c')),undefined);
+  assert.equal(await tryMake(make),'define');
+  // A byte-identical rebuild can reuse the actual previous invocation,
+  // even if Make passed the option indirectly through $(LABEL_FLAG).
+  const repeatCache=path.join(base,'repeat');
+  const observed=await build(repeatCache,[...normal,'gcc -ggdb -I. '+rule.split(' = ')[1]+
+    ' -MT out/version.o -MMD -c ../lib/version.c -o out/version.o']);
+  assert.equal(find(observed,'version').origin,'terminal');
+  const repeated=find(await build(repeatCache),'version');
+  assert.equal(repeated.origin,'repeat');
+  assert.deepEqual(repeated.argv,find(observed,'version').argv);
+  put('lib/config.h','#if PRO\n#define BANNER_NAME "Demo-42"\n#endif\n');
+  put('app/out/version.d','out/version.o: ../lib/version.c ../lib/config.h');
+  put('app/out/version.o',object());
+  assert.equal(find(await build(),'version').argv,undefined);
+  put('app/out/version.d','out/version.o: ../lib/version.c');
+  put('app/out/version.o',object('Demo-42\n'));
+  assert.equal(find(await build(),'version').origin,'define');
+  put('app/out/version.o',armObject([
+    ['',Buffer.alloc(0)],['.shstrtab',Buffer.alloc(0)],['.debug_str',producer],
+    ['.rodata',Buffer.from('Firmware Demo-42\0')]
+  ]));
+  assert.equal(find(await build(),'version').origin,'define');
   const cpp=path.join(bin,'cpp'), good=readFileSync(cpp,'utf8');
+  put('app/mode.h','');put('app/gen/mode.h','');
+  put('app/out/id.d','out/id.o: ../lib/io/id.c gen/id.h gen/mode.h mode.h gen/mode.h');
+  put('app/out/id.o',object());
+  writeFileSync(cpp,good.replace("deps=' gen/id.h'", "case \" $* \" in\n"+
+    "    *' -Igen -I. '*) deps=' gen/id.h gen/mode.h mode.h gen/mode.h';;\n"+
+    "    *) deps=' gen/id.h mode.h mode.h gen/mode.h';; esac"));
+  assert.deepEqual(find(await build(),'id').argv?.slice(2,4),['-Igen','-I.']);
+  writeFileSync(cpp,readFileSync(cpp,'utf8').replace("deps=' gen/id.h mode.h mode.h gen/mode.h'","exit 1"));
+  assert.deepEqual(find(await build(),'id').argv?.slice(2,4),['-Igen','-I.']);
+  const earlyCompile=names.slice(0,2).map(n=>'gcc -ggdb -c -I . ../lib/io/'+n+'.c -o out/'+n+'.o');
+  put('app/out/id.d','out/id.o: ../lib/io/id.c gen/id.h mode.h gen/mode.h gen/id.h');
+  put('app/out/id.o',object());
+  writeFileSync(cpp,good.replace("deps=' gen/id.h'", "case \" $* \" in\n"+
+    "    *' -I . -Igen '*) deps=' gen/id.h mode.h gen/mode.h gen/id.h';;\n"+
+    "    *) deps=' gen/id.h gen/mode.h mode.h gen/id.h';; esac"));
+  assert.deepEqual(find(await build(undefined,earlyCompile),'id').argv?.slice(3,6),['-I','.','-Igen']);
+  put('app/out/id.d','out/id.o: ../lib/io/id.c gen/id.h');put('app/out/id.o',object());
   const expanded=print.replace('BANNER_NAME','"Demo-42"');
+  writeFileSync(cpp,good.replace(expanded,'int other;\n'+expanded));
+  assert.equal(find(await build(),'version').argv,undefined);
   writeFileSync(cpp,good.replace(expanded,'# 1 "decoy.h" 1\n'+expanded+'\n# 1 "../lib/version.c" 2\n'+print));
   assert.equal(find(await build(),'version').argv,undefined);
   writeFileSync(cpp,good.replace('int x=1;',print));

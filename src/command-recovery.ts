@@ -82,7 +82,7 @@ export function estimateCommands(root:string,units:Unit[],rows:Compilation[],kno
     const u=units[i],row=rows[i];
     if (row.argv || !row.stamp || !live(u) || known.has(path.basename(u.object))) continue;
     const old=previous.get(u.object);
-    let probe:PreprocessJob['probe'];
+    let probe:PreprocessJob['probe'],peerMacros:string|undefined;
     if (repeat && old?.argv && old.cwd!==undefined && old.source===u.source && !estimated(old) &&
         !old.inputOverrides && old.stamp.split('-')[1]===row.stamp.split('-')[1]) {
       row.argv=old.argv; row.cwd=old.cwd; row.origin='repeat';
@@ -108,19 +108,25 @@ export function estimateCommands(root:string,units:Unit[],rows:Compilation[],kno
           if (path.resolve(root,sample.cwd!,u.dep!.output)!==path.join(root,u.object)) continue;
           const args=transfer(root,unit,u,sample);
           const other=signature(unit);
-          if (!args || other?.id!==id.id || other.macros!==id.macros || proposal &&
-            (cwd!==sample.cwd || args.length!==proposal.length || args.some((a,n)=>a!==proposal![n]))) {
+          if (!args || other?.id!==id.id || !!other.macros!==!!id.macros || proposal &&
+            (peerMacros!==other.macros || cwd!==sample.cwd || args.length!==proposal.length || args.some((a,n)=>a!==proposal![n]))) {
             matches=-1;break;
           }
-          proposal=args; cwd=sample.cwd;matches++;
+          proposal=args; cwd=sample.cwd;peerMacros=other.macros;matches++;
         }
         // Only startup macro evidence allows widening to a parent directory.
         if (matches<0 || matches>=2 || !id.macros || dir==='.') break;
       }
       if (matches<2 || !proposal || old?.argv && (old.source!==u.source || old.cwd!==cwd)) continue;
+      // A different -g3 signature requires proof of exactly one additional
+      // string definition. Do not accept an ordinary peer or include retry.
+      if (peerMacros!==id.macros) {
+        if(u.mountedSource) continue;
+        probe='define';
+      } else if(peerMacros && !u.mountedSource) probe='optional';
       row.argv=proposal; row.cwd=cwd; row.origin='peer';
     }
-    jobs.push({row,probe,inputs:[u.source,...u.headers],mounted:u.mountedSource,time:inventory.get(path.join(root,u.object))!});
+    jobs.push({row,probe,peerMacros,inputs:[u.source,...u.headers],mounted:u.mountedSource,time:inventory.get(path.join(root,u.object))!});
   }
   return jobs;
 }

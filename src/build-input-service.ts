@@ -6,7 +6,7 @@ import { lstat } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { configured } from './analysis-policy';
 import { mergeBuildCommands, prepareObserver, watchBuildProcesses } from './build-processes';
-import { compilerLine } from './observed-compiler';
+import { compilerLine, usesDefaultMake } from './observed-compiler';
 import { auditScope } from './build-input-audit';
 import { splitBuildWords } from './build-context';
 import type { BuildRequest, BuildObservation } from './build-input-history';
@@ -17,7 +17,7 @@ type Observation = BuildObservation & {
   since: number; until: number; status: string;
 };
 type Session = {
-  folder: vscode.WorkspaceFolder; since: number; running: Set<object>; task: boolean;
+  folder: vscode.WorkspaceFolder; since: number; running: Set<object>; task: boolean; defaultMake?:boolean;
   buildCommand?:boolean; make?:boolean; ninja?:boolean; stopSampling?:ReturnType<typeof watchBuildProcesses>; output?:Promise<string[]>; command?:string; failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
 };
 
@@ -94,7 +94,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
   function inspect(s: Session, until: number, status: string, commands?:string[], started=s.since, ninjaCommands?:string[]) {
     const key = s.folder.uri.toString(), since = started, before = results.get(key);
     const config = vscode.workspace.getConfiguration('dynsight',s.folder.uri);
-    const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,commands,ninjaCommands,
+    const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,commands,ninjaCommands,defaultMake:s.defaultMake,
       event:status==='Restore' ? 'restore' : status==='File activity only' ? 'files' : 'success',
       include:configured<string[]>(config,'include'), exclude:configured<string[]>(config,'exclude') };
     if (automatic(s) && process.platform!=='win32' && (options.event==='restore' || (options.event==='success' && s.buildCommand))) {
@@ -158,6 +158,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     if (!s) return;
     if (!task && s.task && s.running.size) {
       s.buildCommand ||= buildTool.test(text);
+      s.defaultMake=usesDefaultMake(text);
       s.make ||= directMake.test(text);
       s.ninja ||= directNinja.test(text);
       return;
@@ -168,6 +169,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       s.failed = s.task = false;
       s.command=command;
       s.buildCommand=buildTool.test(text);
+      s.defaultMake=usesDefaultMake(text);
       s.make=directMake.test(text);
       s.ninja=directNinja.test(text);
       s.output=undefined;

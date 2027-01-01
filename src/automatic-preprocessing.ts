@@ -5,8 +5,9 @@ import { promisify } from 'node:util';
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { objectConditions } from './object-conditions';
 import { emittedSourceLines } from './compiler-lines';
+import { estimated } from './command-recovery';
 import { supportedCompilerCommand, type Compilation } from './observed-compiler';
-import { missingInclude, primaryStrings, stringDefine } from './file-options';
+import { agreesWithMake, missingInclude, primaryStrings, stringDefine } from './file-options';
 
 // Only use a toolchain already on the extension host's PATH. A build log,
 // compilation database or workspace cannot specify an executable to launch.
@@ -57,26 +58,31 @@ function canonical(file:string) {
   return process.platform==='darwin' && file.startsWith('/tmp/') ? '/private'+file : file;
 }
 
-export function verifiedLines(root:string,cwd:string,source:string,inputs:string[],output:string) {
+export function verifiedLines(root:string,cwd:string,source:string,inputs:string[],output:string,ordered=false) {
   const sep='\n__dynsight__:';
   const at=output.lastIndexOf(sep);
   if (at<0 || !output.endsWith('\n')) return;
   const rule=output.slice(at+sep.length).replace(/\\\r?\n/g,' ').trim();
   if (/[\r\n]/.test(rule)) return;
   const actual=new Set<string>();
+  let seen=0;
   for (const token of rule.match(/(?:\\[ \t#:\\]|[^ \t])+/g)??[]) {
     const file=canonical(path.resolve(cwd,token.replace(/\\([ \t#:\\])/g,'$1').replace(/\$\$/g,'$')));
-    if (file.startsWith(root+path.sep)) actual.add(path.relative(root,file));
+    if (!file.startsWith(root+path.sep))continue;
+    const local=path.relative(root,file);
+    if (ordered) {
+      if(inputs[seen++]!==local)return;
+    } else actual.add(local);
   }
-  if (actual.size!==inputs.length || !inputs.every(f=>actual.has(f))) return;
+  if (ordered ? seen!==inputs.length : actual.size!==inputs.length || !inputs.every(f=>actual.has(f))) return;
   return emittedSourceLines(output.slice(0,at+1),source);
 }
 
 const run=promisify(execFile);
-export type PreprocessJob={row:Compilation;inputs:string[];mounted?:string;time:number;probe?:'define'|'file'|'optional'};
+export type PreprocessJob={row:Compilation;inputs:string[];mounted?:string;time:number;probe?:'define'|'file'|'optional';peerMacros?:string};
 
 // Run in the build-observation worker, with a bounded number of local CPP children.
-export async function preprocessBuild(root:string,search:string,jobs:PreprocessJob[]) {
+export async function preprocessBuild(root:string,search:string,jobs:PreprocessJob[],defaultMake:boolean) {
   const tools=new Map<string,string|undefined>();
   let bytes=0,next=0;
   // Object decoding is synchronous. Reuse storage across all translation units.
@@ -90,10 +96,14 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
     if (!source) return;
     const args=preprocessingArgs(row.argv,source);
     if (!args) return;
+    // A repeat already has the actual prior invocation and identical
+    // object bytes. Only peer-derived guesses need the Make veto here.
+    const compatible=()=>!defaultMake || (row.origin!=='peer' && row.origin!=='include') ||
+      agreesWithMake(root,cwd,row.object,time,row.source,row.argv!);
     if (!tools.has(driver)) tools.set(driver,localPreprocessor(root,driver,search));
     const exe=tools.get(driver);
     if (!exe) {
-      if(probe && probe!=='optional')return;
+      if((probe && probe!=='optional') || !compatible())return;
       const file=path.join(root,row.object),src=path.join(root,row.source);
       const size=statSync(file).size;
       if (size>8*1024*1024 || statSync(src).size>2*1024*1024 || (bytes+=size)>128*1024*1024) return;
@@ -115,7 +125,7 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
       if(bytes>128*1024*1024)throw Error('Preprocessing limit');
       return stdout.toString('utf8');
     };
-    let output:string|undefined,flag:string|undefined,expanded:string|undefined;
+    let output:string|undefined,flag:string|undefined,expanded:{text:string;line:number}|undefined;
     try { output=await preprocess(args); }
     catch(error) {
       const failure=error as {code?:number;stderr?:Buffer};
@@ -126,29 +136,49 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
     if(probe && output) {
       const {gap}=primaryStrings(output,source);
       if(gap) {
-        const define=stringDefine(root,cwd,row.object,time,gap);
+        if(!defaultMake)return;
+        const define=stringDefine(root,cwd,row.object,time,gap,inputs,row.argv,job.peerMacros);
         if(!define)return;
         ({flag,expanded}=define);
       } else if(probe!=='optional')return;
     }
-    // A single extra option is allowed. Check its effect with the same
-    // restricted local CPP and verify the entire dependency set below.
+    const verify=(text:string)=>verifiedLines(root,cwd,args.at(-1)!,inputs,text,estimated(row));
+    let lines:number[]|undefined;
     if(flag) {
-      if(Date.now()>=deadline || row.argv.includes(flag))return;
-      const candidate=row.argv.slice();
-      const at=candidate.findIndex(a=>/^-M(?:MD|D|[FQT])/.test(a) || a==='-c');
+      if(row.argv.includes(flag))return;
+      const at=row.argv.findIndex(a=>/^-M(?:MD|D|[FQT])/.test(a) || a==='-c');
       if(at<1)return;
-      candidate.splice(at,0,flag);
-      const retry=preprocessingArgs(candidate,source);
-      if(!retry || !supportedCompilerCommand(candidate))return;
-      output=await preprocess(retry);
-      const check=primaryStrings(output,source,expanded);
-      if(check.gap || expanded && !check.expanded)return;
-      row.argv=candidate;
+      // Prefer the normal append position. Only a replay in the original
+      // dependency order can establish precedence between shadowing headers.
+      const positions=[at];
+      if(!expanded) for(let i=1;i<row.argv.length;i++) {
+        if(!row.argv[i].startsWith('-I'))continue;
+        positions.push(i);
+        if(row.argv[i]==='-I')i++;
+        positions[0]=Math.max(at,i+1);
+      }
+      for(const index of positions.slice(0,9)) {
+        if(Date.now()>=deadline)return;
+        const candidate=row.argv.slice();
+        candidate.splice(index,0,flag);
+        const retry=preprocessingArgs(candidate,source);
+        if(!retry || !supportedCompilerCommand(candidate))return;
+        try { output=await preprocess(retry); }
+        catch(error) {
+          if((error as {code?:number}).code===1)continue;
+          return;
+        }
+        lines=verify(output);
+        if(!lines)continue;
+        const check=primaryStrings(output,source,expanded);
+        if(check.gap || expanded && !check.expanded)return;
+        row.argv=candidate;
+        break;
+      }
+      if(!lines)return;
       row.origin=expanded?'define':'include';
-    }
-    const lines=output && verifiedLines(root,cwd,args.at(-1)!,inputs,output);
-    if (!lines || statSync(path.join(root,row.object)).mtimeMs!==time ||
+    } else if(output)lines=verify(output);
+    if (!lines || !compatible() || statSync(path.join(root,row.object)).mtimeMs!==time ||
         inputs.some(name=>statSync(path.join(root,name)).mtimeMs>time)) return;
     row.emitted=lines;
     row.lineOrigin='local';

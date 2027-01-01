@@ -73,6 +73,17 @@ test('a delayed worker message cannot replace the status of a subsequent failed 
   assert.equal(results.get('file:///p').files[0],'good.c');
 });
 
+test('only a direct Make build using its default input permits Makefile-based estimates',()=>{
+  const {events,workers,shell}=observer();
+  for(const cmd of ['make all','gmake -j4 TARGET=dev','make -f other.mk','make --file=app.mk','ninja','make app && make test']) {
+    shell.execution.commandLine.value=cmd;
+    events.emit('shell',shell); events.emit('end',shell);
+    const request=(workers.at(-1) as any).options.workerData.buildInputs;
+    assert.equal(request.defaultMake,cmd==='make all'||cmd.startsWith('gmake'),cmd);
+    assert.notEqual(request.command,cmd);
+  }
+});
+
 test('streams complete compile lines only, even across chunks and an early shell exit',async()=>{
   const {events,workers,shell}=observer();
   Object.assign(shell.execution,{read:async function*(){

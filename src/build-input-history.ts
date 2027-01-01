@@ -2,13 +2,14 @@ import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { explicitLink, matchCompilers, readCompilerLines, sameCompilerOptions, type Compilation } from './observed-compiler';
+import { explicitLink, matchCompilers, readCompilerLines, sameCompilerOptions, usesDefaultMake, type Compilation } from './observed-compiler';
 import { preprocessBuild, type PreprocessJob } from './automatic-preprocessing';
 import { estimateCommands, estimated } from './command-recovery';
 import { linkedObjects } from './build-archive';
 import { scanBuildInputs, type InputWindow, type ObservedInputs } from './build-input-discovery';
 
 export type BuildRequest = InputWindow & {
+  defaultMake?:boolean;
   event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[]; ninjaCommands?:string[]; preprocessorPath?:string;
 };
 type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]; compilation?:Compilation[]};
@@ -32,9 +33,21 @@ function load(cache?:string):History {
   if (cache) try {
     if (statSync(cache).size > maxBytes) throw Error('Large build cache');
     const data = JSON.parse(readFileSync(cache,'utf8'));
-    if (data.version === 1 && data.digest === digest(JSON.stringify(data.history))) return data.history;
+    if ((data.version === 1 || data.version === 2) && data.digest === digest(JSON.stringify(data.history))) {
+      const history:History=data.history;
+      // v1 could accept a shadowed header or an unrelated Make flag. Keep
+      // observed commands and input revisions, but never reuse old guesses.
+      if(data.version===1) for(const record of history.records) {
+        for(const row of record.compilation??[]) if(estimated(row)) clearEstimate(row);
+      }
+      return history;
+    }
   } catch { /* A missing or damaged snapshot never establishes membership. */ }
   return {active:'', records:[], commands:{}};
+}
+function clearEstimate(row:Compilation) {
+  delete row.argv; delete row.origin; delete row.cwd;
+  delete row.emitted; delete row.lineOrigin; delete row.macroConditions;
 }
 function save(cache:string|undefined,history:History) {
   if (!cache) return;
@@ -42,7 +55,7 @@ function save(cache:string|undefined,history:History) {
   // not disable incremental builds for all other targets.
   let body:string;
   for (;;) {
-    body=JSON.stringify({version:1,history,digest:digest(JSON.stringify(history))});
+    body=JSON.stringify({version:2,history,digest:digest(JSON.stringify(history))});
     if (Buffer.byteLength(body)<=maxBytes) break;
     const discard=history.records.length-1-(history.records.at(-1)?.target===history.active?1:0);
     if (discard<0) {
@@ -287,7 +300,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   summary.compilation=units.map(u=>{
     const file=path.join(root,u.object), stamp=objectStamp(file,inventory);
     const old=byObject.get(u.object),command=commands?.get(u.object);
-    const deps=[u.source,...u.headers], built=fresh(inventory.get(file)!);
+    const deps=[u.source,...new Set(u.headers)], built=fresh(inventory.get(file)!);
     const reuseObject=!built && stamp && old?.stamp===stamp && old.source===u.source;
     const row:Compilation=reuseObject ? {...old} : {source:u.source,object:u.object,stamp};
     const exceptions=new Map(old?.inputOverrides);
@@ -354,15 +367,15 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
       const candidates=estimateCommands(root,units,summary.compilation,matches.known,inventory,fresh,byObject,!!repeat);
       jobs.push(...candidates);
     }
-    if (jobs.length) return preprocessBuild(root,request.preprocessorPath,jobs).then(()=>{
+    const defaultMake=request.defaultMake??usesDefaultMake(request.command??'');
+    if (jobs.length) return preprocessBuild(root,request.preprocessorPath,jobs,defaultMake).then(()=>{
       for (const {row} of jobs) {
         if (!estimated(row)) continue;
         // Compare the complete proposal, including any per-file flag recovered by CPP.
         const prior=byObject.get(row.object)?.argv;
         if ((!row.emitted && !row.macroConditions) || prior && (prior.length!==row.argv?.length ||
             prior.some((arg,i)=>arg!==row.argv![i]))) {
-          delete row.argv; delete row.origin; delete row.cwd;
-          delete row.emitted; delete row.lineOrigin; delete row.macroConditions;
+          clearEstimate(row);
         }
       }
       return publish();

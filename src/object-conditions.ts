@@ -91,12 +91,14 @@ export function releaseCompiler(obj:Buffer) {
 
 // Check a literal from the build files only against allocated, read-only
 // string data. Debug text and unrelated partial strings are not evidence.
-export function objectLiteral(obj:Buffer,prefix:string) {
-  const {count,field,section}=armSections(obj);
+export function objectLiteral(obj:Buffer,prefix:string,newline:boolean) {
+  const {count,field,section,name}=armSections(obj);
   const text=Buffer.from(prefix);
   let found:string|undefined,bytes=0;
   for(let i=1;i<count;i++) {
-    if(field(i,4)!==1 || (field(i,8)&0x27)!==0x22)continue;
+    // At -O0 GCC also emits literals into ordinary .rodata without SHF_STRINGS.
+    const flags=field(i,8);
+    if(field(i,4)!==1 || (flags&7)!==2 || !(flags&0x20) && !/^\.rodata(?:\.|$)/.test(name(i)))continue;
     const data=section(i);
     if((bytes+=data.length)>8*1024*1024)return;
     for(let start=0;start<data.length;) {
@@ -104,7 +106,9 @@ export function objectLiteral(obj:Buffer,prefix:string) {
       if(end<0)return;
       if(data.subarray(start,start+text.length).equals(text)){
         if(end-start>text.length+128)return;
-        const value=data.toString('utf8',start+text.length,end);
+        // GCC may have folded printf("...\n") into puts("...").
+        const stop=newline && data[end-1]===10 ? end-1 : end;
+        const value=data.toString('utf8',start+text.length,stop);
         if(!/^[A-Za-z0-9_.+-]+$/.test(value) || found!==undefined && found!==value)return;
         found=value;
       }
@@ -192,16 +196,17 @@ function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:stri
 
 // Compare definitions before the first source file, including implicit
 // builtins and per-file -D/-U changes. Never persist the macro text.
-export function startupMacros(obj:Buffer,source:string) {
+export function startupMacros(obj:Buffer,source:string,omit?:string) {
   try {
     const hash=createHash('sha256');
-    let gcc=false;
+    let gcc=false,omitted=0;
     macroEvents(obj,source,(line,text,undef)=>{
       if (line) return;
+      if (!undef && text===omit) { omitted++; return; }
       if (text.startsWith('__GNUC__ ')) gcc=true;
       hash.update(undef?'U':'D').update(text).update('\0');
     });
-    if (gcc) return hash.digest('hex');
+    if (gcc && (omit===undefined || omitted===1)) return hash.digest('hex');
   } catch { return undefined; }
 }
 
