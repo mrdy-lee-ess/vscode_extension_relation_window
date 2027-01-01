@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { availableParallelism } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -54,28 +55,52 @@ export function preprocessingArgs(argv:string[],source:string) {
   return input ? [...args,source] : undefined;
 }
 
-function canonical(file:string) {
+export function canonical(file:string) {
   return process.platform==='darwin' && file.startsWith('/tmp/') ? '/private'+file : file;
 }
 
-export function verifiedLines(root:string,cwd:string,source:string,inputs:string[],output:string,ordered=false) {
+function compilerInputs(root:string,cwd:string,output:string) {
   const sep='\n__dynsight__:';
   const at=output.lastIndexOf(sep);
   if (at<0 || !output.endsWith('\n')) return;
   const rule=output.slice(at+sep.length).replace(/\\\r?\n/g,' ').trim();
   if (/[\r\n]/.test(rule)) return;
-  const actual=new Set<string>();
-  let seen=0;
+  const actual:string[]=[];
   for (const token of rule.match(/(?:\\[ \t#:\\]|[^ \t])+/g)??[]) {
     const file=canonical(path.resolve(cwd,token.replace(/\\([ \t#:\\])/g,'$1').replace(/\$\$/g,'$')));
     if (!file.startsWith(root+path.sep))continue;
-    const local=path.relative(root,file);
-    if (ordered) {
-      if(inputs[seen++]!==local)return;
-    } else actual.add(local);
+    actual.push(path.relative(root,file));
   }
-  if (ordered ? seen!==inputs.length : actual.size!==inputs.length || !inputs.every(f=>actual.has(f))) return;
+  return {actual,at};
+}
+
+export function verifiedLines(root:string,cwd:string,source:string,inputs:string[],output:string,ordered=false) {
+  const deps=compilerInputs(root,cwd,output);
+  if(!deps)return;
+  const {actual,at}=deps, unique=new Set(actual);
+  if(ordered ? actual.length!==inputs.length || inputs.some((n,i)=>n!==actual[i]) :
+      unique.size!==inputs.length || !inputs.every(f=>unique.has(f)))return;
   return emittedSourceLines(output.slice(0,at+1),source);
+}
+
+// Some C files include implementation fragments. Bind these to the header
+// replay without adding them to the C/H index or weakening verifiedLines.
+export function headerInputDigest(root:string,cwd:string,inputs:string[],output:string,time=Infinity) {
+  const deps=compilerInputs(root,cwd,output);
+  if(!deps)return;
+  const extra=new Set(deps.actual);
+  for(const name of inputs)if(!extra.delete(name))return;
+  if(!extra.size || extra.size>256)return;
+  let bytes=0;
+  const hash=createHash('sha256');
+  for(const name of extra) {
+    const file=path.resolve(root,name);
+    if(!/\.inc$/i.test(name) || realpathSync(file)!==file)return;
+    const stat=statSync(file);
+    if(!stat.isFile() || stat.mtimeMs>time || (bytes+=stat.size)>8*1024*1024)return;
+    hash.update(JSON.stringify([name,stat.size])).update(readFileSync(file));
+  }
+  return hash.digest('hex');
 }
 
 const run=promisify(execFile);
@@ -178,6 +203,8 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
       if(!lines)return;
       row.origin=expanded?'define':'include';
     } else if(output)lines=verify(output);
+    if(!lines && output && !estimated(row) && statSync(path.join(root,row.object)).mtimeMs===time)
+      row.headerInputDigest=headerInputDigest(root,cwd,inputs,output,time);
     if (!lines || !compatible() || statSync(path.join(root,row.object)).mtimeMs!==time ||
         inputs.some(name=>statSync(path.join(root,name)).mtimeMs>time)) return;
     row.emitted=lines;

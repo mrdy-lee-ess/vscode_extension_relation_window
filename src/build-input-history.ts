@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { explicitLink, matchCompilers, readCompilerLines, sameCompilerOptions, usesDefaultMake, type Compilation } from './observed-compiler';
 import { preprocessBuild, type PreprocessJob } from './automatic-preprocessing';
@@ -132,6 +132,34 @@ export function readBuildHeaders(ref:HeaderIndexRef) {
   return data && digest(JSON.stringify(data))===ref.key ? data : undefined;
 }
 
+// Revalidate just this compilation. A prior clean build cannot vouch for
+// a later edit to the including C, an earlier header or a replaced object.
+export function readHeaderUnit(root:string, ref:HeaderIndexRef, source:string, object:string, header:string) {
+  const record=load(ref.cache).records.find(item=>item.target===ref.target);
+  const data=record && headerData(record,ref.unavailable);
+  if (!data || !record?.hashes || digest(JSON.stringify(data))!==ref.key) return;
+  const unit=data.units.find(item=>item.source===source && item.object===object);
+  const row=record.compilation?.find(item=>item.source===source && item.object===object);
+  if (!unit || !row?.stamp || row.inputOverrides?.length) return;
+  const headers=unit.headers.map(id=>data.files[id]);
+  if (!headers.includes(header)) return;
+  try {
+    const base=realpathSync(root), hashes=record.hashes;
+    const local=(name:string)=>{
+      const file=path.resolve(base,name);
+      if (!file.startsWith(base+path.sep) || realpathSync(file)!==file) throw Error('Build input moved');
+      return file;
+    };
+    const file=local(object);
+    if (objectStamp(file)!==row.stamp) return;
+    for (const id of [data.files.indexOf(source),...unit.headers]) {
+      const input=local(data.files[id]);
+      if (statSync(input).size>maxBytes || digest(readFileSync(input))!==hashes[id]) return;
+    }
+    return {row,headers};
+  } catch { return; }
+}
+
 // Older snapshots have the union only. On the first successful no-op build
 // accept original depfiles only if every source and object still matches.
 function restoreHeaderIds(request:BuildRequest, record:Snapshot, inputs:string[]) {
@@ -169,8 +197,8 @@ function fingerprints(root:string, names:string[], local:ReadonlySet<string>, te
 }
 
 // Never carry flags across an object replacement, even at the same path and mtime.
-function objectStamp(name:string,artifacts:Map<string,number>) {
-  if (!artifacts.has(name)) return '';
+function objectStamp(name:string,artifacts?:Map<string,number>) {
+  if (artifacts && !artifacts.has(name)) return '';
   const stat=statSync(name);
   return stat.size<=maxBytes ? stat.mtimeMs+'-'+digest(readFileSync(name)) : '';
 }
@@ -198,11 +226,12 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
 export function observeBuild(request:BuildRequest):BuildObservation|Promise<BuildObservation> {
   const history = load(request.cache);
   if (!request.preprocessorPath) for (const record of history.records) {
-    for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.macroConditions || estimated(row)) {
+    for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.headerInputDigest || row.macroConditions || estimated(row)) {
       if (estimated(row)) { delete row.argv; delete row.origin; delete row.cwd; }
       delete row.macroConditions;
       delete row.emitted;
       delete row.lineOrigin;
+      delete row.headerInputDigest;
     }
   }
   const find = (name:string) => history.records.find(r=>r.target===name);
@@ -283,7 +312,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   if (request.event==='files') return {...summary, decision:'candidate',reason:'Exit status unknown'};
   const textHashes:[string,string][]=[];
   const verifiedInputs=(rows:Compilation[]|undefined,clean:boolean) =>
-    clean && rows?.some(row=>row.emitted || row.macroConditions) ? textHashes : undefined;
+    clean && rows?.some(row=>row.emitted || row.macroConditions || row.headerInputDigest) ? textHashes : undefined;
   if (reuse) {
     const inputs=[...reuse.files,...reuse.libraryFiles ?? []];
     if (inputs.some(name=>!local.has(path.join(root,name)))) return retain('Saved input missing or no longer local');

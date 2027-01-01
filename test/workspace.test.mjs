@@ -3806,3 +3806,40 @@ test('source navigation is published atomically, invalidated on edits and never 
   assert.equal(workspace.index, source);
   assert.equal(preview.files.size, 0);
 });
+
+test('a header opened from a C file uses one verified unit and ignores late results after switching sources', async t=>{
+  const {workspace:w,adapter}=fixture(t);
+  await w.ready;
+  adapter.isTrusted=true;
+  const name=f=>uri(f).toString(), a=name('a.c'), b=name('b.c'), h=name('shared.h');
+  const units=[a,b].map((sourceUri,i)=>({sourceUri,outputUri:sourceUri+'.o',id:'unit'+i,
+    compiler:'gcc',status:'resolved',membership:'included',emitted:[1,2]}));
+  w.selectedBuild={observed:true,entry:{rootUri:'file:///review'},units,conditionInputs:[[h,'sha']]};
+  w.headerIndex={key:'key'};
+  w.buildHeaders=source=>source==='a.c'||source==='b.c'?['shared.h']:undefined;
+  const requests=[];
+  w.request=message=>{
+    const job=deferred();requests.push({...job,message});
+    return job;
+  };
+  const result=i=>({uri:h,text:'int test;',symbols:[],references:[],includes:[],issues:[],inactive:[],
+    context:{unitId:units[i].id,key:units[i].id+':h',prepared:{resolvedIncludes:[],timeline:[]}}});
+  assert.equal(await w.focusHeader(a,name('other.h')),undefined);
+  w.basicIndex.update({uri:b,text:'int test;',references:[],includes:[],symbols:[],issues:[]});
+  const earlier=w.focusHeader(a,h), later=w.focusHeader(b,h);
+  assert.equal(requests.length,2);
+  requests[1].resolve(result(1));
+  await later;
+  requests[0].resolve(result(0));
+  await earlier;
+  assert.equal(w.indexFor(h).contextsAt(h)[0]?.context.unitId,units[1].id);
+  assert.equal(w.indexFor(h).contextsAt(b).length,1);
+  assert.equal(w.index.contextsAt(h).length,0);
+  w.sourceChanged.fire('configuration');
+  assert.equal(w.indexFor(h).contextsAt(h).length,0);
+  units.push({...units[0],id:'other',outputUri:name('alt.o')});
+  assert.equal(await w.focusHeader(a,h),undefined);
+  adapter.isTrusted=false;
+  assert.equal(await w.focusHeader(b,h),undefined);
+  assert.equal(requests.length,2);
+});

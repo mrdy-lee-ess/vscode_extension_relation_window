@@ -105,6 +105,8 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     headerCharacters?: number;
     emitted?: number[];
     macroConditions?: [number,boolean][];
+    headerDefinitions?: ReadonlySet<number>;
+    headerBranches?: ReadonlyMap<number,boolean|undefined>;
     onOccurrence?: (occurrence: PreparedOccurrence) => void;
     checkMemory?: (chars: number) => void }): Promise<PreparedContext> {
   const result: PreparedContext = { occurrences: [], dependencies: [], missingCandidates: [], issues: [], fingerprint: '' };
@@ -325,6 +327,7 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       }
       n = last - 1;
       const test = (kind: string): Truth => {
+        if(control.headerBranches?.has(location.line+1))return control.headerBranches.get(location.line+1);
         const observed = choices?.get(location.start) ?? recorded?.get(location.line+1);
         if (observed !== undefined) return observed;
         if (kind === 'ifdef' || kind === 'ifndef' || kind === 'elifdef' || kind === 'elifndef') {
@@ -375,7 +378,7 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
           state.outcomes.push(skipped);
         }
         merge(state.outcomes); active = state.parent;
-      } else if (active === false) occurrence.inactive.push({ start: location.start, end });
+      } else if (active === false || directive==='define' && control.headerDefinitions && !control.headerDefinitions.has(location.line+1)) occurrence.inactive.push({ start: location.start, end });
       else if (directive === 'define') {
         const definition = /^#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?\s*([\s\S]*)$/.exec(raw);
         if (!definition) { addIssue('invalid-define', `Unresolved macro definition in ${uri}`); opaque(env); continue; }

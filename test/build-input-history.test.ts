@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, statSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { observeBuild, readBuildHeaders, type BuildRequest } from '../src/build-input-history';
+import { observeBuild, readBuildHeaders, readHeaderUnit, type BuildRequest } from '../src/build-input-history';
 import { SearchStore } from '../src/search-store';
 
 function project(t: TestContext) {
@@ -608,4 +608,19 @@ test('a process sample may fill a missing Ninja edge for the same fresh object o
   assert.equal(build(1n)?.argv,undefined);
   assert.equal(build(0n)?.origin,'process');
   assert.equal(build(0n,['gcc -DPRINT -c x.c -o x.o'])?.origin,'terminal');
+});
+
+test('on-demand header analysis validates every input and the exact object before using build evidence', t=>{
+  const {initial,cache,put}=project(t);
+  const ref=initial().headerIndex!,root=path.join(path.dirname(cache),'src');
+  const read=(name='a.h')=>readHeaderUnit(root,ref,'one/main.c','one/build/obj/main.o','one/'+name);
+  assert.equal(read()?.row.source,'one/main.c');
+  assert.equal(read('b.h'),undefined);
+  put('one/aux.c','unrelated change');
+  assert.ok(read());
+  put('one/main.c','different macro before include');
+  assert.equal(read(),undefined);
+  put('one/main.c');
+  put('one/build/obj/main.o','new object');
+  assert.equal(read(),undefined);
 });

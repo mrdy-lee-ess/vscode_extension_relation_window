@@ -75,6 +75,9 @@ export class RelationView implements vscode.Disposable {
   private refreshStarted = 0;
   private openingSource?: object;
   private lastEditor?: vscode.TextEditor;
+  private lastSource?: string;
+  private pendingHeader?: Promise<void>;
+  private inactiveHeader?: vscode.TextEditorDecorationType;
   private pendingTrack?: 'selection' | 'dependencies';
   private pendingPin?: number;
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
@@ -137,6 +140,9 @@ export class RelationView implements vscode.Disposable {
       }
     });
     this.listener = workspace.changed.event(() => {
+      if(this.inactiveHeader && !workspace.headerContext) {
+        this.inactiveHeader.dispose(); this.inactiveHeader=undefined;
+      }
       this.publishSymbolSearchIndex();
       const mapChanged = this.linkMaps?.status !== this.state.linkMaps;
       const matchedIndexChanged = this.state.buildMatch && this.graphSnapshot &&
@@ -332,6 +338,8 @@ export class RelationView implements vscode.Disposable {
   private get searchIndex() { return this.workspace.navigationPreview ?? this.workspace.index; }
   private get basicSearchIndex() { return this.workspace.navigationPreview ?? this.workspace.basicIndex; }
   private navigationFor(uri: string) {
+    const focused=this.workspace.headerContext;
+    if(focused?.uri===uri)return focused.index;
     const preview = this.workspace.navigationPreview;
     return preview?.files.has(uri) ? preview : this.workspace.indexFor(uri);
   }
@@ -356,6 +364,12 @@ export class RelationView implements vscode.Disposable {
     let status = this.workspace.navigationPreview ? 'Preview · Definitions and direct calls · Detailed analysis…' : this.workspace.status;
     const activeUri = this.lastEditor?.document.uri.toString();
     if (activeUri) {
+      const header=this.workspace.headerContext;
+      if(header?.uri===activeUri) {
+        const count=header.index.contextsAt(activeUri)[0]?.context?.headerVisits??1;
+        return status+' · Header context · '+vscode.workspace.asRelativePath(vscode.Uri.parse(header.source))+
+          (count>1?' · Active in any of '+count+' inclusions':'');
+      }
       if (this.workspace.isAdditional?.(activeUri)) return status+' · Local addition (separate relations)';
       const linked = this.workspace.isLinkedSource?.(activeUri);
       const membership = this.workspace.buildProfile && this.workspace.buildMembership(activeUri);
@@ -374,6 +388,19 @@ export class RelationView implements vscode.Disposable {
     // An older request must not clear the retry timer for a newer selection.
     if (!await tracking && owner === this.selectionRequest && !this.refreshTimer) await this.refresh();
   }
+  private async followHeader(editor:vscode.TextEditor,source:string) {
+    const uri=editor.document.uri.toString(),version=editor.document.version;
+    const index=await this.workspace.focusHeader(source,uri);
+    if(!index || this.disposed || editor!==this.lastEditor || editor.document.version!==version ||
+       this.workspace.headerContext?.index!==index)return;
+    const file=index.contextsAt(uri)[0];
+    this.contextChoices.set(uri,fileKey(file));
+    this.inactiveHeader=vscode.window.createTextEditorDecorationType({opacity:'0.48'});
+    editor.setDecorations(this.inactiveHeader,(file.inactive??[]).map(({start,end})=>
+      new vscode.Range(editor.document.positionAt(start),editor.document.positionAt(end))));
+    this.state.status=this.editorStatus();
+    this.publish();
+  }
   async track(editor: vscode.TextEditor | undefined, explicit = false) {
     const tracking = !this.state.locked && (!this.openingSource || explicit);
     const request = tracking ? ++this.selectionRequest : this.selectionRequest;
@@ -382,12 +409,23 @@ export class RelationView implements vscode.Disposable {
     this.lastEditor = editor;
     // A blank line, a pinned root or an unchanged selection can bypass refresh.
     if (switched) {
+      this.inactiveHeader?.dispose(); this.inactiveHeader=undefined;
+      this.workspace.clearActiveHeader?.();
+      this.pendingHeader=undefined;
+      if(editor.document.uri.scheme!=='file')this.lastSource=undefined;
+      else if(/\.c$/i.test(editor.document.uri.path))this.lastSource=editor.document.uri.toString();
+      else if(this.lastSource && this.workspace.buildProfile?.observed)
+        this.pendingHeader=this.followHeader(editor,this.lastSource);
       const previous = this.state.status;
       this.state.status = this.editorStatus();
       if (this.state.diagnostics) this.state.diagnostics = { ...this.state.diagnostics, status: this.state.status };
       if (previous !== this.state.status) this.publish();
     }
     if (!tracking) return false;
+    if(this.pendingHeader) {
+      await this.pendingHeader;
+      if(editor!==this.lastEditor || request!==this.selectionRequest || this.disposed)return false;
+    }
     if (this.workspace.isTyping(editor.document.uri)) {
       // Selection events also fire on each keystroke. The parsed revision
       // triggers the normal pending selection refresh.
@@ -1281,5 +1319,5 @@ export class RelationView implements vscode.Disposable {
       }
     }
   }
-  dispose() { this.disposed = true; this.contextGit?.controller.abort(); this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
+  dispose() { this.disposed = true; this.inactiveHeader?.dispose(); this.contextGit?.controller.abort(); this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
 }

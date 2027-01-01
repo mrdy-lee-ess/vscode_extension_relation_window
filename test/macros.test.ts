@@ -8,6 +8,7 @@ import { tokenizeC, locationIn, maskMacroComments } from '../src/c-tokens';
 import { outsideBranches } from '../src/preprocessor-branches';
 import { normalizeGuardedBraces } from '../src/split-statements';
 import { normalizeCompileContext } from '../src/build-context';
+import { bindMacroReferences } from '../src/project-analysis';
 import { preparePreprocessorContext } from '../src/preprocessor-context';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
 import { buildFixture } from './build-fixtures';
@@ -1084,4 +1085,18 @@ test('static array macros can retain their declarator when all alignment and len
   assert.equal(index.relations(symbol.id,'references')[0]?.name,'run');
   for (const declaration of ['word other[n]', 'other v[n]', 'word v(void)'])
     assert.ok(!make(declaration).symbolsNamed('pool').some(s=>s.kind==='variable' && s.definition));
+});
+
+test('a focused header resolves a file-scope array bound against the live macro at that line',async()=>{
+  const uri='file:///p/size.h', source='#define WIDTH 2\nextern int a[WIDTH];\n#undef WIDTH\n#define WIDTH 5\nextern int b[WIDTH+1];\n';
+  const fs={readText:async()=>undefined,list:async()=>[]};
+  const unit=await normalizeCompileContext({profileId:'p',sourceUri:uri,cwdUri:'file:///p',argv:['gcc','size.h'],dialect:'posix',evidence:[]},fs);
+  const {occurrences}=await preparePreprocessorContext(unit,fs,source,{workBudget:new AnalysisWorkBudget(),eligibleHeader:()=>false});
+  const prepared=occurrences[0];
+  const raw=analyzer.analyze(uri,source,true,undefined,{profileId:'p',unitId:unit.id,key:prepared.key,prepared,headerVisits:1});
+  const index=new RelationIndex('paged');
+  index.update(bindMacroReferences([raw],analyzer.analyze.bind(analyzer))[0]);
+  const resolve=(offset:number)=>index.selectionAt(prepared.key,offset).candidates.map(s=>s.location.line);
+  assert.deepEqual(resolve(source.indexOf('[WIDTH')+1),[0]);
+  assert.deepEqual(resolve(source.lastIndexOf('[WIDTH')+1),[3]);
 });

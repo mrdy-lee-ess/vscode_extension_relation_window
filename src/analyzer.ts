@@ -576,7 +576,12 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const inBody = body && node.startIndex >= body.startIndex;
       const inInitializer = value && node.startIndex >= value.startIndex;
       const inParameterBound = !inBody && inBound(node, fn);
-      if (!inBody && !inInitializer && !inParameterBound) continue;
+      if (!inBody && !inInitializer && !inParameterBound) {
+        // A file-scope array bound can name a macro defined by the selected header variant.
+        if (context?.headerVisits !== 1) continue;
+        const size = ancestor(node, 'array_declarator')?.childForFieldName('size');
+        if (!size || node.startIndex < size.startIndex || node.endIndex > size.endIndex) continue;
+      }
       const parent = parentOf(node);
       if (nodeType === 'field_identifier') {
         const designator = parent?.type === 'field_designator';

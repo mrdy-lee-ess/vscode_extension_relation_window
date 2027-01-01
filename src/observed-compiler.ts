@@ -16,6 +16,7 @@ export type Compilation = {
   emitted?:number[];
   macroConditions?:[number,boolean][];
   lineOrigin?:'local';
+  headerInputDigest?:string;
 };
 type Command = { argv:string[]; origin:Origin; cwd?:string; file?:string; time?:number };
 const gcc = /^(?:[\w.+-]+-)?gcc(?:\.exe)?$/i;

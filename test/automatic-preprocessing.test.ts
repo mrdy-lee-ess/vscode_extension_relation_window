@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
+import { realpathSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { observeBuild } from '../src/build-input-history';
-import { localPreprocessor, preprocessingArgs, verifiedLines } from '../src/automatic-preprocessing';
+import { headerInputDigest, localPreprocessor, preprocessingArgs, verifiedLines } from '../src/automatic-preprocessing';
 import { compilerProcesses, sampledCommand } from '../src/build-processes';
+
+import { headerFromCpp, prepareActiveHeader } from '../src/header-context';
+import { normalizeCompileContext } from '../src/build-context';
 
 const line = 'arm-none-eabi-gcc -c -O2 -DLEVEL=4 -UOLD -I. -mthumb -MMD -MF build/a.d -Wa,-alms=build/a.lst a.c -o build/a.o';
 test('only preprocessing options reach the local tool, with dependency and code output on stdout',()=>{
@@ -443,4 +446,79 @@ printf '# 0 "%s"\n# 1 "%s"\n%s\n__dynsight__: %s%s\n' "$s" "$s" "$body" "$s" "$d
   assert.equal(find(await build(),'version').argv,undefined);
   put('app/id.h','');put('app/out/id.d','out/id.o: ../lib/io/id.c gen/id.h id.h');put('app/out/id.o',object());
   assert.equal(find(await build(),'id').argv,undefined);
+});
+
+test('one shared header follows the including C, even for macro-only branches and nested includes', async ()=>{
+  const content='#ifndef SHARED_H\n#define SHARED_H\n#if MODE == 2\n#define RATE 40\n#else\n#define RATE 12\n#endif\n#include "late.h"\n#if ENABLE\nint yes;\n#else\nint no;\n#endif\n#endif\n';
+  for(const mode of [2,1,2]) {
+    const source='file:///work/src/'+mode+'.c', uri='file:///work/inc/shared.h';
+    const unit=await normalizeCompileContext({profileId:'one',sourceUri:source,cwdUri:'file:///work/src',argv:['gcc','-c',mode+'.c'],dialect:'posix',evidence:[]},
+      {list:async()=>[],readText:async()=>undefined});
+    const first=mode===2;
+    const output='# 0 "'+mode+'.c"\n#define __GNUC__ 14\n#define MODE '+mode+'\n# 1 "../inc/shared.h" 1\n\n#define SHARED_H \n'+
+      (first?'\n#define RATE 40\n\n\n':'\n\n\n#define RATE 12\n')+'\n# 1 "late.h" 1\n#define ENABLE '+(first?1:0)+'\n# 9 "../inc/shared.h" 2\n'+
+      (first?'\nint yes;\n':'\n\n\nint no;\n')+'# 4 "'+mode+'.c" 2\n#undef RATE\n';
+    const facts=headerFromCpp(output,'/work/src','/work/inc/shared.h');
+    assert.ok(facts);
+    const prepared=await prepareActiveHeader(unit,uri,content,facts);
+    assert.ok(prepared);
+    assert.equal(prepared.maskedText.includes('int yes;'),first);
+    assert.equal(prepared.maskedText.includes('int no;'),!first);
+    assert.equal(prepared.maskedText.includes('RATE 40'),first);
+    assert.equal(prepared.maskedText.includes('RATE 12'),!first);
+    const rates=prepared.timeline.flatMap(e=>e.value.kind==='define'&&e.value.macro.name==='RATE'?[e.value.macro.body]:[]);
+    assert.deepEqual(rates,[first?'40':'12']);
+    assert.equal(headerFromCpp(output,'/work/src','/other/shared.h'),undefined);
+    assert.equal(headerFromCpp(output+output,'/work/src','/work/inc/shared.h'),undefined);
+    assert.equal(headerFromCpp(output.split('# 4 "')[0],'/work/src','/work/inc/shared.h'),undefined);
+  }
+});
+
+test('empty guarded re-entry does not replace the outer occurrence and Mac temp prefixes are equivalent',()=>{
+  const local='# 0 "a.c"\n#define __GNUC__ 13\n# 1 "a.h" 1\n#define A_H\n# 1 "b.h" 1\n# 1 "a.h" 1\n# 2 "b.h" 2\n# 3 "a.h" 2\nint x;\n# 3 "a.c" 2\n';
+  assert.deepEqual(headerFromCpp(local,'/work','/work/a.h')?.emitted,[3,3]);
+  if(process.platform==='darwin') {
+    const alias=local.replaceAll('"a.h"','"/tmp/inc/a.h"');
+    assert.deepEqual(headerFromCpp(alias,'/private/tmp','/private/tmp/inc/a.h')?.emitted,[3,3]);
+  }
+});
+
+test('repeated header visits retain each live arm, skipping conditions in a guarded-out visit', async()=>{
+  const text='#ifdef FIRST\n#define FROM_A 1\n#else\n#define FROM_B 2\n#endif\n#ifdef NEVER\n#define WRONG 3\n#endif\n';
+  const unit=await normalizeCompileContext({profileId:'p',sourceUri:'file:///work/a.c',cwdUri:'file:///work',argv:['gcc','-c','a.c'],dialect:'posix',evidence:[]},{list:async()=>[],readText:async()=>undefined});
+  const p=await prepareActiveHeader(unit,'file:///work/use.h',text,{read:(apply,enter,leave)=>{
+    apply(0,'__GNUC__ 12',false);apply(0,'FIRST 1',false);
+    enter();apply(2,'FROM_A 1',false);leave();
+    apply(0,'FIRST',true);
+    enter();apply(4,'FROM_B 2',false);leave();
+  }});
+  assert.ok(p);
+  assert.match(p.maskedText,/FROM_A/);
+  assert.match(p.maskedText,/FROM_B/);
+  assert.doesNotMatch(p.maskedText,/WRONG/);
+});
+
+test('an absent definition in a compiler macro stream is not an active macro',async()=>{
+  const unit=await normalizeCompileContext({profileId:'p',sourceUri:'file:///work/a.c',cwdUri:'file:///work',argv:['gcc','-c','a.c'],dialect:'posix',evidence:[]},{list:async()=>[],readText:async()=>undefined});
+  const p=await prepareActiveHeader(unit,'file:///work/h.h','#ifndef __has_builtin\n#define __has_builtin(x) 0\n#endif\n',
+    {read:apply=>apply(0,'__GNUC__ 13',false),emitted:[]});
+  assert.ok(p);
+  assert.doesNotMatch(p.maskedText,/#define/);
+});
+
+test('additional local .inc inputs must match their build digest without relaxing source validation', t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'aux-input-')),root=realpathSync(dir);
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const f=path.join(root,'table.inc');
+  writeFileSync(f,'#define VERSION 1');
+  const cpp='# 1 "a.c"\nint x;\n__dynsight__: a.c a.h table.inc\n';
+  const scan=()=>headerInputDigest(root,root,['a.c','a.h'],cpp);
+  const original=scan();
+  assert.ok(original);
+  assert.equal(verifiedLines(root,root,'a.c',['a.c','a.h'],cpp),undefined);
+  assert.equal(headerInputDigest(root,root,['a.c'],cpp),undefined);
+  writeFileSync(f,'#define VERSION 2');
+  assert.notEqual(original,scan());
+  writeFileSync(path.join(root,'absent.h'),'data');
+  assert.equal(headerInputDigest(root,root,['a.c','a.h'],cpp.replace('table.inc','absent.h')),undefined);
 });

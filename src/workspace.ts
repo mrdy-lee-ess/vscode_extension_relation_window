@@ -2,6 +2,8 @@ import { maxIndexEntries, maxIndexMetadataBytes, SourceInventory } from './index
 import * as vscode from 'vscode';
 import { isNavigationPacket, recordsFromPacket } from './navigation-pages';
 import { SearchStore } from './search-store';
+import { fileURLToPath } from 'node:url';
+import type { HeaderRequest } from './header-context';
 import type { HeaderIndexRef } from './build-input-history';
 import { inProject, parseQuery, readIndex, unavailable } from './read-api';
 import { reclaimAbandonedScratchDirectories } from './scratch-directory';
@@ -21,7 +23,7 @@ import { RelationIndex } from './relations';
 import { checkSourceSize, sourceDecoder } from './source-encoding';
 import { runNavigation, sameNavigationQuery, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
 import { getHeapStatistics } from 'node:v8';
-import { BuildEpoch, BuildProfile, BuildSourceScope, canonicalBuildUri, sameBuildEpoch } from './build-context';
+import { BuildEpoch, BuildProfile, BuildSourceScope, canUseCompileOptions, canonicalBuildUri, sameBuildEpoch } from './build-context';
 import { BuildStatus, CopilotWaitReason, Diagnostics, IndexDiagnostics, RebuildReason, RebuildRecord, SourceEvent, WorkerDiagnostics } from './diagnostics';
 
 const sourcePattern = '**/*.{c,h,C,H}';
@@ -57,10 +59,48 @@ export class WorkspaceIndex implements vscode.Disposable {
   buildHeaders(source:string, object:string) {
     return this.headerIndex && this.search?.buildHeaders(this.headerIndex.key,source,object);
   }
+  private headerRequest = 0;
+  private activeHeader?: { uri:string; source:string; index:RelationIndex };
+  get headerContext() { return this.activeHeader; }
+  clearActiveHeader() {
+    this.headerRequest++;
+    this.activeHeader?.index.dispose();
+    this.activeHeader=undefined;
+  }
+  async focusHeader(sourceUri:string,uri:string) {
+    this.clearActiveHeader();
+    const request=this.headerRequest, profile=this.buildProjection, headers=this.headerIndex;
+    if(!headers || !profile?.observed || !profile.conditionInputs || !vscode.workspace.isTrusted ||
+       !this.foreground || this.disposed || this.hasDirtySources ||
+       vscode.workspace.getConfiguration('dynsight').get<boolean>('automaticPreprocessing',true)===false)return;
+    const root=fileURLToPath(profile.entry.rootUri);
+    const relative=(url:string)=>path.relative(root,fileURLToPath(url)).split(path.sep).join('/');
+    const source=relative(sourceUri), header=relative(uri);
+    const units=profile.units.filter(u=>canonicalBuildUri(u.sourceUri)===canonicalBuildUri(sourceUri) && u.outputUri &&
+      this.buildHeaders(source,relative(u.outputUri))?.includes(header));
+    const unit=units[0], digest=profile.conditionInputs.find(([name])=>canonicalBuildUri(name)===canonicalBuildUri(uri))?.[1];
+    if(units.length!==1 || !digest || !canUseCompileOptions(unit))return;
+    let index:RelationIndex|undefined;
+    try {
+      const message:HeaderRequest={type:'active-header',root,headers,source,object:relative(unit.outputUri!),header,uri,unit,digest};
+      const file=await this.request<FileAnalysis|undefined>(message).promise;
+      if(!file || request!==this.headerRequest || this.disposed || this.hasDirtySources || !this.foreground ||
+         file.context?.unitId!==unit.id || profile!==this.buildProjection || headers!==this.headerIndex)return;
+      // A focused variant is never part of the saved graph or the global search.
+      index=new RelationIndex('paged',this.search);
+      const sourceFile=(this.navigationPreview??this.index).contextsAt(sourceUri)
+        .find(f=>!f.context || f.context.unitId===unit.id);
+      if(sourceFile)index.update(sourceFile);
+      index.update(compactIndexFile(file));
+      this.activeHeader={uri,source:sourceUri,index};
+      return index;
+    } catch { index?.dispose(); return; }
+  }
   async applyInputs(inputs:Map<string,ReadonlySet<string>>, extra?:Map<string,ReadonlySet<string>>, observed?:BuildProfile,
     headers?:HeaderIndexRef) {
     if (this.disposed) return;
     if (headers?.key !== this.headerIndex?.key) {
+      this.clearActiveHeader();
       this.headerIndex=headers;
       this.worker?.postMessage({type:'build-headers',headers});
     }
@@ -149,6 +189,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     return profile ? 'unknown' : undefined;
   }
   indexFor(uri: string) {
+    if(this.activeHeader?.uri===uri)return this.activeHeader.index;
     if (this.isAdditional(uri)) return this.extraIndex!;
     const index = this.index;
     return index === this.sourceIndex || index.contextsAt(uri).length ? index : this.sourceIndex;
@@ -655,13 +696,14 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (!foreground) this.setForeground(false);
     else if (!resolveEngine) this.startWorker();
     const watch = vscode.workspace.createFileSystemWatcher(sourcePattern);
-    this.disposables.push(this.sourceChanged.event(() => this.clearPreview()));
+    this.disposables.push(this.sourceChanged.event(() => { this.clearPreview(); this.clearActiveHeader(); }));
     this.disposables.push(watch, watch.onDidCreate(uri => this.schedule(uri, 'file-create')), watch.onDidChange(uri => this.schedule(uri, 'file-change')),
       watch.onDidDelete(uri => this.schedule(uri, 'file-delete')),
       vscode.workspace.onDidChangeTextDocument(event => { if (event.contentChanges.length) this.schedule(event.document.uri, 'editor-change'); }),
       vscode.workspace.onDidCloseTextDocument(document => this.schedule(document.uri, 'editor-close')),
       vscode.workspace.onDidChangeConfiguration(event => {
         const affects = (key: string) => event.affectsConfiguration(`dynsight.${key}`) || event.affectsConfiguration(`cRelation.${key}`);
+        if (affects('automaticPreprocessing')) { this.clearActiveHeader(); this.changed.fire(); }
         if (affects('include') || affects('exclude')) { this.sourceChanged.fire('configuration'); void this.reconcile(); }
         else if (affects('skipInactive') || event.affectsConfiguration('files.encoding')) {
           this.sourceChanged.fire('configuration'); void this.reconcile(false);
@@ -1892,6 +1934,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.additions?.dispose();
     if (this.shutdown) return this.shutdown;
     this.disposed = true;
+    this.clearActiveHeader();
     this.clearPreview();
     this.editorRead?.finish();
     for (const interrupt of this.queries) interrupt('closed');

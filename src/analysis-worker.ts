@@ -20,6 +20,7 @@ import { readBuildHeaders, type HeaderIndexRef } from './build-input-history';
 import { encodeNavigation, shouldPage, isNavigationPacket, type NavigationPacket, type PublishedSymbolPages } from './navigation-pages';
 import { packRegistrations } from './registration-storage';
 import { IncrementalAnalysis } from './incremental-analysis';
+import { analyzeHeader, type HeaderRequest } from './header-context';
 import { BuildAnalysis } from './build-analysis';
 import { BuildEpoch, BuildProfile, BuildSourceScope, CompileUnitContext, fingerprintBuildInput, canonicalBuildUri } from './build-context';
 import { fitsIncrementalGraphs, linuxHeap } from './analysis-heap';
@@ -98,6 +99,7 @@ type SourceRequest = { sourceEpoch?: number; deferred?: boolean } & (
   | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'remove'; uri: string } | { type: 'reset' });
 type Request = SourceRequest
+  | (HeaderRequest & {id:number})
   | { type: 'build-headers'; headers?: HeaderIndexRef }
   | { type: 'navigation-preview'; id: number; uri: string; encoding: string; digest: string; skip: boolean; unit?: CompileUnitContext }
   | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][]; restoreLimitedBuild?: boolean; skipBuildCacheSave?: boolean }
@@ -369,6 +371,11 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
     const deriveCancelled = () => !!deriveCancellation && Atomics.load(deriveCancellation, 0) !== 0;
     try {
       const parser = await analyzer;
+      if (request.type === 'active-header') {
+        const included=searchStore?.buildHeaders(request.headers.key,request.source,request.object)?.includes(request.header);
+        const file=included && !memoryPressure() ? await analyzeHeader(request,parser) : undefined;
+        send({id:request.id,result:file && forIndex(file)}); return;
+      }
       if (request.type === 'navigation-preview') {
         const text = await readDiskSource(request.uri, request.encoding);
         checkLargeSource(text.length);
