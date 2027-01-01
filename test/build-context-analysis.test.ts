@@ -1,3 +1,5 @@
+import { PreviewTrees } from '../src/navigation-preview';
+import { Parser } from 'web-tree-sitter';
 import { WorkerReferences } from '../src/worker-references';
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -682,4 +684,166 @@ test('automatic header cutoff is reusable only while its input and dependencies 
   assert.ok(updated!==first);
   assert.ok(!updated.issues.some(s=>s.includes('Automatic header traversal limit')));
   assert.ok(updated.symbols.some(s=>s.name==='chosen') && !updated.symbols.some(s=>s.name==='wrong'));
+});
+
+test('observed GCC accepts object-relative saved intermediates without changing command macros',async()=>{
+  const f=buildFixture({'a.c':'#include "cfg.h"\n#if FOO\nint chosen;\n#endif'});
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    dialect:'posix',evidence:[],argv:['gcc','-save-temps=obj','-DFOO=1','-o','build/a.c.o','-c','a.c']},f.fs);
+  assert.equal(unit.status,'resolved');
+  assert.equal(unit.macroActions[0].name,'FOO');
+});
+
+test('compiler line evidence masks only the selected source arm and is invalidated by header edits',async()=>{
+  const source='#include "external.h"\n#if PICK == 1\nint first;\n#elif PICK == 2\nint second;\n#else\nint neither;\n#endif\n#if OMIT\nint dropped;\n#endif\nint tail;\n';
+  const f=buildFixture({'a.c':source,'config.h':'#define PICK 2\n'});
+  const raw=[...f.texts].map(([uri,text])=>parser.analyze(uri,text));
+  const {createHash}=await import('node:crypto');
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    dialect:'posix',evidence:[],argv:['gcc','-save-temps=obj','-o','a.o','-c','a.c']},f.fs);
+  const conditionInputs=raw.map(({uri,text}):[string,string]=>[uri,createHash('sha256').update(text).digest('hex')]);
+  const profile={...(await fixture()).profile,observed:true,conditionInputs,units:[{...unit,emitted:[5,5,12,12]}]};
+  const build=new BuildAnalysis();
+  const names=async()=>(await build.prepare(parser,raw,profile,new AnalysisWorkBudget())).flatMap(f=>f.symbols.map(s=>s.name));
+  assert.deepEqual(await names(),['second','tail']);
+  const before=raw[1];
+  raw[1]=parser.analyze(before.uri,'#define PICK 1\n');
+  assert.deepEqual(await names(),['first','second','neither','dropped','tail']);
+  raw[1]=before;
+  assert.deepEqual(await names(),['second','tail']);
+});
+
+test('navigation preview keeps compiler-selected calls and locations without running full analysis', async () => {
+  const uri = 'file:///p/main.c';
+  const source = [
+    '#include "config.h"', 'static void send(void) {}', 'int output;', 'void run(void) {',
+    '#if ENABLED', '  send();', '#else', '  disabled();', '#endif', '}'
+  ].join('\n');
+  const unit = await normalizeCompileContext({
+    profileId: 'A', sourceUri: uri, cwdUri: 'file:///p', dialect: 'posix', evidence: [], argv: ['gcc', '-c', 'main.c']
+  }, buildFixture({ 'main.c': source }).fs);
+  const file = await parser.preview(uri, source, { ...unit, membership: 'included', macroConditions: [[5, true]] });
+  assert.equal(file.text, source);
+  assert.equal(file.symbols.find(s => s.name === 'send')?.storage, 'static');
+  assert.equal(file.symbols.find(s => s.name === 'output')?.kind, 'variable');
+  assert.deepEqual(file.references.filter(r => r.kind === 'call').map(r => [r.name, r.location.start, r.functionId]),
+    [['send', source.indexOf('send();'), file.symbols.find(s => s.name === 'run')!.id]]);
+  assert.ok(file.inactive?.some(r => r.start <= source.indexOf('disabled') && r.end > source.indexOf('disabled')));
+  const plain = await parser.preview(uri, source);
+  assert.ok(plain.references.some(r => r.name === 'disabled'));
+});
+
+test('navigation preview handles a function passed directly as an argument', async () => {
+  const source = 'void entry(void) {}\nvoid start(void) { register_task(entry); }';
+  const file = await parser.preview('file:///p/start.c', source);
+  const reference = file.references.find(ref => ref.name === 'entry');
+  assert.equal(reference?.kind, 'reference');
+  assert.equal(reference?.location.start, source.lastIndexOf('entry'));
+  assert.equal(reference?.functionId, file.symbols.find(symbol => symbol.name === 'start')?.id);
+});
+
+test('header preview respects literal branches and the all-branches setting', async () => {
+  const text = '#if 0\nint disabled;\n#else\nint active;\n#endif\n';
+  const uri = 'file:///p/options.h';
+  const file = await parser.preview(uri, text);
+  assert.deepEqual(file.symbols.map(s => s.name), ['active']);
+  const all = await parser.preview(uri, text, undefined, false);
+  assert.deepEqual(all.symbols.map(s => s.name), ['disabled', 'active']);
+});
+
+test('a build-selected signature between a return type and a shared body keeps its caller through handoff', async () => {
+  const uri = 'file:///p/app.c';
+  const text = 'void setup(void);\nint\n#if ARGS\nrun(int argc) {\n#else\nrun(void) {\n#endif\n  setup(); return 0;\n}';
+  for (const flag of [0, 1]) {
+    const unit = await normalizeCompileContext({
+      profileId: 'A', sourceUri: uri, cwdUri: 'file:///p', dialect: 'posix', evidence: [], argv: ['gcc', '-DARGS=' + flag, '-c', 'app.c']
+    }, buildFixture({ 'app.c': text }).fs);
+    const files = await new BuildAnalysis().prepare(parser, [parser.analyze(uri, text)], { ...(await fixture()).profile, units: [unit] }, new AnalysisWorkBudget());
+    assert.equal(files.length, 1);
+    for (const file of [await parser.preview(uri, text, unit), files[0]]) {
+      const fn = file.symbols.find(s => s.name === 'run' && s.definition);
+      assert.equal(fn?.location.start, text.indexOf(flag ? 'run(int' : 'run(void'));
+      const call = file.references.find(ref => ref.kind === 'call' && ref.name === 'setup');
+      assert.equal(call?.functionId, fn!.id);
+      assert.equal(call?.location.start, text.lastIndexOf('setup'));
+    }
+  }
+});
+
+test('preview syntax is consumed once, only for identical parser input and never after reset', async t => {
+  const parse = t.mock.method(Parser.prototype, 'parse');
+  const uri = 'file:///p/early.c', code = 'int run(void) { return 3; }';
+  await parser.preview(uri, code);
+  const first = parse.mock.callCount();
+  assert.equal(first, 1);
+  const reused = parser.analyze(uri, code);
+  assert.equal(parse.mock.callCount(), first);
+  assert.deepEqual(reused, parser.analyze(uri, code));
+  assert.equal(parse.mock.callCount(), first + 1);
+  await parser.preview(uri, code);
+  const changed = parser.analyze(uri, code.replace('run', 'new'));
+  assert.equal(changed.symbols[0].name, 'new');
+  assert.equal(parse.mock.callCount(), first + 3);
+  parser.reset();
+  parser.analyze(uri, code);
+  assert.equal(parse.mock.callCount(), first + 4);
+});
+
+test('masked preview survives the raw scan and is reused only by the matching build', async t => {
+  const uri = 'file:///p/test.c';
+  const code = '#if OPT\nint preferred;\n#else\nint alternate;\n#endif\n';
+  const profile = (await fixture()).profile;
+  const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: uri, cwdUri: 'file:///p',
+    dialect: 'posix', evidence: [], argv: ['gcc', '-DOPT=1', '-c', 'test.c'] }, buildFixture({ 'test.c': code }).fs);
+  const parse = t.mock.method(Parser.prototype, 'parse');
+  await parser.preview(uri, code, unit);
+  const raw = parser.analyze(uri, code);
+  assert.ok(raw.symbols.some(s => s.name === 'alternate'));
+  const before = parse.mock.callCount();
+  const files = await new BuildAnalysis().prepare(parser, [raw], { ...profile, units: [unit] }, new AnalysisWorkBudget());
+  assert.equal(parse.mock.callCount(), before);
+  assert.deepEqual(files[0].symbols.map(s => s.name), ['preferred']);
+});
+
+test('unmasked source facts are contextualized once without sharing identifiers between build units', async t => {
+  const profile = (await fixture()).profile;
+  const unit = profile.units[0], uri = unit.sourceUri;
+  const source = 'extern void task(void); void run(void) { task(); }';
+  const raw = parser.analyze(uri, source, true);
+  const parse = t.mock.method(Parser.prototype, 'parse');
+  const files = await new BuildAnalysis().prepare(parser, [raw], { ...profile, units: [unit, { ...unit, id: 'other' }] }, new AnalysisWorkBudget());
+  assert.equal(parse.mock.callCount(), 0);
+  assert.equal(files.length, 2);
+  assert.notEqual(files[0].symbols[1].id, files[1].symbols[1].id);
+  for (const f of files) {
+    const fresh = parser.analyze(uri, source, true, undefined, f.context);
+    assert.deepEqual(f.symbols, fresh.symbols);
+    assert.deepEqual(f.references, fresh.references);
+    assert.deepEqual(f.inactive, fresh.inactive);
+  }
+  assert.equal(raw.symbols[1].location.context, undefined);
+});
+
+test('a changed raw snapshot cannot lend stale facts to a build occurrence', async () => {
+  const profile = (await fixture()).profile;
+  const unit = profile.units[0];
+  const raw = parser.analyze(unit.sourceUri, 'int old_name;');
+  raw.text = 'int new_name;';
+  const files = await new BuildAnalysis().prepare(parser, [raw], { ...profile, units: [unit] }, new AnalysisWorkBudget());
+  assert.deepEqual(files[0].symbols.map(s => s.name), ['new_name']);
+});
+
+test('preview budget rejects large trees and frees only trees still owned by the preview', () => {
+  const trees = new PreviewTrees();
+  let releases = 0;
+  const tree = (size: number) => ({ rootNode: { descendantCount: size }, delete() { releases++; } }) as import('web-tree-sitter').Tree;
+  const first = tree(160_000), second = tree(160_000);
+  assert.ok(trees.keep('a', 'abc', first));
+  assert.equal(trees.keep('b', 'def', second), false);
+  assert.equal(trees.take('a', 'def'), undefined);
+  assert.equal(trees.take('a', 'abc'), first);
+  assert.ok(trees.keep('b', 'def', second));
+  trees.clear();
+  trees.clear();
+  assert.equal(releases, 1);
 });

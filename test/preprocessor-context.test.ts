@@ -235,3 +235,107 @@ test('a skipped guarded or once-only include does not exhaust the automatic head
     }
   }
 });
+
+test('only compiler-confirmed arms are selected across nested conditionals and line continuations',async()=>{
+  const f=buildFixture({});
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    dialect:'posix',evidence:[],argv:['gcc','-c','a.c']},f.fs);
+  const src='#include "unknown.h"\r\n#if A && \\\r\n B\r\n#if C\r\nint good;\r\n#else\r\nint bad;\r\n#endif\r\n#else\r\nint other;\r\n#endif\r\n';
+  const read=async(emitted:number[],text=src)=>(await preparePreprocessorContext(unit,f.fs,text,
+    {workBudget:new AnalysisWorkBudget(),eligibleHeader:()=>true,emitted})).occurrences.at(-1)!.maskedText;
+  const result=await read([5,5]);
+  assert.ok(result.includes('good')&&!result.includes('bad')&&!result.includes('other'));
+  assert.equal(result.length,src.length);
+  for(const unknown of [await read([5,5,7,7]),await read([5,5,100,100]),await read([5,5],src+'#line 2\n')])
+    assert.ok(unknown.includes('good')&&unknown.includes('bad'));
+  const empty=await read([6,6],'#if MAYBE\nONLY_MACRO()\n#else\n#define ALT 1\n#endif\nint tail;\n');
+  assert.ok(empty.includes('ONLY_MACRO'));
+});
+
+test('after a header the small nonnegative integer subset handles standard C suffixes and ignores oversized values',async()=>{
+  const r=await prepare('#include "cfg.h"\n#if MODE == 3U && MASK == 0xFFul\nint good;\n#else\nint bad;\n#endif\n#if 0xffffffffU == 1\nint maybe;\n#endif',[],{'cfg.h':'#define MODE 3UL\n#define MASK (255u)\n'});
+  const mask=r.result.occurrences.at(-1)!.maskedText;
+  assert.ok(mask.includes('good')&&!mask.includes('bad')&&mask.includes('maybe'));
+});
+
+test('GCC can return to the same line several times inside an expanded macro',async()=>{
+  const {emittedSourceLines}=await import('../src/compiler-lines');
+  const output='# 0 "a.c"\n# 1 "<built-in>"\n# 4 "a.c"\nint item =\n# 4 "a.c" 3 4\n7\n# 4 "a.c"\n;\n';
+  assert.deepEqual(emittedSourceLines(output,'a.c'),[4,4]);
+  assert.equal(emittedSourceLines(output+'# 3 "a.c"\nint z;\n','a.c'),undefined);
+});
+test('a successful header-only translation unit can exclude an entire optional implementation',async()=>{
+  const {emittedSourceLines}=await import('../src/compiler-lines');
+  const emitted=emittedSourceLines('# 0 "a.c"\n# 1 "h.h" 1\nint foreign;\n# 2 "a.c" 2\n','a.c');
+  const f=buildFixture({});
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',dialect:'posix',evidence:[],argv:['gcc','-c','a.c']},f.fs);
+  const text='#include "h.h"\n#if OPT\nint filtered;\n#endif\n#if A\n#define NEVER_GUESS 2\n#endif\n';
+  const result=await preparePreprocessorContext(unit,f.fs,text,{workBudget:new AnalysisWorkBudget(),eligibleHeader:()=>true,emitted});
+  const mask=result.occurrences.at(-1)!.maskedText;
+  assert.ok(!mask.includes('filtered')&&mask.includes('NEVER_GUESS'));
+  assert.equal(emittedSourceLines('# 0 "a.c"\n','a.c'),undefined);
+});
+
+test('indented GCC file markers do not attribute header declarations to the C file',async()=>{
+  const {emittedSourceLines}=await import('../src/compiler-lines');
+  const pp='# 0 "a.c"\n# 1 "a.c"\n\t# 1 "other.h" 1\nint from_h;\n # 5 "a.c" 2\nint from_c;\n';
+  assert.deepEqual(emittedSourceLines(pp,'a.c'),[5,5]);
+});
+
+test('GCC can resolve a statement opposite a directive-only arm but not an empty macro argument',async()=>{
+  const f=buildFixture({});
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',dialect:'posix',evidence:[],argv:['gcc','-c','a.c']},f.fs);
+  const source='#if A\nint gone;\n#else\n#define ENABLED 1\n#endif\n#if B\nDROP(x;)\n#else\n#define NONE\n#endif\nint last;\n';
+  const result=await preparePreprocessorContext(unit,f.fs,source,{workBudget:new AnalysisWorkBudget(),eligibleHeader:()=>true,emitted:[11,11]});
+  const text=result.occurrences.at(-1)!.maskedText;
+  assert.ok(!text.includes('int gone')&&text.includes('ENABLED')&&text.includes('DROP'));
+});
+
+test('compiler evidence distinguishes standalone labels from discardable macro arguments',async()=>{
+  const f=buildFixture({});
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    dialect:'posix',evidence:[],argv:['gcc','-c','a.c']},f.fs);
+  const source='void run(int n){ switch(n){\n#if A\ncase VALUE:\n#endif\n#if B\nnext:\n#endif\n#if C\nlive:\n#endif\n#if D\nDROP(unused:)\n#endif\nbreak; }}\n';
+  const result=await preparePreprocessorContext(unit,f.fs,source,{workBudget:new AnalysisWorkBudget(),
+    eligibleHeader:()=>true,emitted:[1,1,9,9,14,14]});
+  const text=result.occurrences.at(-1)!.maskedText;
+  assert.ok(!text.includes('case VALUE:')&&!text.includes('next:'));
+  assert.ok(text.includes('live:')&&text.includes('DROP(unused:)'));
+});
+
+test('an initializer outside a macro cannot vanish like an empty replacement list',async()=>{
+  const f=buildFixture({});
+  const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
+    dialect:'posix',evidence:[],argv:['gcc','-c','a.c']},f.fs);
+  const source='int a[]={\n#if A\n{1,2},\n#endif\n0};\nF(\n#if B\n{3,4},\n#endif\n0);\n';
+  const result=await preparePreprocessorContext(unit,f.fs,source,{workBudget:new AnalysisWorkBudget(),eligibleHeader:()=>true,emitted:[1,1,5,5,10,10]});
+  const text=result.occurrences.at(-1)!.maskedText;
+  assert.ok(!text.includes('{1,2}')&&text.includes('{3,4}'));
+});
+
+test('compatible definitions in alternate header paths retain their value without GCC output',async()=>{
+  const header='#if BOARD\n#define CHANNELS 4U\n#define MODE 1\n#else\n#define CHANNELS 4U\n#define MODE 2\n#endif\n';
+  const src='#include "settings.h"\n#if CHANNELS == 4\nint keep;\n#else\nint false_alarm;\n#endif\n#ifdef MODE\nint defined_ok;\n#else\nint undefined_wrong;\n#endif\n#if MODE == 2\nint maybe;\n#else\nint other;\n#endif';
+  const text=(await prepare(src,[],{'settings.h':header})).result.occurrences.at(-1)!.maskedText;
+  assert.ok(text.includes('keep')&&!text.includes('false_alarm'));
+  assert.ok(text.includes('defined_ok')&&!text.includes('undefined_wrong'));
+  assert.ok(text.includes('maybe')&&text.includes('other'));
+});
+
+test('an ambiguous macro cannot be promoted to defined when a header can undefine it',async()=>{
+  const src='#include "settings.h"\n#ifdef SELECT\nint maybe;\n#else\nint other;\n#endif';
+  for(const alternative of ['#undef SELECT','#include <unknown.h>','']) {
+    const text=(await prepare(src,[],{'settings.h':'#if BOARD\n#define SELECT 1\n#else\n'+alternative+'\n#endif\n'})).result.occurrences.at(-1)!.maskedText;
+    assert.ok(text.includes('maybe')&&text.includes('other'));
+  }
+});
+
+test('defaulted and explicitly cleared header switches preserve definedness, not a guessed value',async()=>{
+  const header='#ifndef LEVEL\n#define LEVEL 3\n#endif\n#ifdef OLD\n#undef OLD\n#endif\n';
+  const source='#include "settings.h"\n#ifndef LEVEL\nint missing;\n#endif\n#ifdef OLD\nint gone;\n#endif\n#if LEVEL == 3\nint either;\n#else\nint other;\n#endif';
+  const text=(await prepare(source,[],{'settings.h':header})).result.occurrences.at(-1)!.maskedText;
+  assert.ok(!text.includes('missing')&&!text.includes('gone'));
+  assert.ok(text.includes('either')&&text.includes('other'));
+  const optional=(await prepare(source,[],{'settings.h':'#if UNKNOWN\n'+header+'#endif\n'})).result.occurrences.at(-1)!.maskedText;
+  assert.ok(optional.includes('missing')&&optional.includes('gone'));
+});

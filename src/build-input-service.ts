@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { configured } from './analysis-policy';
+import { mergeBuildCommands, prepareObserver, watchBuildProcesses } from './build-processes';
 import { compilerLine } from './observed-compiler';
 import { auditScope } from './build-input-audit';
 import { splitBuildWords } from './build-context';
@@ -17,7 +18,7 @@ type Observation = BuildObservation & {
 };
 type Session = {
   folder: vscode.WorkspaceFolder; since: number; running: Set<object>; task: boolean;
-  output?:Promise<string[]>; command?:string; failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
+  buildCommand?:boolean; make?:boolean; stopSampling?:ReturnType<typeof watchBuildProcesses>; output?:Promise<string[]>; command?:string; failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
 };
 
 async function readCommands(execution:vscode.TerminalShellExecution) {
@@ -53,6 +54,26 @@ function commandId(cwd:string|undefined, command:string|string[]|undefined) {
 
 export function registerBuildInputs(context: vscode.ExtensionContext, workspace: WorkspaceIndex, scope?: ReturnType<typeof registerBuildIndex>) {
   const sessions = new Map<string, Session>(), results = new Map<string, Observation>();
+  const warning=vscode.window.createStatusBarItem('dynsight.commandCoverage',vscode.StatusBarAlignment.Left);
+  warning.name='Dynsight · Compiler commands';
+  warning.command='dynsight.showBuildInputs';
+  context.subscriptions.push(warning);
+  function publish(key:string,result:Observation) {
+    const prior=results.get(key);
+    if (result.decision==='retained' && !result.commandAudit && result.target===prior?.target && result.saved===prior?.saved) {
+      result.commandAudit=prior?.commandAudit;
+    }
+    results.set(key,result);
+    const gaps=[...results.values()].filter(r=>r.commandAudit?.missing.length);
+    if (!gaps.length) { warning.hide(); return; }
+    const first=gaps[0].commandAudit!;
+    warning.text='$(warning) Dynsight · '+(gaps.length===1 ? first.matched+'/'+first.expected+' commands' :
+      gaps.length+' builds with missing commands');
+    warning.tooltip=gaps.map(r=>(r.decision==='retained'?'Previous observation · ':'')+
+      r.target+' · unmatched C objects: '+r.commandAudit!.missing.length).join('\n')+
+      '\nOpen the build input report to check affected files and #if conditions.';
+    warning.show();
+  }
   const shells = new WeakMap<vscode.Terminal,vscode.TerminalShellExecution>();
   let activated = Date.now();
   function session(folder?: vscode.WorkspaceFolder) {
@@ -62,12 +83,21 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     return sessions.get(key)!;
   }
 
+  function automatic(s:Session) {
+    return vscode.workspace.isTrusted && vscode.workspace.workspaceFolders?.length===1 &&
+      !scope?.choices(s.folder).workspace &&
+      vscode.workspace.getConfiguration('dynsight').get?.<boolean>('automaticPreprocessing',true)!==false;
+  }
+
   function inspect(s: Session, until: number, status: string, commands?:string[], started=s.since) {
-    const key = s.folder.uri.toString(), since = started;
+    const key = s.folder.uri.toString(), since = started, before = results.get(key);
     const config = vscode.workspace.getConfiguration('dynsight',s.folder.uri);
     const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,commands,
       event:status==='Restore' ? 'restore' : status==='File activity only' ? 'files' : 'success',
       include:configured<string[]>(config,'include'), exclude:configured<string[]>(config,'exclude') };
+    if (automatic(s) && process.platform!=='win32' && (options.event==='restore' || (options.event==='success' && s.buildCommand))) {
+      options.preprocessorPath=process.env.PATH;
+    }
     if (context.storageUri?.scheme==='file') {
       const id = hash([key,options.include,options.exclude]);
       options.cache = path.join(context.storageUri.fsPath,'build-inputs',id+'.json');
@@ -75,8 +105,8 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     if (options.event==='restore' && (!options.cache || !existsSync(options.cache))) return;
     const mark = (note: string) => {
       const previous = results.get(key);
-      if (previous) results.set(key,retained(previous,note));
-      else results.set(key,{ since, until, status:note, decision:'candidate', reason:note, files:[], external:0, unresolved:0, remapped:0, blocked:0 });
+      if (previous) publish(key,retained(previous,note));
+      else publish(key,{ since, until, status:note, decision:'candidate', reason:note, files:[], external:0, unresolved:0, remapped:0, blocked:0 });
     };
     void s.worker?.terminate();
     const worker = s.worker = new Worker(path.join(context.extensionPath,'dist','analysis-worker.cjs'), {
@@ -87,9 +117,9 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       if (s.worker !== worker) return;
       update=scope?.update(s.folder,data);
       const current=results.get(key);
-      if (current && current.until>=until && current.status.startsWith('Command failed')) {
+      if (current && current!==before && current.until>=until && current.status.startsWith('Command failed')) {
         // A fast subsequent failure may finish before the preceding successful scan.
-        if (data.files.length) results.set(key,retained({...data,since,until,
+        if (data.files.length) publish(key,retained({...data,since,until,
           status,reason:'Last successful observation before failure'},'Command failed',current.until));
         return;
       }
@@ -98,9 +128,9 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         return;
       }
       if (options.event==='files' && data.decision==='retained') {
-        if (!results.has(key)) results.set(key,{ ...data, since, until, status });
+        if (!results.has(key)) publish(key,{ ...data, since, until, status });
         else mark('File activity only · exit status unknown');
-      } else results.set(key,{ ...data, since, until, status });
+      } else publish(key,{ ...data, since, until, status });
     });
     worker.on('error', () => { if (s.worker === worker) mark('Dependency scan incomplete'); });
     return new Promise<void>(resolve=>worker.on('exit', () => {
@@ -109,15 +139,32 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     }));
   }
 
-  function start(key: object, folder: vscode.WorkspaceFolder | undefined, task = false, command?:string) {
+  const buildTool=/(?:^|[\s/\\'"])(?:(?:g|gnu)?make|cmake|ninja|build(?:[-_.][\w.-]+)?)(?:\.exe)?(?=$|[\s'"])/i;
+  const directMake=/^(?:\S*\/)?(?:g|gnu)?make(?:\s|$)/;
+  let waiting:ReturnType<typeof prepareObserver>;
+  function sample(s:Session | undefined,pid:PromiseLike<number|undefined>) {
+    if (s?.make && !s.failed && !s.stopSampling && process.platform==='darwin' && pid && automatic(s)) {
+      s.stopSampling=watchBuildProcesses(context.extensionPath,pid,waiting);
+      waiting=undefined;
+    }
+  }
+
+  function start(key: object, folder: vscode.WorkspaceFolder | undefined, task = false, command?:string, text='') {
     const s = session(folder);
     // A Task can emit a second shell start and close without a matching shell end.
-    if (!s || (!task && s.task && s.running.size)) return;
+    if (!s) return;
+    if (!task && s.task && s.running.size) {
+      s.buildCommand ||= buildTool.test(text);
+      s.make ||= directMake.test(text);
+      return;
+    }
     clearTimeout(s.timer);
     if (!s.running.size) {
       s.since = Date.now();
       s.failed = s.task = false;
       s.command=command;
+      s.buildCommand=buildTool.test(text);
+      s.make=directMake.test(text);
       s.output=undefined;
     } else s.failed=true;
     s.running.add(key);
@@ -129,21 +176,30 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       s.failed ||= code !== 0;
       if (s.running.size) continue;
       const until = Date.now();
+      const sampled=s.stopSampling?.();
+      s.stopSampling=undefined;
       if (s.failed) {
         const previous = results.get(s.folder.uri.toString());
         const status='Command failed, overlapped or interrupted';
         if (previous) {
-          results.set(s.folder.uri.toString(),{...retained(previous,status,until),reason:'No successful update'});
-        } else results.set(s.folder.uri.toString(),{since:s.since,until,status,decision:'candidate',reason:status,
+          publish(s.folder.uri.toString(),{...retained(previous,status,until),reason:'No successful update'});
+        } else publish(s.folder.uri.toString(),{since:s.since,until,status,decision:'candidate',reason:status,
           files:[],external:0,remapped:0,blocked:0,unresolved:0});
       } else {
         const started=s.since;
         const status=s.task ? 'Task exited 0' : 'Shell exited 0', output=s.output;
-        if(!output) inspect(s,until,status);
-        else void Promise.race([output,new Promise<undefined>(done=>setTimeout(done,500))]).then(commands=>{
-          if(s.output===output && sessions.get(s.folder.uri.toString())===s && !s.running.size)
+        if(!output && !sampled) inspect(s,until,status,[]);
+        else {
+          const printed=output ? Promise.race([output,new Promise<undefined>(done=>setTimeout(done,500))]) : undefined;
+          // Bind this drain to one build, including process Tasks without a shell stream.
+          const pending=s.output=Promise.all([printed,sampled]).then(([commands,observed])=>
+            mergeBuildCommands(commands??[],observed??[]));
+          void pending.then(commands=>{
+            if(s.output!==pending || sessions.get(s.folder.uri.toString())!==s || s.running.size) return;
+            s.output=undefined;
             inspect(s,until,status,commands,started);
-        });
+          });
+        }
       }
       s.since = until + 1;
     }
@@ -165,13 +221,17 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     },1800);
   }
   function reset() {
+    waiting?.stdin.end();
+    waiting=undefined;
     activated = Date.now();
     for (const s of sessions.values()) {
       clearTimeout(s.timer);
+      s.stopSampling?.();
       if (s.worker) { void s.worker.terminate(); s.worker = undefined; }
     }
     sessions.clear();
     results.clear();
+    warning.hide();
     scope?.reset();
   }
 
@@ -187,18 +247,46 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         for (const name of scope.choices(folder).additions ?? []) lines.push('  Local selection · '+name);
       }
       if (!r) { lines.push('  No observed C dependencies yet.',''); continue; }
-      const sourceCount = r.files.filter(f => f.endsWith('.c')).length;
+      const inputs = [...r.files,...r.libraryFiles ?? []];
+      const sourceCount = inputs.filter(f => f.endsWith('.c')).length;
       lines.push('  ' + r.status + ' · ' + new Date(r.until).toISOString(),
         '  ' + (r.target ?? 'Target unconfirmed') + ' · ' + r.decision + ' · ' + (r.basis ?? 'unverified'),
         '  ' + r.reason + (r.saved ? ' · Last success ' + new Date(r.saved).toISOString() : ''),
-        '  C ' + sourceCount + ' · Headers ' + (r.files.length-sourceCount) + ' · Remapped units ' + r.remapped,
+        '  C ' + sourceCount + ' · Headers ' + (inputs.length-sourceCount) + ' · Remapped units ' + r.remapped,
         '  External paths ' + r.external + ' · Unresolved ' + r.unresolved + ' · Blocked by settings ' + r.blocked);
+      const audit=r.commandAudit;
+      if (!audit || r.decision==='retained') lines.push('  Local C command coverage unknown · '+r.reason);
       if(r.compilation) {
         const seen=r.compilation.filter(row=>row.argv);
-        lines.push('  Matched compiler commands '+seen.length+'/'+r.compilation.length+
+        const fresh=audit ? (audit.fresh ? audit.freshMatched+'/'+audit.fresh+' fresh C objects' : 'no fresh C objects') :
+          (r.rebuilt?.length??0)+' fresh C objects';
+        lines.push('  Matched compiler commands '+(audit?.matched??seen.length)+'/'+(audit?.expected??r.compilation.length)+
           (r.decision==='retained'?' · last successful build only':
-            ' · '+(r.rebuilt?.length??0)+' fresh C objects · '+(r.optionsChanged?.length??0)+' changed commands'));
-        if (seen.length<r.compilation.length) {
+            ' · '+fresh+' · '+(r.optionsChanged?.length??0)+' changed commands'));
+        if (audit?.missing.length) {
+          lines.push('  Missing options · verify #if conditions and relations in these files. Rebuild with verbose output or matching compile_commands.json.');
+          for (const m of audit.missing) lines.push('  No matched compiler options · '+
+            (r.decision==='retained'?'previous':m.fresh?'fresh':'existing')+' · '+m.source+' → '+m.object);
+        }
+        const replayed=r.compilation.filter(row=>row.lineOrigin==='local' && row.emitted).length;
+        if (replayed) lines.push('  Local CPP estimate · '+replayed+'/'+r.compilation.length+
+          (r.conditionInputs?' C files · local dependencies match, toolchain may differ':' C files · input match unconfirmed'));
+        const savedLines=r.compilation.filter(row=>row.emitted && !row.lineOrigin).length;
+        if (savedLines) lines.push('  GCC preprocessor output · '+savedLines+'/'+r.compilation.length+
+          (r.conditionInputs?' C files with saved line evidence':' C files · input match unconfirmed'));
+        const macroFiles=r.compilation.filter(row=>row.macroConditions);
+        if (macroFiles.length) lines.push('  GCC object macros · '+macroFiles.length+'/'+r.compilation.length+
+          ' C files · '+macroFiles.reduce((n,row)=>n+row.macroConditions!.length,0)+' resolved conditions'+
+          (r.conditionInputs?'':' · input match unconfirmed'));
+        const staticOnly=seen.length-savedLines-replayed-macroFiles.length;
+        if (staticOnly) {
+          const s=sessions.get(folder.uri.toString());
+          const hint=s && automatic(s) && process.platform!=='win32'
+            ? 'Check for matching GCC and cpp on the extension host PATH, supported flags and matching dependencies.'
+            : 'No saved GCC line evidence. Local preprocessing is off or unavailable.';
+          lines.push('  Static conditions only · '+staticOnly+' of '+seen.length+' matched C files · '+hint);
+        }
+        if (!audit && seen.length<r.compilation.length) {
           lines.push('  Missing options · use a verbose build or a matching compile_commands.json. Unproven branches stay visible.');
           for(const row of r.compilation) if(!row.argv) lines.push('  No matched compiler options · '+row.source);
         }
@@ -217,7 +305,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       if (workspace.basicReady) {
         const current = workspace.buildSourceUris.filter(uri => vscode.workspace.getWorkspaceFolder(vscode.Uri.parse(uri)) === folder)
           .map(uri => path.relative(folder.uri.fsPath,vscode.Uri.parse(uri).fsPath).split(path.sep).join('/'));
-        const audit = auditScope(r.files,[],current,[],false);
+        const audit = auditScope(inputs,[],current,[],false);
         lines.push('  Observed but outside the current index ' + audit.missing.length);
       }
       for (const file of r.files) lines.push(file);
@@ -244,6 +332,14 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
   const initial = vscode.workspace.workspaceFolders?.map(watch) ?? [];
   if (scope) workspace.inputStartup = Promise.all(initial).then(()=>scope.apply());
   context.subscriptions.push(
+    vscode.window.onDidOpenTerminal(() => {
+      if (process.platform!=='darwin' || waiting?.exitCode===null) return;
+      const s=session(vscode.workspace.workspaceFolders?.[0]);
+      if (s && !s.running.size && automatic(s)) waiting=prepareObserver(context.extensionPath);
+    }),
+    vscode.tasks.onDidStartTaskProcess(e => {
+      for (const s of sessions.values()) if (s.running.has(e.execution)) sample(s,Promise.resolve(e.processId));
+    }),
     vscode.tasks.onDidStartTask(e => {
       const scope = e.execution.task.scope;
       const folder = typeof scope==='object' ? scope : vscode.workspace.workspaceFolders?.length===1 ? vscode.workspace.workspaceFolders[0] : undefined;
@@ -251,18 +347,21 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       const args = exec && 'process' in exec ? [exec.process,...exec.args] :
         exec && 'commandLine' in exec ? exec.commandLine : undefined;
       const cwd = exec && 'options' in exec ? exec.options?.cwd : undefined;
-      start(e.execution,folder,true,commandId(cwd ?? folder?.uri.fsPath,args));
+      const text=Array.isArray(args) ? args.join(' ') : args;
+      start(e.execution,folder,true,commandId(cwd ?? folder?.uri.fsPath,args),text);
     }),
     vscode.tasks.onDidEndTaskProcess(e => finish(e.execution,e.exitCode)),
     vscode.tasks.onDidEndTask(e => finish(e.execution,undefined)),
     vscode.window.onDidStartTerminalShellExecution(e => {
       // Match only build sessions and keep complete compiler invocations, not the terminal transcript.
-      if (!/(?:^|[\s/\\'"])(?:g?make|cmake|ninja|build(?:[-_.][\w.-]+)?)(?:\.exe)?(?=$|[\s'"])/i.test(e.execution.commandLine.value)) return;
+      const text=e.execution.commandLine.value.trim();
+      if (!buildTool.test(text)) return;
       const cwd = e.execution.cwd ?? e.shellIntegration.cwd;
       shells.set(e.terminal,e.execution);
       const folder=cwd && vscode.workspace.getWorkspaceFolder(cwd);
-      start(e.execution,folder,false,commandId(cwd?.fsPath,e.execution.commandLine.value));
+      start(e.execution,folder,false,commandId(cwd?.fsPath,e.execution.commandLine.value),text);
       const s=session(folder);
+      sample(s,e.terminal.processId);
       if(s && !s.failed && !s.output && typeof e.execution.read==='function')s.output=readCommands(e.execution);
     }),
     vscode.window.onDidEndTerminalShellExecution(e => {
@@ -284,7 +383,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       vscode.workspace.workspaceFolders?.filter(f=>!e.added.includes(f)).forEach(restore);
     }),
     vscode.workspace.onDidChangeConfiguration(e => {
-      if (['include','exclude'].some(k => e.affectsConfiguration('dynsight.'+k))) {
+      if (['include','exclude','automaticPreprocessing'].some(k => e.affectsConfiguration('dynsight.'+k))) {
         reset();
         vscode.workspace.workspaceFolders?.forEach(restore);
       }

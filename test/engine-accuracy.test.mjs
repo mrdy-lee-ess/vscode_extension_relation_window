@@ -603,7 +603,7 @@ test('macOS analysis children use space-efficient allocation unless explicitly c
     await rm(directory, { recursive: true, force: true });
   });
   await writeFile(path.join(directory, 'analysis-worker.cjs'),
-    "process.send(require('node:v8').serialize({ setting: process.env.MallocSpaceEfficient }));");
+    "process.send(require('node:v8').serialize({ setting: process.env.MallocSpaceEfficient, args: process.execArgv }));");
   for (const choice of [undefined, '0']) {
     if (choice === undefined) delete process.env.MallocSpaceEfficient;
     else process.env.MallocSpaceEfficient = choice;
@@ -611,6 +611,9 @@ test('macOS analysis children use space-efficient allocation unless explicitly c
     try {
       const [reply] = await once(engine, 'message', { signal: AbortSignal.timeout(3000) });
       assert.equal(reply.setting, choice ?? '1');
+      assert.ok(reply.args.includes('--max-semi-space-size=16'));
+      assert.ok(reply.args.includes('--heap-growing-percent=50'));
+      assert.ok(!reply.args.some(arg => arg.startsWith('--max-old-space-size')));
       assert.equal(process.env.MallocSpaceEfficient, choice);
     } finally { await engine.terminate(); }
   }

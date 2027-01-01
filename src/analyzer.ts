@@ -1,3 +1,5 @@
+import { fingerprintBuildInput, type CompileUnitContext } from './build-context';
+import { navigationPreview, PreviewTrees } from './navigation-preview';
 import { mayHaveCalls, reviseAnalysis } from './worker-references';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { Parser, Language, Node } from 'web-tree-sitter';
@@ -35,8 +37,11 @@ export async function createAnalyzer(runtime: string, grammar: string) {
   await Parser.init({ locateFile: () => runtime });
   const parser = new Parser();
   parser.setLanguage(await Language.load(grammar));
-  function parseSource(text: string, recovery?: InitializerRecovery, skipInactive = true) {
-    let tree = parser.parse(text);
+  const previews = new PreviewTrees();
+  // A paged raw file can outlive its in-memory source. Keep only its input fingerprint.
+  const reusable = new WeakMap<FileAnalysis, string>();
+  function parseSource(text: string, recovery?: InitializerRecovery, skipInactive = true, uri?: string) {
+    let tree = (uri && previews.take(uri, text)) || parser.parse(text);
     if (!tree?.rootNode.hasError) return tree;
     const guarded = normalizeGuardedBraces(text);
     if (guarded !== text) {
@@ -128,8 +133,21 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const expanded = expandSignatures(parser, file.text, lookup);
     return expanded.length ? analyzer.analyze(file.uri, file.text, file.pendingSignatures!.skipInactive, file.analysisPolicy, undefined, expanded) : file;
   });
-  const analyzer = { analyze(uri: string, text: string, skipInactive = true, policy?: import('./model').FileAnalysisPolicy, context?: FileAnalysis['context'], signatures?: Signature[],
-    rememberHeader?: (syntax: FileAnalysis) => void): FileAnalysis {
+  const analyzer = {
+    preview(uri: string, text: string, unit?: CompileUnitContext, skipInactive = true) {
+      return navigationPreview(parser, uri, text, unit, skipInactive, previews);
+    },
+    clearPreviews() { previews.clear(); },
+    analyze(uri: string, text: string, skipInactive = true, policy?: import('./model').FileAnalysisPolicy, context?: FileAnalysis['context'], signatures?: Signature[],
+      rememberHeader?: (syntax: FileAnalysis) => void, sourceFacts?: FileAnalysis): FileAnalysis {
+    // A build still gets its own macro timeline, locations and symbol IDs.
+    if (sourceFacts && context && skipInactive && !signatures && sourceFacts.uri === uri &&
+        context.prepared.maskedText === text && !context.prepared.inactive.length &&
+        reusable.get(sourceFacts) === fingerprintBuildInput([uri, text, policy])) {
+      const syntax = { ...sourceFacts, expandMacros: policy?.expandMacros, inactive: sourceFacts.inactive ?? [] };
+      rememberHeader?.(syntax);
+      return contextualizeFacts(syntax, context);
+    }
     const recovery: InitializerRecovery = { directives: [], inactive: [], contexts: [], separators: [] };
     const source = skipInactive && context ? context.prepared.maskedText : text;
     const mapped = signatures && signatureSource(source, signatures);
@@ -138,7 +156,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const normalized = maskMacroComments(input);
     const original = (mapped || normalized !== input) && locationIn(text, uri);
     const range = mapped?.range ?? ((start: number, end: number) => ({ start, end }));
-    const tree = parseSource(normalized, recovery, skipInactive);
+    const tree = parseSource(normalized, recovery, skipInactive, uri);
     if (!tree) throw new Error('C parser returned no tree');
     const file: FileAnalysis = { uri, text, analysisPolicy: policy, expandMacros: policy?.expandMacros, symbols: [], references: [], includes: [], issues: [] };
     const expandMacros = policy?.expandMacros !== false;
@@ -597,7 +615,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     tree.delete();
     // Signature recovery consults the occurrence's macro timeline even when
     // the masked header text is identical across translation units.
-    if (!checkSignatures && !signatures) rememberHeader?.(file);
+    if (!checkSignatures && !signatures) {
+      if (skipInactive && !context) reusable.set(file, fingerprintBuildInput([uri, text, policy]));
+      rememberHeader?.(file);
+    }
     return context ? contextualizeFacts(file, context) : file;
   }, calls(uri: string, text: string, original?: (start: number, end: number) => Location, namespace = '', context?: (location: Location) => string[]) {
     const tree = parseSource(text);
@@ -667,6 +688,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     });
     return suggestExplicitCallbacks(files,facts,options,[],index);
   }, reset() {
+    previews.clear();
     clearMacroCache(analyzer.analyze); clearPointerCache(analyzer.analyze);
   }, expand(files: FileAnalysis[], memoryPressure?: () => boolean, analyzeCallbacks = true, options: CallbackAnalysisOptions = {}): FileAnalysis[] {
     const sources = bindIncludedFunctionTypes(resolveSignatures(files, options.shouldCancel, memoryPressure));

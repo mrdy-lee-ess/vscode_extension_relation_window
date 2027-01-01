@@ -259,3 +259,73 @@ test('adding another concrete array element refreshes a cached unknown-index rea
     void add(void){table[1]=bar;}void start(void){add();run(0);}`);
   assert.deepEqual(calls(index).filter(group => group.callKind === 'inferred').map(group => group.name).sort(), ['bar', 'foo']);
 });
+
+test('exporting many regions reads local declarations once per function pass', () => {
+  const count = 60;
+  const source = prelude + 'void opaque(void*);' + Array.from({length: count}, (_, i) => `static CB slot${i}=bar;`).join('') +
+    'void run(void){CB local=foo;' + Array.from({length: count}, (_, i) => `opaque(&slot${i});`).join('') +
+    'local();}';
+  const raw = analyzer.analyze('file:///callback-index/shared.c', source, true, {expandMacros: false, propagateCallbacks: true});
+  const program = raw.programs!.find(p => p.locals.some(q => q.name === 'local'))!;
+  const locals = program.locals;
+  let reads = 0;
+  Object.defineProperty(program, 'locals', {get() { ++reads; return locals; }});
+  const [result] = analyzer.derive([raw]);
+  assert.ok(result.references.some(ref => ref.name === 'foo' && ref.callKind === 'inferred'));
+  assert.ok(reads < count, `local table read ${reads} times while checking exported regions`);
+});
+
+test('ordered propagation compares pointer values without serializing each storage path', t => {
+  const uri = 'file:///nested/source.c';
+  const source = prelude + 'static CB *table[64], a=foo, b=bar;' +
+    'void run(int pick){' + Array.from({length: 64}, (_, i) => `table[${i}]=&a;table[${i}]=pick?&a:&b;`).join('') +
+    '(*table[7])();}';
+  const raw = analyzer.analyze(uri, source, true, {expandMacros: false, propagateCallbacks: true});
+  const stringify = JSON.stringify;
+  let copies = 0;
+  t.mock.method(JSON, 'stringify', (...args: Parameters<typeof stringify>) => {
+    const value = stringify(...args);
+    if (value?.includes(uri)) copies++;
+    return value;
+  });
+  const [result] = analyzer.derive([raw]);
+  const targets = result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name);
+  assert.deepEqual(targets.sort(), ['bar', 'foo']);
+  assert.ok(copies < 32, `created ${copies} serialized values containing source paths`);
+});
+
+test('collecting callback parameters does not reload a paged local table for each argument', () => {
+  const params = Array.from({length: 32}, (_, n) => 'CB cb' + n);
+  const source = prelude + 'static void call(' + params.join(',') + '){cb31();}' +
+    'void run(void){call(' + [...params.slice(1).map(() => 'foo'), 'bar'].join(',') + ');}';
+  const raw = analyzer.analyze('file:///callback-index/params.c', source, true, {expandMacros:false, propagateCallbacks:true});
+  const program = raw.programs!.find(p => p.params.length === params.length)!;
+  const locals = program.locals;
+  let reads = 0;
+  Object.defineProperty(program, 'locals', {get() { reads++; return locals; }});
+  const [result] = analyzer.derive([raw]);
+  assert.deepEqual(result.references.filter(r => r.callKind === 'inferred').map(r => r.name), ['bar']);
+  assert.ok(reads < 12, 'loaded the local table ' + reads + ' times');
+});
+
+test('repeated pointer reads observe later callers without losing callback evidence', () => {
+  const code = 'struct Slot{CB cb;};static struct Slot a={foo},b={bar};' +
+    'static void dispatch(struct Slot *p){p->cb();p->cb();}' +
+    'static void relay(struct Slot *p){dispatch(p);}' +
+    'void run(void){dispatch(&a);relay(&b);}';
+  const {result} = ordered(code, 100_000);
+  const calls = result.references.filter(r => r.callKind === 'inferred');
+  assert.deepEqual(calls.map(r => r.name).sort(), ['bar','bar','foo','foo']);
+  assert.equal(new Set(calls.map(r => r.location.start)).size, 2);
+  assert.ok(calls.every(r => r.inference?.evidence.length));
+});
+
+test('reusing aliases still charges repeated opaque calls against the function work limit', () => {
+  const source = 'struct Slot{CB cb;};static struct Slot object={foo};void opaque(void*);' +
+    'static void run(struct Slot *p){' + 'opaque(p);'.repeat(8) + 'p->cb();}void caller(void){run(&object);}';
+  const limited = ordered(source, 128);
+  assert.ok(limited.work > 128);
+  assert.ok(limited.result.issues.some(issue => issue.includes('function work limit')));
+  const full = ordered(source, 100_000);
+  assert.ok(full.result.issues.every(issue => !issue.includes('function work limit')));
+});

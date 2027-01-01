@@ -3748,3 +3748,37 @@ test('a build cannot release an unrelated pending edit or a mismatched delayed s
   workspace.deferRelations(source.toString(),time-1,'int edited;');
   assert.equal(workspace.relationsWaiting,true);
 });
+
+test('source navigation is published atomically, invalidated on edits and never marks analysis complete', async t => {
+  const { workspace } = fixture(t);
+  await workspace.ready;
+  const files = Array.from({ length: 110 }, (_, i) => uri(i + '.c'));
+  for (const file of files) file.scheme = 'file';
+  const profile = { observed: true, units: [], conditionInputs: files.map(file => [file.toString(), 'digest']) };
+  workspace.indexing = true;
+  workspace.selectedBuild = profile;
+  const source = workspace.index;
+  let calls = 0, stale = true;
+  workspace.request = message => {
+    assert.equal(workspace.index, source);
+    calls++;
+    const file = { uri: message.uri, text: '', symbols: [], references: [], includes: [], issues: [] };
+    return { promise: Promise.resolve(stale && calls === files.length ? undefined : file) };
+  };
+  await workspace.prepareNavigation(files, workspace.epoch);
+  assert.equal(calls, files.length);
+  assert.equal(workspace.navigationPreview, undefined);
+  assert.equal(workspace.index, source);
+  stale = false;
+  await workspace.prepareNavigation(files, workspace.epoch);
+  const preview = workspace.navigationPreview;
+  assert.ok(preview);
+  assert.equal(workspace.index, source);
+  assert.equal(preview.files.size, files.length);
+  assert.equal(workspace.indexFor(files[0].toString()), source);
+  assert.equal(workspace.basicReady, false);
+  assert.equal(workspace.copilotSnapshotReady, false);
+  workspace.sourceChanged.fire('editor-change');
+  assert.equal(workspace.index, source);
+  assert.equal(preview.files.size, 0);
+});

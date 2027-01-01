@@ -41,7 +41,7 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
     const key=folders().length===1 ? folders()[0].uri.toString():undefined;
     const data=key && targets.has(key) && !profileRoot ? records.get(key):undefined;
     const profile=key && data?.target && data.compilation?.length
-      ? await observedProfile(key,data.target,data.compilation) : undefined;
+      ? await observedProfile(key,data.target,data.compilation,data.conditionInputs) : undefined;
     if (revision===generation) await workspace.applyInputs(targets,extra,profile);
   }
   async function save(folder:vscode.WorkspaceFolder,next:IndexChoice) {

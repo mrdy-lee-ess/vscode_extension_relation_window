@@ -71,7 +71,7 @@ export function maskMacroComments(source: string): string {
   return cursor ? result + source.slice(cursor) : source;
 }
 
-export function tokenizeC(source: string, location: (start: number, end: number) => Location, preserveDirectives = false): CToken[] {
+export function tokenizeC(source: string, location: (start: number, end: number) => Location, preserveDirectives: boolean | 'only' = false): CToken[] {
   const { text, original } = spliceLines(source);
   const tokens: CToken[] = []; let space = false, firstOnLine = true, directive = false;
   for (const match of text.matchAll(cTokenPattern)) {
@@ -80,6 +80,7 @@ export function tokenizeC(source: string, location: (start: number, end: number)
       space = true; continue;
     }
     if (firstOnLine && match[0] === '#') directive = true;
+    if (preserveDirectives==='only' && !directive) { firstOnLine=false; continue; }
     tokens.push({ text: match[0], location: location(original(match.index), original(match.index + match[0].length - 1) + 1), space, ...(preserveDirectives && directive ? {directive:true} : {}) });
     firstOnLine = false;
     space = false;

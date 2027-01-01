@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, statSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { observeBuild, type BuildRequest } from '../src/build-input-history';
@@ -10,7 +10,7 @@ function project(t: TestContext) {
   const root = path.join(temp,'src'), cache = path.join(temp,'cache.json');
   t.after(() => rmSync(temp,{recursive:true,force:true}));
   let time = 100000;
-  function put(name:string, data = name) {
+  function put(name:string, data:string|Buffer = name) {
     const f = path.join(root,name);
     mkdirSync(path.dirname(f), { recursive:true });
     writeFileSync(f,data);
@@ -87,6 +87,7 @@ test('shared object directory with no MAP keeps common C but separates program o
   put('out/obj/server.o'); put('out/obj/server.d','out/obj/server.o: server.c'); put('out/server.elf');
   const b=observe('B');
   assert.equal(b.basis,'inferred');
+  assert.equal(b.commandAudit,undefined);
   assert.deepEqual(b.files,['common.c','server.c']);
   assert.deepEqual(observe().files,['client.c','common.c']);
 });
@@ -159,6 +160,13 @@ test('only the byte-identical local member of a linked archive supplements the c
   assert.deepEqual(hit.files,['one/a.h','one/main.c']);
   assert.deepEqual(hit.libraryFiles,['one/lib.c']);
   assert.deepEqual(observe('','restore').libraryFiles,hit.libraryFiles);
+  assert.ok(hit.commandAudit?.missing.some(row=>row.source==='one/lib.c'));
+  rmSync(put('one/lib.d'));
+  put('one/build/app.elf','exe2');
+  put('one/build/app.map','lib.a(lib.o)\nLOAD build/obj/main.o\nLOAD lib.a\nOUTPUT(build/app.elf elf32)\n');
+  const partial=observe('A','success',['gcc -c main.c -o build/obj/main.o']);
+  assert.equal(partial.decision,'retained');
+  assert.equal(partial.commandAudit,undefined);
 });
 
 test('the first MAP with a missing C dependency must not claim a complete target',t=>{
@@ -216,7 +224,9 @@ test('a compile database is selected only by matching source, output and directo
   assert.equal(c?.origin,'database');
   assert.ok(c?.argv?.includes('-DTEST=0'));
   put('one/build/obj/main.o','different binary');
-  assert.equal(observe('A','restore').compilation?.[0]?.argv,undefined);
+  const restored=observe('A','restore');
+  assert.equal(restored.compilation?.[0]?.argv,undefined);
+  assert.deepEqual(restored.commandAudit?.missing,[{source:'one/main.c',object:'one/build/obj/main.o',fresh:false}]);
 });
 
 test('live link with explicit relative inputs confirms a target without a map', t=>{
@@ -375,4 +385,112 @@ test('an old compilation database cannot silently reapply superseded flags on a 
   assert.equal(observe().compilation?.[0]?.argv,undefined);
   db();compile('one','main','a.h');link('one',['main']);
   assert.equal(observe().compilation?.[0]?.origin,'database');
+});
+
+test('saved GCC lines follow a matching object and stop at an edited dependency or quiet rebuild',t=>{
+  const {put,compile,link,observe}=project(t);
+  const cmd='gcc -save-temps=obj -c main.c -o build/obj/main.o';
+  compile('one','main','cfg.h');
+  put('one/main.c','#include "cfg.h"\n#if ACTIVE\nint a;\n#else\nint b;\n#endif\n');
+  put('one/build/obj/main.i','# 0 "main.c"\n# 1 "<built-in>"\n# 1 "main.c"\n# 1 "cfg.h" 1\nint from_header;\n# 2 "main.c" 2\n\nint a;\n');
+  link('one',['main']);
+  const first=observe('A','success',[cmd]);
+  for(const data of [first,observe(),observe('','restore')]){
+    assert.deepEqual(data.compilation?.[0]?.emitted,[3,3]);
+    assert.equal(data.conditionInputs?.length,2);
+  }
+  put('one/cfg.h','changed');
+  assert.equal(observe().conditionInputs,undefined);
+  compile('one','main','cfg.h');link('one',['main']);
+  assert.equal(observe('A','success',[cmd]).compilation?.[0]?.emitted,undefined);
+});
+
+test('unbound, foreign, unsupported and newer preprocessor output never select a branch',t=>{
+  for (const mode of ['unbound','foreign','unsupported','newer','truncated']) {
+    const {put,compile,link,observe}=project(t);
+    compile('one','main','a.h');
+    const src=mode==='foreign'?'../unrelated/main.c':'main.c';
+    const file=put('one/build/obj/main.i','# 1 "'+src+'"\nint x;'+(mode==='truncated'?'':'\n'));
+    if(mode==='newer')utimesSync(file,100000.3,100000.3);
+    link('one',['main']);
+    const flags=mode==='unbound'?'':mode==='unsupported'?'-save-temps=obj -P':'-save-temps=obj';
+    const r=observe('A','success',['gcc '+flags+' -c main.c -o build/obj/main.o']);
+    assert.equal(r.compilation?.[0]?.emitted,undefined,mode);
+  }
+});
+
+test('command audit distinguishes missing fresh commands from outstanding gaps and recovers per object',t=>{
+  const {compile,link,observe}=project(t);
+  const main='gcc -c main.c -o build/obj/main.o',aux='gcc -c aux.c -o build/obj/aux.o';
+  compile('one','main','a.h');compile('one','aux','b.h');link('one');
+  const gap={source:'one/aux.c',object:'one/build/obj/aux.o',fresh:true};
+  assert.deepEqual(observe('A','success',[main,main]).commandAudit,
+    {expected:2,matched:1,fresh:2,freshMatched:1,missing:[gap]});
+  for(const r of [observe(),observe('','restore')]) {
+    assert.deepEqual(r.commandAudit,{expected:2,matched:1,fresh:0,freshMatched:0,missing:[{...gap,fresh:false}]});
+  }
+  compile('one','main','a.h');link('one');
+  assert.deepEqual(observe('A','success',[main]).commandAudit,
+    {expected:2,matched:1,fresh:1,freshMatched:1,missing:[{...gap,fresh:false}]});
+  compile('one','aux','b.h');link('one');
+  assert.deepEqual(observe('A','success',[aux]).commandAudit,{expected:2,matched:2,fresh:1,freshMatched:1,missing:[]});
+  compile('one','aux','b.h');link('one');
+  assert.deepEqual(observe().commandAudit,{expected:2,matched:1,fresh:1,freshMatched:0,missing:[gap]});
+});
+
+test('the same source can have two outputs and only one may have been rebuilt without a command',t=>{
+  const {put,compile,link,observe}=project(t);
+  compile('one','main','a.h');
+  put('one/build/obj/other.o');put('one/.dep/other.d','build/obj/other.o: main.c a.h');
+  link('one',['main','other']);
+  const first=observe('A','success',['gcc -c main.c -o build/obj/main.o','gcc -DOTHER -c main.c -o build/obj/other.o']);
+  assert.equal(first.commandAudit?.matched,2);
+  put('one/build/obj/other.o');link('one',['main','other']);
+  assert.deepEqual(observe().commandAudit,{expected:2,matched:1,fresh:1,freshMatched:0,
+    missing:[{source:'one/main.c',object:'one/build/obj/other.o',fresh:true}]});
+});
+
+test('a confirmed link with zero matches is different from an unconfirmed target',t=>{
+  const {compile,observe,link,put}=project(t);
+  compile('one','main','a.h');link('one',['main']);
+  const r=observe();
+  assert.equal(r.commandAudit?.expected,1);
+  assert.equal(r.commandAudit?.matched,0);
+  put('one/.dep/main.d','malformed');link('one',['main']);
+  assert.equal(observe().commandAudit,undefined);
+  put('one/.dep/main.d','build/obj/main.o: main.c a.h');
+  compile('two','side','other.h');link('two',['side']);
+  const other=observe('B','success',['gcc -c side.c -o build/obj/side.o']);
+  assert.equal(other.commandAudit?.matched,1);
+  assert.equal(observe('B','restore').commandAudit?.missing.length,0);
+});
+
+test('a fresh Ninja dependency record can confirm a direct rule after a missed command', {skip:process.platform==='win32'}, t=>{
+  const {put,observe}=project(t);
+  put('x.c');
+  const rules='rule CC\n  command = gcc $DEFINES $INCLUDES $FLAGS -MD -MT $out -MF $DEP_FILE -o $out -c $in\n';
+  const file=put('CMakeFiles/rules.ninja',rules);
+  put('build.ninja','build x.o: CC x.c\n  DEFINES = -DGOOD=1\n');
+  function build(offset=0n) {
+    const stamp=statSync(put('x.o'),{bigint:true}).mtimeNs+offset;
+    const log=Buffer.alloc(16);
+    log.writeBigUInt64LE(stamp,4);
+    log.writeUInt32LE(1,12);
+    put('.ninja_deps',Buffer.concat([Buffer.from('# ninjadeps\n'),
+      Buffer.from([4,0,0,0,8,0,0,0]),Buffer.from('x.o\0'),
+      Buffer.from([255,255,255,255,8,0,0,0]),Buffer.from('x.c\0'),
+      Buffer.from([254,255,255,255,16,0,0,128]),log]));
+    put('app.elf');put('app.map','LOAD x.o\nOUTPUT(app.elf elf)\n');
+    return observe();
+  }
+  assert.equal(build().commandAudit?.matched,1);
+  rmSync(file);
+  assert.equal(build().commandAudit?.matched,0);
+  assert.equal(observe('','restore').commandAudit?.matched,0);
+  // The same build rule becomes readable again, with its original timestamp.
+  writeFileSync(file,rules);utimesSync(file,100000,100000);
+  assert.equal(build(1n).commandAudit?.matched,0);
+  const recovered=build();
+  assert.equal(recovered.commandAudit?.matched,1);
+  assert.ok(recovered.compilation?.[0].argv?.includes('-DGOOD=1'));
 });

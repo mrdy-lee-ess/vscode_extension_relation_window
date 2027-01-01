@@ -26,6 +26,8 @@ export interface CompileInvocation {
 export interface CompileUnitContext extends CompileInvocation {
   id: string; fingerprint: string; compiler: 'gcc' | 'diab' | 'unknown'; status: 'resolved' | 'partial' | 'conflicting';
   membership: 'included' | 'excluded' | 'unknown'; builtins: 'known' | 'partial' | 'unknown';
+  emitted?: number[];
+  macroConditions?: [number,boolean][];
   macroActions: { kind: 'define' | 'undef'; name: string; replacement?: string }[];
   includeSearch: { kind: 'quote' | 'user' | 'system' | 'after'; uri: string }[];
   forcedInputs: { kind: 'macros' | 'header'; uri: string }[];
@@ -36,6 +38,7 @@ export interface BuildProfile {
   coverage: 'complete' | 'partial' | 'unknown'; dependencies: { uri: string; digest: string }[];
   unresolvedArtifacts?: string[];
   observed?: boolean;
+  conditionInputs?: [string,string][];
   relevantEnvironment: string[]; issues: BuildIssue[];
 }
 export interface BuildEpoch { profileId: string; fingerprint: string; contextRevision: number; sourceRevision: number }
@@ -64,7 +67,7 @@ const diabCompileOptions = new Set([
 function recognizedCompileOption(compiler: 'gcc' | 'diab', arg: string): boolean {
   if (compiler === 'diab') return diabCompileOptions.has(arg) || /^(?:-c|-S|-E|-g\d*|-O\d*|-w)$/.test(arg);
   // -Wp,... forwards arbitrary arguments to the preprocessor.
-  return /^(?:-c|-S|-E|-g\w*|-O\w*|-pedantic|-pipe|-M(?:D|MD|P)?)$/.test(arg) ||
+  return arg === '-save-temps=obj' || /^(?:-c|-S|-E|-g\w*|-O\w*|-pedantic|-pipe|-M(?:D|MD|P)?)$/.test(arg) ||
     /^-W(?!p,)[\w=,-]*$/.test(arg) || /^-std=[\w+]+$/.test(arg) || /^-m[\w=.+-]+$/.test(arg) ||
     /^-Wa,-alms=[^,]+$/.test(arg) || /^-f(?:align-functions=\d+|short-enums)$/.test(arg) ||
     // Remaps builtin file names only. The replacement may be empty.

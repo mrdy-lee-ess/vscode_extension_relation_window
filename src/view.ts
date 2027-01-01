@@ -151,7 +151,7 @@ export class RelationView implements vscode.Disposable {
       if (!this.refreshTimer) this.refreshStarted = Date.now();
       else if (workspace.foreground && this.pendingTrack && this.lastEditor &&
           (this.pendingTrack === 'selection' || Date.now() - this.refreshStarted >= 750) &&
-          workspace.basicIndex.files.has(this.lastEditor.document.uri.toString()) &&
+          (workspace.navigationPreview ?? workspace.basicIndex).files.has(this.lastEditor.document.uri.toString()) &&
           !workspace.isTyping(this.lastEditor.document.uri)) return;
       clearTimeout(this.refreshTimer);
       this.refreshTimer = undefined;
@@ -274,8 +274,9 @@ export class RelationView implements vscode.Disposable {
   private publishSymbolSearchIndex(force = false) {
     const view = this.webview;
     if (!view) return;
-    const { index, basicIndex, foreground: active, basicReady } = this.workspace;
-    const revision = `${active}:${basicReady}:${index === basicIndex}:${index.version}:${basicIndex.version}`;
+    const { foreground: active, basicReady } = this.workspace;
+    const index = this.searchIndex, basicIndex = this.basicSearchIndex;
+    const revision = `${active}:${!!this.workspace.navigationPreview}:${basicReady}:${index === basicIndex}:${index.version}:${basicIndex.version}`;
     if (!force && revision === this.symbolSearchRevision) return;
     this.symbolSearchRevision = revision;
     void view.webview.postMessage({ type: 'symbolSearchIndex', active });
@@ -328,7 +329,13 @@ export class RelationView implements vscode.Disposable {
     }
     return view.webview.postMessage(result);
   }
-  private get index() { const uri = this.root?.uri ?? this.lastEditor?.document.uri.toString(); return uri ? this.workspace.indexFor(uri) : this.workspace.index; }
+  private get searchIndex() { return this.workspace.navigationPreview ?? this.workspace.index; }
+  private get basicSearchIndex() { return this.workspace.navigationPreview ?? this.workspace.basicIndex; }
+  private navigationFor(uri: string) {
+    const preview = this.workspace.navigationPreview;
+    return preview?.files.has(uri) ? preview : this.workspace.indexFor(uri);
+  }
+  private get index() { const uri = this.root?.uri ?? this.lastEditor?.document.uri.toString(); return uri ? this.navigationFor(uri) : this.searchIndex; }
   private contextKey(uri: string, index = this.index) { const key = this.contextChoices.get(uri); return key && index.files.has(key) ? key : uri; }
   private async chooseContext(editor: vscode.TextEditor, files: FileAnalysis[]) {
     if (this.choosingContext) return;
@@ -346,7 +353,7 @@ export class RelationView implements vscode.Disposable {
     catch (error) { console.warn('Dynsight navigation query failed', error); return undefined; }
   }
   private editorStatus() {
-    let status = this.workspace.status;
+    let status = this.workspace.navigationPreview ? 'Preview · Definitions and direct calls · Detailed analysis…' : this.workspace.status;
     const activeUri = this.lastEditor?.document.uri.toString();
     if (activeUri) {
       if (this.workspace.isAdditional?.(activeUri)) return status+' · Local addition (separate relations)';
@@ -391,7 +398,7 @@ export class RelationView implements vscode.Disposable {
     const position = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
     const word = editor.document.getWordRangeAtPosition(position, /[A-Za-z_][A-Za-z0-9_]*/);
     if (!word) return false;
-    const uri = editor.document.uri.toString(), offset = editor.document.offsetAt(word.start), index = this.workspace.indexFor(uri);
+    const uri = editor.document.uri.toString(), offset = editor.document.offsetAt(word.start), index = this.navigationFor(uri);
     const contexts = index.contextsAt(uri);
     if (!contexts.length) { this.pendingTrack = 'selection'; return false; }
     if (contexts.length > 1 && this.contextKey(uri, index) === uri) { void this.chooseContext(editor, contexts); return false; }
@@ -409,13 +416,13 @@ export class RelationView implements vscode.Disposable {
       ? await this.linkMaps?.match(uri, reply.value.candidates) : undefined;
     const currentPosition = editor.selection.isEmpty ? editor.selection.active : editor.selection.start;
     if (!reply || maps !== this.linkMaps?.status || request !== this.selectionRequest || this.disposed || !this.workspace.foreground || this.state.locked ||
-      this.workspace.indexFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
+      this.navigationFor(uri) !== index || index.version !== version || documentVersion !== editor.document.version ||
       editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
     const { callback: foundCallback, callbackText, candidates, selectedType } = reply.value;
     // A call may initially resolve to a prototype or the first of several
     // definitions. Keep following it until the remaining files arrive.
     const symbol = match?.symbol ?? candidates[0];
-    const provisional = this.workspace.basicReady === false &&
+    const provisional = (this.workspace.navigationPreview || this.workspace.basicReady === false) &&
       (!symbol?.definition || symbol.location.uri !== uri || symbol.location.start !== offset);
     const recheck = selectedType || provisional ? 'dependencies' : undefined;
     this.pendingTrack = recheck;
@@ -465,9 +472,9 @@ export class RelationView implements vscode.Disposable {
   async focusEvidence(key:number, open:boolean) {
     const link=this.state.evidence?.find(item=>item.key===key);
     if (!link || this.disposed || !this.workspace.foreground) return;
-    const {location,symbol}=link, index=this.workspace.indexFor(location.uri), version=index.version;
+    const {location,symbol}=link, index=this.navigationFor(location.uri), version=index.version;
     const current=()=>!this.disposed && this.workspace.foreground && !this.state.locked &&
-      this.state.evidence?.includes(link) && this.workspace.indexFor(location.uri)===index && index.version===version;
+      this.state.evidence?.includes(link) && this.navigationFor(location.uri)===index && index.version===version;
     if (open && !await this.openSource(location)) return;
     if (!current()) return;
     if (symbol) {
@@ -831,14 +838,14 @@ export class RelationView implements vscode.Disposable {
     if (recall.sequence !== this.slotRecallRequest || recall.selectionRequest !== this.selectionRequest ||
         this.disposed || !this.workspace.foreground || !sameEditorSelection()) return;
     const savedRoot = slot.branches[0].symbol;
-    const index = this.workspace.indexFor(savedRoot.uri), symbols = this.slotSymbols(index, new Set(slot.branches.map(branch => branch.symbol.uri).concat(slot.target.uri)));
+    const index = this.navigationFor(savedRoot.uri), symbols = this.slotSymbols(index, new Set(slot.branches.map(branch => branch.symbol.uri).concat(slot.target.uri)));
     const version = index.version, root = matchSavedSymbol(savedRoot, symbols);
     if (!root) { void vscode.window.showWarningMessage(`Saved symbol is unavailable: ${savedRoot.name}`); return; }
     const request = ++this.selectionRequest, maps = this.linkMaps?.status;
     this.pendingTrack = undefined;
     const current = () => recall.sequence === this.slotRecallRequest && request === this.selectionRequest &&
       !this.disposed && this.workspace.foreground && maps === this.linkMaps?.status &&
-      this.workspace.indexFor(savedRoot.uri) === index && index.version === version;
+      this.navigationFor(savedRoot.uri) === index && index.version === version;
     const { mode } = slot.options;
     const expanded: Record<string, number> = {}, keys: (string | undefined)[] = [];
     let selectedNodeKey: string | undefined;
@@ -1064,7 +1071,7 @@ export class RelationView implements vscode.Disposable {
           await view.webview.postMessage({ type: 'symbolSearchResults', requestId: m.requestId, results: [], unavailable: true });
           return;
         }
-        const index = this.workspace.index, basic = this.workspace.basicIndex;
+        const index = this.searchIndex, basic = this.basicSearchIndex;
         const version = index.version, basicVersion = basic.version;
         const text = m.query.trim(), folded = text.toLowerCase(), limit = 30;
         const search: NonNullable<RelationView['symbolSearch']> = { requestId: m.requestId, build: this.workspace.buildProfile?.fingerprint, matches: [] };
@@ -1074,7 +1081,7 @@ export class RelationView implements vscode.Disposable {
         const [additional,active, fallback] = await Promise.all([extra && this.query(extra,operation),this.query(index, operation), index === basic ? undefined :
           this.query(basic, { ...operation, excludeUris: [...new Set([...index.files.values()].map(file => file.uri))] })]);
         if (this.disposed || this.webview !== view || this.symbolSearch !== search) return;
-        const current = active && extra===this.workspace.extraIndex && extraVersion===extra?.version && this.workspace.index === index && index.version === version &&
+        const current = active && extra===this.workspace.extraIndex && extraVersion===extra?.version && this.searchIndex === index && index.version === version &&
           (index === basic || (fallback && basic.version === basicVersion));
         if (current) {
           for (const [scope, reply] of [[index, active], [basic, fallback], [extra,additional]] as const) {
@@ -1103,10 +1110,15 @@ export class RelationView implements vscode.Disposable {
         if (this.disposed || !this.workspace.foreground || this.symbolSearch !== search ||
             this.selectionRequest !== selectionRequest || this.slotRecallRequest !== slotRequest) return;
         this.symbolSearch = undefined;
-        const index = this.workspace.indexFor(loc.uri);
+        const index = this.navigationFor(loc.uri);
         const sameIndex = index === match.index;
         const basicFallback = !sameIndex && index === this.workspace.basicIndex && search.build === this.workspace.buildProfile?.fingerprint;
         const file = sameIndex || basicFallback ? index.fileAt(loc.uri, sameIndex ? loc.context : undefined) : undefined;
+        // The preview may have released its disk pages while the document was opening.
+        if (!sameIndex && !match.index.files.size) {
+          void vscode.window.showInformationMessage('Dynsight: Analysis changed. Reopen symbol search for the current location.');
+          return;
+        }
         const source = match.file.text, live = document.getText();
         const bom = source.startsWith('\uFEFF') && !live.startsWith('\uFEFF') ? 1 : 0;
         const sameText = source === live || source.slice(bom).replace(/\r\n/g, '\n') === live.replace(/\r\n/g, '\n');
@@ -1124,7 +1136,7 @@ export class RelationView implements vscode.Disposable {
           endColumn: location.endColumn - (location.endLine === 0 ? bom : 0) } : location);
         const following = () => !this.disposed && this.workspace.foreground && !this.state.locked &&
           this.selectionRequest === selectionRequest && this.slotRecallRequest === slotRequest && document.version === documentVersion &&
-          this.workspace.indexFor(loc.uri) === index && index.fileAt(location.uri, location.context) === file;
+          this.navigationFor(loc.uri) === index && index.fileAt(location.uri, location.context) === file;
         if (!following()) break;
         if (current.definition) { await this.setRoot(current); break; }
         const version = index.version;

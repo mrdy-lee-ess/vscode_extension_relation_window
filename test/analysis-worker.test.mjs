@@ -725,3 +725,28 @@ test('the isolated engine releases its analysis thread after publication and acc
   assert.ok(output.get(caller).references.some(r=>r.name==='first'&&r.callKind==='expanded'));
   assert.equal(diagnostics.counts.files,2);
 });
+
+test('callback progress preserves propagation rounds and completion without a message per function', async t => {
+  const worker = new Worker(path.resolve('dist/analysis-worker.cjs'), { workerData: { assets: path.resolve('dist') } });
+  t.after(() => worker.terminate());
+  const updates = [];
+  worker.on('message', message => {
+    if (message.type === 'callback-progress' && message.progress.stage === 'propagation') updates.push(message.progress);
+  });
+  const request = data => new Promise((resolve, reject) => {
+    const receive = message => {
+      if (message.id !== data.id) return;
+      worker.off('message', receive);
+      if (message.error) reject(new Error(message.error)); else resolve(message.result);
+    };
+    worker.on('message', receive); worker.postMessage(data);
+  });
+  const uri = 'file:///callbacks.c', count = 100;
+  const text = 'typedef void (*CB)(void);static void target(void){}static CB cb=target;' +
+    Array.from({length: count}, (_, i) => 'void run' + i + '(void){cb();}').join('');
+  await request({ id: 1, uri, text, skip: true });
+  await request({ id: 2, type: 'derive', versions: [[uri, 1, -1]] });
+  assert.ok(updates.some(p => p.round === 1 && p.functionsDone === 0));
+  assert.ok(updates.some(p => p.outcome === 'completed' && p.functionsDone >= count));
+  assert.ok(updates.length < count, 'sent ' + updates.length + ' progress messages');
+});

@@ -133,7 +133,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
       if (!entry.isFile()) continue;
       if (/\.(s|asm|cc|cpp|cxx)$/i.test(entry.name)) { other.add(path.parse(entry.name).name); continue; }
       if (/\.[ch]$/.test(entry.name)) { local.add(file); add(byName,entry.name,file); continue; }
-      if (!['.ninja_deps','compile_commands.json','build.ninja','rules.ninja'].includes(entry.name) && !/\.(?:o|obj|d|elf|map|axf|out|a)$/i.test(entry.name) &&
+      if (!['.ninja_deps','compile_commands.json','build.ninja','rules.ninja'].includes(entry.name) && !/\.(?:o|obj|d|i|elf|map|axf|out|a)$/i.test(entry.name) &&
           (!select || path.extname(entry.name))) continue;
       if (window.exclude?.length && !metadata.matches(relativeName(file))) continue;
       try { artifacts.set(file,statSync(file).mtimeMs); }
@@ -174,7 +174,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
     } catch { unresolved++; }
   }
 
-  const matches: { rule: Rule; relative: string[]; output: string }[] = [];
+  const matches: { rule: Rule; relative: string[]; output: string; ninjaCwd?:string }[] = [];
   const mounts = new Map<string,Set<string>>();
   for (const rule of rules) {
     const possible = [];
@@ -186,11 +186,13 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
       if (!relative) continue;
       // Ninja v4 records nanoseconds on POSIX systems. Reject a replaced object
       // even if another compilation refreshed the shared log in this same window.
-      if (process.platform !== 'win32' && rule.mtime && statSync(output,{bigint:true}).mtimeNs > rule.mtime) {
-        unresolved++;
-        continue;
+      let ninjaCwd:string|undefined;
+      if (process.platform !== 'win32' && rule.mtime && rule.cwd) {
+        const time=statSync(output,{bigint:true}).mtimeNs;
+        if (time>rule.mtime) { unresolved++; continue; }
+        if (time===rule.mtime && inWindow(artifacts.get(path.join(rule.cwd,'.ninja_deps'))!)) ninjaCwd=rule.cwd;
       }
-      possible.push({rule,relative,output});
+      possible.push({rule,relative,output,ninjaCwd});
     }
     if (possible.length !== 1) { if (possible.length || relevant || (!selection && !rule.cwd)) unresolved++; continue; }
     matches.push(possible[0]);
@@ -206,8 +208,8 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
   }
   // An external SDK header or a single basename is never enough to infer a container mount.
   const prefixes = [...mounts].filter(([,set]) => set.size >= 2).map(([prefix]) => prefix);
-  const units: { object: string; source: string; mountedSource?:string; headers: string[] }[] = [];
-  for (const {rule,relative,output} of matches) {
+  const units: { object: string; source: string; mountedSource?:string; ninjaCwd?:string; headers: string[] }[] = [];
+  for (const {rule,relative,output,ninjaCwd} of matches) {
     let i = 0, mapped = false;
     const inputs = rule.inputs.filter(s => /\.[ch]$/.test(s)).map(item => {
       let file = path.isAbsolute(item) ? path.normalize(item) : relative[i++];
@@ -228,7 +230,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
       return name;
     });
     if (mapped) remapped++;
-    if (inputs[0]) units.push({ object: relativeName(output), source: inputs[0],
+    if (inputs[0]) units.push({ object: relativeName(output), source: inputs[0],ninjaCwd,
       mountedSource:mapped && path.isAbsolute(rule.inputs[0]) ? rule.inputs[0] : undefined,
       headers: [...new Set(inputs.filter((f): f is string => !!f?.endsWith('.h')))].sort() });
   }

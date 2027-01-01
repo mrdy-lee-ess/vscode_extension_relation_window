@@ -1,0 +1,124 @@
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { objectConditions } from './object-conditions';
+import { emittedSourceLines } from './compiler-lines';
+import type { Compilation } from './observed-compiler';
+
+// Only use a toolchain already on the extension host's PATH. A build log,
+// compilation database or workspace cannot specify an executable to launch.
+export function localPreprocessor(root:string, driver:string, search:string) {
+  root=realpathSync(root);
+  const name=path.basename(driver);
+  if (!/^(?:[\w.+]+(?:-[\w.+]+)*-)?gcc$/.test(name)) return;
+  const outside=(p:string)=>p!==root && !p.startsWith(root+path.sep);
+  for (const dir of search.split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    let gcc:string;
+    try { gcc=realpathSync(path.join(dir,name)); } catch { continue; }
+    try {
+      if (!outside(gcc) || (driver!==name && (!path.isAbsolute(driver) || realpathSync(driver)!==gcc))) return;
+      const cpp=realpathSync(path.join(dir,name.replace(/gcc$/,'cpp')));
+      if (outside(cpp) && path.dirname(gcc)===path.dirname(cpp) && statSync(cpp).isFile()) return cpp;
+    } catch { return; }
+    return;
+  }
+}
+
+// Construct a new, stdout-only CPP invocation. Never replay a compiler line,
+// forward a specs file, expand response files or run a shell.
+export function preprocessingArgs(argv:string[],source:string) {
+  if (!source.endsWith('.c') || /^[-@]/.test(source)) return;
+  const args=['-E','-x','c','-MD','-MF','-','-MT','__dynsight__'];
+  let input=false;
+  for(let i=1;i<argv.length;i++) {
+    const arg=argv[i];
+    if (arg===source && !input) {input=true;continue;}
+    if (/^-(o|M[FQT])$/.test(arg)) {if (!argv[++i]) return; continue;}
+    if (/^-(?:M(?:D|MD|P|[FQT].+)|c|g(?:gdb)?\d*|Wa,-alms=[^,]+|W(?!p,)[\w=,-]+|pedantic|specs=(?:nano|nosys)\.specs|fmacro-prefix-map=[^=]+=.*)$/.test(arg)) continue;
+    const option=/^(-isystem|-iquote|-idirafter|-[DUI])(.*)$/.exec(arg);
+    if (option) {
+      const value=option[2] || argv[++i];
+      if (!value || /^[-@]/.test(value) || /[\0\r\n]/.test(value)) return;
+      if (option[2]) args.push(arg);
+      else args.push(arg,value);
+      continue;
+    }
+    if (!/^-(?:O(?:[0123gzs]|fast)?|std=(?:gnu|c)\w+|m(?:cpu|arch|tune|fpu|float-abi|abi)=[\w.+-]+|m(?:thumb|arm|little-endian|big-endian|soft-float|hard-float|fix-cortex-m3-ldrd)|f(?:no-)?(?:omit-frame-pointer|(?:un)?signed-(?:char|bitfields)|short-enums|function-sections|data-sections|strict-aliasing|common|align-functions=\d+))$/.test(arg)) return;
+    args.push(arg);
+  }
+  return input ? [...args,source] : undefined;
+}
+
+function canonical(file:string) {
+  return process.platform==='darwin' && file.startsWith('/tmp/') ? '/private'+file : file;
+}
+
+export function verifiedLines(root:string,cwd:string,source:string,inputs:string[],output:string) {
+  const sep='\n__dynsight__:';
+  const at=output.lastIndexOf(sep);
+  if (at<0 || !output.endsWith('\n')) return;
+  const rule=output.slice(at+sep.length).replace(/\\\r?\n/g,' ').trim();
+  if (/[\r\n]/.test(rule)) return;
+  const actual=new Set<string>();
+  for (const token of rule.match(/(?:\\[ \t#:\\]|[^ \t])+/g)??[]) {
+    const file=canonical(path.resolve(cwd,token.replace(/\\([ \t#:\\])/g,'$1').replace(/\$\$/g,'$')));
+    if (file.startsWith(root+path.sep)) actual.add(path.relative(root,file));
+  }
+  if (actual.size!==inputs.length || !inputs.every(f=>actual.has(f))) return;
+  return emittedSourceLines(output.slice(0,at+1),source);
+}
+
+const run=promisify(execFile);
+export type PreprocessJob={row:Compilation;inputs:string[];mounted?:string;time:number};
+
+// Run in the build-observation worker, with a bounded number of local CPP children.
+export async function preprocessBuild(root:string,search:string,jobs:PreprocessJob[]) {
+  const tools=new Map<string,string|undefined>();
+  let bytes=0,next=0;
+  // Object decoding is synchronous. Reuse storage across all translation units.
+  let buffer=Buffer.alloc(0);
+  const deadline=Date.now()+20000;
+  async function processOne({row,inputs,mounted,time}:PreprocessJob) {
+    if (!row.argv || row.cwd===undefined || Date.now()>=deadline || bytes>=128*1024*1024) return;
+    const driver=row.argv[0],cwd=path.resolve(root,row.cwd);
+    const source=row.argv.find(arg=>arg===mounted || (arg.endsWith('.c') && canonical(path.resolve(cwd,arg))===path.join(root,row.source)));
+    if (!source) return;
+    const args=preprocessingArgs(row.argv,source);
+    if (!args) return;
+    if (!tools.has(driver)) tools.set(driver,localPreprocessor(root,driver,search));
+    const exe=tools.get(driver);
+    if (!exe) {
+      const file=path.join(root,row.object),src=path.join(root,row.source);
+      const size=statSync(file).size;
+      if (size>8*1024*1024 || statSync(src).size>2*1024*1024 || (bytes+=size)>128*1024*1024) return;
+      if (size>buffer.length) buffer=Buffer.allocUnsafe(Math.max(size,512*1024));
+      const fd=openSync(file,'r');
+      try { if (readSync(fd,buffer,0,size,0)!==size) return; }
+      finally { closeSync(fd); }
+      const conditions=objectConditions(buffer.subarray(0,size),row.source,readFileSync(src,'utf8'));
+      if (conditions && statSync(file).mtimeMs===time && inputs.every(n=>statSync(path.join(root,n)).mtimeMs<=time)) {
+        row.macroConditions=conditions;
+      }
+      return;
+    }
+    if (source===mounted) args[args.length-1]=path.join(root,row.source);
+    const {stdout}=await run(exe,args,{cwd,env:{PATH:path.dirname(exe),LC_ALL:'C'},timeout:2000,
+      maxBuffer:8*1024*1024,encoding:'buffer'});
+    bytes+=stdout.length;
+    if (bytes>128*1024*1024) return;
+    const lines=verifiedLines(root,cwd,args.at(-1)!,inputs,stdout.toString('utf8'));
+    if (!lines || statSync(path.join(root,row.object)).mtimeMs!==time ||
+        inputs.some(name=>statSync(path.join(root,name)).mtimeMs>time)) return;
+    row.emitted=lines;
+    row.lineOrigin='local';
+  }
+  async function drain() {
+    while (next<jobs.length && Date.now()<deadline && bytes<128*1024*1024) {
+      try { await processOne(jobs[next++]); }
+      catch { /* Missing tool, moved input, timeout or preprocessing error: keep static analysis. */ }
+    }
+  }
+  await Promise.all([drain(),drain(),drain()]);
+}

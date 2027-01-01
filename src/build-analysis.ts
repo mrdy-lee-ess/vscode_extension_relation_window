@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { createAnalyzer } from './analyzer';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { BuildProfile, BuildFileSystem, fingerprintBuildInput, canonicalBuildUri, canUseCompileOptions } from './build-context';
@@ -116,7 +117,13 @@ export class BuildAnalysis {
       localTimeline(occurrence);
       this.store!.retainTimeline(occurrence);
     });
-    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey]);
+    // An unsaved header edit can affect every branch, even through includes
+    // outside the bounded traversal. Drop compiler evidence for the whole view.
+    const verified=profile.observed && !!profile.conditionInputs?.length && profile.conditionInputs.every(([uri,hash])=>{
+      const file=sources.get(canonicalBuildUri(uri));
+      return file && createHash('sha256').update(file.text).digest('hex')===hash;
+    });
+    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey, verified]);
     if (this.configuration !== configurationFingerprint) {
       this.clear();
       this.configuration = configurationFingerprint;
@@ -140,6 +147,8 @@ export class BuildAnalysis {
         // Bound repeated SDK header expansions in a passive, automatic build.
         // Manual configurations retain their original analysis limits.
         headerCharacters: profile.observed ? Math.min(65536,Math.floor(2_000_000/profile.units.length)) : undefined,
+        macroConditions: verified && useOptions ? unit.macroConditions : undefined,
+        emitted: verified && useOptions ? unit.emitted : undefined,
         workBudget: budget, shouldCancel, eligibleHeader, checkMemory, onOccurrence: retainOccurrence
       });
       if(!prepared.occurrences.length && !shouldCancel?.())throw new Error(prepared.issues.map(issue=>issue.message).join('; ') || 'No build preprocessing facts available');
@@ -174,7 +183,7 @@ export class BuildAnalysis {
                 headerChars -= previous.text.length;
                 headers.delete(old);
               }
-            } : undefined);
+            } : undefined, original);
         if (compatible) {
           // JSON duplicates include timelines. Reuse the equivalent in-memory
           // context after validation so headers keep their shared macro events.

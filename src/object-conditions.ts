@@ -1,0 +1,201 @@
+import path from 'node:path';
+import { locationIn, tokenizeC } from './c-tokens';
+import { integerCondition } from './preprocessor-context';
+
+// GCC -g3 can record the actual order of macro changes even when the
+// compiler is only available in a build container. Read only the ARM
+// ELF32 relocatable format below. Never use a partial macro stream.
+function check(ok: unknown): asserts ok {
+  if (!ok) throw Error('Unsupported GCC macro information');
+}
+function stringAt(bytes:Buffer, at:number) {
+  const end=bytes.indexOf(0,at);
+  check(end>=at && end-at<=65536);
+  return bytes.toString('utf8',at,end);
+}
+class Cursor {
+  constructor(readonly data:Buffer,public at=0) {}
+  byte() { return this.data.readUInt8(this.at++); }
+  text() {
+    const s=stringAt(this.data,this.at);
+    this.at=this.data.indexOf(0,this.at)+1;
+    return s;
+  }
+  leb() {
+    let n=0;
+    for(let scale=1;scale<=2**28;scale*=128) {
+      const b=this.byte();
+      n+=(b&127)*scale;
+      if (b<128) return n;
+    }
+    throw Error('Invalid ULEB128');
+  }
+}
+
+// File indices in a DWARF 2–4 line table are one-based. File 1 need
+// not be the primary input when the assembler saw a header first.
+function primaryName(data:Buffer,index:number) {
+  const version=data.readUInt16LE(4);
+  check(version>=2 && version<=4 && index>0 && index<=65536);
+  const table=new Cursor(data.subarray(0,10+data.readUInt32LE(6)),version===4?14:13);
+  const base=table.byte();
+  check(base>0);
+  table.at+=base-1;
+  while (table.text()) { /* include directories */ }
+  for(let i=1;;i++) {
+    const file=table.text();
+    check(file);
+    if(i===index)return path.posix.basename(file);
+    table.leb();table.leb();table.leb();
+  }
+}
+
+function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:string,undef:boolean)=>void) {
+  check(obj.readUInt32LE(0)===0x464c457f && obj[4]===1 && obj[5]===1 &&
+    obj.readUInt16LE(16)===1 && obj.readUInt16LE(18)===40 && obj.readUInt16LE(46)===40);
+  const offset=obj.readUInt32LE(32), count=obj.readUInt16LE(48);
+  check(count<=16384 && offset+40*count<=obj.length);
+  const field=(i:number,n:number)=>obj.readUInt32LE(offset+40*i+n);
+  const section=(i:number)=>{
+    check(i>0 && i<count);
+    const start=field(i,16),end=start+field(i,20);
+    check(end<=obj.length);
+    return obj.subarray(start,end);
+  };
+  const strings=section(obj.readUInt16LE(50));
+  const name=(i:number)=>stringAt(strings,field(i,0));
+  const rel=new Map<number,number>();
+  let main=0,lines:Buffer|undefined;
+  for(let i=1;i<count;i++) {
+    const label=name(i);
+    if(label==='.rel.debug_macro') {
+      check(field(i,4)===9 && field(i,36)===8 && !rel.has(field(i,28)));
+      rel.set(field(i,28),i);
+    }
+    if(label==='.debug_macro' && section(i)[2]===2) {check(!main);main=i;}
+  }
+  let depth=0,include=0,started=false,remaining=100000,characters=0;
+  function visit(id:number) {
+    const cursor=new Cursor(section(id)), kind=cursor.data.readUInt16LE(0);
+    check((kind===4 || kind===5) && cursor.data[2]===(id===main?2:0));
+    cursor.at=3;
+    const ri=rel.get(id);
+    const reloc=ri?section(ri):undefined;
+    let r=0;
+    // Imported groups have the same section name. Resolve the reference
+    // through its section symbol, never by physical section order.
+    const reference=(expected:string)=>{
+      check(ri && reloc && reloc.readUInt32LE(r)===cursor.at);
+      const info=reloc.readUInt32LE(r+4), sym=field(ri,24), at=(info>>>8)*16;
+      const symbols=section(sym);
+      check((info&255)===2 && field(sym,4)===2 && field(sym,36)===16 &&
+        (symbols[at+12]&15)===3 && symbols.readUInt32LE(at+4)===0);
+      const target=symbols.readUInt16LE(at+14), addend=cursor.data.readUInt32LE(cursor.at);
+      check(target<count && name(target)===expected);
+      r+=8;cursor.at+=4;
+      return {target,addend};
+    };
+    if(id===main){
+      const {target,addend}=reference('.debug_line');
+      check(!addend);
+      lines=section(target);
+    }
+    while (--remaining>0) {
+      const op=cursor.byte();
+      if (!op) break;
+      if (op===3) {
+        check(id===main);
+        const line=cursor.leb(),file=cursor.leb();
+        if(!depth) {
+          check(!started && !line && lines && primaryName(lines,file)===path.basename(source));
+          started=true;
+        } else if(depth===1) include=line;
+        depth++;
+      } else if (op===4) {
+        check(id===main && depth>0);
+        depth--;
+      } else if (op===7) {
+        const {target,addend}=reference('.debug_macro');
+        check(id===main && target!==main && !addend);
+        visit(target);
+      } else {
+        check(op===1 || op===2 || op===5 || op===6);
+        const line=cursor.leb();
+        let macro:string;
+        if(op<3) macro=cursor.text();
+        else {
+          const {target,addend}=reference('.debug_str');
+          macro=stringAt(section(target),addend);
+        }
+        check((characters+=macro.length)<=8*1024*1024 && (!started || depth));
+        apply(!depth?0:depth===1?line:include,macro,op===2 || op===6);
+      }
+    }
+    check(remaining>0 && cursor.at===cursor.data.length && r===(reloc?.length??0));
+  }
+  check(main);
+  visit(main);
+  check(started && !depth);
+}
+
+// A replacement such as (A) || (B) is not one grouped operand.
+function atomic(body:string) {
+  if (/^[!-]?\s*\w+$/.test(body)) return true;
+  if (!body.startsWith('(') || !/^[\w ()\t!<>=&|-]+$/.test(body)) return false;
+  let depth=0;
+  for(let i=0;i<body.length;i++) {
+    if(body[i]==='(') depth++;
+    if(body[i]===')' && --depth===0) return i===body.length-1;
+  }
+  return false;
+}
+
+// Resolve only simple source conditions. All changes inside nested headers
+// take effect at the outer include, never before it or in a sibling unit.
+export function objectConditions(obj:Buffer,source:string,text:string) {
+  try {
+    const env=new Map<string,{body:string}|undefined>();
+    const result:[number,boolean][]=[];
+    // These values are supplied by the preprocessor without a #define.
+    for (const name of ['__LINE__','__FILE__','__FILE_NAME__','__BASE_FILE__','__INCLUDE_LEVEL__',
+      '__COUNTER__','__DATE__','__TIME__','__TIMESTAMP__','__has_include','__has_include_next',
+      '__has_attribute','__has_builtin','__has_c_attribute','__has_cpp_attribute']) env.set(name,undefined);
+    const tokens=tokenizeC(text,locationIn(text,''),'only');
+    let cursor=0,previous=0;
+    function advance(line:number) {
+      check(line>=previous);
+      previous=line;
+      while(cursor<tokens.length && tokens[cursor].location.line+1<line) {
+        const i=cursor++,token=tokens[i];
+        if(token.text!=='#' || i && tokens[i-1].location.line===token.location.line)continue;
+        let end=text.indexOf('\n',token.location.start);
+        while(end>=0 && /\\\r?$/.test(text.slice(token.location.start,end)))end=text.indexOf('\n',end+1);
+        while(cursor<tokens.length && (end<0 || tokens[cursor].location.start<end))cursor++;
+        const kind=i+1<cursor?tokens[i+1].text:undefined;
+        if(!kind)continue;
+        check(kind!=='line' && !/^\d/.test(kind));
+        check(kind!=='pragma' || !/^(?:push|pop)_macro$/.test(tokens[i+2]?.text));
+        if(!/^(?:if|elif)(?:n?def)?$/.test(kind))continue;
+        const expr=tokens.slice(i+2,cursor).map(t=>t.text).join(' ');
+        if (!expr || expr.length>4096) continue;
+        const condition=kind.endsWith('ndef')?'!defined('+expr+')':kind.endsWith('def')?'defined('+expr+')':expr;
+        const value=integerCondition(condition,env,true);
+        if(value!==undefined)result.push([token.location.line+1,value!==0n]);
+      }
+    }
+    macroEvents(obj,source,(line,macro,undef)=>{
+      advance(line);
+      const m=/^([A-Za-z_]\w*)(.*)$/.exec(macro);
+      check(m);
+      if(undef)env.delete(m[1]);
+      else {
+        const body=m[2].trim();
+        const simple=!m[2].startsWith('(') && atomic(body);
+        env.set(m[1],{body:simple?body:''});
+      }
+    });
+    check(env.has('__GNUC__'));
+    advance(Infinity);
+    return result;
+  } catch { return undefined; }
+}

@@ -80,10 +80,16 @@ export class AnalysisProcess extends EventEmitter {
       const args = searchPath ? [directory, searchPath] : [directory];
       if (searchPath && this.navigation) args.push('--navigation', '--compact-idle');
       if (checkpoint) args.push('--resume-engine=' + checkpoint);
+      const execArgv = ['--expose-gc'];
+      if (linuxHeap) execArgv.push('--max-old-space-size=' + linuxHeap.maxOldGenerationSizeMb,
+        '--max-semi-space-size=' + linuxHeap.maxYoungGenerationSizeMb / 3);
+      else if (process.platform === 'darwin') {
+        // Decoding analysis pages creates short-lived objects. Limit young space
+        // and heap growth between collections while preserving the old-space limit.
+        execArgv.push('--max-semi-space-size=16', '--heap-growing-percent=50');
+      }
       child = fork(path.join(this.assets, 'analysis-worker.cjs'), args, {
-        execPath: this.execPath, env,
-        execArgv: linuxHeap ? ['--expose-gc', '--max-old-space-size=' + linuxHeap.maxOldGenerationSizeMb,
-          '--max-semi-space-size=' + linuxHeap.maxYoungGenerationSizeMb / 3] : ['--expose-gc'],
+        execPath: this.execPath, env, execArgv,
         windowsHide: true,
         // Binary replies originate in the pinned engine and retain their typed arrays.
         serialization: 'advanced',

@@ -20,7 +20,7 @@ import { RelationIndex } from './relations';
 import { checkSourceSize, sourceDecoder } from './source-encoding';
 import { runNavigation, sameNavigationQuery, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
 import { getHeapStatistics } from 'node:v8';
-import { BuildEpoch, BuildProfile, BuildSourceScope, sameBuildEpoch } from './build-context';
+import { BuildEpoch, BuildProfile, BuildSourceScope, canonicalBuildUri, sameBuildEpoch } from './build-context';
 import { BuildStatus, CopilotWaitReason, Diagnostics, IndexDiagnostics, RebuildReason, RebuildRecord, SourceEvent, WorkerDiagnostics } from './diagnostics';
 
 const sourcePattern = '**/*.{c,h,C,H}';
@@ -33,6 +33,7 @@ interface RebuildIntent { reason: RebuildReason; settings?: string[]; started: b
 export class WorkspaceIndex implements vscode.Disposable {
   private search?: SearchStore;
   private readonly sourceIndex = new RelationIndex('paged');
+  private previewIndex?: RelationIndex;
   private buildIndex?: RelationIndex;
   private buildCurrent = false;
   private buildCacheFailed = false;
@@ -84,6 +85,8 @@ export class WorkspaceIndex implements vscode.Disposable {
     }
     this.changed.fire();
   }
+  // Only the editor may use tentative facts. Public queries, AI and cache snapshots use the regular indexes.
+  get navigationPreview() { return this.previewIndex; }
   get index() { return this.skipInactive && this.buildCurrent && this.buildIndex && (this.buildIndex.files.size || this.selectedBuild?.coverage === 'complete') ? this.buildIndex : this.sourceIndex; }
   get basicIndex() { return this.sourceIndex; }
   get callbackIndexes() { return this.index===this.sourceIndex?[this.sourceIndex]:[this.sourceIndex,this.index]; }
@@ -378,6 +381,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     }
   }
   private advanceEpoch() {
+    this.clearPreview();
     // Late reads check their epoch before sending or applying results.
     this.jobs.clear();
     for (const key of this.pendingEdits)
@@ -638,6 +642,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     if (!foreground) this.setForeground(false);
     else if (!resolveEngine) this.startWorker();
     const watch = vscode.workspace.createFileSystemWatcher(sourcePattern);
+    this.disposables.push(this.sourceChanged.event(() => this.clearPreview()));
     this.disposables.push(watch, watch.onDidCreate(uri => this.schedule(uri, 'file-create')), watch.onDidChange(uri => this.schedule(uri, 'file-change')),
       watch.onDidDelete(uri => this.schedule(uri, 'file-delete')),
       vscode.workspace.onDidChangeTextDocument(event => { if (event.contentChanges.length) this.schedule(event.document.uri, 'editor-change'); }),
@@ -986,6 +991,48 @@ export class WorkspaceIndex implements vscode.Disposable {
     rediscover ||= this.indexing || this.rebuildActive;
     return this.indexWork ? this.runIndexWork(() => this.reconcileIndex(rediscover)) : this.reconcileIndex(rediscover);
   }
+  private async prepareNavigation(uris: vscode.Uri[], epoch: number) {
+    const profile = this.selectedBuild;
+    if (!this.search || this.sourceIndex.files.size || !profile?.observed || !profile.conditionInputs?.length ||
+        this.hasDirtySources || this.pendingEdits.size || this.deferredSources.size) return;
+    const digests = new Map(profile.conditionInputs.map(([uri, hash]) => [canonicalBuildUri(uri), hash]));
+    const units = new Map(profile.units.map(unit => [canonicalBuildUri(unit.sourceUri), unit]));
+    if (digests.size !== uris.length || units.size !== profile.units.length ||
+        uris.some(uri => uri.scheme !== 'file')) return;
+    const preview = new RelationIndex('paged', this.search);
+    let changed = false;
+    const listener = this.sourceChanged.event(() => { changed = true; });
+    try {
+      // Overlap engine reads with host paging without queuing the entire project.
+      const batch = 8;
+      const skip = this.skipInactive;
+      for (let i = 0; i < uris.length; i += batch) {
+        const files = await Promise.all(uris.slice(i, i + batch).map(uri => {
+          const key = uri.toString(), canonical = canonicalBuildUri(key);
+          return this.request<FileAnalysis | undefined>({ type: 'navigation-preview', uri: key,
+            encoding: this.options(uri).encoding, digest: digests.get(canonical), skip, unit: units.get(canonical) }).promise;
+        }));
+        if (changed || this.disposed || epoch !== this.epoch || profile !== this.selectedBuild) return;
+        for (const file of files) {
+          if (!file || !digests.delete(canonicalBuildUri(file.uri))) return;
+          preview.update(compactIndexFile(file));
+        }
+      }
+      if (this.hasDirtySources || this.pendingEdits.size || this.deferredSources.size) return;
+      this.previewIndex = preview;
+      this.changed.fire();
+    } catch {
+      // Optional pass. The normal scan below owns error reporting and recovery.
+    } finally {
+      listener.dispose();
+      if (this.previewIndex !== preview) preview.dispose(!this.disposed);
+    }
+  }
+  private clearPreview() {
+    this.previewIndex?.dispose();
+    this.previewIndex = undefined;
+  }
+
   private async reconcileIndex(rediscover: boolean) {
     if (this.initializing) await this.ready;
     if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
@@ -1014,6 +1061,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         for (const key of this.reservedFiles) if (!active.has(key)) this.remove(vscode.Uri.parse(key));
         for (const key of this.failures.keys()) if (key !== 'derived' && key !== 'worker' && !active.has(key)) this.failures.delete(key);
         this.advanceRevision();
+        await this.prepareNavigation(uris, epoch);
         for (const uri of uris) {
           if (this.disposed || epoch !== this.epoch) return;
           const key = uri.toString();
@@ -1025,7 +1073,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         if (this.disposed || epoch !== this.epoch) return;
         this.indexing = false; await this.derive();
       } catch (error) { if (epoch === this.epoch) { this.cacheBlocked = true; this.derivedRevision = this.revision; this.status = `Index error: ${String(error)}. Run Rebuild Index.`; } }
-      finally { if (epoch === this.epoch) { this.indexing = false; this.changed.fire(); } }
+      finally { if (epoch === this.epoch) { this.clearPreview(); this.indexing = false; this.changed.fire(); } }
     })();
     this.reconciling = reconciling;
     try { await reconciling; }
@@ -1558,6 +1606,7 @@ export class WorkspaceIndex implements vscode.Disposable {
           for (const key of index.files.keys()) if (!versions.has(key)) index.remove(key);
           this.appliedBuild = versions; this.buildCurrent = true;
         }
+        this.clearPreview();
         this.buildCacheFailed = !!result.buildCacheFailed;
         this.derivedRevision = revision;
         this.clearPendingRelations();
@@ -1761,6 +1810,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     }
     this.status = 'Indexing C sources…'; this.changed.fire();
     try {
+      await this.prepareNavigation(uris, epoch);
       for (const uri of uris) {
         if (this.disposed || epoch !== this.epoch) return;
         await this.enqueue(uri);
@@ -1788,6 +1838,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     } finally {
       // A superseded run must not count files from its replacement.
       if (!this.disposed && epoch === this.epoch) {
+        this.clearPreview();
         counts.indexed = uris.filter(uri => this.sourceIndex.files.has(uri.toString())).length;
         counts.failed = uris.filter(uri => !this.sourceIndex.files.has(uri.toString()) && this.failures.has(uri.toString())).length;
         counts.missing = counts.selected - counts.indexed - counts.failed;
@@ -1821,6 +1872,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.additions?.dispose();
     if (this.shutdown) return this.shutdown;
     this.disposed = true;
+    this.clearPreview();
     this.editorRead?.finish();
     for (const interrupt of this.queries) interrupt('closed');
     this.engineAbort.abort();

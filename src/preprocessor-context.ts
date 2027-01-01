@@ -1,3 +1,4 @@
+import { compilerChoices } from './compiler-lines';
 import { CompileUnitContext, BuildFileSystem, BuildIssue, buildDirectory, fingerprintBuildInput, resolveBuildUri } from './build-context';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { MacroBranch, MacroDefinition, PreprocessorEvent } from './model';
@@ -47,8 +48,10 @@ const both = (a: Truth, b: Truth): Truth => a === false || b === false ? false :
 const inverse = (a: Truth): Truth => a === undefined ? undefined : !a;
 
 // A deliberately small C integer subset. Unknown ABI width/signedness never uses JS bitwise coercion.
-function integerCondition(expression: string, env: Environment, closed: boolean, seen = new Set<string>()): bigint | undefined {
-  if (seen.size > 32) return;
+type ConditionMacros = ReadonlyMap<string, Pick<MacroDefinition, 'body' | 'parameters'> | null | undefined>;
+export function integerCondition(expression: string, env: ConditionMacros, closed: boolean,
+    seen = new Set<string>(), budget = { remaining: 256, negative: false, unsigned: false }): bigint | undefined {
+  if (seen.size > 32 || --budget.remaining < 0) return;
   const tokens = tokenizeC(expression, locationIn(expression, '')).map(t => t.text); let at = 0;
   const priorities: Record<string, number> = { '||': 1, '&&': 2, '==': 3, '!=': 3, '<': 4, '>': 4, '<=': 4, '>=': 4 };
   const known = (name: string): Truth => env.has(name) ? env.get(name) === undefined ? undefined : env.get(name) !== null : closed ? false : undefined;
@@ -61,14 +64,24 @@ function integerCondition(expression: string, env: Environment, closed: boolean,
       const name = tokens[at++]; if (!name || !/^[A-Za-z_]\w*$/.test(name) || parenthesis && tokens[at++] !== ')') return;
       const value = known(name); return value === undefined ? undefined : value ? 1n : 0n;
     }
-    if (/^(?:0x[0-9a-f]+|0[0-7]*|[1-9]\d*)$/i.test(token ?? '')) {
-      const value = /^0[0-7]+$/.test(token) ? BigInt('0o' + token.slice(1)) : BigInt(token);
+    // A signed decimal literal is unambiguous within the supported range.
+    // Leave mixed signed/unsigned conversions to the compiler.
+    if (closed && token === '-') {
+      const value = /^(0|[1-9]\d{0,9})(?:ll?)?$/i.exec(tokens[at++] ?? '')?.[1];
+      if (!value || BigInt(value) > 2_147_483_647n) return;
+      budget.negative = true;
+      return -BigInt(value);
+    }
+    const literal = /^(0x[0-9a-f]+|0[0-7]*|[1-9]\d*)(?:u(?:ll?)?|ll?u?)?$/i.exec(token ?? '')?.[1];
+    if (literal) {
+      if (/u/i.test(token)) budget.unsigned = true;
+      const value = /^0[0-7]+$/.test(literal) ? BigInt('0o' + literal.slice(1)) : BigInt(literal);
       return value <= 2_147_483_647n ? value : undefined;
     }
     if (/^[A-Za-z_]\w*$/.test(token ?? '')) {
       if (seen.has(token)) return;
       const macro = env.get(token);
-      if (macro && !macro.parameters && !macro.opaque) return integerCondition(macro.body, env, closed, new Set([...seen, token]));
+      if (macro && !macro.parameters && macro.body) return integerCondition(macro.body, env, closed, new Set([...seen, token]), budget);
       return known(token) === false ? 0n : undefined;
     }
     return;
@@ -84,12 +97,14 @@ function integerCondition(expression: string, env: Environment, closed: boolean,
     }
     return left;
   }
-  const result = parse(1); return at === tokens.length ? result : undefined;
+  const result = parse(1); return at === tokens.length && !(budget.negative && budget.unsigned) ? result : undefined;
 }
 
 export async function preparePreprocessorContext(unit: CompileUnitContext, fs: BuildFileSystem, text: string,
   control: { shouldCancel?: () => boolean; workBudget: AnalysisWorkBudget; eligibleHeader: (uri: string) => boolean;
     headerCharacters?: number;
+    emitted?: number[];
+    macroConditions?: [number,boolean][];
     onOccurrence?: (occurrence: PreparedOccurrence) => void;
     checkMemory?: (chars: number) => void }): Promise<PreparedContext> {
   const result: PreparedContext = { occurrences: [], dependencies: [], missingCandidates: [], issues: [], fingerprint: '' };
@@ -174,6 +189,8 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       }
     }
     const occurrence: PreparedOccurrence = { key, uri, text: source, entryEnvironmentFingerprint, maskedText: source, inactive: [], timeline: [], resolvedIncludes: [] };
+    const recorded = uri===unit.sourceUri && control.macroConditions ? new Map(control.macroConditions) : undefined;
+    const choices = uri===unit.sourceUri && control.emitted ? compilerChoices(source,tokens,control.emitted) : undefined;
     const guardName = knownGuard ?? wholeHeaderGuard(tokens);
     if (guardName) guardNames.set(uri, guardName);
     // A missing compiler header can leave many mutually exclusive paths
@@ -219,8 +236,9 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       }
       occurrence.timeline.push(item);
     }
-    const conditional: { parent: Truth; remaining: Truth; branch: Truth; start: number; outcomes: Environment[]; choices: MacroBranch[]; remainingChoices: MacroBranch[] }[] = [];
+    const conditional: { parent: Truth; remaining: Truth; branch: Truth; start: number; outcomes: Environment[]; skippedName?: string; skippedDefined?: boolean; choices: MacroBranch[]; remainingChoices: MacroBranch[] }[] = [];
     const replacements: DirectiveRewrite[] = [];
+    let signature: { open: DirectiveRewrite; other?: DirectiveRewrite; body?: boolean } | undefined;
     let active: Truth = true, cursor = 0;
     // Consecutive directives in one arm share an immutable branch path.
     let arm: { branches: MacroBranch[]; conditions: string[] } | undefined;
@@ -262,7 +280,16 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
           const other = read(outcome);
           return first === other || (first && other && fingerprintBuildInput(first) === fingerprintBuildInput(other));
         });
-        assign(name, same ? first : undefined);
+        if (same) assign(name, first);
+        else if (first && outcomes.every(outcome => !!read(outcome))) {
+          // All feasible paths define the name. Only an identical object-like
+          // replacement is usable as a value. No single definition site wins.
+          const common = !first.parameters && outcomes.every(outcome => {
+            const other = read(outcome)!;
+            return !other.parameters && other.body === first.body;
+          });
+          assign(name, {name, opaque:true, body:common ? first.body : '', location:origin, conditions:[]});
+        } else assign(name, undefined);
       }
     };
     stack.add(uri + ':' + entryEnvironmentFingerprint);
@@ -278,8 +305,25 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       let last = n + 1; while (last < tokens.length && tokens[last].location.start < end) last++;
       const directive = tokens[n + 1]?.text, tail = tokens.slice(n + 2, last), expression = tail.map(t => t.text).join(' '), location = locate(token.location.start, end);
       const raw = source.slice(token.location.start, end).replace(/\\\r?\n/g, ' ').trim();
+      // A resolved guard can split a return type from the function declarator.
+      // Remove just its delimiters if the selected arm opens a shared body.
+      const previous = tokens[n - 1];
+      if (signature) {
+        if (active && previous?.text === '{' && tokens[n - 2]?.text === ')') signature.body = true;
+        if (directive === 'else' && !signature.other) signature.other = { start: location.start, end, value: '' };
+        else {
+          if (directive === 'endif' && signature.body) {
+            signature.open.value = '';
+            if (signature.other) replacements.push(signature.other);
+            replacements.push({ start: location.start, end, value: '' });
+          }
+          signature = undefined;
+        }
+      }
       n = last - 1;
       const test = (kind: string): Truth => {
+        const observed = choices?.get(location.start) ?? recorded?.get(location.line+1);
+        if (observed !== undefined) return observed;
         if (kind === 'ifdef' || kind === 'ifndef' || kind === 'elifdef' || kind === 'elifndef') {
           const name = tail[0]?.text, known = env.has(name) ? env.get(name) === undefined ? undefined : env.get(name) !== null : unit.builtins === 'known' ? false : undefined;
           return kind.endsWith('ndef') ? inverse(known) : known;
@@ -290,11 +334,19 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
         arm = undefined;
         const value = test(directive), label = raw, branchKey = conditionIdentity(directive, expression, env, key + ':' + location.start);
         branchDepth++;
-        conditional.push({ parent: active, remaining: inverse(value), branch: both(active, value), start: changes.length, outcomes: [],
+        // If a simple #ifndef falls through, its operand was already
+        // defined. The implicit alternative of #ifdef proves the converse.
+        const skippedName = active === true && value === undefined && (directive === 'ifdef' || directive === 'ifndef') && tail.length === 1
+          ? tail[0].text : undefined;
+        conditional.push({ skippedName, skippedDefined:directive==='ifndef', parent: active, remaining: inverse(value), branch: both(active, value), start: changes.length, outcomes: [],
           choices: value === undefined ? [{ key: branchKey, value: true, condition: label }] : [], remainingChoices: value === undefined ? [{key:branchKey,value:false,condition:`else of ${label}`}] : [] });
         if (guardName && token === tokens[0]) guardBranch = conditional[0].choices[0];
         active = both(active, value);
-        if (value !== undefined) replacements.push({ start: location.start, end, value: `#if ${value ? 1 : 0}` });
+        if (value !== undefined) {
+          const open = { start: location.start, end, value: `#if ${value ? 1 : 0}` };
+          replacements.push(open);
+          if (previous && !previous.directive && /^[A-Za-z_*]/.test(previous.text)) signature = { open };
+        }
       } else if (['elif', 'elifdef', 'elifndef', 'else'].includes(directive)) {
         arm = undefined;
         const state = conditional.at(-1); if (!state) { addIssue('invalid-condition', `Unexpected #${directive} in ${uri}`); continue; }
@@ -313,7 +365,12 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
         if (guardBranch && state.choices[0] === guardBranch && last === tokens.length) guardBranch.includeGuard = true;
         finishArm(state);
         branchDepth--;
-        if (state.remaining !== false || state.parent === false) state.outcomes.push(new Map());
+        if (state.remaining !== false || state.parent === false) {
+          const skipped: Environment = new Map();
+          const name = state.skippedName;
+          if (name) skipped.set(name, state.skippedDefined ? {name,opaque:true,body:'',location:origin,conditions:[]} : null);
+          state.outcomes.push(skipped);
+        }
         merge(state.outcomes); active = state.parent;
       } else if (active === false) occurrence.inactive.push({ start: location.start, end });
       else if (directive === 'define') {

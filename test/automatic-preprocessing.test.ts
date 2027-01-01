@@ -1,0 +1,181 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { observeBuild } from '../src/build-input-history';
+import { localPreprocessor, preprocessingArgs, verifiedLines } from '../src/automatic-preprocessing';
+import { compilerProcesses, sampledCommand } from '../src/build-processes';
+
+const line = 'arm-none-eabi-gcc -c -O2 -DLEVEL=4 -UOLD -I. -mthumb -MMD -MF build/a.d -Wa,-alms=build/a.lst a.c -o build/a.o';
+test('only preprocessing options reach the local tool, with dependency and code output on stdout',()=>{
+  const args = preprocessingArgs(line.split(' '),'a.c');
+  assert.deepEqual(args,['-E','-x','c','-MD','-MF','-','-MT','__dynsight__','-O2','-DLEVEL=4','-UOLD','-I.','-mthumb','a.c']);
+  for (const unsafe of ['-Wp,-P','-P','-E','-fplugin=bad','-specs=other','-Btmp','-save-temps=obj','-Xpreprocessor','@file','-wrapper','-imacros','-I@args','-mfoo=@r','-fprofile-generate','-include','-MT']) {
+    assert.equal(preprocessingArgs([...line.split(' '),unsafe],'a.c'), undefined, unsafe);
+  }
+});
+test('a replay must reference the same local C and exact header set, even with external SDK headers',()=>{
+  const root=path.resolve('sample'), cwd=path.join(root,'src');
+  const output='# 0 "a.c"\n# 1 "foo.h" 1\nint x;\n# 7 "a.c" 2\nint y;\n__dynsight__: a.c ../foo.h \\\n ../with\\ space.h /opt/sdk/a.h\n';
+  const inputs=['src/a.c','foo.h','with space.h'];
+  assert.deepEqual(verifiedLines(root,cwd,'a.c',inputs,output),[7,7]);
+  for(const bad of [output.replace('foo.h \\','other.h \\'),output.replace('a.c ../foo','b.c ../foo'),output.replace('__dynsight__:','bad:'),output.replace('../foo.h ','../foo.h ../another.h '),output.replace('# 0 "a.c"','# 0 "other.c"')]) {
+    assert.equal(verifiedLines(root,cwd,'a.c',inputs,bad),undefined);
+  }
+});
+test('the observer considers GCC descendants only, preserves literal macro quotes and ignores sensitive commands',()=>{
+  const rows=' 31 11 make\n 32 31 /usr/bin/arm-none-eabi-gcc\n 33 32 /usr/bin/cc1\n 34 44 gcc\n 43 43 gcc\n 48 11 zsh\n';
+  assert.deepEqual(compilerProcesses(11,rows),[32]);
+  assert.equal(sampledCommand(line.replace('-DLEVEL=4','-DNAME="board"'))?.includes('\'-DNAME="board"\''),true);
+  for(const arg of ['-DPASSWORD=1','-DPRIVATE_KEY=key','-DNAME="space name"','@foo','-DKEY=$(foo)'])assert.equal(sampledCommand(line.replace('-DLEVEL=4',arg)),undefined);
+});
+test('PATH lookup never accepts an executable or a symlink into the workspace',t=>{
+  const base=mkdtempSync(path.join(os.tmpdir(),'cpp-path-')),root=path.join(base,'work'),bin=path.join(base,'bin');
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  mkdirSync(root);mkdirSync(bin);
+  for(const name of ['arm-none-eabi-gcc','arm-none-eabi-cpp']){
+    writeFileSync(path.join(root,name),'',{mode:0o755});
+    symlinkSync(path.join(root,name),path.join(bin,name),'file');
+  }
+  assert.equal(localPreprocessor(root,'arm-none-eabi-gcc',root),undefined);
+  assert.equal(localPreprocessor(root,'arm-none-eabi-gcc',bin),undefined);
+  assert.equal(localPreprocessor(root,path.join(root,'arm-none-eabi-gcc'),bin),undefined);
+});
+test('new local evidence persists across restore, never replays an old command, and drops on header drift',{skip:process.platform==='win32'},async t=>{
+  const base=mkdtempSync(path.join(os.tmpdir(),'cpp-log-')),root=path.join(base,'src'),cache=path.join(base,'cache'),bin=path.join(base,'bin');
+  t.after(()=>rmSync(base,{recursive:true,force:true}));
+  mkdirSync(root);mkdirSync(bin);mkdirSync(path.join(root,'build'));
+  const put=(name:string,data:string)=>writeFileSync(path.join(root,name),data);
+  put('a.c','#include "a.h"\n#if FEATURE\nint yes;\n#else\nint no;\n#endif\n');put('a.h','#define FEATURE 1\n');
+  put('build/a.d','build/a.o: a.c a.h');put('build/a.o','one');
+  put('build/prog.elf','elf');put('build/prog.map','LOAD build/a.o\nOUTPUT(build/prog.elf elf32-littlearm)\n');
+  writeFileSync(path.join(bin,'arm-none-eabi-gcc'),'#!/bin/sh\nexit 2\n',{mode:0o755});
+  writeFileSync(path.join(bin,'arm-none-eabi-cpp'),'#!/bin/sh\nprintf "1" >> "'+path.join(base,'calls')+'"\nprintf \'# 0 "a.c"\\n# 3 "a.c" 2\\nint yes;\\n__dynsight__: a.c a.h\\n\'\n',{mode:0o755});
+  const start={root,cache,since:1,until:Date.now()+1,commands:[line],event:'success' as const};
+  assert.equal(observeBuild(start).conditionInputs,undefined);
+  const observed=await observeBuild({...start,preprocessorPath:bin});
+  assert.deepEqual(observed.compilation?.[0].emitted,[3,3]);
+  assert.equal(observed.compilation?.[0].lineOrigin,'local');
+  assert.equal(observed.conditionInputs?.length,2);
+  const restore=()=>observeBuild({...start,preprocessorPath:bin,event:'restore'});
+  assert.equal((await restore()).conditionInputs?.length,2);
+  const optedOut=await observeBuild({...start,event:'restore'});
+  assert.equal(optedOut.conditionInputs,undefined);
+  assert.equal(optedOut.compilation?.[0].emitted,undefined);
+  put('a.h','#define FEATURE 0\n');
+  assert.equal((await restore()).conditionInputs,undefined);
+  assert.equal(readFileSync(path.join(base,'calls'),'utf8'),'1');
+});
+
+test('quiet compile rows fill partial build output without duplicating the printed link',async()=>{
+  const { mergeBuildCommands }=await import('../src/build-processes');
+  const printed='arm-none-eabi-gcc build/a.o -o app.elf';
+  assert.deepEqual(mergeBuildCommands([printed],[line,printed]),[printed,line]);
+  assert.deepEqual(mergeBuildCommands([line],[line,printed]),[line,printed]);
+  assert.deepEqual(mergeBuildCommands([],[]),[]);
+  assert.deepEqual(mergeBuildCommands([line],[line.replace('-DLEVEL=4','-DLEVEL=2')]),[line]);
+});
+
+test('a missing host compiler can use the linked object’s macro history without storing definitions',async t=>{
+  const root=mkdtempSync(path.join(os.tmpdir(),'gcc-history-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const put=(n:string,data:string|Buffer)=>writeFileSync(path.join(root,n),data);
+  const source=[
+    '#ifdef MODE','int before;','#endif','#include "a.h"',
+    '#if defined(MODE) && MODE == 3','int yes;','#else','int no;','#endif',
+    '#undef MODE','#ifdef MODE','int after;','#endif','#if (MISSING + 4)','int unknown;','#endif'
+  ].join('\n');
+  put('a.c',source);put('a.h','#define MODE 3\n');
+  const bytes=macroFixture();
+  put('a.o',bytes);put('a.d','a.o: a.c a.h');put('out.elf','output');
+  put('out.map','LOAD a.o\nOUTPUT(out.elf elf32-littlearm)\n');
+  const request={root,since:1,until:Date.now()+20,commands:['arm-none-eabi-gcc -ggdb3 -c a.c -o a.o'],
+    event:'success' as const,cache:path.join(root,'state.json'),preprocessorPath:path.join(root,'missing')};
+  const result=await observeBuild(request);
+  const decisions=result.compilation?.[0]?.macroConditions;
+  assert.deepEqual(decisions,[[1,false],[5,true],[11,false]]);
+  assert.equal(result.conditionInputs?.length,2);
+  assert.equal(readFileSync(request.cache,'utf8').includes('MODE'),false);
+  const reload=()=>observeBuild({...request,event:'restore'});
+  assert.deepEqual((await reload()).compilation?.[0]?.macroConditions,decisions);
+  assert.equal((await observeBuild({...request,event:'restore',preprocessorPath:undefined})).conditionInputs,undefined);
+  put('a.h','#define MODE 0\n');
+  assert.equal((await reload()).conditionInputs,undefined);
+  put('a.o','replacement');
+  assert.equal((await reload()).conditionInputs,undefined);
+});
+
+// A small ELF32 relocatable with a main file, a nested include, an imported
+// definition from .debug_str and an inline #undef in the main file.
+function macroFixture(value='3') {
+  const main=Buffer.from([4,0,2,0,0,0,0,1,0,...Buffer.from('__GNUC__ 12\0'),3,0,1,3,4,2,3,1,3,7,0,0,0,0,4,4,2,10,77,79,68,69,0,4,0]);
+  const group=Buffer.from([4,0,0,5,1,0,0,0,0,0]);
+  const line=Buffer.alloc(26);line.writeUInt32LE(22);line.writeUInt16LE(3,4);line.writeUInt32LE(16,6);
+  line[13]=1;line.write('a.c',15);
+  const defs=Buffer.from('MODE '+value+'\0');
+  const sym=Buffer.alloc(64);
+  for (const [id,section] of [[1,3],[2,5],[3,4]]) {sym[id*16+12]=3;sym.writeUInt16LE(section,id*16+14);}
+  const sections:[string,Buffer,number?,number?][]=[
+    ['',Buffer.alloc(0)],['.shstrtab',Buffer.alloc(0)],['.debug_macro',main],['.debug_macro',group],
+    ['.debug_line',line],['.debug_str',defs],['.symtab',sym,2],
+    ['.rel.debug_macro',Buffer.from([3,0,0,0,2,3,0,0,31,0,0,0,2,1,0,0]),9,2],
+    ['.rel.debug_macro',Buffer.from([5,0,0,0,2,2,0,0]),9,3]
+  ];
+  const names=sections.map(s=>s[0]+'\0').join('');
+  sections[1][1]=Buffer.from(names);
+  const hdr=Buffer.alloc(52+40*sections.length);
+  hdr.set([127,69,76,70,1,1,1]);hdr.writeUInt16LE(1,16);hdr.writeUInt16LE(40,18);
+  hdr.writeUInt32LE(1,20);hdr.writeUInt32LE(52,32);hdr.writeUInt16LE(52,40);
+  hdr.writeUInt16LE(40,46);hdr.writeUInt16LE(sections.length,48);hdr.writeUInt16LE(1,50);
+  let offset=hdr.length;
+  sections.forEach(([name,buf,type=1,target=0],i)=>{
+    if(!i)return;
+    const h=52+i*40;
+    hdr.writeUInt32LE(names.indexOf(name+'\0'),h);hdr.writeUInt32LE(type,h+4);
+    hdr.writeUInt32LE(offset,h+16);hdr.writeUInt32LE(buf.length,h+20);
+    if(target){hdr.writeUInt32LE(6,h+24);hdr.writeUInt32LE(target,h+28);hdr.writeUInt32LE(8,h+36);}
+    if(type===2)hdr.writeUInt32LE(16,h+36);
+    offset+=buf.length;
+  });
+  return Buffer.concat([hdr,...sections.map(s=>s[1])]);
+}
+
+test('an incomplete, foreign or remapped object must not supply any branch choices',async()=>{
+  const {objectConditions}=await import('../src/object-conditions');
+  const bytes=macroFixture(),source='#ifdef MODE\nint a;\n#endif\n#include "a.h"\n#if MODE\n#endif\n';
+  assert.equal(objectConditions(bytes,'other.c',source),undefined);
+  assert.equal(objectConditions(bytes,'a.c','#line 10\n'+source),undefined);
+  for(const end of [0,52,bytes.length-1])assert.equal(objectConditions(bytes.subarray(0,end),'a.c',source),undefined);
+  const wrongRelocation=Buffer.from(bytes);
+  wrongRelocation[wrongRelocation.length-4]=0;
+  assert.equal(objectConditions(wrongRelocation,'a.c',source),undefined);
+});
+
+test('macro evidence leaves implicit compiler builtins and ungrouped substitutions unresolved',async()=>{
+  const {objectConditions}=await import('../src/object-conditions');
+  const text='#if __LINE__ > 0\nint active;\n#endif\n#include "cfg.h"\n#if MODE == 0\nint active_too;\n#endif\n';
+  assert.deepEqual(objectConditions(macroFixture('1 || 0'),'a.c',text),[]);
+  assert.deepEqual(objectConditions(macroFixture('0'),'a.c',text),[[5,true]]);
+  assert.deepEqual(objectConditions(macroFixture('!OFF'),'a.c',text),[[5,false]]);
+  assert.deepEqual(objectConditions(macroFixture('(1) || (0)'),'a.c',text),[]);
+  assert.deepEqual(objectConditions(macroFixture('(1 || (0 == 1))'),'a.c',text),[[5,false]]);
+});
+
+
+test('scanning object conditions retains directives only and respects comments, strings and continuations',async()=>{
+  const {tokenizeC,locationIn}=await import('../src/c-tokens');
+  const text='/* #if X */\nchar *s="#if 0";\n  #if FLAG && \\\n  NEXT\nint value;\n#endif\n';
+  const tokens=tokenizeC(text,locationIn(text,''),'only');
+  assert.deepEqual(tokens.map(t=>t.text),['#','if','FLAG','&&','NEXT','#','endif']);
+  assert.deepEqual(tokens.filter(t=>t.text==='#').map(t=>t.location.line),[2,5]);
+});
+
+test('recorded signed values resolve comparisons with zero but not unsigned conversions',async()=>{
+  const {objectConditions}=await import('../src/object-conditions');
+  const text=['','','','#include "cfg.h"','#if MODE < 0','#endif','#if MODE > 0','#endif',
+    '#if MODE < 0U','#endif'].join('\n');
+  assert.deepEqual(objectConditions(macroFixture('( -1 )'),'a.c',text),[[5,true],[7,false]]);
+  assert.deepEqual(objectConditions(macroFixture('(-1U)'),'a.c',text),[]);
+  assert.deepEqual(objectConditions(macroFixture('(-4294967295)'),'a.c',text),[]);
+});

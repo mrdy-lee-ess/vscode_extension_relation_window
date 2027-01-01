@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { derivePrivateEdit } from './private-function-edit';
 import { capturePublishedNavigation, restorePublishedNavigation, readNavigationSnapshot, writeNavigationSnapshot, copyNavigationSnapshot } from './navigation-restart-cache';
 import { ResidentAnalysis, fileCounts, FileCounts, flowWeight } from './resident-analysis';
@@ -19,7 +20,7 @@ import { encodeNavigation, shouldPage, isNavigationPacket, type NavigationPacket
 import { packRegistrations } from './registration-storage';
 import { IncrementalAnalysis } from './incremental-analysis';
 import { BuildAnalysis } from './build-analysis';
-import { BuildEpoch, BuildProfile, BuildSourceScope, fingerprintBuildInput, canonicalBuildUri } from './build-context';
+import { BuildEpoch, BuildProfile, BuildSourceScope, CompileUnitContext, fingerprintBuildInput, canonicalBuildUri } from './build-context';
 import { fitsIncrementalGraphs, linuxHeap } from './analysis-heap';
 import { AnalysisWorkBudget, defaultWorkLimits } from './analysis-budget';
 import { checkSourceSize, largeSourceReservation, sourceDecoder } from './source-encoding';
@@ -96,6 +97,7 @@ type SourceRequest = { sourceEpoch?: number; deferred?: boolean } & (
   | { type: 'cache-restore'; id: number; uri: string; text?: string; encoding?: string; skip: boolean; expandMacros?: boolean; propagateCallbacks?: boolean }
   | { type: 'remove'; uri: string } | { type: 'reset' });
 type Request = SourceRequest
+  | { type: 'navigation-preview'; id: number; uri: string; encoding: string; digest: string; skip: boolean; unit?: CompileUnitContext }
   | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][]; restoreLimitedBuild?: boolean; skipBuildCacheSave?: boolean }
   | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[]; includeOrder?: boolean }
   | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean; buildEpoch?: BuildEpoch }
@@ -360,8 +362,16 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
     const deriveCancelled = () => !!deriveCancellation && Atomics.load(deriveCancellation, 0) !== 0;
     try {
       const parser = await analyzer;
+      if (request.type === 'navigation-preview') {
+        const text = await readDiskSource(request.uri, request.encoding);
+        checkLargeSource(text.length);
+        const matches = !memoryPressure() && createHash('sha256').update(text).digest('hex') === request.digest;
+        const file = matches ? await parser.preview(request.uri, text, request.unit, request.skip) : undefined;
+        send({ id: request.id, result: file && forIndex(file) }); return;
+      }
       if (request.type === 'reset') { await archive.clear(); buildActive = false; raw.clear(); restored.clear(); savedVersions.clear(); derivedSnapshot = undefined; basicIncremental.clear(); incremental.clear(); buildAnalysis.clear(); buildIncremental.clear(); referenceStore?.clear(); parser.reset(); diagnostics = freshDiagnostics(); report(true); return; }
       if (request.type === 'cache-init') {
+        parser.clearPreviews();
         if (cacheConfig?.directory !== request.directory || cacheConfig.key !== request.key) archive.validated = false;
         cache = await openCache(request); restored.clear(); savedVersions.clear(); derivedSnapshot = undefined;
         send({ id: request.id, result: { state: cache.state, ...(request.includeOrder && { order: cache.publishedOrder }),
@@ -518,6 +528,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         send({ id: request.id, result }, result.saved && !result.skipped ? checkpoint() : undefined); return;
       }
       if (request.type === 'derive') {
+        cleanup = parser.clearPreviews;
         if (request.versions.some(([uri, id]) => (raw.get(uri) ?? archive.files.get(uri))?.id !== id)) {
           send({ id: request.id, result: { stale: true, files: [] } }); return;
         }
@@ -532,6 +543,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           phase('idle');
         };
         diagnostics.callbacks = undefined;
+        let lastSent: WorkerDiagnostics['callbacks'];
         const control = {
           // Whole-project diagnostic tables can export hundreds of exact slots.
           // Keep a finite bound alongside the existing work/cancellation/heap guards.
@@ -546,7 +558,15 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             if (referenceStore?.compactCallbackScratch && progress.stage === 'registrations' && diagnostics.callbacks?.stage !== 'registrations')
               referenceStore.trimMemory(true);
             diagnostics.callbacks = progress;
-            send({ type: 'callback-progress', requestId: request.id, progress, buildEpoch: request.buildEpoch });
+            // Propagation reports every function, including cache hits. Coalesce
+            // only the IPC messages within a round, keeping all diagnostic samples.
+            const repeated = progress.stage === 'propagation' && !progress.outcome && !lastSent?.outcome &&
+              lastSent?.stage === progress.stage && lastSent.round === progress.round &&
+              progress.elapsedMs >= lastSent.elapsedMs && progress.elapsedMs - lastSent.elapsedMs < 100;
+            if (!repeated) {
+              lastSent = progress;
+              send({ type: 'callback-progress', requestId: request.id, progress, buildEpoch: request.buildEpoch });
+            }
             report();
           }
         };
@@ -686,6 +706,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           clearMacroCache(parser.analyze);
           referenceStore?.trimMemory(true);
           const prepared = await buildAnalysis.prepare(parser, files, request.buildProfile, budget, control.shouldCancel, eligibleHeader, fingerprintBuildInput(scope), memoryPressure);
+          parser.clearPreviews();
           const cached = buildAnalysis.cachedDerived(prepared, request.restoreLimitedBuild);
           if (cached) {
             buildFiles = cached;
@@ -755,7 +776,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const text = request.type === 'analyze-disk' ? await readDiskSource(request.uri, request.encoding) : request.text;
         checkLargeSource(text.length);
         waitForForeground();
-        const result = { ...parser.analyze(request.uri, text, request.skip, { expandMacros: request.expandMacros !== false, propagateCallbacks: request.propagateCallbacks !== false }), expandMacros: request.expandMacros };
+        const result = parser.analyze(request.uri, text, request.skip, { expandMacros: request.expandMacros !== false, propagateCallbacks: request.propagateCallbacks !== false });
+        result.expandMacros = request.expandMacros;
         const counts = fileCounts(result);
         remove(request.uri); count(counts, 1);
         raw.set(request.uri, { id: request.id, file: storeRaw(result), counts, skip: request.skip, expandMacros: request.expandMacros !== false });

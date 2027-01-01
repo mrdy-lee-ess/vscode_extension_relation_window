@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { readFileSync, statSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
+import { emittedSourceLines } from './compiler-lines';
 import { compileArguments } from './build-output';
 import { BuildProfile, canUseCompileOptions, fingerprintBuildInput, normalizeCompileContext, splitBuildWords } from './build-context';
 import type { ObservedInputs } from './build-input-discovery';
@@ -12,6 +13,9 @@ export type Compilation = {
   argv?:string[]; cwd?:string; origin?:Origin;
   // Usually all objects use the same header revision. Store only exceptions.
   inputOverrides?:[string,string][];
+  emitted?:number[];
+  macroConditions?:[number,boolean][];
+  lineOrigin?:'local';
 };
 type Command = { argv:string[]; origin:Origin; cwd?:string; file?:string; time?:number };
 const gcc = /^(?:[\w.+-]+-)?gcc(?:\.exe)?$/i;
@@ -189,7 +193,23 @@ export function matchCompilers(root:string,units:Unit[],artifacts:Map<string,num
   return found;
 }
 
-export async function observedProfile(rootUri:string, target:string, records:Compilation[]) {
+// Only consume intermediates witnessed in this build, in the same directory
+// as the matched object. Never follow paths from a GCC line marker.
+export function readCompilerLines(inventory:Map<string,number>, since:number) {
+  let bytes=0;
+  return (object:string,argv:string[],inputsCurrent:(time:number)=>boolean) => {
+    if (!argv.includes('-save-temps=obj') || argv.includes('-P')) return;
+    const file=object.replace(/\.(?:o|obj)$/i,'.i'), time=inventory.get(file);
+    if (time===undefined || time<since || time>inventory.get(object)! || !inputsCurrent(time)) return;
+    try {
+      const size=statSync(file).size;
+      if (size>8*1024*1024 || (bytes+=size)>128*1024*1024) return;
+      return emittedSourceLines(readFileSync(file,'utf8'),[...compileArguments(argv).inputs][0]);
+    } catch { return; }
+  };
+}
+
+export async function observedProfile(rootUri:string, target:string, records:Compilation[], inputs?:[string,string][]) {
   const root=new URL(rootUri+'/'), id=fingerprintBuildInput(['observed',rootUri,target]);
   const uri=(name:string)=>new URL(name.split('/').map(encodeURIComponent).join('/'),root).href;
   const units:BuildProfile['units']=[];
@@ -210,10 +230,16 @@ export async function observedProfile(rootUri:string, target:string, records:Com
     const unit=await normalizeCompileContext({profileId:id,sourceUri:uri(row.source),outputUri:uri(row.object),cwdUri,argv,
       dialect:'posix',evidence:[{uri:uri(row.object),line:0,expression:row.origin??'No matching compiler command'}]},
       {list:async()=>[],readText:async()=>undefined,exists});
+    if (inputs && (row.emitted || row.macroConditions) && canUseCompileOptions(unit)) {
+      unit.macroConditions=row.macroConditions;
+      unit.emitted=row.emitted;
+      unit.fingerprint=fingerprintBuildInput([unit.fingerprint,row.emitted,row.macroConditions]);
+    }
     units.push(unit);
   }
   if(!units.some(canUseCompileOptions))return;
   const entry:BuildProfile['entry']={id,rootUri,entryUri:uri(target),cwdUri:rootUri,dialect:'make-output',args:[],evidence:[]};
-  return {id,entry,units,observed:true,coverage:'partial',dependencies:[],issues:[],relevantEnvironment:[],
-    fingerprint:fingerprintBuildInput([id,units.map(u=>u.fingerprint)])} satisfies BuildProfile;
+  const conditionInputs=inputs?.map(([name,hash]):[string,string]=>[uri(name),hash]);
+  return {id,entry,units,observed:true,conditionInputs,coverage:'partial',dependencies:[],issues:[],relevantEnvironment:[],
+    fingerprint:fingerprintBuildInput([id,units.map(u=>u.fingerprint),conditionInputs])} satisfies BuildProfile;
 }

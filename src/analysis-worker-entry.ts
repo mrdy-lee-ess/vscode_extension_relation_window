@@ -193,7 +193,7 @@ if (isMainThread) {
     }
   });
 } else if (workerData.buildInputs) {
-  parentPort!.postMessage(observeBuild(workerData.buildInputs));
+  void Promise.resolve(observeBuild(workerData.buildInputs)).then(data=>parentPort!.postMessage(data));
 } else if (workerData.callbackReader) {
   void import('./callback-context-worker');
 } else if (workerData.navigationReader) {

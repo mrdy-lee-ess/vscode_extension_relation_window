@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { callbackGraph, callbackCandidate, callbackTargetLimit } from './callback-graph';
-import { localNames, mayHaveCalls, reviseAnalysis, releaseFlowPages } from './worker-references';
+import { localNames, persistentLocals, mayHaveCalls, reviseAnalysis, releaseFlowPages } from './worker-references';
 import { CallbackAnalysisOptions, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 import { FunctionArguments } from './function-arguments';
@@ -131,16 +131,27 @@ function evidence(value: Value, frame: Evidence): Value {
 function withContext(value: Value, frame?: Evidence): Value {
   return frame ? evidence(union(unknown(contextReason), value), frame) : value;
 }
-const signatures = new WeakMap<Value, string>();
-function signature(v: Value) {
-  let result = signatures.get(v);
-  if (!result) { result = JSON.stringify([[...v.targets.keys()].sort(), [...v.objects].sort(), [...v.params].sort(), [...v.numbers].sort(), v.unknown, v.nil, !!v.aliasLimited]); signatures.set(v, result); }
-  return result;
+// Compare the members directly. Keeping a sorted JSON signature for every
+// live value duplicates long IDs across callers and propagation rounds.
+function containsKeys<T>(a: ReadonlySet<T> | ReadonlyMap<T, unknown>, b: ReadonlySet<T> | ReadonlyMap<T, unknown>) {
+  if (a === b) return true;
+  if (a.size < b.size) return false;
+  for (const key of b.keys()) if (!a.has(key)) return false;
+  return true;
+}
+function containsCandidates(a: Value, b: Value) {
+  return containsKeys(a.targets, b.targets) && containsKeys(a.objects, b.objects) &&
+    containsKeys(a.params, b.params) && containsKeys(a.numbers, b.numbers);
+}
+// Convergence depends only on candidate membership and uncertainty.
+function sameValue(a: Value, b: Value) {
+  return a === b || (a.unknown === b.unknown && a.nil === b.nil && !!a.aliasLimited === !!b.aliasLimited &&
+    a.targets.size === b.targets.size && a.objects.size === b.objects.size &&
+    a.params.size === b.params.size && a.numbers.size === b.numbers.size && containsCandidates(a, b));
 }
 function covers(a: Value, b: Value) {
-  return (!a.excluded || a.excluded === b.excluded) && (!b.unknown || a.unknown) && (!b.nil || a.nil) && (!b.aliasLimited || a.aliasLimited) &&
-    [...b.targets.keys()].every(key => a.targets.has(key)) && [...b.objects].every(key => a.objects.has(key)) &&
-    [...b.params].every(key => a.params.has(key)) && [...b.numbers].every(key => a.numbers.has(key));
+  return (!a.excluded || a.excluded === b.excluded) && (!b.unknown || a.unknown) && (!b.nil || a.nil) &&
+    (!b.aliasLimited || a.aliasLimited) && containsCandidates(a, b);
 }
 const joined = (a: Value, b: Value): Value => a === b || covers(a, b) ? a : covers(b, a) ? b : union(a, b);
 const clone = (s: State): State => ({ memory: new Map(s.memory), effects: new Map(s.effects), alive: s.alive, incomplete: s.incomplete,
@@ -302,8 +313,10 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   const parameterLayouts = new Map<string, ReturnType<RelationIndex['layout']>[]>();
   const returnStorage = new Map<string, boolean>();
   if (!sparse) for (const [id, list] of byFunction) {
+    // The locals getter may load a page shared by several programs.
+    const locals = list[0].params.length ? list[0].locals : [];
     parameterLayouts.set(id, list[0].params.map(id => {
-      const local = list[0].locals.find(local => local.id === id)!;
+      const local = locals.find(local => local.id === id)!;
       return index.layout({ ...local, kind: 'variable', definition: true, storage: 'local', conditions: [], pointer: false, extent: local.location });
     }));
     const symbol = index.symbol(id), layouts = symbol ? index.layout(symbol) : [];
@@ -449,9 +462,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     return pattern.test(slot);
   }
-  function localSlot(slot: string, ctx: Context) {
-    for (const [root, declaration] of ctx.locals) if (!declaration.persistent && containsRegion(root, slot)) return true;
-    return false;
+  function localSlot(slot: string, locals: Context['locals']) {
+    // Local declarations are keyed by their base ID, before any field or subscript.
+    if (!locals.size) return false;
+    const declaration = locals.get(storageRoot(slot));
+    return !!declaration && !declaration.persistent;
   }
   function rawRead(slot: string, state: State): Value | undefined {
     chargeGraph(1);
@@ -588,17 +603,31 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     return value.objects;
   }
+  // Immutable address sets can be reached through many different fields.
+  // Strip the address marker once; the write order and scope remain per call.
+  const destinations = new WeakMap<ReadonlySet<string>, ReadonlySet<string>>();
+  function physicalObjects(addresses: ReadonlySet<string>) {
+    if (!addresses.size) return addresses;
+    let slots = destinations.get(addresses);
+    if (!slots) {
+      slots = new Set([...addresses].map(physical));
+      destinations.set(addresses, slots);
+    }
+    return slots;
+  }
   function invalidate(roots: Iterable<string>, state: State, ctx: Context, definite = true, shallow = false,
     exportedPaths = new Map<string, boolean>()) {
     const pending: { root: string; definite: boolean; exported: boolean; context?: string }[] = [], affected: typeof pending = [];
     const seen = new Map<string | undefined, Set<string>>([[undefined, new Set()]]);
     const callerPaths = new Map<string, boolean>();
-    function enqueue(root: string, definite: boolean, exported: boolean, context?: string) {
+    function enqueue(root: string, definite: boolean, exported: boolean, context?: string, parent?: string) {
       const paths = exported ? exportedPaths : callerPaths;
       const earlier = paths.get(root);
       // A definite path can strengthen a possible one. Repeated paths of
       // equal strength must not fill the queue on a densely linked graph.
       if (earlier === true || (earlier === false && !definite) || ignoredStorage.has(root)) return;
+      if (parent !== undefined && containsRegion(parent, root)) return;
+      if (!exported) context ??= storageRoot(root);
       paths.set(root, definite);
       pending.push({ root, definite, exported, context });
     }
@@ -616,7 +645,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (visited.size > storageLimit) { state.incomplete = true; notice(`Callback region limit: ${storageLimit} reachable objects; targets may be incomplete`, undefined, false,
         () => storageDetail('reachable-regions', affected.filter(item => item.context === context).map(item => item.root), root, visited!.size - 1)); break; }
       affected.push(pending[n]);
-      const aliases = shallow || root.startsWith('$arg:') ? objects({ ...blank(), objects: new Set([root]) }) : undefined;
+      const aliases = shallow || root.startsWith('$arg:') ? objects(root) : undefined;
       if (aliases?.aliasLimited) notice(aliasWorkLimit);
       if (!shallow) {
         const local = reachableFields(state.memory, root), shared = heapPointerFields(root, state, local);
@@ -625,23 +654,21 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           if (expired()) { state.incomplete = true; return; }
           const links = pointees(key, state);
           chargeGraph(links.size);
-          for (const reference of links) {
-            const object = physical(reference);
-            if (object !== key && !containsRegion(root, object)) enqueue(object, pathDefinite, exported, context);
-          }
+          for (const object of physicalObjects(links))
+            if (object !== key) enqueue(object, pathDefinite, exported, context, root);
         }
       }
       if (aliases) {
-        const actuals = new Set([...aliases.objects].map(shallow ? byteDestination : physical));
+        const actuals = shallow ? new Set([...aliases.objects].map(byteDestination)) : physicalObjects(aliases.objects);
         const actualDefinite = pathDefinite && !aliases.aliasLimited && actuals.size === 1;
         // Actual supplies help analyze this function without exporting changes to other callers' objects.
         for (const path of actuals) if (path !== root)
-          enqueue(path, actualDefinite, false, context ?? storageRoot(path));
+          enqueue(path, actualDefinite, false, context);
       }
     }
     for (const { root, definite: pathDefinite, exported, context } of affected) {
       markRegion(root, state, pathDefinite, exported, shallow, context);
-      if (exported && !root.startsWith('$arg:') && !localSlot(root, ctx) && !heapRegions.has(root)) {
+      if (exported && !root.startsWith('$arg:') && !localSlot(root, ctx.locals) && !heapRegions.has(root)) {
         heapRegions.add(root); registerRegion(heapRegions, root); changed = true;
       }
     }
@@ -661,7 +688,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   function put(target: Map<string, Value>, key: string, value: Value) {
     const old = target.get(key); if (old && covers(old, value)) return;
     const next = old ? union(old, value) : value;
-    if (!old || signature(old) !== signature(next)) changed = true;
+    if (!old || !sameValue(old, next)) changed = true;
     if (target === heap && !old?.objects.size && next.objects.size && key.includes('['))
       arrayAddresses.add(arrayFamily(key));
     if (target === heap && heapShapes.size && (!old || (!old.objects.size && next.objects.size))) {
@@ -701,11 +728,19 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if (!result.targets.size && seen.size) result = union(result, unknown('No concrete indexed callback target'));
     materialized.set(value, { revision: parameterRevision, value: result, supplies }); return result;
   }
+  // Parameter paths are immutable within this analysis. Caller supplies are not.
+  const formals = new Map<string, { fn: string; index: number; token: string; suffix: string }>();
   function formal(object: string) {
     if (!object.startsWith('$arg:')) return;
+    const cached = formals.get(object);
+    if (cached) return cached;
     const match = /^\$arg:(.*:param:\d+)(.*)$/.exec(object);
     const info = match && parameterInfo.get(match[1]);
-    return match && info ? { ...info, token: match[1], suffix: match[2] } : undefined;
+    if (!match || !info) return;
+    const part = { ...info, token: match[1], suffix: match[2] };
+    if (formals.size >= 4096) formals.clear();
+    formals.set(object, part);
+    return part;
   }
   function instantiate(value: Value, fn: string, args: Value[]): Value {
     if (!value.params.size && !value.objects.size) return union(value);
@@ -731,13 +766,22 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if (arg?.aliasLimited) notice(aliasWorkLimit);
     return { keys: [...(arg?.objects ?? [])].map(actual => physical(composeObject(actual, part.suffix))), aliasLimited: !!arg?.aliasLimited };
   }
-  function objects(value: Value): ObjectAliases {
+  // Only within one function pass: dependencies are already recorded here.
+  // A new argument supply, another caller or another round must start fresh.
+  const aliasesByInput = new Map<Value | string, { result: ObjectAliases; work: number[] }>();
+  function objects(value: Value | string): ObjectAliases {
+    const previous = aliasesByInput.get(value);
+    if (previous) {
+      for (const units of previous.work) chargeGraph(units);
+      return previous.result;
+    }
+    const work: number[] = [];
     const active = new Set<string>();
-    const resolved = new Map<Value, Set<string>>();
+    const resolved = new Map<Value, ReadonlySet<string>>();
     let context: Evidence | undefined;
     let remaining = 4096, truncated = 0;
     let aliasLimited = false, hitLimit = false;
-    function resolve(input: Value): Set<string> {
+    function resolve(input: Value): ReadonlySet<string> {
       const cached = resolved.get(input);
       if (cached) return cached;
       const before = truncated;
@@ -746,6 +790,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       context ??= material.evidence.find(frame => frame.reason === contextReason);
       aliasLimited ||= material.aliasLimited === true;
       chargeGraph(material.objects.size);
+      if (material.objects.size && work.length <= 64) work.push(material.objects.size);
       for (const object of material.objects) {
         const part = formal(object), arg = part && summaries.get(part.fn)?.params[part.index];
         if (part) depend(part.token);
@@ -764,14 +809,18 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         }
         if (output.size >= 64) { truncated++; break; }
       }
-      const result = new Set(coalesceObjects(output));
+      const result = coalesceObjects(output);
       // An expansion clipped by an active cycle or a limit can depend on the current path.
       if (truncated === before) resolved.set(input, result);
       return result;
     }
-    const aliases = resolve(value);
+    const aliases = resolve(typeof value === 'string' ? { ...empty, objects: new Set([value]) } : value);
     if (hitLimit) notice(aliasWorkLimit, undefined, true);
-    return { objects: aliases, aliasLimited: aliasLimited || hitLimit, context };
+    const result = { objects: aliases, aliasLimited: aliasLimited || hitLimit, context };
+    // Replay graph charges in order, including a limit crossed halfway through.
+    if (graphScope && !truncated && work.length > 1 && work.length <= 64 && aliasesByInput.size < 128)
+      aliasesByInput.set(value, { result, work });
+    return result;
   }
   const names = new WeakMap<Expr, SymbolRecord[]>(), types = new WeakMap<Expr, SymbolRecord | undefined>();
   function globalSymbols(expr: Extract<Expr, { kind: 'name' }>) {
@@ -846,7 +895,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const weak = slot.includes('[*]') || !definite;
     memorySet(state.memory, slot, weak ? union(read(slot, state), value) : value);
     recordWrite(state, slot, !weak);
-    if (!localSlot(slot, ctx)) {
+    if (!localSlot(slot, ctx.locals)) {
       // Global initializer effects are never consumed as a function summary.
       if (ctx.program.id !== 'global' && summarize) {
         if (state.effects.has(slot) || state.effects.size < storageLimit) state.effects.set(slot, !weak);
@@ -1257,7 +1306,8 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const reason = inferredContext ? contextReason : 'Argument ' + (n + 1) + ' to ' + (index.symbol(fn)?.name ?? 'function');
     const value = evidence(inferredContext ? union(unknown(contextReason), arg) : arg, { location, reason }), old = target.params[n];
     target.params[n] = old ? joined(old, value) : value;
-    if (!old || signature(old) !== signature(target.params[n])) {
+    if (target.params[n] !== old) aliasesByInput.clear();
+    if (!old || !sameValue(old, target.params[n])) {
       changed = true; supplyVersions.set(fn + ':param:' + n, ++parameterRevision);
     }
   }
@@ -1590,11 +1640,13 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           }
         }
       }
-      const definiteRegions = new Set([...regions].filter(([, change]) => change.definite && change.count === resolved.targets.size).map(([root]) => root));
-      for (const shallow of [false, true]) {
-        const matching = [...regions.keys()].filter(root => regions.get(root)!.shallow === shallow);
-        invalidate(matching.filter(root => !definiteRegions.has(root)), state, ctx, false, shallow);
-        invalidate(matching.filter(root => definiteRegions.has(root)), state, ctx, true, shallow);
+      // Keep possible writes before definite ones, and skip empty traversals.
+      if (regions.size) for (const shallow of [false, true]) {
+        const possible: string[] = [], definite: string[] = [];
+        for (const [root, change] of regions) if (change.shallow === shallow)
+          (change.definite && change.count === resolved.targets.size ? definite : possible).push(root);
+        if (possible.length) invalidate(possible, state, ctx, false, shallow);
+        if (definite.length) invalidate(definite, state, ctx, true, shallow);
       }
       // Opaque calls retain their transitive pointee invalidation.
       if (opaque) {
@@ -1659,7 +1711,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         for (let n = 0; n < 4; n++) {
           const before = clone(combined); evaluate(statement.condition, before, ctx);
           const after = execute(statement.body, before, ctx), next = joinStates(state, after);
-          stable = [...next.memory].every(([key, value]) => combined.memory.has(key) && signature(value) === signature(combined.memory.get(key)!));
+          stable = [...next.memory].every(([key, value]) => combined.memory.has(key) && sameValue(value, combined.memory.get(key)!));
           combined = next; if (stable) break;
         }
         if (!stable) notice('Callback loop propagation limit: 4 passes; targets may be incomplete');
@@ -1704,7 +1756,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   } else propagateOrdered();
   function propagateOrdered() {
   const globalProgram: FlowProgram = { id: 'global', locals: [], params: [], body: [] };
-  const persistent = new Map(programs.flatMap(program => program.locals.filter(local => local.persistent).map(local => [local.id, local] as const)));
+  const persistent = new Map(programs.flatMap(program => persistentLocals(program).map(local => [local.id, local] as const)));
   const globalContext: Context = { program: globalProgram, locals: persistent, exits: [], returned: blank() };
   progress(true);
   for (const program of programs) {
@@ -1768,9 +1820,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (invalidation) { cost.invalidations ??= {}; cost.invalidations[invalidation] = (cost.invalidations[invalidation] ?? 0) + 1; }
       const beforeParams = [...target.params];
       dependencies = { heap: new Map(), functions: new Map(), shapes: new Map(), regions: new Map(), observations: new Set(), arguments: new Set() };
-      for (const program of list) {
+      // Paged locals must not be decoded again for each exported region.
+      const locals = list.map(program => new Map(program.locals.map(local => [local.id, local])));
+      for (const [variant, program] of list.entries()) {
         if (expired()) break;
-        const ctx: Context = { program, locals: new Map(program.locals.map(local => [local.id, local])), exits: [], returned: blank() };
+        const ctx: Context = { program, locals: locals[variant], exits: [], returned: blank() };
         const state: State = { memory: new Map(), effects: new Map(), alive: true };
         program.params.forEach((local, n) => {
           const layouts = parameterLayouts.get(id)?.[n] ?? [];
@@ -1803,13 +1857,13 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           // The existing omitted-write pass marks the affected storage.
           exits.length = 0;
           break;
-        } finally { graphScope = undefined; }
+        } finally { graphScope = undefined; aliasesByInput.clear(); }
         exits.push(...ctx.exits); returned = union(returned, ctx.returned, ...(program.incomplete??[]).map(unknown));
       }
       const exhausted = options.workBudget?.exhausted(id);
       if (exhausted) { returned = union(returned, unknown('Callback function work limit reached')); notice('Callback function work limit reached', undefined, true); }
       const nextReturns = joined(target.returns, returned);
-      if (signature(nextReturns) !== signature(target.returns)) { changed = true; target.version++; }
+      if (!sameValue(nextReturns, target.returns)) { changed = true; target.version++; }
       target.returns = nextReturns;
       const all = exits.length ? exits.slice(1).reduce((a, b) => joinStates(a, b), exits[0]) : undefined;
       if (all?.incomplete && !target.incomplete) { target.incomplete = true; target.version++; changed = true; }
@@ -1828,12 +1882,12 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         }
       }
       for (const [root, exported] of all?.omittedRegions ?? []) {
-        if (exported && !list.some(program => localSlot(root, { program, locals: new Map(program.locals.map(local => [local.id, local])), exits: [], returned: blank() })))
+        if (exported && !locals.some(table => localSlot(root, table)))
           omitSummaryRegion(root);
       }
       for (const [root, change] of all?.regions ?? []) {
         if (!change.exported) continue;
-        if (list.some(program => localSlot(root, { program, locals: new Map(program.locals.map(local => [local.id, local])), exits: [], returned: blank() }))) continue;
+        if (locals.some(table => localSlot(root, table))) continue;
         const previous = target.regions.get(root), shallow = change.shallow === true && previous?.shallow !== false;
         if (previous?.definite !== change.definite || previous?.shallow !== shallow) {
           if (!target.regions.has(root) && target.regions.size >= storageLimit) {
@@ -1854,7 +1908,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           notice(`Callback mutation limit: ${storageLimit} slots per function; targets may be incomplete`, storageLimit, false, () => storageDetail('function-effects', target.effects.keys(), key, target.effects.size)); continue;
         }
         const old = target.effects.get(key), finalValue = read(key, all!), value = old ? joined(old.value, finalValue) : finalValue;
-        if (!old || signature(old.value) !== signature(value) || old.definite !== definite) { changed = true; target.version++; }
+        if (!old || !sameValue(old.value, value) || old.definite !== definite) { changed = true; target.version++; }
         target.effects.set(key, { value, definite });
       }
       completed.set(id, { dependencies: snapshot(dependencies, exhausted), params: beforeParams, observations: new Map([...dependencies.observations].map(key => [key, observations.get(key)!])),

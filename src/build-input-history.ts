@@ -1,12 +1,14 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { explicitLink, matchCompilers, sameCompilerOptions, type Compilation } from './observed-compiler';
+import { explicitLink, matchCompilers, readCompilerLines, sameCompilerOptions, type Compilation } from './observed-compiler';
+import { preprocessBuild, type PreprocessJob } from './automatic-preprocessing';
 import { linkedObjects } from './build-archive';
 import { scanBuildInputs, type InputWindow, type ObservedInputs } from './build-input-discovery';
 
 export type BuildRequest = InputWindow & {
-  event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[];
+  event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[]; preprocessorPath?:string;
 };
 type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]; compilation?:Compilation[]};
 type Snapshot = Summary & {
@@ -15,6 +17,8 @@ type Snapshot = Summary & {
 type History = { active:string; records:Snapshot[]; commands:Record<string,string> };
 type Target = { file:string; objects:Set<string>; basis:Snapshot['basis']; missing?:boolean; libraries?:Set<string> };
 export type BuildObservation = Summary & {
+  commandAudit?:ReturnType<typeof auditCommands>;
+  conditionInputs?:[string,string][];
   decision:'captured'|'retained'|'reused'|'restored'|'candidate'; target?:string;
   basis?:Snapshot['basis']; saved?:number; reason:string; changedSince?:string[]; rebuilt?:string[]; builtInputs?:[string,string][]; optionsChanged?:string[]; unverified?:string[];
 };
@@ -83,7 +87,7 @@ function view(record:Snapshot|undefined, decision:BuildObservation['decision'],r
 
 // These hashes describe disk contents at observation time. They cannot prove
 // which bytes the compiler saw or whether a change affected the final program.
-function fingerprints(root:string, names:string[], local:ReadonlySet<string>) {
+function fingerprints(root:string, names:string[], local:ReadonlySet<string>, textHashes:[string,string][]) {
   let bytes = 0;
   const hashes:string[] = [];
   for (const name of names) {
@@ -92,7 +96,12 @@ function fingerprints(root:string, names:string[], local:ReadonlySet<string>) {
     try {
       const size=statSync(file).size;
       if (size>maxBytes || (bytes+=size)>64*1024*1024) return;
-      hashes.push(digest(readFileSync(file)));
+      const data=readFileSync(file);
+      const hash=digest(data);
+      hashes.push(hash);
+      // The index uses decoded editor text, while disk drift compares raw bytes.
+      const plain=isUtf8(data) && !(data[0]===0xef && data[1]===0xbb && data[2]===0xbf);
+      textHashes.push([name,plain ? hash : digest(data.toString('utf8').replace(/^\uFEFF/,''))]);
     } catch { return; }
   }
   return hashes;
@@ -105,8 +114,34 @@ function objectStamp(name:string,artifacts:Map<string,number>) {
   return stat.size<=maxBytes ? stat.mtimeMs+'-'+digest(readFileSync(name)) : '';
 }
 
-export function observeBuild(request:BuildRequest):BuildObservation {
+// Start from the local dependency pairs, not the command stream. One source
+// can produce multiple objects, including members of a linked archive.
+function auditCommands(expected:Pick<Compilation,'source'|'object'>[], rows:Compilation[],
+    fresh?: (object:string)=>boolean) {
+  if (!expected.length) return;
+  const byObject=new Map(rows.map(row=>[row.object,row]));
+  const missing:{source:string;object:string;fresh:boolean}[]=[];
+  let rebuilt=0,freshMatched=0;
+  for (const {source,object} of expected) {
+    const row=byObject.get(object), built=fresh?.(object)??false;
+    if (built) rebuilt++;
+    if (!row?.stamp || row.source!==source || !row.argv?.length) missing.push({source,object,fresh:built});
+    else if (built) freshMatched++;
+  }
+  return {expected:expected.length,matched:expected.length-missing.length,fresh:rebuilt,freshMatched,missing};
+}
+
+export function observeBuild(request:BuildRequest & {preprocessorPath?:undefined}):BuildObservation;
+export function observeBuild(request:BuildRequest):BuildObservation|Promise<BuildObservation>;
+export function observeBuild(request:BuildRequest):BuildObservation|Promise<BuildObservation> {
   const history = load(request.cache);
+  if (!request.preprocessorPath) for (const record of history.records) {
+    for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.macroConditions) {
+      delete row.macroConditions;
+      delete row.emitted;
+      delete row.lineOrigin;
+    }
+  }
   const find = (name:string) => history.records.find(r=>r.target===name);
   const last = find(history.active);
   const retain = (reason:string) => view(last,'retained',reason);
@@ -124,7 +159,7 @@ export function observeBuild(request:BuildRequest):BuildObservation {
     nonC=other;
     local=files;
     if (request.event==='files') return;
-    const changed = [...artifacts].filter(([,mtime])=>request.event==='success' && fresh(mtime)).map(([f])=>f);
+    const changed = [...artifacts].filter(([name,mtime])=>request.event==='success' && fresh(mtime) && !/\.i$/i.test(name)).map(([f])=>f);
     const outputs = new Set(changed.filter(f=>/\.(?:elf|axf|out)$/i.test(f)));
     const options:Target[] = [];
     for (const file of changed.filter(f=>/\.map$/i.test(f))) {
@@ -183,6 +218,9 @@ export function observeBuild(request:BuildRequest):BuildObservation {
     }
   }
   if (request.event==='files') return {...summary, decision:'candidate',reason:'Exit status unknown'};
+  const textHashes:[string,string][]=[];
+  const verifiedInputs=(rows:Compilation[]|undefined,clean:boolean) =>
+    clean && rows?.some(row=>row.emitted || row.macroConditions) ? textHashes : undefined;
   if (reuse) {
     const inputs=[...reuse.files,...reuse.libraryFiles ?? []];
     if (inputs.some(name=>!local.has(path.join(root,name)))) return retain('Saved input missing or no longer local');
@@ -191,7 +229,7 @@ export function observeBuild(request:BuildRequest):BuildObservation {
       history.active=reuse.target;
       save(request.cache,history);
     }
-    const hashes = fingerprints(root,inputs,local);
+    const hashes = fingerprints(root,inputs,local,textHashes);
     const mixed = new Set(reuse.compilation?.flatMap(row=>row.inputOverrides?.map(([name])=>name)??[]));
     const changedSince = hashes && reuse.hashes
       ? inputs.filter((name,i)=>mixed.has(name) || hashes[i]!==reuse!.hashes![i]) : undefined;
@@ -205,13 +243,17 @@ export function observeBuild(request:BuildRequest):BuildObservation {
       unverified.push(row.source);
       return {source:row.source,object:row.object,stamp:''};
     });
-    return {...info,compilation,changedSince,unverified,rebuilt:[]};
+    const conditionInputs=verifiedInputs(compilation,changedSince?.length===0 && !unverified.length);
+    // The saved table includes a row even for an unmatched dependency pair.
+    const commandAudit=reuse.basis!=='inferred' && reuse.compilation && compilation ? auditCommands(reuse.compilation,compilation) : undefined;
+    return {...info,compilation,changedSince,unverified,rebuilt:[],conditionInputs,commandAudit};
   }
   if (!selected) return last ? retain(reason) : {...summary,decision:'candidate',reason};
   const target=relative(selected.file), previous=find(target);
-  const missing = previous?.objects.some(name=>selected!.objects.has(path.join(root,name)) && !matched.includes(name));
-  // A previous list can detect a disappearing .d, but the first link needs an independent check too.
   const found=new Set(matched), sources=new Set([...local].filter(f=>f.endsWith('.c')).map(f=>path.parse(f).name));
+  // A disappearing .d must not shrink the denominator, including local archive members.
+  const missing = previous?.objects.some(name=>!found.has(name) &&
+    (selected!.objects.has(path.join(root,name)) || selected!.libraries?.has(path.join(root,name))));
   const incomplete=[...selected.objects].some(object=>{
     if (found.has(relative(object))) return false;
     const stem=path.parse(object).name;
@@ -222,7 +264,9 @@ export function observeBuild(request:BuildRequest):BuildObservation {
     return {...summary,decision:'candidate',reason:'Incomplete dependency evidence'};
   }
   const inputs=[...summary.files,...summary.libraryFiles??[]];
-  const hashes=fingerprints(root,inputs,local);
+  const hashes=fingerprints(root,inputs,local,textHashes);
+  const lines=readCompilerLines(inventory,request.since);
+  const jobs:PreprocessJob[]=[];
   const current=new Map(inputs.map((n,i)=>[n,hashes?.[i]]));
   const prior=new Map([...previous?.files??[],...previous?.libraryFiles??[]].map((n,i)=>[n,previous?.hashes?.[i]]));
   const byObject=new Map(previous?.compilation?.map(c=>[c.object,c]));
@@ -261,10 +305,18 @@ export function observeBuild(request:BuildRequest):BuildObservation {
     const cwd=relative(command.cwd!);
     const agrees=old?.argv && old.source===u.source && old.cwd===cwd && sameCompilerOptions(old.argv,command.argv);
     // Old metadata cannot override a later, different live compile.
-    if (previous && old && command.time!==undefined && command.time<=previous.saved && !agrees) return row;
+    if (previous && old && command.time!==undefined && command.time<=previous.saved && !agrees) {
+      // A newly recorded Ninja object can confirm its own direct rule after
+      // a missing command. A database or an unrelated log cannot do this.
+      if (old.argv || !built || old.source!==u.source || command.origin!=='ninja' || u.ninjaCwd!==command.cwd) return row;
+    }
     row.cwd=cwd;
     row.argv=command.argv;
     row.origin=command.origin;
+    if (built && hashes) row.emitted=lines(file,command.argv,t=>deps.every(name=>!newer(name,t)));
+    if (request.preprocessorPath && built && hashes && !row.emitted && deps.every(name=>!pending.has(name))) {
+      jobs.push({row,inputs:deps,mounted:u.mountedSource,time:inventory.get(file)!});
+    }
     if (old?.argv && !agrees) optionsChanged.push(u.source);
     return row;
   });
@@ -274,14 +326,24 @@ export function observeBuild(request:BuildRequest):BuildObservation {
   history.records=[record,...history.records.filter(r=>r.target!==target)].slice(0,32);
   if (request.command) history.commands[request.command]=target;
   for (const [key,file] of Object.entries(history.commands)) if (!find(file)) delete history.commands[key];
-  save(request.cache,history);
-  reason=record.basis==='link'?'Observed link command and compiler dependencies':
-    record.basis==='map' ? 'Linker MAP and compiler dependencies' : 'Inferred from observed objects without a linker MAP';
-  if (!hashes) reason+=' · disk comparison unavailable';
-  const builtInputs:[string,string][]=[];
-  for (const name of compiled) {
-    const hash=current.get(name);
-    if(hash && !pending.has(name)) builtInputs.push([name,hash]);
+  const publish=():BuildObservation=>{
+    save(request.cache,history);
+    reason=record.basis==='link'?'Observed link command and compiler dependencies':
+      record.basis==='map' ? 'Linker MAP and compiler dependencies' : 'Inferred from observed objects without a linker MAP';
+    if (!hashes) reason+=' · disk comparison unavailable';
+    const builtInputs:[string,string][]=[];
+    for (const name of compiled) {
+      const hash=current.get(name);
+      if(hash && !pending.has(name)) builtInputs.push([name,hash]);
+    }
+    const conditionInputs=verifiedInputs(record.compilation,!!hashes && !pending.size && !unverified.length);
+    const commandAudit=record.basis==='inferred' || !record.compilation ? undefined :
+      auditCommands(units,record.compilation,object=>fresh(inventory.get(path.join(root,object))!));
+    return {...view(record,'captured',reason),rebuilt,builtInputs,optionsChanged,unverified,conditionInputs,commandAudit,
+      changedSince:hashes?[...pending]:undefined};
+  };
+  if (request.preprocessorPath && selected.basis!=='inferred' && jobs.length && !pending.size && !unverified.length) {
+    return preprocessBuild(root,request.preprocessorPath,jobs).then(publish);
   }
-  return {...view(record,'captured',reason),rebuilt,builtInputs,optionsChanged,unverified,changedSince:hashes?[...pending]:undefined};
+  return publish();
 }
