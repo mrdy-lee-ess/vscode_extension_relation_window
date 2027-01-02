@@ -1182,27 +1182,36 @@ test('relocation does not evict basic macro bindings when deriving the build ind
   assert.equal(parser.bindBasic([raw])[0] === bound, true);
 });
 
-test('relocation preserves the exact registration expression after a whitespace edit', async () => {
+test('relocation in the basic index preserves callback registration text and offsets', () => {
   const s = 'struct Ops {void (*call)(void);};\nvoid one(void){} void install(struct Ops *p){p->call=one;}';
   const cache = new IncrementalAnalysis();
-  for (const text of [s,s.replace('p->call','p -> call')]) {
+  const run = (text: string) => {
     const raw = [parser.analyze('file:///p/test.c',text)], bound = parser.bindBasic(raw);
-    assert.deepEqual(cache.derive(raw, dirty => parser.basicBound(dirty.map(f => bound[raw.indexOf(f)])),'basic',bound), parser.basic(raw));
-  }
+    const visited: string[] = [];
+    const output = cache.derive(raw, dirty => {
+      visited.push(...dirty.map(file => file.uri));
+      return parser.basicBound(dirty.map(f => bound[raw.indexOf(f)]));
+    }, 'basic', bound);
+    assert.deepEqual(output, parser.basic(raw));
+    return visited;
+  };
+  run(s);
+  assert.deepEqual(run('// note\n' + s), []);
+  assert.deepEqual(run(s), []);
+  assert.deepEqual(run(s.replace('p->call', 'p -> call')), ['file:///p/test.c']);
 });
 
 test('relocation preserves macro-relative argument keys for both local and external targets', async () => {
   const run = await movingDispatch();
-  const edited = await run('a.c', s => '// heading\n' + s);
-  assert.ok(!edited.has('b.c'));
-  await run('a.c', s => s.slice('// heading\n'.length));
+  assert.equal((await run('a.c', s => '// heading\n' + s)).size, 0);
+  assert.equal((await run('a.c', s => s.slice('// heading\n'.length))).size, 0);
 });
 
 test('relocation detects changed line numbers even when every byte offset stays the same', async () => {
   const run = await movingDispatch();
   await run('a.c', s => s.replace('void exported', '  void exported'));
   const moved = await run('a.c', s => s.replace('  void exported', '\n void exported'));
-  assert.ok(!moved.has('b.c'));
+  assert.deepEqual([...moved], []);
 });
 
 test('relocation preserves unrelated per-function limits but retries project-wide limits', async () => {
@@ -1211,6 +1220,44 @@ test('relocation preserves unrelated per-function limits but retries project-wid
     const visited = await run('a.c', s => s.replace('=one;', '=longer;'));
     assert.equal(visited.has('b.c'), scope === 'project');
   }
+});
+
+test('relocation of a single function preserves cross-unit evidence without deriving callbacks', async () => {
+  const run = await movingDispatch();
+  const moved = await run('a.c', s => s.replace('void exported', '/* API */\n\nvoid exported'));
+  assert.deepEqual([...moved], []);
+  const edited = await run('a.c', s => s.replace('pass(exported);', 'pass(longer);'));
+  assert.ok(edited.has('b.c'));
+});
+
+test('relocation of a shared macro definition updates all call sites without deriving callbacks', async () => {
+  const run = await movingDispatch();
+  const moved = await run('hooks.h', s => '// shared\n' + s);
+  assert.deepEqual([...moved], []);
+  const edited = await run('hooks.h', s => s.replace('HOOK one', 'HOOK longer'), 'longer');
+  assert.ok(edited.has('c.c'));
+});
+
+test('relocation separates adjacent definitions without moving the end of the first one', async () => {
+  const run = await movingDispatch();
+  await run('a.c', s => s.replace('}\nvoid exported', '}void exported'));
+  const moved = await run('a.c', s => s.replace('}void exported', '}\n\nvoid exported'));
+  assert.deepEqual([...moved], []);
+});
+
+test('relocation moves unresolved include diagnostics without changing callback targets', async () => {
+  const run = await movingDispatch();
+  await run('a.c', s => '#include "absent.h"\n' + s);
+  const moved = await run('a.c', s => '// heading\n' + s);
+  assert.deepEqual([...moved], []);
+  assert.ok((await run('a.c', s => s.replace('absent.h', 'other.h'))).has('a.c'));
+});
+
+test('relocation keeps syntax warnings on the affected lines after a leading comment', async () => {
+  const run = await movingDispatch();
+  await run('a.c', s => s + '\nint broken = ;\n');
+  const moved = await run('a.c', s => '/* note */\n\n' + s);
+  assert.deepEqual([...moved], []);
 });
 
 test('small edits to an observed header do not displace a later header at the automatic cutoff', async () => {

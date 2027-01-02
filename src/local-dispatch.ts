@@ -35,7 +35,7 @@ function changedOwners(before: FileAnalysis, after: FileAnalysis, move: <T>(valu
       before.context?.configurationFingerprint !== after.context?.configurationFingerprint ||
       !same(before.includes, after.includes) || !same(before.systemIncludes, after.systemIncludes) ||
       !same(move(before.symbols), after.symbols) ||
-      !same(before.issues, after.issues) || !same(before.analysisPolicy, after.analysisPolicy) ||
+      !same(move(before.issues), after.issues) || !same(before.analysisPolicy, after.analysisPolicy) ||
       !same(move(before.enumValues), after.enumValues) || !same(move(before.argumentPrograms), after.argumentPrograms) ||
       !same(move(before.initializers), after.initializers) || !same(move(before.inactive), after.inactive) ||
       !same(move(before.context?.prepared.resolvedIncludes), after.context?.prepared.resolvedIncludes)) return;
@@ -91,10 +91,13 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
         !expanded[i].preprocessor?.some(event => event.kind === 'define') ||
         expanded[i].functions?.length || expanded[i].initializers?.length)) return;
   }
-  const fresh = derive([...updates.keys()].map(i => files[i]));
+  // The new parse supplies current declarations and context. The old project
+  // evidence is complete, including targets only discoverable in other units.
+  const reuse = relocation.onlyPositions && [...updates.values()].every(owners => !owners.size);
+  const fresh = reuse ? undefined : derive([...updates.keys()].map(i => files[i]));
   let n = 0;
   for (const [i, owners] of updates) {
-    const old = results[i], next = fresh[n++];
+    const old = results[i], next = fresh ? fresh[n++] : expanded[i];
     if (fileKey(next) !== fileKey(old)) return;
     const move = relocation.forFile(next);
     const affected = new Set(next.symbols.filter(symbol => owners.has(symbol.id)).map(symbol => symbol.name));
@@ -104,6 +107,15 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
       if (file.callbackDiagnostics?.some(d => !d.symbol || affected.has(d.symbol) ||
           ['memory', 'cancelled', 'time'].includes(d.kind))) return;
       if (file.issues.some(issue => /memory budget|cancelled|shared storage/i.test(issue))) return;
+    }
+    if (reuse) {
+      const patch: Partial<FileAnalysis> = { references: move(old.references), issues: move(old.issues) };
+      if ('projectScoped' in old) patch.projectScoped = old.projectScoped;
+      if ('callbackDiagnostics' in old) patch.callbackDiagnostics = move(old.callbackDiagnostics);
+      if ('callbackRegistrations' in old) patch.callbackRegistrations = move(old.callbackRegistrations);
+      if ('functionArguments' in old) patch.functionArguments = move(old.functionArguments);
+      output[i] = reviseAnalysis(next, patch);
+      continue;
     }
     const inside = (r: ReferenceRecord) => owners.has(r.functionId ?? r.ownerId ?? '');
     if (owners.size && [old, next].some(file => file.references.some(r =>
@@ -119,7 +131,7 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
       }
       return kept.concat(changed);
     };
-    const patch: Partial<FileAnalysis> = { references: merge(old.references, next.references), issues: old.issues };
+    const patch: Partial<FileAnalysis> = { references: merge(old.references, next.references), issues: move(old.issues) };
     if (old.callbackDiagnostics || next.callbackDiagnostics) patch.callbackDiagnostics = move(old.callbackDiagnostics);
     for (const key of ['callbackRegistrations', 'functionArguments'] as const) {
       if (old[key] || next[key]) patch[key] = merge(old[key] ?? [], next[key] ?? []);
@@ -141,6 +153,8 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
       }
       if (copy) patch[key] = copy;
     }
+    const issues = move(file.issues);
+    if (issues !== file.issues) patch.issues = issues;
     const diagnostics = file.callbackDiagnostics;
     if (diagnostics) {
       const updated = move(diagnostics);

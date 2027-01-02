@@ -7,6 +7,8 @@ function align(before: string, after: string, uri: string) {
   const locate = locationIn(after, uri);
   const left = tokenizeC(before, locationIn(before, uri), true), right = tokenizeC(after, locate, true);
   if (left.length !== right.length) return;
+  const lines = new Map<number, number>();
+  const splitEnds = new Map<number, number>();
   const shifts: { at: number; delta: number }[] = [];
   const mark = (from: number, to: number) => {
     if (to - from !== (shifts.at(-1)?.delta ?? 0)) shifts.push({ at: from, delta: to - from });
@@ -15,11 +17,23 @@ function align(before: string, after: string, uri: string) {
   for (const [i, a] of left.entries()) {
     const b = right[i];
     if (a.directive !== b.directive) return;
+    if (a.text === b.text && a.location.end - a.location.start !== b.location.end - b.location.start) return;
     if (a.text !== b.text) {
       const numericOption = a.directive && /^\d+[uUlL]*$/.test(a.text) && /^\d+[uUlL]*$/.test(b.text);
       if (!numericOption && (!identifier.test(a.text) || !identifier.test(b.text))) return;
       renamed = true;
     }
+    if (i) {
+      const prev = left[i - 1], oldEnd = prev.location.end, newEnd = right[i - 1].location.end;
+      // Registrations retain expression spelling. Only accept changes in
+      // spacing between statements, definitions and directive lines.
+      const boundary = prev.directive ? !a.directive || a.text === '#' : prev.text === '}' || prev.text === ';';
+      if (!boundary && before.slice(oldEnd, a.location.start) !== after.slice(newEnd, b.location.start)) return;
+      // Splitting "}void" gives the same old offset two different destinations.
+      if (oldEnd === a.location.start && newEnd !== b.location.start) splitEnds.set(oldEnd, newEnd);
+    }
+    if (a.location.line !== b.location.line)
+      lines.set(a.location.line + 1, b.location.line + 1);
     newLines ||= a.location.line !== b.location.line || a.location.column !== b.location.column;
     mark(a.location.start, b.location.start);
     mark(a.location.end, b.location.end);
@@ -32,7 +46,8 @@ function align(before: string, after: string, uri: string) {
     }
     return pos + (lo ? shifts[lo - 1].delta : 0);
   }
-  return { offset, locate, renamed, moved: shifts.length > 0 || newLines };
+  const end = (pos: number) => splitEnds.get(pos) ?? offset(pos);
+  return { offset, end, locate, lines, renamed, moved: shifts.length > 0 || newLines };
 }
 
 type Alignment = NonNullable<ReturnType<typeof align>>;
@@ -62,7 +77,7 @@ export function sourceRelocation(previous: FileAnalysis[], current: FileAnalysis
   function identity(id: string, local?: Alignment) {
     const argument = id.indexOf(':argument:');
     if (local && !id.includes(':variant:') && !(argument >= 0 && expandedCalls.has(id.slice(0, argument)))) {
-      id = id.replace(/:call:(\d+):(\d+)/, (_, a, b) => ':call:' + local.offset(+a) + ':' + local.offset(+b))
+      id = id.replace(/:call:(\d+):(\d+)/, (_, a, b) => ':call:' + local.offset(+a) + ':' + local.end(+b))
         .replace(/:local:(\d+):/, (_, a) => ':local:' + local.offset(+a) + ':');
     }
     if (local) id = id.replace(/:static:(\d+):/, (_, a) => ':static:' + local.offset(+a) + ':');
@@ -72,7 +87,17 @@ export function sourceRelocation(previous: FileAnalysis[], current: FileAnalysis
     });
   }
   function move<T>(value: T, local?: Alignment, field = ''): T {
-    if (typeof value === 'string' && identityFields.has(field)) return identity(value, local) as T;
+    if (typeof value === 'string') {
+      if (identityFields.has(field)) return identity(value, local) as T;
+      if (local && value.startsWith('Line '))
+        return value.replace(/^Line (\d+): /, (_, line) => 'Line ' + (local.lines.get(+line) ?? line) + ': ') as T;
+      // The preprocessor copies include notices into the whole translation
+      // unit and, for a single notice, into individual call reasons.
+      if (value.startsWith('Build preprocessing: Header not resolved at '))
+        return value.replace(/^(Build preprocessing: Header not resolved at )(.+?):(\d+): /,
+          (_, prefix, uri, line) => prefix + uri + ':' + (maps.get(uri)?.lines.get(+line) ?? line) + ': ') as T;
+      return value;
+    }
     if (!value || typeof value !== 'object') return value;
     if (Array.isArray(value)) {
       let copy;
@@ -86,13 +111,13 @@ export function sourceRelocation(previous: FileAnalysis[], current: FileAnalysis
     if (typeof entry.start === 'number' && typeof entry.uri === 'string' && typeof entry.end === 'number') {
       const loc = value as unknown as Location, map = maps.get(locationKey(loc));
       if (!map) return value;
-      const start = map.offset(loc.start), end = map.offset(loc.end);
+      const start = map.offset(loc.start), end = loc.end === loc.start ? start : map.end(loc.end);
       return { ...value, ...map.locate(start, end) };
     }
     let copy: Record<string, unknown> | undefined;
     for (const [name, child] of Object.entries(entry)) {
       const moved = local && (name === 'start' || name === 'end') && typeof child === 'number'
-        ? local.offset(child) : move(child, local, name);
+        ? (name === 'end' ? local.end(child) : local.offset(child)) : move(child, local, name);
       if (moved !== child) (copy ??= { ...entry })[name] = moved;
     }
     return (copy ?? value) as T;
