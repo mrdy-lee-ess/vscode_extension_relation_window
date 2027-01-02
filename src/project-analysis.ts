@@ -1,4 +1,4 @@
-import { retainReparsedAnalysis, reviseAnalysis } from './worker-references';
+import { hasWorkerSymbolPages, retainReparsedAnalysis, reviseAnalysis, workerSymbolPageSize } from './worker-references';
 import { registrationField } from './registration-storage';
 import { normalizeGuardedBraces } from './split-statements';
 import { AnalysisWorkBudget } from './analysis-budget';
@@ -587,16 +587,52 @@ export function environment(events: Event[], issues: Set<string>, bindingsOnly =
     return entry.choices;
   };
 }
+
+const aliasBase = (s: SymbolRecord) => s.type && !s.type.tag && !s.type.layers.length ? s.type.name : undefined;
+const isType = (s: SymbolRecord) => s.kind === 'type' && !s.scope && !s.aggregate;
+const isVariable = (s: SymbolRecord) => s.kind === 'variable' && !s.scope && !s.memberOf;
+
+// Binding runs on the full project even when only one input changed.
+// Keep the lookup keys with the immutable page, never the decoded table.
+interface BindingKeys {
+  types: SymbolRecord[];
+  variables: Set<string>;
+  macros: Pick<SymbolRecord, 'kind' | 'name' | 'id'>[];
+}
+// Reuse the source-key prefix instead of retaining a decoded URI per macro.
+const macroId = (key: string, id: string) => id.startsWith(key) ? key + id.slice(key.length) : id;
+const pagedKeys = new WeakMap<object, BindingKeys | null>();
+function bindingKeys(file: FileAnalysis) {
+  if (!hasWorkerSymbolPages(file)) return;
+  const key = symbolRevision(file), hit = pagedKeys.get(key);
+  if (hit !== undefined) return hit;
+  const keys: BindingKeys = { types: [], variables: new Set(), macros: [] };
+  const prefix = fileKey(file);
+  for (const symbol of file.symbols) {
+    if (isType(symbol)) keys.types.push(symbol);
+    else if (symbol.kind === 'macro') {
+      const { kind, name, id } = symbol;
+      keys.macros.push({ kind, name, id: macroId(prefix, id) });
+    } else if (isVariable(symbol)) keys.variables.add(aliasBase(symbol) ?? '');
+    // Fall back to the original scan for generated declaration catalogs.
+    if (keys.types.length > workerSymbolPageSize || keys.macros.length + keys.variables.size > maxMacroEvents) {
+      pagedKeys.set(key, null);
+      return;
+    }
+  }
+  pagedKeys.set(key, keys);
+  return keys;
+}
+
 const typedFiles = new WeakMap<FileAnalysis, {aliases: Map<SymbolRecord, SymbolRecord>; result: FileAnalysis}>();
 
 // A bare file-scope declaration can be a prototype when its type comes from
 // a header. Only promote it if the visible typedef is unambiguous.
 export function bindIncludedFunctionTypes(raw: FileAnalysis[]) {
   const callable = (s: SymbolRecord) => s.signature && (!s.type?.layers.length || s.type.layers[0] === 'function');
-  const aliasBase = (s: SymbolRecord) => s.type && !s.type.tag && !s.type.layers.length ? s.type.name : undefined;
   const types = new Map<FileAnalysis, SymbolRecord[]>(), aliasesByBase = new Map<string, string[]>(), names = new Set<string>();
   for (const file of raw) {
-    const declarations = file.symbols.filter(s => s.kind === 'type' && !s.scope && !s.aggregate);
+    const declarations = bindingKeys(file)?.types ?? file.symbols.filter(isType);
     if (declarations.length) types.set(file, declarations);
     for (const declaration of declarations) {
       if (callable(declaration)) names.add(declaration.name);
@@ -631,8 +667,10 @@ export function bindIncludedFunctionTypes(raw: FileAnalysis[]) {
   }
   return raw.map(file => {
     if (!file.includes.length && !file.context) return file;
+    const keys = bindingKeys(file);
+    if (keys && ![...keys.variables].some(name => names.has(name))) return file;
     const original = file.symbols;
-    const candidates = original.filter(s => s.kind === 'variable' && !s.scope && !s.memberOf && names.has(aliasBase(s) ?? ''));
+    const candidates = original.filter(s => isVariable(s) && names.has(aliasBase(s) ?? ''));
     if (!candidates.length) return file;
     const aliases = new Map<SymbolRecord, SymbolRecord>();
     const visible = new Map<string, { declaration: SymbolRecord; target?: SymbolRecord; uncertain: boolean } | undefined>();
@@ -721,12 +759,13 @@ export function includedSignatures(reparse: (file: FileAnalysis, lookup: ReturnT
 }
 export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldCancel?: () => boolean, memoryPressure?: () => boolean): FileAnalysis[] {
   const files = new Map(raw.map(file => [fileKey(file), file])), definitions = new Map<string, string[]>();
-  for (const file of raw) for (const symbol of file.symbols) if (symbol.kind === 'macro') {
-    const ids = definitions.get(symbol.name) ?? [];
-    // Reuse the source-key prefix instead of retaining a decoded URI per macro.
-    const key = fileKey(file);
-    ids.push(symbol.id.startsWith(key) ? key + symbol.id.slice(key.length) : symbol.id);
-    definitions.set(symbol.name, ids);
+  for (const file of raw) {
+    const keys = bindingKeys(file), prefix = fileKey(file);
+    for (const symbol of keys?.macros ?? file.symbols) if (symbol.kind === 'macro') {
+      const ids = definitions.get(symbol.name) ?? [];
+      ids.push(keys ? symbol.id : macroId(prefix, symbol.id));
+      definitions.set(symbol.name, ids);
+    }
   }
   for (const ids of definitions.values()) if (ids.length > 1) ids.sort();
   const names = new Set(definitions.keys());
@@ -739,7 +778,6 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
     const previous = cache!.get(fileKey(file));
     if (previous && symbolRevision(previous.raw) !== symbolRevision(file)) cache!.delete(fileKey(file));
     if (file.projectScoped || shouldCancel?.() || memoryPressure?.()) return file;
-    if (!file.references.some(ref => ref.kind !== 'declaration' && !ref.indirect && !ref.member && !ref.targetId)) { cache!.delete(fileKey(file)); return file; }
     if (previous?.raw === file && previous.names === nameKey && (file.context || previous.paths === paths) && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) {
       // An unavailable header can bind to definitions outside the include graph.
       const valid = !previous.fallbacks || [...previous.fallbacks].every(([name, ids]) => {
@@ -748,6 +786,7 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
       });
       if (valid) return previous.result;
     }
+    if (!file.references.some(ref => ref.kind !== 'declaration' && !ref.indirect && !ref.member && !ref.targetId)) { cache!.delete(fileKey(file)); return file; }
     const wanted = new Set(file.references.filter(ref => ref.kind !== 'declaration' && !ref.indirect && !ref.member && !ref.targetId && names.has(ref.name)).map(ref => ref.name));
     const issues = new Set<string>(), dependencies = new Set<FileAnalysis>([file]);
     const events = wanted.size ? timeline(file, includes ??= includeLookup(files), issues, dependencies, memoryPressure, shouldCancel, wanted) : [];

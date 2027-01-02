@@ -111,7 +111,7 @@ let archive = new ResidentAnalysis();
 let callbacks = true, buildActive = false;
 const raw = new Map<string, { id: number; file: FileAnalysis; counts: FileCounts; skip: boolean; expandMacros: boolean }>();
 const searchStore = workerData.searchPath ? new SearchStore(workerData.searchPath, workerData.navigationEnabled ? 'native' : undefined) : undefined;
-const referenceStore = workerData.referenceDirectory ? new WorkerReferences(workerData.referenceDirectory, process.platform === 'linux') : undefined;
+const referenceStore = workerData.referenceDirectory ? new WorkerReferences(workerData.referenceDirectory, true) : undefined;
 function storeRaw(file: FileAnalysis) {
   // Declarations in a generated header often share scopes, types and signatures.
   // These fields are immutable after parsing and stay live during relation analysis.
