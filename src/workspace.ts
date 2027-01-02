@@ -281,6 +281,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private editorRead?: { done: Promise<void>; finish: () => void; owner: number };
   private indexing = false;
   private jobs = new Set<Promise<void>>();
+  private readonly diskChecks = new Map<string, Promise<void>>();
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingAdditions = new Set<string>();
   private get sourceUpdateBlocksTransfer() {
@@ -449,7 +450,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     this.revision++;
     this.failures.delete('derived');
   }
-  get stable() { return !this.pendingRelations.size && !this.deferredSources.size && !this.buildPending && !this.disposed && !this.analysisPaused && !this.cacheBlocked && !this.workerError && !this.indexing && !this.jobs.size && !this.timers.size && this.derivedRevision === this.revision; }
+  get stable() { return !this.diskChecks.size && !this.pendingRelations.size && !this.deferredSources.size && !this.buildPending && !this.disposed && !this.analysisPaused && !this.cacheBlocked && !this.workerError && !this.indexing && !this.jobs.size && !this.timers.size && this.derivedRevision === this.revision; }
   private get relationsWaiting() { return this.relationUpdateAt !== undefined && Date.now() < this.relationUpdateAt; }
   get hasDirtySources() { return vscode.workspace.textDocuments.some(doc => !doc.isClosed && doc.isDirty && this.eligible(doc.uri)); }
   get copilotWaitReason(): CopilotWaitReason | undefined {
@@ -700,7 +701,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     else if (!resolveEngine) this.startWorker();
     const watch = vscode.workspace.createFileSystemWatcher(sourcePattern);
     this.disposables.push(this.sourceChanged.event(() => { this.clearPreview(); this.clearActiveHeader(); }));
-    this.disposables.push(watch, watch.onDidCreate(uri => this.schedule(uri, 'file-create')), watch.onDidChange(uri => this.schedule(uri, 'file-change')),
+    this.disposables.push(watch, watch.onDidCreate(uri => this.schedule(uri, 'file-create')), watch.onDidChange(uri => this.fileChanged(uri)),
       watch.onDidDelete(uri => this.schedule(uri, 'file-delete')),
       vscode.workspace.onDidChangeTextDocument(event => { if (event.contentChanges.length) this.schedule(event.document.uri, 'editor-change'); }),
       vscode.workspace.onDidCloseTextDocument(document => this.schedule(document.uri, 'editor-close')),
@@ -1195,19 +1196,34 @@ export class WorkspaceIndex implements vscode.Disposable {
   private sameInput(key: string, text: string | undefined, options: ReturnType<WorkspaceIndex['options']>) {
     return this.rawVersions.has(key) && this.sourceIndex.files.get(key)?.text === text && this.rawOptions.get(key) === JSON.stringify(options);
   }
-  private schedule(uri: vscode.Uri, kind: SourceEvent) {
+  private fileChanged(uri: vscode.Uri) {
     if (this.disposed || !this.eligible(uri)) return;
-    const at = Date.now(), key = uri.toString(), typing = kind === 'editor-change';
-    // Don't supersede a pending parse or discard a running relation pass
-    // for a watcher echo of the same saved editor snapshot.
-    if (kind === 'file-change' && (this.activeAnalysis || this.parsingEditors.has(key))) {
+    const key = uri.toString();
+    // A generator can replace a clean editor's file before VS Code reloads
+    // the document. Confirm a suspected save echo without cancelling live work.
+    if (this.activeAnalysis || this.parsingEditors.has(key)) {
       const doc = vscode.workspace.textDocuments.find(d => !d.isClosed && !d.isDirty && d.uri.toString() === key);
       if (doc) {
         const text = doc.getText(), options = this.options(uri), pending = this.parsingEditors.get(key);
-        if (pending && pending.version === this.versions.get(key) && pending.text === text && pending.options === JSON.stringify(options)) return;
-        if (this.activeAnalysis && this.sameInput(key, text, options)) return;
+        const version = this.versions.get(key), epoch = this.epoch;
+        if ((pending && pending.version === version && pending.text === text && pending.options === JSON.stringify(options)) ||
+            (this.activeAnalysis && this.sameInput(key, text, options))) {
+          const check = this.readSource(uri, options.encoding).catch(() => undefined).then(disk => {
+            if (this.diskChecks.get(key) !== check) return;
+            this.diskChecks.delete(key);
+            if (epoch === this.epoch && version === this.versions.get(key) && disk !== text)
+              this.schedule(uri, 'file-change');
+          });
+          this.diskChecks.set(key, check);
+          return;
+        }
       }
     }
+    this.schedule(uri, 'file-change');
+  }
+  private schedule(uri: vscode.Uri, kind: SourceEvent) {
+    if (this.disposed || !this.eligible(uri)) return;
+    const at = Date.now(), key = uri.toString(), typing = kind === 'editor-change';
     this.indexDiagnostics.lastSourceEvent = { at, kind };
     // Invalidate AI and link-map results at the first keystroke. A burst has
     // no intervening source snapshot to invalidate again.
@@ -1329,7 +1345,12 @@ export class WorkspaceIndex implements vscode.Disposable {
       const doc = vscode.workspace.textDocuments.find(document => !document.isClosed && document.uri.toString() === key);
       const readByEngine = !doc && uri.scheme === 'file' && !this.rawVersions.has(key);
       const options = this.options(uri);
-      const text = readByEngine ? undefined : doc ? doc.getText() : await this.readSource(uri, options.encoding);
+      let text = readByEngine ? undefined : doc ? doc.getText() : await this.readSource(uri, options.encoding);
+      if (doc && !doc.isDirty && (notifyOnChange === 'file-change' || notifyOnChange === 'file-create')) {
+        const disk = await this.readSource(uri, options.encoding);
+        // A save echo may race the provider still serving the pre-edit bytes.
+        if (!this.pendingEdits.has(key) || disk !== this.sourceIndex.files.get(key)?.text) text = disk;
+      }
       if (!this.analysisRunnable && !await this.waitForAnalysis()) return;
       if (this.disposed || epoch !== this.epoch || version !== this.versions.get(key)) return;
       if (this.workerError) throw this.workerError;
@@ -1933,13 +1954,13 @@ export class WorkspaceIndex implements vscode.Disposable {
     await this.settleIndex();
   }
   private async settleIndex(rebuildEpoch?: number) {
-    while (this.jobs.size || this.timers.size || this.deferredSources.size || this.drainingSources || this.indexing || this.deriving || this.saving || this.reconciling ||
+    while (this.diskChecks.size || this.jobs.size || this.timers.size || this.deferredSources.size || this.drainingSources || this.indexing || this.deriving || this.saving || this.reconciling ||
       !this.failures.has('derived') && !this.hasDirtySources && !this.relationsWaiting && this.derivedRevision !== this.revision) {
       if (rebuildEpoch !== undefined && rebuildEpoch !== this.epoch) break;
       if (this.deferredSources.size && !this.analysisRunnable && !await this.waitForAnalysis()) break;
       this.drainDeferredSources(rebuildEpoch);
       await this.drainingSources;
-      await Promise.all([...this.jobs]);
+      await Promise.all([...this.jobs, ...this.diskChecks.values()]);
       await this.reconciling; await this.saving;
       await this.derive();
       if (this.disposed || this.analysisPaused || this.cacheBlocked || this.workerError) break;
