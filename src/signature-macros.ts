@@ -32,7 +32,8 @@ function storageArray(input: CToken[], lookup: (name: string, offset: number) =>
 
 // A unique token-pasted function has no literal name in the file. Its macro
 // invocation supplies the stable location for navigation and body references.
-export function expandSignatures(parser: Parser, text: string, lookup: (name: string, offset: number) => MacroChoice[]) {
+export function expandSignatures(parser: Parser, text: string, lookup: (name: string, offset: number) => MacroChoice[],
+    compiled?: [number, string][]) {
   const signatures: Signature[] = [];
   let header: CToken[] = [], depth = 0;
   for (const token of tokenizeC(text, locationIn(text, ''), true)) {
@@ -42,10 +43,20 @@ export function expandSignatures(parser: Parser, text: string, lookup: (name: st
     if (token.text !== '{' && token.text !== ';') { header.push(token); continue; }
     const input = header; header = [];
     if (token.text === '{') depth++;
-    if (!input.some((t, i) => input[i + 1]?.text === '(' && lookup(t.text, t.location.start).some(c => c.macro?.parameters))) continue;
+    // The declaration macro may live beyond the observed header budget. Only
+    // accept a single top-level invocation and re-parse the compiler's signature.
+    const known = input.some((t, i) => input[i + 1]?.text === '(' && lookup(t.text, t.location.start).some(c => c.macro?.parameters));
+    const declaration = !known && depth && compiled?.length && input[1]?.text === '(' && input.at(-1)?.text === ')' &&
+      identifier.test(input[0].text) && input[0].location.line === input.at(-1)!.location.line &&
+      compiled.find(([line]) => line === input[0].location.line + 1)?.[1];
+    const recovered = declaration ? tokenizeC(declaration, locationIn(declaration, '')).map(part => ({
+      ...part, pasted: true, location: (input.find(t => t.text === part.text) ?? input[0]).location
+    })) : undefined;
+    if (!recovered && !known) continue;
     const array = !depth ? storageArray(input, lookup) : undefined;
+    const replacement = recovered ?? array;
     const expander = new MacroExpander(lookup);
-    const variants = array ? [{ tokens: array, changed: true }] : expander.expand(input);
+    const variants = replacement ? [{ tokens: replacement, changed: true }] : expander.expand(input);
     if (variants.length !== 1 || !variants[0].changed || expander.issues.size) continue;
     const signature: Signature = { start: input[0].location.start, end: input.at(-1)!.location.end, text: '', origins: [] };
     for (const part of variants[0].tokens) {

@@ -4,6 +4,7 @@ import { AnalysisWorkBudget } from './analysis-budget';
 import { MacroBranch, MacroDefinition, PreprocessorEvent } from './model';
 import { locationIn, tokenizeC } from './c-tokens';
 export interface PreparedOccurrence {
+  tables?: import('./compiler-lines').CompilerTables;
   macrosOnly?: boolean;
   key: string; uri: string; text: string; entryEnvironmentFingerprint: string; maskedText: string;
   inactive: { start: number; end: number }[];

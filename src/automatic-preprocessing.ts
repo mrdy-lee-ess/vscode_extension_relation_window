@@ -74,13 +74,14 @@ function compilerInputs(root:string,cwd:string,output:string) {
   return {actual,at};
 }
 
-export function verifiedLines(root:string,cwd:string,source:string,inputs:string[],output:string,ordered=false) {
+export function verifiedLines(root:string,cwd:string,source:string,inputs:string[],output:string,ordered=false,
+    evidence?: import('./compiler-lines').TableEvidence) {
   const deps=compilerInputs(root,cwd,output);
   if(!deps)return;
   const {actual,at}=deps, unique=new Set(actual);
   if(ordered ? actual.length!==inputs.length || inputs.some((n,i)=>n!==actual[i]) :
       unique.size!==inputs.length || !inputs.every(f=>unique.has(f)))return;
-  return emittedSourceLines(output.slice(0,at+1),source);
+  return emittedSourceLines(output.slice(0,at+1),source,evidence);
 }
 
 // Some C files include implementation fragments. Bind these to the header
@@ -167,7 +168,8 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
         ({flag,expanded}=define);
       } else if(probe!=='optional')return;
     }
-    const verify=(text:string)=>verifiedLines(root,cwd,args.at(-1)!,inputs,text,estimated(row));
+    const facts: import('./compiler-lines').TableEvidence = {};
+    const verify=(text:string)=>verifiedLines(root,cwd,args.at(-1)!,inputs,text,estimated(row),facts);
     let lines:number[]|undefined;
     if(flag) {
       if(row.argv.includes(flag))return;
@@ -207,6 +209,7 @@ export async function preprocessBuild(root:string,search:string,jobs:PreprocessJ
       row.headerInputDigest=headerInputDigest(root,cwd,inputs,output,time);
     if (!lines || !compatible() || statSync(path.join(root,row.object)).mtimeMs!==time ||
         inputs.some(name=>statSync(path.join(root,name)).mtimeMs>time)) return;
+    row.tables=facts.tables;
     row.emitted=lines;
     row.lineOrigin='local';
   }

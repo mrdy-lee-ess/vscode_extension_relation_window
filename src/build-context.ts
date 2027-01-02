@@ -26,6 +26,7 @@ export interface CompileInvocation {
 export interface CompileUnitContext extends CompileInvocation {
   id: string; fingerprint: string; compiler: 'gcc' | 'diab' | 'unknown'; status: 'resolved' | 'partial' | 'conflicting';
   membership: 'included' | 'excluded' | 'unknown'; builtins: 'known' | 'partial' | 'unknown';
+  tables?: import('./compiler-lines').CompilerTables;
   emitted?: number[];
   macroConditions?: [number,boolean][];
   macroActions: { kind: 'define' | 'undef'; name: string; replacement?: string }[];

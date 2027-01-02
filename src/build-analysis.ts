@@ -196,8 +196,9 @@ export class BuildAnalysis {
       const useOptions = canUseCompileOptions(unit);
       const macroConditions = verified && useOptions ? unit.macroConditions : undefined;
       const emitted = verified && useOptions ? unit.emitted : undefined;
+      const tables = verified && useOptions ? unit.tables : undefined;
       const signature = profile.observed
-        ? fingerprintBuildInput([unit.fingerprint, unit.status, useOptions, macroConditions, emitted])
+        ? fingerprintBuildInput([unit.fingerprint, unit.status, useOptions, macroConditions, emitted, ...(tables ? [tables] : [])])
         : unit.fingerprint;
       const previous = this.cache.get(unit.id);
       if (previous?.unit === signature && previous.source === source && [...previous.dependencies].every(([uri, file]) => getDependency(uri) === file)) {
@@ -226,6 +227,7 @@ export class BuildAnalysis {
         : 'Build options are incomplete; relationships may be incomplete.');
       for (const occurrence of prepared.occurrences) {
         if(occurrence.macrosOnly)continue;
+        if (tables && occurrence.uri === unit.sourceUri) occurrence.tables = tables;
         if (occurrence.inactive.length === 1 && !occurrence.inactive[0].start &&
             occurrence.inactive[0].end === occurrence.text.length && occurrence.uri !== unit.sourceUri) continue;
         const original = getSource(occurrence.uri); if (!original) continue;

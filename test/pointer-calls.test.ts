@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
 import { RelationIndex } from '../src/relations';
+import { createHash } from 'node:crypto';
+import { BuildAnalysis } from '../src/build-analysis';
+import { AnalysisWorkBudget } from '../src/analysis-budget';
+import { observedProfile, type Compilation } from '../src/observed-compiler';
+import { emittedSourceLines } from '../src/compiler-lines';
 import { inferPointerCalls } from '../src/pointer-targets';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
@@ -534,4 +539,111 @@ test('pure logical conditions do not exhaust callback work before a later call',
   const index=project({'main.c':source});
   assert.deepEqual(index.callbackAt('file:///demo/main.c',source.indexOf('cb();'))?.targets.map(s=>s.name),['foo']);
   assert.ok([...index.files.values()].every(file=>!file.issues.some(issue=>/work limit/.test(issue))));
+});
+
+async function compilerProject(sources: Record<string, string>, header: string, expand: (text: string) => string,
+    build = new BuildAnalysis(), change?: string) {
+  const rows: Compilation[] = [], hashes: [string, string][] = [];
+  const files = Object.entries(sources).map(([source, text]) => {
+    const row: Compilation = { source, object: source + '.o', cwd: '', argv: ['gcc', '-c', source], stamp: 's' };
+    const cpp = '# 0 "' + source + '"\n# 1 "outside.h" 1\n' + header + '# 1 "' + source + '" 2\n' + expand(text);
+    row.emitted = emittedSourceLines(cpp, source, row);
+    rows.push(row);
+    hashes.push([source, createHash('sha256').update(text).digest('hex')]);
+    return analyzer.analyze('file:///test/' + source, text + (change === source ? '\n' : ''));
+  });
+  const profile = await observedProfile('file:///test', 'demo', rows, hashes);
+  const prepared = await build.prepare(analyzer, files, profile!, new AnalysisWorkBudget(undefined, true));
+  const index = new RelationIndex();
+  for (const f of analyzer.derive(prepared)) index.update(f);
+  return index;
+}
+
+const ops = 'struct Ops { int version; void (*run)(void); };\n';
+const devices = {
+  'left.c': 'static void alpha(void){}\nconst struct Ops left = {1, alpha};\n',
+  'right.c': 'static void beta(void){}\nconst struct Ops right = {2, beta};\n'
+};
+test('compiled receiver and field order survive a header outside the automatic traversal budget', async () => {
+  const build = new BuildAnalysis();
+  const units = { ...devices, 'main.c': 'void run(void){ SELECTED.run(); }\n' };
+  const targets = async (selection: string, change?: string) => inferred(await compilerProject(units, ops,
+    text => text.replace('SELECTED', selection), build, change)).map(g => g.name);
+  assert.deepEqual(await targets('left'), ['alpha']);
+  assert.deepEqual(await targets('right'), ['beta']);
+  assert.deepEqual(await targets('right', 'main.c'), []);
+  assert.deepEqual(await targets('left', 'left.c'), []);
+});
+
+test('compiler-selected table in a generated function keeps its original location and reverse link', async () => {
+  const units = { ...devices, 'main.c': 'ENTRY(job)\n{\n  ACTIVE.run();\n}\n' };
+  const index = await compilerProject(units, ops, text => text.replace('ENTRY(job)', 'static void task_job(void)').replace('ACTIVE', 'left'));
+  const entry = index.symbols().find(s => s.name === 'task_job' && s.definition);
+  assert.ok(entry);
+  assert.equal(entry.location.line, 0);
+  const edges = inferred(index, 'task_job');
+  assert.deepEqual(edges.map(g => g.name), ['alpha']);
+  assert.equal(edges[0].sites[0].location.line, 2);
+  assert.ok(index.relations(edges[0].symbol!.id, 'callers').some(g => g.name === 'task_job'));
+});
+
+test('positional object array respects row, field, NULL and unknown layouts', async () => {
+  const source = 'static void first(void){} static void second(void){}\n' +
+    'static const struct Ops items[] = {{1,first}, {2,second}, {3,0}};\n' +
+    'void run(void){items[1].run();}\nvoid skip(void){items[2].run();}\n';
+  const index = await compilerProject({ 'ops.c': source }, ops, text => text);
+  assert.deepEqual(inferred(index).map(g => g.name), ['second']);
+  assert.deepEqual(inferred(index, 'skip'), []);
+  const ambiguous = await compilerProject({ 'ops.c': source }, ops + ops, text => text);
+  assert.deepEqual(inferred(ambiguous), []);
+});
+
+test('compiler receiver does not leak into another expression or a shadowed object', async () => {
+  const scenarios = [
+    ['void run(void){ MISSING.run(); DISABLED.run(); }', 'void run(void){ left.run(); }'],
+    ['void run(void){ SELECTED.run(); }', 'void run(void){ wrapper.left.run(); }'],
+    ['void run(void){ struct Ops left = {0}; SELECTED.run(); }',
+      'void run(void){ struct Ops left = {0}; left.run(); }']
+  ];
+  for (const [src, cpp] of scenarios) {
+    const index = await compilerProject({ ...devices, 'call.c': src + '\n' }, ops, s => s.replace(src, cpp));
+    assert.deepEqual(inferred(index).map(g => g.name), [], src);
+  }
+});
+
+test('an unsupported declaration must not shift a positional callback into a different member', async () => {
+  const header = 'struct Ops { void (*first)(void), (*second)(void); void (*run)(void); };\n';
+  const source = 'void a(void){} void b(void){} void c(void){}\nconst struct Ops x = {a,b,c};\nvoid run(void){ x.run(); }\n';
+  const index = await compilerProject({ 'ops.c': source }, header, t => t);
+  assert.deepEqual(inferred(index).map(g => g.name), []);
+});
+
+test('a macro adding initializer elements cannot shift a function into a different slot', async () => {
+  const header = 'struct Ops { int a; int b; void (*first)(void); void (*run)(void); };\n';
+  const source = 'void f(void){} void g(void){}\nconst struct Ops x = {PAIR,f,g};\nvoid run(void){ x.first(); }\n';
+  const index = await compilerProject({ 'ops.c': source }, header, t => t.replace('PAIR', '1,2'));
+  assert.ok(!inferred(index).some(g => g.name === 'g'));
+});
+
+test('combine split lines before deciding whether a receiver is unique', () => {
+  const parts = (suffix: string) => {
+    const evidence: Compilation = { source: 'x.c', object: 'x.o', stamp: 's' };
+    emittedSourceLines('# 1 "x.c"\nif (\n# 1 "x.c" 3 4\n_Bool\n# 1 "x.c"\n' + suffix + '\n', 'x.c', evidence);
+    return evidence.tables?.calls;
+  };
+  assert.deepEqual(parts('flag = chosen.run())'), [[1, 'chosen', 'run']]);
+  assert.equal(parts('flag = chosen.run() ||\n# 1 "x.c"\nother.run())'), undefined);
+});
+
+test('a build switch selects only the owning translation unit for same-named static callbacks', async () => {
+  const build = new BuildAnalysis();
+  const source = (name: string) => 'static void same(void){}\nconst struct Ops ' + name + ' = {0, &same};\n';
+  const files = { 'one.c': source('port_a'), 'two.c': source('port_b'),
+    'idle.c': 'const struct Ops idle = {0, 0};\n', 'use.c': 'void run(void){ CHANNEL.run(); }\n' };
+  const targets = async (active: string) => inferred(await compilerProject(files, ops,
+    t => t.replace('CHANNEL', active), build)).map(g => g.symbol?.location.uri);
+  assert.deepEqual(await targets('port_a'), ['file:///test/one.c']);
+  assert.deepEqual(await targets('port_b'), ['file:///test/two.c']);
+  assert.deepEqual(await targets('idle'), []);
+  assert.deepEqual(await targets('port_a'), ['file:///test/one.c']);
 });

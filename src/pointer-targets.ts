@@ -1,3 +1,4 @@
+import { singleTableCall } from './compiler-lines';
 import { createHash } from 'node:crypto';
 import { callbackGraph, callbackCandidate, callbackTargetLimit } from './callback-graph';
 import { CallbackCoverage, callbackSampleLimit } from './callback-diagnostics';
@@ -1121,6 +1122,21 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     return result;
   }
+  // Compare the original call with the verified compiler spelling. Never
+  // match a receiver by member name alone or across compilation contexts.
+  type Receiver = { name: string; field: string; object: string };
+  const receivers = new Map<string, Map<number, Receiver>>();
+  for (const file of files) {
+    const evidence = file.context?.prepared.tables;
+    if (!evidence?.calls.length) continue;
+    const lines = file.text.split('\n');
+    const sites = new Map<number, Receiver>();
+    for (const [line, object, field] of evidence.calls) {
+      const site = singleTableCall(lines[line - 1] ?? '');
+      if (site && site.field === field && site.name !== object) sites.set(line - 1, { ...site, object });
+    }
+    if (sites.size) receivers.set(fileKey(file), sites);
+  }
   const names = new WeakMap<Expr, SymbolRecord[]>(), types = new WeakMap<Expr, SymbolRecord | undefined>();
   function globalSymbols(expr: Extract<Expr, { kind: 'name' }>) {
     let symbols = names.get(expr);
@@ -1953,7 +1969,23 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       return value;
     }
     if (expr.kind === 'call') {
-      const callee = evaluate(expr.callee, state, ctx);
+      let callee = evaluate(expr.callee, state, ctx);
+      const member = expr.callee;
+      if (receivers.size && !callee.targets.size && !callee.nil && member.kind === 'member' &&
+          !member.arrow && member.object.kind === 'name' && !member.object.localId) {
+        const object = member.object, location = object.location;
+        const site = receivers.get(locationKey(location))?.get(location.line);
+        if (site && site.field === member.field && site.name === object.name &&
+            !ctx.program.locals.some(local => local.name === site.object)) {
+          const matches = globalSymbols({ ...object, name: site.object });
+          if (matches.length === 1 && matches[0].kind === 'variable' && matches[0].definition) {
+            const value = read(matches[0].id + '.' + member.field, state);
+            if (value.targets.size) callee = evidence(value, {
+              location, reason: 'Compiler-selected table: ' + site.object + '.' + site.field
+            });
+          }
+        }
+      }
       const resolved = materialize(callee);
       const args = expr.args.map(arg => evaluate(arg, state, ctx));
       if (memoryBuiltin(expr)) return memoryWrite(expr, args, state, ctx);
@@ -2231,7 +2263,29 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const local = persistent.get(init.id);
     const symbol = index.symbol(init.id) ?? (local && valueType({ kind: 'name', name: local.name, localId: local.id, location: local.location }, globalContext));
     activeSymbol = symbol; currentLocation = init.location; functionStart = now(); functionStartEvaluations = evaluations;
-    if (symbol) initializer(init.id, init.value, index.layout(symbol), { memory: new Map(), effects: new Map(), alive: true }, globalContext);
+    if (symbol) {
+      const layouts = index.layout(symbol);
+      let value = init.value;
+      const table = file.context?.prepared.tables?.layouts.find(([line, name, tag]) =>
+        symbol.location.line + 1 === line && symbol.name === name && symbol.type?.name === tag);
+      if (table && value.kind === 'initializer' && !layouts.some(layout => layout.fields.length)) {
+        const [, , , order, slots] = table;
+        // Compact flow can omit scalar entries. Preserve their original
+        // positions, and leave already designated initializers untouched.
+        const fill = (v: Expr, row: number): Expr => {
+          if (v.kind !== 'initializer' || !slots[row] || v.entries.some(e => e.path.length)) return v;
+          return { ...v, entries: v.entries.map((e, i) => {
+            const pos = e.position ?? i, name = e.value.kind === 'address' ? e.value.object : e.value;
+            return name.kind === 'name' && order[pos] && slots[row][pos] === name.name
+              ? { ...e, path: [order[pos]] } : e;
+          }) };
+        };
+        value = symbol.type?.layers[0] === 'array'
+          ? { ...value, entries: value.entries.map((e, i) => e.path.length ? e : { ...e, value: fill(e.value, i) }) }
+          : fill(value, 0);
+      }
+      initializer(init.id, value, layouts, { memory: new Map(), effects: new Map(), alive: true }, globalContext);
+    }
   }
   activeSymbol = undefined; currentLocation = undefined;
   stage = 'propagation';

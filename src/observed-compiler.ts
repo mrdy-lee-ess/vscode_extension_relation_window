@@ -13,6 +13,7 @@ export type Compilation = {
   argv?:string[]; cwd?:string; origin?:Origin;
   // Usually all objects use the same header revision. Store only exceptions.
   inputOverrides?:[string,string][];
+  tables?: import('./compiler-lines').CompilerTables;
   emitted?:number[];
   macroConditions?:[number,boolean][];
   lineOrigin?:'local';
@@ -215,14 +216,14 @@ export function matchCompilers(root:string,units:Unit[],artifacts:Map<string,num
 // as the matched object. Never follow paths from a GCC line marker.
 export function readCompilerLines(inventory:Map<string,number>, since:number) {
   let bytes=0;
-  return (object:string,argv:string[],inputsCurrent:(time:number)=>boolean) => {
+  return (object:string,argv:string[],inputsCurrent:(time:number)=>boolean, row?: Compilation) => {
     if (!argv.includes('-save-temps=obj') || argv.includes('-P')) return;
     const file=object.replace(/\.(?:o|obj)$/i,'.i'), time=inventory.get(file);
     if (time===undefined || time<since || time>inventory.get(object)! || !inputsCurrent(time)) return;
     try {
       const size=statSync(file).size;
       if (size>8*1024*1024 || (bytes+=size)>128*1024*1024) return;
-      return emittedSourceLines(readFileSync(file,'utf8'),[...compileArguments(argv).inputs][0]);
+      return emittedSourceLines(readFileSync(file,'utf8'),[...compileArguments(argv).inputs][0],row);
     } catch { return; }
   };
 }
@@ -251,7 +252,8 @@ export async function observedProfile(rootUri:string, target:string, records:Com
     if (inputs && (row.emitted || row.macroConditions) && canUseCompileOptions(unit)) {
       unit.macroConditions=row.macroConditions;
       unit.emitted=row.emitted;
-      unit.fingerprint=fingerprintBuildInput([unit.fingerprint,row.emitted,row.macroConditions]);
+      unit.tables=row.tables;
+      unit.fingerprint=fingerprintBuildInput([unit.fingerprint,row.emitted,row.macroConditions,...(row.tables ? [row.tables] : [])]);
     }
     units.push(unit);
   }

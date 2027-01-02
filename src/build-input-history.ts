@@ -54,7 +54,7 @@ function load(cache?:string):History {
 }
 function clearEstimate(row:Compilation) {
   delete row.argv; delete row.origin; delete row.cwd;
-  delete row.emitted; delete row.lineOrigin; delete row.macroConditions;
+  delete row.emitted; delete row.tables; delete row.lineOrigin; delete row.macroConditions;
 }
 function save(cache:string|undefined,history:History) {
   if (!cache) return;
@@ -270,6 +270,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
       if (estimated(row)) { delete row.argv; delete row.origin; delete row.cwd; }
       delete row.macroConditions;
       delete row.emitted;
+      delete row.tables;
       delete row.lineOrigin;
       delete row.headerInputDigest;
     }
@@ -501,7 +502,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     row.cwd=cwd;
     row.argv=command.argv;
     row.origin=command.origin;
-    if (built && hashes) row.emitted=lines(file,command.argv,t=>deps.every(name=>!newer(name,t)));
+    if (built && hashes) row.emitted=lines(file,command.argv,t=>deps.every(name=>!newer(name,t)),row);
     if (request.preprocessorPath && built && hashes && !row.emitted && deps.every(name=>!pending.has(name))) {
       jobs.push({row,inputs:deps,mounted:u.mountedSource,time:inventory.get(file)!});
     }

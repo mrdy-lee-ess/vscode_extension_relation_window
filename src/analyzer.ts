@@ -553,7 +553,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const visible = events.map(({offset, value}) => ({offset, value: {...value,
         branches: value.branches?.filter((b, i) => !b.includeGuard && (context || i > 0 || b.condition !== guard))
       }}));
-      const expanded = expandSignatures(parser, source, environment(visible, new Set()));
+      const expanded = expandSignatures(parser, source, environment(visible, new Set()), context?.prepared.tables?.signatures);
       if (expanded.length) {
         recovery.definitions?.tree.delete();
         tree.delete();
