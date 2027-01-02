@@ -29,7 +29,14 @@ type StoredRecord = CachedAnalysis & {
 // Version 41 scopes callback omissions and includes queue handoffs.
 export const ANALYSIS_CACHE_VERSION = 41;
 // Pass 2 fixed compact slot positions. Pass 4 also keeps member increments.
-const callbackPass = 4;
+// Pass 5 preserves compound literal assignments and zero-offset dereferences.
+const callbackPass = 5;
+
+function needsPointerReparse(text: string) {
+  if (!/[=*]\s*[(\/]/.test(text)) return false;
+  const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, ' ');
+  return /=\s*\([^;{}]*\)\s*\{|\*\s*\([^;{}]*[+-]\s*0/.test(code);
+}
 
 // Older flows don't distinguish a skipped while(0) from a do-while(0).
 // Reparse just the files with ambiguous loops during a callback pass upgrade.
@@ -769,9 +776,13 @@ export class AnalysisCache {
     try {
       const record = await this.verifiedRecord(entry);
       if (!record) return;
+      // Pre-pass-5 trees lost these expressions. Keep other source pages
+      // and recompute their relations once with the new alias rules.
+      if (this.manifest.callbackPass !== callbackPass && (record.raw.programs?.length || record.raw.registrationPrograms?.length) &&
+          needsPointerReparse(text)) return;
       // Compact programs used to omit member updates. Unresolved receivers
       // and generic selections can lack a classified read/write reference.
-      if (this.manifest.callbackPass !== callbackPass && record.raw.registrationPrograms?.length &&
+      if ((this.manifest.callbackPass ?? 0) < 4 && record.raw.registrationPrograms?.length &&
           /\+\+|--/.test(text) && (record.raw.issues.length ||
             record.raw.references.some(ref => ref.member && (!ref.access || ref.access === 'readwrite')))) return;
       // Earlier compact flows dropped array positions, numeric overwrites and

@@ -605,7 +605,18 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   function rawRead(slot: string, state: State): Value | undefined {
     chargeGraph(1);
     const local = state.memory.get(slot);
-    if (local && currentWrite(state, slot)) return local;
+    if (local && currentWrite(state, slot)) {
+      // Before the first caller supplies its arguments, two writes to the
+      // same field may alias. Do not publish a provisional target to the heap.
+      const part = state.effects.size > 1 && formal(slot);
+      if (part && part.suffix.startsWith('.') && !summaries.get(part.fn)?.params[part.index]) {
+        depend(part.token);
+        const count = parameterLayouts.get(part.fn)?.length ?? 0;
+        for (let i=0; i<count; i++) if (i !== part.index && state.effects.has(paramRoot(part.fn,i)+part.suffix))
+          return unboundParameter('Waiting for callback argument aliases');
+      }
+      return local;
+    }
     const written = state.writes?.get(slot)?.stamp ?? 0;
     let uncertain = false;
     if (state.regions) for (const root of matchingRegions(state.regions, slot)) {
@@ -1174,6 +1185,19 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const weak = slot.includes('[*]') || !definite;
     memorySet(state.memory, slot, weak ? union(read(slot, state), value) : value);
     recordWrite(state, slot, !weak);
+    // Writes stay symbolic in the summary, but reads in this invocation
+    // resolve formal pointers to their callers' storage. Mirror a unique
+    // destination locally so a second alias observes the replacement too.
+    if (!weak && formal(slot)?.suffix.includes('.')) {
+      const aliases = objects(slot);
+      if (aliases.objects.size === 1 && !aliases.aliasLimited && !aliases.omittedSupply) {
+        const actual = physical(aliases.objects.values().next().value!);
+        if (!actual.startsWith('$') && !actual.includes('[*]')) {
+          memorySet(state.memory, actual, value);
+          recordWrite(state, actual, true);
+        }
+      }
+    }
     if (!localSlot(slot, ctx.locals)) {
       // Global initializer effects are never consumed as a function summary.
       if (ctx.program.id !== 'global' && summarize) {
@@ -1891,6 +1915,10 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const initializerValue = (value: Expr): boolean => value.kind === 'initializer' ||
         (value.kind === 'choice' && value.values.length > 0 && value.values.every(initializerValue));
       if (initializerValue(expr.right)) {
+        // A compound literal replaces the whole pointee. Omitted fields
+        // cannot inherit callback pointers from the previous structure.
+        if (expr.left.kind === 'dereference' || expr.left.kind === 'index')
+          invalidate(targets, state, ctx, definite, true);
         for (const target of targets) initializer(target, expr.right, record ? index.layout(record) : [], state, ctx, record, definite);
         return union(...targets.map(target => read(target, state)));
       }

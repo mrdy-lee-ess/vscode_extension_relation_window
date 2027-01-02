@@ -882,3 +882,22 @@ test('pass 3 reparses only compact flows that can omit a member increment',async
   const current=await AnalysisCache.open(directory,'updates');
   for (const {raw} of records.slice(0,-1)) assert.equal((await restore(current,raw))?.raw.registrationPrograms?.[0].body.length,1);
 }));
+
+test('pass 4 refreshes relation results and reparses previously opaque table writes',async()=>temporary(async directory=>{
+  const {createAnalyzer}=await import('../src/analyzer');
+  const parser=await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const cache=await AnalysisCache.open(directory,'replacements');
+  const records=['p->cb=0;', 'p[0]=(struct Ops){.cb=0};', '*(p+0)=*q;'].map((write,n)=>{
+    const raw=parser.analyze('file:///store'+n+'.c','struct Ops{void (*cb)(void);};void set(struct Ops *p,struct Ops *q){'+write+'}',
+      true,{expandMacros:false,propagateCallbacks:n===2});
+    return {raw,derived:parser.basic([raw])[0],skip:true,expandMacros:false};
+  });
+  assert.ok((await cache.save(records)).saved);
+  const old=JSON.parse(await readFile(path.join(directory,'manifest.json'),'utf8'));
+  old.callbackPass=4;
+  for (const name of ['manifest.json','manifest.backup.json']) await writeFile(path.join(directory,name),JSON.stringify(old));
+  const upgrade=await AnalysisCache.open(directory,'replacements');
+  assert.equal(upgrade.canValidateRelations,false);
+  for(const [n,{raw}] of records.entries())
+    assert.equal(!!await upgrade.restore(raw.uri,raw.text,true,false,n===2),n===0,raw.uri);
+}));

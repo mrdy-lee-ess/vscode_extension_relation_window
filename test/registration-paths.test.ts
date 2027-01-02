@@ -414,3 +414,89 @@ for (const reason of ['cancelled','memory'] as const) for (const stage of ['regi
     assert.equal(detail?.stage,'queue');
     assert.equal(detail?.evaluations,checks);
   });
+
+function replacementSource(write: string, {before='',after='',extra='',last=''}={}) {
+  return 'typedef int (*Handler)(void);struct Table{Handler done;};struct Init{const struct Table *ops;};'+
+    'static int original(void){return 11;}static int updated(void){return 22;}'+
+    'static const struct Table initial={.done=original};static const struct Table replacement={.done=updated};'+
+    'static Handler saved;static void install(struct Init *p'+(extra?',struct Init *q':'')+'){'+
+    write+'saved=p->ops->done;'+last+'}static void start(void){struct Init i;'+before+
+    'i.ops=&initial;'+after+'install(&i'+(extra?','+extra:'')+');}'+
+    'static int dispatch(void){return saved();}int main(void){start();return dispatch();}';
+}
+
+function checkDispatch(files: FileAnalysis[], expected: string[], text: string) {
+  const {index,symbol}=query(files);
+  const caller=symbol('dispatch');
+  const calls=index.relations(caller.id,'callees','all','source');
+  const targets=calls.flatMap(g=>g.sites.filter(s=>s.kind==='call'&&s.targetId).map(()=>g.name));
+  assert.deepEqual(targets,expected,text);
+  for (const name of ['original','updated']) {
+    const reverse=index.relations(symbol(name).id,'callers','all','source');
+    assert.equal(reverse.some(g=>g.sites.some(s=>s.kind==='call'&&s.functionId===caller.id)),expected.includes(name),text);
+  }
+}
+
+for (const mode of ['basic','limited','full']) test('nested table replacements use the value at the store · '+mode,()=>{
+  const unchanged=replacementSource('');
+  for (const text of [
+    unchanged,
+    replacementSource('p->ops=&replacement;'),
+    replacementSource('(*p).ops=&replacement;'),
+    replacementSource('p[0].ops=&replacement;'),
+    replacementSource('p[0]=(struct Init){.ops=&replacement};'),
+    replacementSource('*(p+0)=(struct Init){.ops=&replacement};'),
+    replacementSource('',{after:'i.ops=&replacement;'}),
+    replacementSource('q->ops=&replacement;',{extra:'&i'}),
+    replacementSource('q->ops=&replacement;',{before:'struct Init *alias=&i;',extra:'alias'}),
+    replacementSource('',{after:'int n=0;n=(i.ops=&replacement,1);(void)n;'}),
+    replacementSource('struct Init *q=p;q->ops=&replacement;'),
+    replacementSource('',{after:'i.ops=&replacement;',last:'saved=updated;'})
+  ]) {
+    const raw=parser.analyze('file:///replacement.c',text,true,
+      {expandMacros:mode!=='basic',propagateCallbacks:mode!=='basic'});
+    const files=mode==='basic'?parser.basic([raw]):parser.derive([raw],undefined,undefined,true,
+      mode==='limited'?{workBudget:new AnalysisWorkBudget({functionWork:1,projectWork:1})}:{});
+    checkDispatch(files,[text===unchanged?'original':'updated'],text);
+  }
+});
+
+test('separate pointers and ordered alias mutations do not share another argument or a later store',()=>{
+  const write='q->ops=&replacement;';
+  const both='p->ops=&initial;'+write;
+  for (const [text,want] of [
+    [replacementSource(write,{before:'struct Init j;',extra:'&j'}),'original'],
+    [replacementSource(write,{before:'struct Init j;struct Init *a=&i;',after:'a=&j;',extra:'a'}),'original'],
+    [replacementSource(both,{extra:'&i'}),'updated'],
+    [replacementSource(both,{before:'struct Init j;',extra:'&j'}),'original'],
+    [replacementSource('struct Init *a=p;struct Init *b=a;b->ops=&replacement;'),'updated'],
+    [replacementSource('',{last:'p->ops=&replacement;'}),'original']
+  ]) {
+    const raw=parser.analyze('file:///ordered.c',text);
+    for (const files of [parser.basic([raw]),parser.derive([raw])]) checkDispatch(files,[want],text);
+  }
+});
+
+test('conditional stores do not leak into the other branch or across a return',()=>{
+  for (const [write,want] of [
+    ['if(flag){p->ops=&replacement;return;}',['original']],
+    ['if(flag)p->ops=&replacement;else ',['original']],
+    ['if(flag)p->ops=&replacement;',[]],
+    ['struct Init *a=p;change(&a);a->ops=&replacement;',[]],
+    ['struct Init *a=p;if(flag)a->ops=&replacement;',[]]
+  ] as const) {
+    const text='int flag;'+replacementSource(write);
+    const raw=parser.analyze('file:///branch.c',text,true,{expandMacros:false,propagateCallbacks:false});
+    assert.deepEqual(query(parser.basic([raw])).targets('dispatch'),want,write);
+  }
+});
+
+test('read through a copied parameter and clear omitted fields on aggregate replacement',()=>{
+  const alias=replacementSource('struct Init *a=p;p->ops=&replacement;').replace('saved=p->','saved=a->');
+  const clear=replacementSource('p->ops=&replacement;p[0]=(struct Init){.count=0};')
+    .replace('struct Init{','struct Init{int count;').replace('saved=p->','if(p->ops)saved=p->');
+  for (const text of [alias,clear]) {
+    const raw=parser.analyze('file:///aggregate.c',text);
+    for (const files of [parser.basic([raw]),parser.derive([raw])]) checkDispatch(files,text===alias?['updated']:[],text);
+  }
+});

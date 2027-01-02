@@ -8,7 +8,9 @@ import type { RelationIndex } from './relations';
 type Name = Extract<Expr, {kind:'name'}>;
 type Frame = {location: Location; reason: string};
 type Registration = {targetId: string; evidence: Frame[]};
-type Term = {root: string; path: string[]; target?: boolean};
+type Term = {root: string; path: string[]; target?: boolean; writes?: FieldWrite[]};
+type FieldWrite = {formal: string; field?: string; edge?: Edge};
+type Copy = {fields: Map<string, Edge>; formals: Set<string>};
 type Edge = {value: Term; frame: Frame};
 type Site = {value: Term; source: ReferenceRecord};
 const maxDepth = 12, maxVisits = 64, maxInputs = 32;
@@ -26,11 +28,12 @@ function namedMember(expr: Expr, allowArrow: boolean) {
 export class RegistrationPaths {
   private readonly links = new Map<string, Edge[]>();
   private readonly blocked = new Set<string>();
+  private readonly mutated = new Set<string>();
   private readonly passedByAddress = new Map<string, Set<string>>();
   private readonly resets = new Map<string, Set<string>>();
   private readonly writers = new Map<string, string>();
   private readonly sites: Site[] = [];
-  private readonly copies = new Map<string, Map<string, Edge>>();
+  private readonly copies = new Map<string, Copy>();
   private macroContext?: {key: string; lookup: ReturnType<typeof environment>; issues: Set<string>};
   constructor(private index: RelationIndex, private functions: ReadonlySet<string>, private check: () => void,
       private boundMacro: (location: Location) => boolean, private conditionalAt: (location: Location) => boolean,
@@ -116,8 +119,22 @@ export class RegistrationPaths {
     const args = new Map(count !== undefined && count !== program.params.length ? [] :
       program.params.map((id,n) => [id,parameter(program.id,n)]));
     const exposed = new Set<string>();
+    // Local aliases retain the declaration ID, never just a spelling.
+    const aliases = new Map<string,string>();
+    const writes: FieldWrite[] = [];
+    let lastStore: string | undefined;
+    const localId = (name: Name) => name.localId && (aliases.get(name.localId) ?? name.localId);
+    const endBlock = () => {
+      for (const id of aliases.values()) if (args.has(id)) exposed.add(id);
+      locals.clear(); aliases.clear(); lastStore = undefined;
+    };
+    const plain = (expr: Expr): expr is Name & {localId: string} => expr.kind === 'name' && !!expr.localId &&
+      !expr.alternatives?.length && !expr.globalFallback && !this.nameMacro(expr);
     const expose = (expr: Expr) => {
-      if (expr.kind === 'name' && expr.localId && args.has(expr.localId)) exposed.add(expr.localId);
+      if (expr.kind === 'name') {
+        const id = localId(expr);
+        if (id && args.has(id)) exposed.add(id);
+      }
       if (expr.kind === 'cast') expose(expr.object);
       if (expr.kind === 'choice' || expr.kind === 'sequence') expr.values.forEach(expose);
       if (expr.kind === 'initializer') for (const entry of expr.entries) expose(entry.value);
@@ -127,7 +144,7 @@ export class RegistrationPaths {
     const valueOf = (expr: Expr, invoked = false): Term | undefined => {
       if (expr.kind === 'name') {
         if (expr.localId) {
-          const root = args.get(expr.localId);
+          const root = args.get(localId(expr)!);
           return root && !expr.globalFallback && !expr.alternatives?.length && !this.nameMacro(expr) ? {root,path:[]} : undefined;
         }
         const symbol = this.bind(expr);
@@ -168,16 +185,65 @@ export class RegistrationPaths {
       if (operator !== '=' || left.kind !== 'member' || left.arrow || left.object.kind !== 'name' ||
           !left.object.localId || left.object.alternatives?.length || left.object.globalFallback ||
           this.nameMacro(left.object) || this.conditionalAt(left.location)) return;
+      const edge = literal(right,left.field,location);
+      if (edge && !this.expands(left.field,left.location) && !this.unionField(left.object,left.field)) return edge;
+    };
+    const literal = (right: Expr, field: string, location: Location): Edge | undefined => {
       const input = right.kind === 'address' ? right.object : right;
       if (input.kind !== 'name' || input.localId) return;
       const target = right.kind === 'address' ? this.bind(input) : identify(input);
-      if (!target || this.expands(left.field,left.location) || this.unionField(left.object,left.field)) return;
-      if (target.kind === 'function') return {value:{root:target.id,path:[],target:true},
-        frame:{location,reason:'Local callback field ' + left.field}};
-      if (right.kind === 'address' && this.constTable(target))
-        return {value:{root:target.id,path:['&']},frame:{location,reason:'Table address in local field ' + left.field}};
+      if (target?.kind === 'function') return {value:{root:target.id,path:[],target:true},
+        frame:{location,reason:'Local callback field ' + field}};
+      if (target && right.kind === 'address' && this.constTable(target))
+        return {value:{root:target.id,path:['&']},frame:{location,reason:'Table address in field ' + field}};
     };
-    const assignment = ({left,right,location,operator}: Extract<Expr,{kind:'assign'}>, field?: Edge) => {
+    const pointee = (expr: Expr) => expr.kind === 'dereference' ||
+      expr.kind === 'index' && expr.index.kind === 'number' && /^0[uUlL]*$/.test(expr.index.value) ? expr.object : undefined;
+    // Preserve order until the actual arguments tell us which formals alias.
+    // A missing edge kills the previous field, including an omitted initializer.
+    const replace = ({left,right,location,operator}: Extract<Expr,{kind:'assign'}>, linear: boolean) => {
+      const base = left.kind === 'member' ? left.arrow ? left.object : pointee(left.object) : pointee(left);
+      if (!base || !plain(base)) return false;
+      const formal = args.get(localId(base)!);
+      if (!formal) return false;
+      this.check();
+      locals.clear(); lastStore = undefined;
+      this.mutated.add(formal);
+      const fieldWrite = (field: string, value: Expr) => {
+        if (writes.length >= maxInputs || this.expands(field,location)) unknownWrites = true;
+        const edge = !unknownWrites ? literal(value,field,location) : undefined;
+        if (!edge) visit(value);
+        if (!unknownWrites) writes.push({formal,field,edge});
+      };
+      if (!linear || operator !== '=' || writes.length >= maxInputs || this.conditionalAt(left.location)) {
+        unknownWrites = true;
+        visit(right);
+      } else if (left.kind === 'member') {
+        fieldWrite(left.field,right);
+      } else {
+        writes.push({formal});
+        if (right.kind === 'initializer') {
+          for (const {path,value} of right.entries) {
+            this.check();
+            if (path.length === 1 && typeof path[0] === 'string') fieldWrite(path[0],value);
+            else { unknownWrites = true; visit(value); }
+          }
+        } else visit(right);
+      }
+      expose(right);
+      return true;
+    };
+    const pointerAlias = ({left,right,operator}: Extract<Expr,{kind:'assign'}>) => {
+      if (operator !== '=' || left.kind !== 'name' || !left.localId || args.has(left.localId)) return;
+      const input = right.kind === 'address' ? right.object : right;
+      if (!plain(input)) return;
+      const pointer = args.has(input.localId) || aliases.has(input.localId);
+      if (pointer === (right.kind === 'address') || !plain(left) || this.conditionalAt(left.location)) return;
+      return localId(input);
+    };
+    const assignment = ({left,right,location,operator}: Extract<Expr,{kind:'assign'}>, linear: boolean, field?: Edge) => {
+      const previous = lastStore;
+      lastStore = undefined;
       this.check();
       if (left.kind === 'member' && !left.arrow && left.object.kind === 'name' && left.object.localId) {
         const local = left.object.localId;
@@ -189,13 +255,17 @@ export class RegistrationPaths {
         else if (locals.has(local) && this.expands(left.field,left.location)) locals.delete(local);
         else locals.get(local)?.delete(left.field);
       }
-      if (left.kind === 'name' && left.localId) locals.delete(left.localId);
+      if (left.kind === 'name' && left.localId) {
+        locals.delete(left.localId);
+        aliases.delete(left.localId);
+      }
       if (left.kind === 'dereference' || left.kind === 'index' ||
           left.kind === 'member' && !namedMember(left,false)) locals.clear();
+
       // Writes invalidate the underlying object even if a macro rewrites a
       // field. Only a literal reset below needs the exact field name.
       let object = left;
-      while (object.kind === 'member' || object.kind === 'dereference') object = object.object;
+      while (object.kind === 'member' || object.kind === 'dereference' || object.kind === 'index') object = object.object;
       const dest = valueOf(object);
       if (!dest || dest.target) return;
       // A lifecycle function can clear a table before a separate registration.
@@ -208,15 +278,25 @@ export class RegistrationPaths {
         this.resets.set(key,resets);
         return;
       }
+      if (previous === dest.root && linear && operator === '=' && left.kind === 'name' &&
+          !unknownWrites && !this.conditionalAt(left.location)) {
+        const target = identify(right);
+        if (target?.kind === 'function') {
+          this.links.set(dest.root,[{value:{root:target.id,path:[],target:true},frame:{location,reason:'Replaced stored callback'}}]);
+          return;
+        }
+      }
       let parameterValue = right;
       while (parameterValue.kind === 'member' || parameterValue.kind === 'dereference') parameterValue = parameterValue.object;
-      if (unknownWrites || operator !== '=' || left.kind !== 'name' || left.localId || parameterValue.kind !== 'name' ||
-          !parameterValue.localId || !args.has(parameterValue.localId) || this.conditionalAt(left.location) ||
-          right.kind === 'member' && exposed.has(parameterValue.localId)) {
+      const id = parameterValue.kind === 'name' && localId(parameterValue);
+      if (unknownWrites || operator !== '=' || left.kind !== 'name' || left.localId || !id || !args.has(id) ||
+          this.conditionalAt(left.location) || right.kind === 'member' && exposed.has(id)) {
         this.blocked.add(dest.root); return;
       }
       const source = valueOf(right);
       if (!source) { this.blocked.add(dest.root); return; }
+      if (writes.length && source.path[0] === '*') source.writes = writes.slice().reverse();
+      if (linear) lastStore = dest.root;
       this.writers.set(dest.root,program.id);
       link(dest.root,source,location,'Stored callback parameter in ' + left.name,true);
     };
@@ -231,31 +311,27 @@ export class RegistrationPaths {
       const site = callsite(expr.key);
       if (site?.conditions.length && hasNonGuardCondition(this.index.files.get(locationKey(site.location))?.guard,
           site.location.start,site.conditions)) return;
-      // Another argument can mutate the object before the copy, or pass a
-      // second alias to the same callee. Do not treat them as separate copies.
-      if (locals.size && expr.args.length > 1) {
-        const passed = new Set<string>();
-        for (const arg of expr.args) {
-          if (arg.kind === 'address' && arg.object.kind === 'name') {
-            const id = arg.object.localId;
-            if (id && passed.has(id)) locals.delete(id);
-            if (id) passed.add(id);
-          } else if (arg.kind !== 'number' && !namedMember(arg,true)) {
-            locals.clear(); break;
-          }
-        }
-      }
+      if (locals.size && expr.args.length > 1 && expr.args.some(arg =>
+          !(arg.kind === 'address' && arg.object.kind === 'name') && arg.kind !== 'number' && !namedMember(arg,true)))
+        locals.clear();
       if (fn?.kind === 'function') {
+        const copied = locals.size ? new Map<string,string>() : undefined;
         expr.args.forEach((arg,n) => {
           const formal = parameter(fn.id,n);
           let value: Term | undefined;
-          if (arg.kind === 'address' && arg.object.kind === 'name' && arg.object.localId) {
-            if (arg.object.globalFallback || arg.object.alternatives?.length || this.nameMacro(arg.object) ||
-                (this.links.get(formal)?.length ?? 0) >= maxInputs) return;
-            const fields = locals.get(arg.object.localId);
-            if (fields?.size) {
-              const root = expr.key + ':copy:' + n;
-              this.copies.set(root,new Map(fields));
+          const input = arg.kind === 'address' ? arg.object :
+            arg.kind === 'name' && arg.localId && aliases.has(arg.localId) ? arg : undefined;
+          if (input?.kind === 'name' && input.localId) {
+            if (!plain(input) || (this.links.get(formal)?.length ?? 0) >= maxInputs) return;
+            const id = arg.kind === 'address' ? input.localId : localId(input)!;
+            const fields = locals.get(id);
+            if (copied && fields?.size) {
+              const root = copied.get(id) ?? expr.key + ':copy:' + n;
+              if (!copied.has(id)) {
+                copied.set(id,root);
+                this.copies.set(root,{fields:new Map(fields),formals:new Set()});
+              }
+              this.copies.get(root)!.formals.add(formal);
               value = {root,path:['&']};
             }
           } else value = valueOf(arg);
@@ -276,6 +352,7 @@ export class RegistrationPaths {
     };
     const visit = (expr: Expr, linear = false) => {
       if (expr.kind === 'call') {
+        lastStore = undefined;
         // A macro can discard an argument or modify storage the caller
         // cannot see. Stop carrying state through it in this function.
         if (expr.callee.kind === 'name' && this.nameMacro(expr.callee,true)) {
@@ -298,45 +375,63 @@ export class RegistrationPaths {
         }
         locals.clear();
       } else if (expr.kind === 'assign') {
+        const {left,right} = expr;
+        if (replace(expr,linear)) return;
         const field = linear ? localField(expr) : undefined;
-        if (!field) visit(expr.right);
-        visit(expr.left);
-        assignment(expr,field);
-        expose(expr.right);
+        const alias = linear ? pointerAlias(expr) : undefined;
+        if (!field && !alias) visit(right,linear && right.kind === 'sequence');
+        visit(left);
+        assignment(expr,linear,field);
+        if (alias && left.kind === 'name') aliases.set(left.localId!,alias);
+        else expose(right);
       } else if (expr.kind === 'address') {
-        if (expr.object.kind === 'name' && expr.object.localId) locals.delete(expr.object.localId);
-        const exposed = valueOf(expr.object);
-        if (exposed && !exposed.target) this.blocked.add(exposed.root);
+        if (expr.object.kind === 'name' && expr.object.localId) {
+          expose(expr.object);
+          aliases.delete(expr.object.localId);
+          locals.delete(expr.object.localId);
+        }
+        const address = valueOf(expr.object);
+        if (address && !address.target) this.blocked.add(address.root);
       } else if (expr.kind === 'index') {
         visit(expr.object); visit(expr.index);
       } else if (expr.kind === 'member' || expr.kind === 'cast' || expr.kind === 'dereference') visit(expr.object);
       else if (expr.kind === 'initializer') for (const entry of expr.entries) visit(entry.value);
-      else if (expr.kind === 'choice' || expr.kind === 'sequence') for (const part of expr.values) visit(part);
+      else if (expr.kind === 'choice' || expr.kind === 'sequence') for (const part of expr.values) visit(part,linear && expr.kind === 'sequence');
       else if (expr.kind === 'unknown') for (const child of expr.children ?? []) visit(child);
     };
     const statements = (items: FlowStatement[]): boolean => {
       for (const statement of items) {
         if (statement.kind === 'branch' || statement.kind === 'loop') {
-          locals.clear();
+          endBlock();
           visit(statement.condition);
+          const checkpoint = writes.length;
           // Keep independent alternatives separate. A conditional write
           // still permits a candidate along the path without that write.
           const before = unknownWrites;
           if (statement.kind === 'branch') {
             const dead = statement.condition.kind === 'number' && /^(0[uUlL]*|NULL)$/.test(statement.condition.value);
             const leftDone = dead || statements(statement.then);
-            const afterThen = unknownWrites;
-            locals.clear(); unknownWrites = before;
+            const afterThen = unknownWrites, wroteThen = writes.length !== checkpoint;
+            writes.length = checkpoint;
+            endBlock(); unknownWrites = before;
             const taken = statement.condition.kind === 'number' && /^1[uUlL]*$/.test(statement.condition.value);
             const rightDone = taken || statements(statement.otherwise);
             if (leftDone && rightDone) return true;
-            unknownWrites = (leftDone || afterThen) && (rightDone || unknownWrites);
-          } else if (!statement.zeroIterations) { statements(statement.body); unknownWrites = before; }
-          locals.clear();
+            // Only fall-through writes can invalidate the value after the join.
+            unknownWrites = (!leftDone && wroteThen) || (!rightDone && writes.length !== checkpoint) ||
+              (leftDone || afterThen) && (rightDone || unknownWrites);
+          } else if (!statement.zeroIterations) {
+            statements(statement.body);
+            unknownWrites = before || writes.length !== checkpoint;
+          }
+          writes.length = checkpoint;
+          endBlock();
         } else {
           visit(statement.value,true);
           if (statement.kind === 'return') return true;
-          if (statement.value.kind !== 'assign') locals.clear();
+          if (statement.value.kind !== 'assign' && !(statement.value.kind === 'cast' && statement.value.object.kind === 'name')) {
+            locals.clear(); lastStore = undefined;
+          }
         }
       }
       return false;
@@ -347,14 +442,14 @@ export class RegistrationPaths {
   finish(lookup: (root: string, path: string[]) => Registration[], emit: (source: ReferenceRecord, registration: Registration) => void) {
     for (const [id, consumers] of this.passedByAddress) {
       this.check();
-      if (this.links.has(id) || [...consumers].some(formal => this.blocked.has(formal))) this.blocked.add(id);
+      if (this.links.has(id) || [...consumers].some(formal => this.blocked.has(formal) || this.mutated.has(formal))) this.blocked.add(id);
     }
     for (const {source,value} of this.sites) {
       this.check();
       if (!this.links.has(value.root)) continue;
       let visits = 0;
       const seen = new Set<string>();
-      const follow = (term: Term, fields: string[], chain: Frame[]) => {
+      const follow = (term: Term, fields: string[], chain: Frame[], writes?: FieldWrite[]) => {
         if (++visits > maxVisits || chain.length > maxDepth || this.blocked.has(term.root) || seen.has(term.root)) return;
         const path = [...term.path,...fields];
         while (path[0] === '&' && path[1] === '*') path.splice(0,2);
@@ -370,7 +465,8 @@ export class RegistrationPaths {
         // another address, which must match the next dereference exactly.
         const fieldsAtCall = this.copies.get(term.root);
         if (fieldsAtCall) {
-          const edge = fieldsAtCall.get(path[0]);
+          const write = writes?.find(w => fieldsAtCall.formals.has(w.formal) && (!w.field || w.field === path[0]));
+          const edge = write ? write.edge : fieldsAtCall.fields.get(path[0]);
           if (edge?.value.target && path.length === 1)
             emit(source,{targetId:edge.value.root,evidence:[edge.frame,...chain]});
           else if (edge && !edge.value.target) follow(edge.value,path.slice(1),[edge.frame,...chain]);
@@ -381,7 +477,8 @@ export class RegistrationPaths {
           seen.add(term.root);
           for (const edge of edges) {
             if (visits >= maxVisits) break;
-            follow(edge.value,path,[edge.frame,...chain]);
+            if (term.writes && !this.copies.has(edge.value.root)) continue;
+            follow(edge.value,path,[edge.frame,...chain],term.writes);
           }
           seen.delete(term.root);
         } else if (!path.includes('&') && !path.includes('*')) {

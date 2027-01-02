@@ -66,10 +66,22 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
       const type = node.childForFieldName('type');
       return {kind:'cast', object:field('value'), typeName:type?.childForFieldName('declarator') ? undefined : type?.childForFieldName('type')?.text, location};
     }
-    if (nodeType === 'pointer_expression') return {kind:node.childForFieldName('operator')?.text === '&'?'address':'dereference',object:field('argument'),location};
+    if (nodeType === 'pointer_expression') {
+      const address = node.childForFieldName('operator')?.text === '&';
+      let argument = node.childForFieldName('argument');
+      // Only an explicit zero displacement preserves the pointer identity.
+      while (argument?.type === 'parenthesized_expression') argument = argument.namedChildren[0];
+      if (!address && argument?.type === 'binary_expression' && ['+','-'].includes(argument.childForFieldName('operator')?.text ?? '') &&
+          /^0[uUlL]*$/.test(argument.childForFieldName('right')?.text ?? '')) argument = argument.childForFieldName('left');
+      return {kind:address?'address':'dereference',object:expr(argument),location};
+    }
     if (nodeType === 'field_expression') return {kind:'member',object:field('argument'),field:node.childForFieldName('field')!.text,arrow:node.childForFieldName('operator')?.text === '->',location};
     if (nodeType === 'subscript_expression') return {kind:'index',object:field('argument'),index:field('index'),location};
-    if (nodeType === 'assignment_expression') return {kind:'assign',left:field('left'),right:field('right'),operator:node.childForFieldName('operator')?.text ?? '=',location};
+    if (nodeType === 'assignment_expression') {
+      const right = node.childForFieldName('right');
+      const value = right?.type === 'compound_literal_expression' ? right.childForFieldName('value') : right;
+      return {kind:'assign',left:field('left'),right:expr(value),operator:node.childForFieldName('operator')?.text ?? '=',location};
+    }
     if (nodeType === 'update_expression') return {kind:'assign',left:field('argument'),right:unknown(),operator:'update',location};
     if (nodeType === 'conditional_expression') return {kind:'sequence',values:[field('condition'),{kind:'choice',values:[field('consequence'),field('alternative')],location}],location};
     if (nodeType === 'binary_expression' && ['&&','||'].includes(node.childForFieldName('operator')?.text ?? '')) {
