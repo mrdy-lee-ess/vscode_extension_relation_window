@@ -31,12 +31,12 @@ for (const mode of ['callees', 'both']) test(`AI candidate navigation previews i
   }
   const opened: any[] = [];
   const vscode = {EventEmitter:Emitter, Uri:{parse:(uri:string) => ({path:new URL(uri).pathname, toString:() => uri})},
-    Range:class {start:any;end:any;constructor(line:number,column:number,endLine:number,endColumn:number) {
+    Selection:class {start:any;end:any;constructor(line:number,column:number,endLine:number,endColumn:number) {
       this.start={line,character:column};this.end={line:endLine,character:endColumn};
     }}, ViewColumn:{One:1},
     workspace:{getConfiguration:() => ({get:(_key:string, fallback:unknown) => fallback}),
       onDidChangeConfiguration:() => ({dispose(){}}), asRelativePath:(uri:any) => uri.path},
-    window:{state:{focused:true},showTextDocument:async (uri:any, options:any) => {opened.push({uri:uri.toString(),options});}}};
+    window:{state:{focused:true},showTextDocument:async (uri:any, options:any) => {opened.push({uri:uri.toString(),options});return {document:{uri},selection:options.selection};}}};
   const module = {exports:{} as any};
   runInNewContext(viewBundle, {module, exports:module.exports, process, Buffer, URL, setTimeout, clearTimeout,
     require:(name:string) => name === 'vscode' ? vscode : require(name)});

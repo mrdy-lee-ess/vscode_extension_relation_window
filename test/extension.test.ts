@@ -235,7 +235,10 @@ export async function run() {
   editor.selection = new vscode.Selection(document.positionAt(offset), document.positionAt(offset));
   await waitForRoot('check_fault');
   await api.view.handleMessage({ type: 'mode', value: 'callers' });
-  assert.equal(api.view.state.graph.root.children.some((g: any) => g.name === 'fault_handlers'), false);
+  const handlerArray = api.view.state.graph.root.children.find((g: any) => g.name === 'fault_handlers');
+  assert.equal(handlerArray?.kind, 'variable');
+  assert.deepEqual(handlerArray.sites.map((site: any) => [site.kind, site.callKind]), [['reference', 'registered']],
+    'Callers keeps the array initializer as a registration without an invocation');
   await api.view.handleMessage({ type: 'depth', value: 2 });
   assert.ok(api.view.state.graph.root.children.find((g: any) => g.name === 'control_task').children.some((g: any) => g.name === 'main'));
   await api.view.handleMessage({ type: 'collapse', key: control.key });
@@ -274,7 +277,10 @@ export async function run() {
   await api.view.handleMessage({ type: 'lock' });
   await api.view.handleMessage({ type: 'open', id: control.sites[1].id });
   await new Promise(resolve => setTimeout(resolve, 250));
-  assert.equal(editor.document.offsetAt(editor.selection.start), control.sites[1].location.start);
+  await waitFor(() => {
+    const active = vscode.window.activeTextEditor;
+    return active?.document === document && document.offsetAt(active.selection.start) === control.sites[1].location.start;
+  }, 'explicit open selects the second call in control.c');
   assert.equal(api.view.state.graph.root.name, 'check_fault', 'explicit open preserves root');
   await api.view.handleMessage({ type: 'preview', id: 'file:///invalid@0' });
   assert.equal(api.view.state.graph.root.name, 'check_fault', 'unknown message targets ignored');
@@ -979,7 +985,11 @@ export async function run() {
   assert.equal(api.workspace.index.files.get(layoutUri.toString()), originalAnalysis, 'layout and sorting reuse the existing index');
   await api.view.handleMessage({ type: 'navigateContext', uri: layoutUri.toString(), line: 0,
     column: layoutSource.indexOf('layout_a(void)'), text: layoutSource });
-  assert.equal(vscode.window.activeTextEditor!.selection.active.character, layoutSource.indexOf('layout_a(void)'));
+  const layoutTarget = layoutDocument.positionAt(layoutSource.indexOf('layout_a(void)'));
+  await waitFor(() => {
+    const editor = vscode.window.activeTextEditor;
+    return editor?.document === layoutDocument && editor.selection.active.isEqual(layoutTarget);
+  }, 'the separate Context view moves the editor selection to layout_a');
   await waitForRoot('layout_a');
   await vscode.workspace.getConfiguration('dynsight').update('contextLayout', 'combined', vscode.ConfigurationTarget.Workspace);
   await vscode.workspace.getConfiguration('dynsight').update('callGraphDirection', 'callers-left', vscode.ConfigurationTarget.Workspace);

@@ -27,11 +27,12 @@ async function harness(saved = new Map<string, unknown>()) {
   const opened: any[] = [], messages: any[] = [], notices: string[] = [];
   const liveText = new Map<string, string>();
   const config = new Map<string, unknown>(); let writing: (() => Promise<void>) | undefined, notifying: (() => Promise<void>) | undefined,
-    opening: (() => Promise<void>) | undefined, input: string | undefined, activeEditor: unknown;
+    opening: (() => Promise<unknown>) | undefined, input: string | undefined, activeEditor: unknown;
   const storage = { get: (key: string) => saved.get(key), update: async (key: string, value: unknown) => {
     await writing?.(); saved.set(key, JSON.parse(JSON.stringify(value)));
   } };
   const vscode = { EventEmitter: Emitter,
+    Selection: class { constructor(public start: number, public column: number, public end: number, public endColumn: number) {} },
     Range: class { constructor(public start: number, public column: number, public end: number, public endColumn: number) {} },
     ViewColumn: { One: 1 }, Uri: { parse: (value: string) => ({ toString: () => value, path: value }), joinPath: (_base: unknown, file: string) => file },
     workspace: { getConfiguration: () => ({ get: (key: string, fallback: unknown) => config.get(key) ?? fallback }),
@@ -41,7 +42,7 @@ async function harness(saved = new Map<string, unknown>()) {
         return range ? text.split(/\r?\n/)[range.start]?.slice(range.column, range.endColumn) : text;
       } }) },
     window: { state: { focused: true }, get activeTextEditor() { return activeEditor; }, showTextDocument: async (document: any, options: any) => {
-      opened.push({ uri: document.toString(), options }); await opening?.(); return { document: { uri: document } };
+      opened.push({ uri: document.toString(), options }); return await opening?.() ?? { document: { uri: document } };
     },
       showWarningMessage: async (message: string) => { notices.push(message); await notifying?.(); }, showInformationMessage: async (message: string) => { notices.push(message); await notifying?.(); },
       showInputBox: async () => input }, commands: { executeCommand: async () => {} } };
@@ -63,7 +64,7 @@ async function harness(saved = new Map<string, unknown>()) {
   return { view, workspace, index, root, node, opened, notices, messages, saved, update, liveText,
     activateEditor: (editor: unknown) => { activeEditor = editor; },
     writing: (action?: () => Promise<void>) => { writing = action; }, notifying: (action?: () => Promise<void>) => { notifying = action; }, input: (value?: string) => { input = value; },
-    opening: (action?: () => Promise<void>) => { opening = action; },
+    opening: (action?: () => Promise<unknown>) => { opening = action; },
     preference: (key: string, value: unknown) => { config.set(key, value); settings.fire({ affectsConfiguration: (name: string) => name === 'dynsight.' + key }); } };
 }
 const graph = (view: any) => JSON.stringify(view.state.graph);
@@ -269,6 +270,24 @@ test('call journey retains the chosen grouped caller site and definition', async
       assert.equal(h.view.state.context.location.uri, 'file:///b/data.c');
       assert.equal(h.view.state.context.location.line, type === 'open' ? 0 : 1);
     }
+  } finally { h.view.dispose(); }
+});
+
+test('opening a call restores a missed native selection only in the active editor', async () => {
+  const h = await harness();
+  try {
+    const site = h.node('B').sites[0], missed = { isEqual: () => false };
+    const editor = { selection: missed };
+    h.opening(async () => editor);
+    await h.view.handleMessage({ type: 'open', id: site.id });
+    assert.equal(editor.selection, missed, 'do not move the cursor in a different editor');
+    h.activateEditor(editor);
+    await h.view.handleMessage({ type: 'open', id: site.id });
+    assert.equal(editor.selection, h.opened.at(-1).options.selection);
+    assert.equal(h.opened.at(-1).options.selection.column, site.location.column);
+    const correct = editor.selection = { isEqual: () => true };
+    await h.view.handleMessage({ type: 'open', id: site.id });
+    assert.equal(editor.selection, correct, 'do not emit another selection when VS Code already applied it');
   } finally { h.view.dispose(); }
 });
 

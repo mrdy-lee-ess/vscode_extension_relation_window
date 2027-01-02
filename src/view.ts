@@ -18,6 +18,11 @@ type SymbolSearchMatch = { symbol: SymbolRecord; index: WorkspaceIndex['index'];
 const represents = (node: GraphNode, id: string) => node.symbolId === id ||
   (node.kind === 'function' && node.definitionCandidates?.some(candidate => candidate.id === id));
 
+// VS Code can reopen the correct editor with its cursor reset when panels change.
+function ensureSelection(editor: vscode.TextEditor, selection: vscode.Selection) {
+  if (editor === vscode.window.activeTextEditor && !editor.selection.isEqual(selection)) editor.selection = selection;
+}
+
 function sourcePreview(text: string, { start, line, column }: Location, definition = false) {
   // Walk from the indexed offset so hovering never splits a whole source file.
   const lineStart = start - column, lines: string[] = [];
@@ -981,9 +986,11 @@ export class RelationView implements vscode.Disposable {
     const opening = this.openingSource = {};
     try {
       if (loc.context) this.contextChoices.set(loc.uri, loc.context);
-      const editor = await vscode.window.showTextDocument(vscode.Uri.parse(loc.uri), { viewColumn: this.lastEditor?.viewColumn ?? vscode.ViewColumn.One,
-        selection: new vscode.Range(loc.line, loc.column, loc.endLine, loc.endColumn), preview: true });
+      const selection = new vscode.Selection(loc.line, loc.column, loc.endLine, loc.endColumn);
+      const editor = await vscode.window.showTextDocument(vscode.Uri.parse(loc.uri), {
+        viewColumn: this.lastEditor?.viewColumn ?? vscode.ViewColumn.One, selection, preview: true });
       if (this.openingSource !== opening || this.disposed) return false;
+      ensureSelection(editor, selection);
       this.lastEditor = editor;
       return true;
     } finally { setTimeout(() => { if (this.openingSource === opening) this.openingSource = undefined; }, 150); }
@@ -1280,11 +1287,13 @@ export class RelationView implements vscode.Disposable {
         if (line >= document.lineCount || document.lineAt(line).text !== text) return;
         const position = new vscode.Position(line, column);
         if(preview.location.context)this.contextChoices.set(preview.location.uri,preview.location.context);
-        const range = new vscode.Range(position, position);
+        const selection = new vscode.Selection(position, position), version = document.version;
         const editor = await vscode.window.showTextDocument(document, {
-          viewColumn: this.lastEditor?.viewColumn ?? vscode.ViewColumn.One, selection: range, preview: true
+          viewColumn: this.lastEditor?.viewColumn ?? vscode.ViewColumn.One, selection, preview: true
         });
-        editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+        if (this.disposed || document.version !== version) return;
+        ensureSelection(editor, selection);
+        editor.revealRange(selection, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
         await this.track(editor, true);
         break;
       }
