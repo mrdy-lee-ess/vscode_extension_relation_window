@@ -1212,3 +1212,37 @@ test('relocation preserves unrelated per-function limits but retries project-wid
     assert.equal(visited.has('b.c'), scope === 'project');
   }
 });
+
+test('small edits to an observed header do not displace a later header at the automatic cutoff', async () => {
+  const { createHash } = await import('node:crypto');
+  const early = '#define ROUTE one\n';
+  const tail = '#define PRESENT 1\n';
+  const f = buildFixture({
+    'a.c': '#include "early.h"\n#include "tail.h"\n#if PRESENT\nvoid run(void){ROUTE();}\n#endif',
+    'early.h': early,
+    'tail.h': tail.padEnd(50_000 - early.length - 1)
+  });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p',
+    dialect: 'posix', evidence: [], argv: ['gcc','-c','a.c'] }, f.fs);
+  const conditionInputs = raw.map(({uri,text}): [string,string] => [uri, createHash('sha256').update(text).digest('hex')]);
+  const units = [unit, ...Array.from({length: 39}, (_, i) => ({...unit, sourceUri: 'file:///p/other' + i + '.c'}))];
+  const profile = { ...(await fixture()).profile, observed: true, conditionInputs, units };
+  const build = new BuildAnalysis();
+  const prepare = async (text: string) => {
+    raw[1] = parser.analyze(raw[1].uri, text);
+    return build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+  };
+  const first = await prepare(early);
+  const edited = await prepare(early.replace('one', 'different'));
+  assert.deepEqual(edited.map(file => file.uri), first.map(file => file.uri));
+  assert.ok(parser.derive(edited).some(file => file.references.some(r => r.name === 'different' && r.callKind === 'expanded')));
+  const over = await prepare(early + ' '.repeat(510));
+  assert.ok(!over.some(file => file.uri.endsWith('/tail.h')));
+  assert.ok(over.some(file => file.issues.some(issue => issue.includes('Automatic header traversal limit'))));
+  assert.deepEqual(await prepare(early), first);
+  // A different profile has no verified original size for the modified input.
+  profile.fingerprint += '-new';
+  const changed = await prepare(early.replace('one', 'different'));
+  assert.ok(!changed.some(file => file.uri.endsWith('/tail.h')));
+});

@@ -71,6 +71,7 @@ export class BuildAnalysis {
   private cache = new Map<string, PreparedUnit>();
   reusedUnits = 0;
   private configuration?: string;
+  private recordedLengths = new Map<string, number>();
   private hashes = new WeakMap<FileAnalysis, string>();
   private disk?: AnalysisCache;
   private restored = new Map<string, { raw: FileAnalysis; derived: FileAnalysis }>();
@@ -120,6 +121,11 @@ export class BuildAnalysis {
       localTimeline(occurrence);
       this.store!.retainTimeline(occurrence);
     });
+    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey]);
+    if (this.configuration !== configurationFingerprint) {
+      this.clear();
+      this.configuration = configurationFingerprint;
+    }
     // Compiler line evidence belongs to a translation unit. Without the
     // exact dependency snapshot, conservatively invalidate all of it.
     const recorded = profile.observed && profile.conditionInputs?.length ? profile.conditionInputs : undefined;
@@ -133,14 +139,12 @@ export class BuildAnalysis {
         this.hashes.set(file, digest);
       }
       if (digest !== hash) changed.add(key);
-      else matching.add(key);
+      else {
+        matching.add(key);
+        if (!this.recordedLengths.has(key)) this.recordedLengths.set(key, file.text.length);
+      }
     }
     const unaffected = changed.size ? independentUnits?.(changed) : undefined;
-    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey]);
-    if (this.configuration !== configurationFingerprint) {
-      this.clear();
-      this.configuration = configurationFingerprint;
-    }
     const getSource=(uri:string)=>sources.get(canonicalBuildUri(uri));
     const unavailable=new Set(profile.unresolvedArtifacts?.map(uri=>canonicalBuildUri(uri)));
     const fs: BuildFileSystem = { readText: async uri => unavailable.has(canonicalBuildUri(uri))?undefined:getSource(uri)?.text, list: async () => [] };
@@ -165,6 +169,7 @@ export class BuildAnalysis {
         // Bound repeated SDK header expansions in a passive, automatic build.
         // Manual configurations retain their original analysis limits.
         headerCharacters: profile.observed ? Math.min(65536,Math.floor(2_000_000/profile.units.length)) : undefined,
+        recordedHeaderLength: recorded && changed.size ? uri => this.recordedLengths.get(canonicalBuildUri(uri)) : undefined,
         matchesRecordedInput: verified ? uri => matching.has(canonicalBuildUri(uri)) : undefined,
         macroConditions: verified && useOptions ? unit.macroConditions : undefined,
         emitted: verified && useOptions ? unit.emitted : undefined,
@@ -232,5 +237,5 @@ export class BuildAnalysis {
     const active=new Set(result.map(fileKey));for(const key of this.restored.keys())if(!active.has(key))this.restored.delete(key);
     return [...new Map(result.map(file => [fileKey(file), file])).values()];
   }
-  clear() { this.cache.clear(); this.restored.clear(); }
+  clear() { this.cache.clear(); this.restored.clear(); this.recordedLengths.clear(); }
 }
