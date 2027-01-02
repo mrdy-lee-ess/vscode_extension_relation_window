@@ -1060,10 +1060,12 @@ async function movingDispatch(notice?: string) {
     'b.c': 'void receive(void (*fn)(void)); void remote(void){} void call(void){receive(remote);}\n' +
       'void pass(void (*fn)(void)){fn();}\n',
     'c.c': '#include "hooks.h"\n' + targets + 'void other(void){SEND();void (*cb)(void)=HOOK;cb();}\n',
-    'hooks.h': '#define SEND() one()\n#define HOOK one\n'
+    'observer.c': '#include "hooks.h"\n#include "api.h"\nvoid observe(void){exported();}\n',
+    'api.h': '#pragma once\nvoid exported(void);\n',
+    'hooks.h': '#define SEND() one()\n#define HOOK one\n#define UNUSED one\n#define THRESHOLD 10\n'
   });
   const raw = [...f.texts].map(([uri,text]) => parser.analyze(uri,text));
-  const units = await Promise.all(['a.c','b.c','c.c'].map(name => normalizeCompileContext({
+  const units = await Promise.all(['a.c','b.c','c.c','observer.c'].map(name => normalizeCompileContext({
     profileId:'A',sourceUri:'file:///p/'+name,cwdUri:'file:///p',dialect:'posix',evidence:[],argv:['gcc','-c',name]
   },f.fs)));
   const profile = { ...(await fixture()).profile, units }, build = new BuildAnalysis(), cache = new IncrementalAnalysis();
@@ -1071,7 +1073,7 @@ async function movingDispatch(notice?: string) {
     if (!notice) return results;
     return results.map(file => file.uri.endsWith('b.c') ? { ...file, issues: [...file.issues, notice] } : file);
   }
-  async function run(name?: string, change?: (source: string) => string) {
+  async function run(name?: string, change?: (source: string) => string, expectedHook?: string) {
     if (name && change) {
       const i = raw.findIndex(file => file.uri.endsWith('/' + name));
       raw[i] = parser.analyze(raw[i].uri, change(raw[i].text));
@@ -1085,6 +1087,10 @@ async function movingDispatch(notice?: string) {
     const fresh = await new BuildAnalysis().prepare(parser, raw, profile, new AnalysisWorkBudget());
     assert.deepEqual(output, withNotice(parser.derive(fresh)));
     assert.ok(output.some(f => f.uri.endsWith('b.c') && f.references.some(r => r.name === 'exported' && r.callKind === 'inferred')));
+    if (expectedHook) {
+      const other = output.find(f => f.uri.endsWith('/c.c'))!;
+      assert.deepEqual(other.references.filter(r => r.callKind === 'inferred').map(r => r.name), [expectedHook]);
+    }
     return visited;
   }
   await run();
@@ -1104,6 +1110,36 @@ test('a shifted shared macro revisits its consumers but preserves unrelated para
   const edited = await run('hooks.h', s => s.replaceAll('one', 'longer'));
   assert.ok(edited.has('a.c') && edited.has('c.c') && !edited.has('b.c'));
   assert.ok(!(await run('hooks.h', s => s.replaceAll('longer', 'one'))).has('b.c'));
+});
+
+test('a changed hook does not retrace a source that only includes its header', async () => {
+  const run = await movingDispatch();
+  for (const [from, to] of [['one', 'longer'], ['longer', 'one']]) {
+    const visited = await run('hooks.h', s => s.replace('HOOK ' + from, 'HOOK ' + to));
+    assert.ok(visited.has('c.c'));
+    assert.ok(!visited.has('observer.c') && !visited.has('a.c') && !visited.has('b.c'), [...visited].join(', '));
+  }
+});
+
+test('an unused macro change refreshes the header without retracing its includers', async () => {
+  const run = await movingDispatch();
+  const visited = await run('hooks.h', s => s.replace('UNUSED one', 'UNUSED longer'));
+  assert.deepEqual([...visited], ['hooks.h']);
+});
+
+test('unused numeric header settings leave callback consumers intact, including on revert', async () => {
+  const run = await movingDispatch();
+  for (const limit of ['1000', '10']) {
+    const visited = await run('hooks.h', s => s.replace(/THRESHOLD \d+/, 'THRESHOLD ' + limit));
+    assert.deepEqual([...visited], ['hooks.h']);
+  }
+});
+
+test('a header option that enables another callback invalidates the active branch', async () => {
+  const run = await movingDispatch();
+  await run('c.c', s => s.replace('=HOOK;', '=\n#if THRESHOLD > 10\nlonger;\n#else\none;\n#endif\n'));
+  assert.ok((await run('hooks.h', s => s.replace('THRESHOLD 10', 'THRESHOLD 100'), 'longer')).has('c.c'));
+  assert.ok((await run('hooks.h', s => s.replace('THRESHOLD 100', 'THRESHOLD 10'), 'one')).has('c.c'));
 });
 
 test('a moved call that starts exporting another callback requires propagation', async () => {

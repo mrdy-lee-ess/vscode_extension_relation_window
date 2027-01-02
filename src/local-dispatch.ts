@@ -66,17 +66,32 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
   if (previous.length !== expanded.length) return;
   const relocation = sourceRelocation(previous, expanded);
   if (!relocation) return;
-  const updates = new Map<number, Set<string>>();
+  const updates = new Map<number, Set<string>>(), output = results.slice();
   for (const [i, file] of expanded.entries()) {
     if (previous[i] === file) continue;
     const owners = changedOwners(previous[i], file, relocation.forFile(file));
     if (!owners) return;
-    if (!owners.size && previous[i].context === file.context && previous[i].text === file.text) continue;
+    if (!owners.size && previous[i].text === file.text) {
+      const before = previous[i];
+      if (before.context === file.context) continue;
+      // Rebuilding an include tree creates new contexts even for unaffected
+      // callers. Keep the verified flow, but publish the new macro environment.
+      if (file.context && before.projectScoped === file.projectScoped &&
+          (file.projectScoped || file.references.every(ref => ref.kind === 'declaration')) &&
+          before.context?.prepared.maskedText === file.context.prepared.maskedText) {
+        output[i] = reviseAnalysis(results[i], { context: file.context });
+        continue;
+      }
+    }
     updates.set(i, owners);
   }
-  if (files[0]?.context && !relocation.onlyPositions && ![...updates.values()].some(owners => owners.size)) return;
+  if (files[0]?.context && !relocation.onlyPositions && ![...updates.values()].some(owners => owners.size)) {
+    // An edit confined to macro definitions can leave all expanded callers intact.
+    if (!updates.size || [...updates.keys()].some(i => previous[i].text === expanded[i].text ||
+        !expanded[i].preprocessor?.some(event => event.kind === 'define') ||
+        expanded[i].symbols.some(symbol => symbol.kind !== 'macro'))) return;
+  }
   const fresh = derive([...updates.keys()].map(i => files[i]));
-  const output = results.slice();
   let n = 0;
   for (const [i, owners] of updates) {
     const old = results[i], next = fresh[n++];
@@ -111,7 +126,7 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
     }
     output[i] = reviseAnalysis(next, patch);
   }
-  if (relocation.moved) for (const [i, file] of results.entries()) {
+  if (relocation.moved) for (const [i, file] of output.entries()) {
     if (updates.has(i)) continue;
     const move = relocation.forFile(file), patch: Partial<FileAnalysis> = {};
     for (const key of ['references', 'callbackRegistrations', 'functionArguments'] as const) {

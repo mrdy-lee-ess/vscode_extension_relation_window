@@ -16,7 +16,8 @@ function align(before: string, after: string, uri: string) {
     const b = right[i];
     if (a.directive !== b.directive) return;
     if (a.text !== b.text) {
-      if (!identifier.test(a.text) || !identifier.test(b.text)) return;
+      const numericOption = a.directive && /^\d+[uUlL]*$/.test(a.text) && /^\d+[uUlL]*$/.test(b.text);
+      if (!numericOption && (!identifier.test(a.text) || !identifier.test(b.text))) return;
       renamed = true;
     }
     newLines ||= a.location.line !== b.location.line || a.location.column !== b.location.column;
