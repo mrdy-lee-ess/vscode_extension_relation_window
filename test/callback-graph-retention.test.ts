@@ -473,3 +473,60 @@ test('namespace blocks in mixed vendor headers never become callable C targets',
   const [result] = parser.derive([call, file]);
   assert.ok(!result.references.some(r => r.callKind === 'inferred' && r.name === 'std'));
 });
+
+for (const [assignment,want] of [['0',[]],['late',['late']]] as const)
+  test('a straight-line local assignment of '+assignment+' still applies to calls after a function cutoff',async()=>{
+    const parser=await create();
+    const raw=parser.analyze('file:///local-cutoff.c',
+      'typedef void (*CB)(void);static void stale(void){}static void late(void){}static void take(CB fn){if(fn)fn();}'+
+      'void busy(void){CB cb=stale;cb='+assignment+';if(cb)cb();'+'1;'.repeat(50)+'if(cb)cb();take(cb);}');
+    const workBudget=new AnalysisWorkBudget(undefined,true);
+    workBudget.consume(raw.symbols.find(s=>s.name==='busy')!.id,399980,'callbacks',()=>true);
+    const [file]=parser.derive([raw],undefined,undefined,true,{workBudget});
+    assert.ok(file.issues.some(m=>m.includes('function work limit')));
+    const refs=file.references.filter(r=>r.callKind==='inferred');
+    assert.deepEqual(refs.filter(r=>r.inference?.expression==='cb').map(r=>r.name),[...want,...want]);
+    assert.deepEqual(refs.filter(r=>r.inference?.expression==='fn').map(r=>r.name),want);
+    assert.deepEqual(file.functionArguments?.filter(r=>r.argument?.callee==='take').map(r=>r.name)??[],want);
+  });
+
+for (const [name,action] of [['branch','if(n)cb=late;'],['loop','while(n--){cb=late;}'],
+  ['escaped address','change(&cb);'],['prior escape','CB *p=&cb;cb=0;*p=late;']])
+  test('candidate recovery allows a new supply through '+name,async()=>{
+    const parser=await create();
+    const raw=parser.analyze('file:///local-cutoff.c',
+      'typedef void (*CB)(void);static void late(void){}static void change(CB *p){*p=late;}'+
+      'void busy(int n){CB cb=0;'+'1;'.repeat(50)+action+'if(cb)cb();}');
+    const workBudget=new AnalysisWorkBudget(undefined,true);
+    workBudget.consume(raw.symbols.find(s=>s.name==='busy')!.id,399980,'callbacks',()=>true);
+    const [file]=parser.derive([raw],undefined,undefined,true,{workBudget});
+    assert.ok(file.references.some(r=>r.callKind==='inferred' && r.name==='late'),action);
+  });
+
+for (const [assignment,between,call,arg,want] of [
+  ['NULL','','cb','cb',[]], ['(CB)0','','cb','cb',[]], ['0x0u','','cb','cb',[]],
+  ['&late','','cb','cb',['late']], ['0','','(*cb)','(CB)cb',[]],
+  ['0','while(n--){1;}','cb','cb',[]], ['0','while(n--){if(cb)1;}','cb','cb',[]],
+  ['0','/* goto */','cb','cb',[]]
+] as const) test('private callback reaching a skipped call · '+[assignment,between,call].join(' '),async()=>{
+  const parser=await create();
+  const raw=parser.analyze('file:///literal.c','#define NULL ((void *)0)\ntypedef void (*CB)(void);'+
+    'static void stale(void){}static void late(void){}static void take(CB fn){if(fn)fn();}'+
+    'void busy(int n){CB cb=stale;cb='+assignment+';'+'1;'.repeat(50)+between+'if(cb)'+call+'();take('+arg+');}');
+  const workBudget=new AnalysisWorkBudget(undefined,true);
+  workBudget.consume(raw.symbols.find(s=>s.name==='busy')!.id,399980,'callbacks',()=>true);
+  const [file]=parser.derive([raw],undefined,undefined,true,{workBudget});
+  assert.deepEqual(file.references.filter(r=>r.callKind==='inferred').map(r=>r.name),[...want,...want]);
+  assert.deepEqual(file.functionArguments?.filter(r=>r.argument?.callee==='take').map(r=>r.name)??[],want);
+});
+
+test('a jump around an overwrite retains the earlier candidate',async()=>{
+  const parser=await create();
+  const raw=parser.analyze('file:///jump.c','typedef void (*CB)(void);static void stale(void){}'+
+    'static void take(CB fn){if(fn)fn();}void busy(int n){CB cb=stale;'+'1;'.repeat(50)+
+    'if(n)goto use;cb=0;use:if(cb)cb();take(cb);}');
+  const workBudget=new AnalysisWorkBudget(undefined,true);
+  workBudget.consume(raw.symbols.find(s=>s.name==='busy')!.id,399980,'callbacks',()=>true);
+  const [file]=parser.derive([raw],undefined,undefined,true,{workBudget});
+  assert.deepEqual(file.references.filter(r=>r.callKind==='inferred').map(r=>r.name),['stale','stale']);
+});

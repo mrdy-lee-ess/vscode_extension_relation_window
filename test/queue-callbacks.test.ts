@@ -1,4 +1,6 @@
-import { callbackCandidate } from '../src/callback-graph';
+import { callbackCandidate, hasSharedCallbackLimit } from '../src/callback-graph';
+import { callbackSampleLimit, trimCallbackDiagnostics } from '../src/callback-diagnostics';
+import { AnalysisLimits } from '../src/analysis-notices';
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -8,9 +10,10 @@ import { BuildAnalysis } from '../src/build-analysis';
 import { normalizeCompileContext } from '../src/build-context';
 import { buildFixture } from './build-fixtures';
 import { IncrementalAnalysis } from '../src/incremental-analysis';
-import { FileAnalysis } from '../src/model';
+import { FileAnalysis, QueueAnalysisSummary } from '../src/model';
 import { RelationIndex } from '../src/relations';
 import { suggestQueueCallbacks } from '../src/queue-callbacks';
+import { snapshotDependencies } from '../src/snapshot-dependencies';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
 before(async () => {
@@ -334,11 +337,282 @@ test('the pass stops before reading unrelated flow pages and drops partial addit
   assert.equal(suggestQueueCallbacks(expanded,derived,{},()=>true),derived);
 });
 
-test('queue work has its own bounded automatic pass and honors explicit hard limits', () => {
-  const files = [source(channel)];
+function replayInput(code: string) {
+  const files = [source(code)];
   const expanded = analyzer.expand(files);
-  const unresolved = analyzer.derive(files,undefined,undefined,true,{},expanded).map(file => ({...file,
+  const unresolved: FileAnalysis[] = analyzer.derive(files,undefined,undefined,true,{},expanded).map(file => ({...file,
+    issues:file.issues.filter(issue=>!issue.startsWith('Callback queue work limit reached')),
+    callbackDiagnostics:file.callbackDiagnostics?.filter(detail=>detail.stage !== 'queue'),
     references:file.references.filter(ref => ref.callKind !== 'inferred')}));
+  return {files,expanded,unresolved};
+}
+function automaticReplayBudget(ceiling: number) {
+  // Shrink only the automatic queue allowance, leaving the normal work budget in automatic mode.
+  return new class extends AnalysisWorkBudget {
+    override get maximum() { return {...super.maximum, projectWork:ceiling}; }
+  }(undefined,true);
+}
+
+test('automatic replay preserves completed queue evidence at its project ceiling', () => {
+  const {expanded,unresolved} = replayInput(channel);
+  const full = new AnalysisWorkBudget(undefined,true);
+  suggestQueueCallbacks(expanded,unresolved,{workBudget:full});
+  const ceiling = full.usage().callbacks - 1;
+  const workBudget = automaticReplayBudget(ceiling);
+  const summaries: QueueAnalysisSummary[] = [];
+  const result = suggestQueueCallbacks(expanded,unresolved,{workBudget,onQueue:value=>summaries.push(value)});
+  const [first] = targets(result,'fromA.run');
+  assert.equal(first?.name,'first');
+  assert.equal(first.inference?.incomplete,true);
+  assert.ok(first.inference?.evidence.some(frame=>frame.reason.includes('xQueueReceive')));
+  assert.deepEqual(targets(result,'fromB.run'),[]);
+  assert.equal(workBudget.usage().callbacks,ceiling);
+  assert.equal(summaries.length,1);
+  assert.deepEqual(summaries[0],{checks:ceiling,runs:6,limited:1,limits:{project:1},added:1,outcome:'work'});
+  const [detail] = result[0].callbackDiagnostics!.filter(d=>d.stage === 'queue');
+  assert.equal(detail.symbol,'receiveB');
+  assert.equal(detail.location?.line,channel.split('\n').findIndex(line=>line.includes('fromB.run()')));
+  assert.equal(detail.evaluations,ceiling);
+  assert.ok(result[0].issues.includes(detail.message));
+  for (const kind of ['memory','cancelled']) {
+    const budget = automaticReplayBudget(ceiling);
+    const stop = () => budget.usage().callbacks >= ceiling;
+    const stopped = suggestQueueCallbacks(expanded,unresolved,
+      {workBudget:budget,onQueue:v=>summaries.push(v),shouldCancel:kind === 'cancelled' ? stop : undefined},
+      kind === 'memory' ? stop : undefined);
+    assert.equal(stopped,unresolved);
+    assert.equal(summaries.at(-1)?.outcome,kind);
+    assert.equal(summaries.at(-1)?.added,0);
+  }
+});
+
+test('a large sender only cuts off its own path and reports the limit', () => {
+  const extra = 'void slow(void){struct Msg m; m.run=second;' + '1;'.repeat(2100) + 'xQueueSend(a,&m,0);}';
+  const {expanded,unresolved} = replayInput(channel.replace('void post', extra + 'void post'));
+  const summaries: QueueAnalysisSummary[] = [];
+  const result = suggestQueueCallbacks(expanded,unresolved,{onQueue:value=>summaries.push(value)});
+  assert.deepEqual(targets(result,'fromA.run').map(ref=>ref.name),['first']);
+  assert.deepEqual(targets(result,'fromB.run').map(ref=>ref.name),['second']);
+  assert.equal(summaries.length,1);
+  assert.equal(summaries[0].limited,1);
+  assert.deepEqual(summaries[0].limits,{path:1});
+  assert.equal(result[0].callbackDiagnostics?.find(d=>d.stage === 'queue')?.symbol,'slow');
+  assert.equal(summaries[0].added,2);
+  assert.equal(summaries[0].outcome,'work');
+});
+
+const recursive = 'static void recurse(int *n){if(*n>0){(*n)--; recurse(n);}}\n' + channel;
+const nested = 'int n=2; recurse(&n); ';
+const deep = Array.from({length:10},(_,i) =>
+  `static void step${i}(int *p){${i ? 'step' + (i-1) + '(p);' : '(*p)++;'}}`).join('\n') + channel;
+for (const [name,code] of [
+  ['the next send',recursive.replace('xQueueSendFromISR',nested + 'xQueueSendFromISR')],
+  ['the next receive',recursive.replace('xQueueReceive(b',nested + 'xQueueReceive(b')],
+  ['the other branch',recursive.replace('struct Msg m,','if(test()){' + nested + 'return;} struct Msg m,')],
+  ['the caller after the depth limit',deep.replace('xQueueSendFromISR','int n=0; step9(&n); xQueueSendFromISR')],
+]) test('a nested queue replay cutoff preserves ' + name, () => {
+  const {expanded,unresolved} = replayInput(code);
+  const summaries: QueueAnalysisSummary[] = [];
+  const result = suggestQueueCallbacks(expanded,unresolved,{onQueue:v=>summaries.push(v)});
+  assert.deepEqual(targets(result,'fromA.run').map(ref=>ref.name),['first']);
+  assert.deepEqual(targets(result,'fromB.run').map(ref=>ref.name),['second']);
+  assert.equal(summaries[0].added,2);
+  assert.ok(summaries[0].limited > 0);
+  assert.deepEqual(summaries[0].limits,{depth:summaries[0].limited});
+  assert.equal(summaries[0].outcome,'work');
+  const detail = result[0].callbackDiagnostics?.find(d=>d.stage === 'queue');
+  assert.equal(detail?.location?.start,code.indexOf(code.includes('step9') ? 'step0(p);' : 'recurse(n);'));
+});
+
+test('queue cutoffs produce one located warning with all causes and the highest priority stop', () => {
+  const slow = 'void slow(void){struct Msg m; m.run=second;' + '1;'.repeat(2100) + 'xQueueSend(a,&m,0);}';
+  const code = recursive.replace('void post', slow + 'void post')
+    .replace('struct Msg m,unsent;',nested + 'struct Msg m,unsent;')
+    .replace('m.run=second; m.run=first; m.skip=second;',
+      'm.run=first;' + 'm.run=m.run;'.repeat(47) + 'xQueueSend(a,&m,0); m.run=first;');
+  const {expanded,unresolved} = replayInput(code);
+  const unrelated = source('void unrelated(void) {}','unrelated.c');
+  expanded.unshift(unrelated);
+  unresolved.unshift(unrelated);
+  const full = new AnalysisWorkBudget(undefined,true);
+  function run(workBudget: AnalysisWorkBudget, input = unresolved) {
+    const summaries: QueueAnalysisSummary[] = [];
+    const result = suggestQueueCallbacks(expanded,input,{workBudget,onQueue:v=>summaries.push(v)});
+    assert.equal(result[0],unrelated);
+    const records = result[1].callbackDiagnostics?.filter(d=>d.stage === 'queue') ?? [];
+    assert.equal(records.length,1);
+    const [detail] = records;
+    assert.equal(detail.kind,'work');
+    assert.equal(detail.location?.uri,result[1].uri);
+    assert.match(detail.message,/^Callback queue work limit reached/);
+    assert.deepEqual(result[1].issues.filter(issue=>issue.startsWith('Callback queue')), [detail.message]);
+    for (const [kind,count] of Object.entries(summaries[0].limits!))
+      assert.ok(detail.message.includes(kind + '=' + count),detail.message);
+    return {result,detail,summary:summaries[0]};
+  }
+  const local = run(full);
+  assert.deepEqual(local.summary.limits,{path:1,depth:1,evidence:1});
+  assert.equal(local.detail.symbol,'slow');
+  const ceiling = full.usage().callbacks - 1;
+  const project = run(automaticReplayBudget(ceiling));
+  assert.deepEqual(project.summary.limits,{path:1,depth:1,evidence:1,project:1});
+  assert.equal(project.detail.symbol,'receiveB');
+  run(automaticReplayBudget(ceiling),project.result);
+});
+
+test('a receiver store limit before any channel still leaves one queue warning', () => {
+  const locals = Array.from({length:257},(_,n)=>'CB f' + n + '=first;').join('');
+  const code = channel.slice(0,channel.indexOf('void receiveA')) +
+    'void receive(void){struct Msg m;' + locals + 'xQueueReceive(a,&m,0);m.run();}';
+  const summaries: QueueAnalysisSummary[] = [];
+  const [result] = analyzer.derive([source(code)],undefined,undefined,true,{onQueue:v=>summaries.push(v)});
+  assert.deepEqual(summaries[0].limits,{path:1});
+  assert.equal(summaries[0].added,0);
+  assert.equal(result.callbackDiagnostics?.find(d=>d.stage === 'queue')?.symbol,'receive');
+});
+
+function independentQueue(name: string, beforeSend = '') {
+  return source(`
+    typedef void (*CBK)(void); void oneK(void){} struct MsgK {CBK runK;}; static int qK;
+    static void stepK(int *n){if(*n) stepK(n);}
+    void postK(void){struct MsgK m; m.runK=oneK; ${beforeSend} xQueueSend(qK,&m,0);}
+    void recvK(void){struct MsgK m; if(xQueueReceive(qK,&m,0)) m.runK();}
+  `.replaceAll('K',name),name + '.c');
+}
+function queueLimits(files: FileAnalysis[]) {
+  const limits = new AnalysisLimits();
+  files.forEach(file=>limits.recordFile(file));
+  return limits.summary();
+}
+
+test('editing one independent queue retains the other file’s path warning', () => {
+  const long = '1;'.repeat(2100), a = independentQueue('A',long), b = independentQueue('B',long);
+  const cache = new IncrementalAnalysis(), batches: string[][] = [];
+  const derive = (dirty: FileAnalysis[]) => {
+    batches.push(dirty.map(file=>file.uri));
+    return analyzer.derive(dirty);
+  };
+  const initial = cache.derive([a,b],derive);
+  const changed = [independentQueue('A'),b];
+  const current = cache.derive(changed,derive);
+  assert.deepEqual(batches,[[a.uri,b.uri],[a.uri]]);
+  assert.deepEqual(targets(current,'m.runA').map(ref=>ref.name),['oneA']);
+  assert.deepEqual(targets(current,'m.runB'),[]);
+  assert.equal(queueLimits(current).limited,true);
+  assert.deepEqual(queueLimits(current),queueLimits(analyzer.derive(changed)));
+  assert.equal(queueLimits(initial).callbackFiles,2);
+  for (const file of initial) {
+    assert.equal(hasSharedCallbackLimit(file),false);
+    const warnings = file.callbackDiagnostics?.filter(d=>d.stage === 'queue') ?? [];
+    assert.equal(warnings.length,1);
+    assert.equal(warnings[0].location?.uri,file.uri);
+    assert.match(warnings[0].message,/path=1\b/);
+  }
+});
+
+test('a project queue cutoff invalidates later queues after editing the budget owner', () => {
+  const a = independentQueue('A'), b = independentQueue('B');
+  const cache = new IncrementalAnalysis();
+  function replay(files: FileAnalysis[]) {
+    const expanded = analyzer.expand(files);
+    return cache.derive(files,dirty=>analyzer.derive(dirty,undefined,undefined,true,
+      {workBudget:automaticReplayBudget(14)},dirty.map(file=>expanded[files.indexOf(file)])),true,expanded);
+  }
+  const initial = replay([a,b]);
+  assert.deepEqual(targets(initial,'m.runB'),[]);
+  const changed = [source('void normal(void) {}','A.c'),b];
+  const current = replay(changed);
+  assert.deepEqual(targets(current,'m.runB').map(ref=>ref.name),['oneB']);
+  assert.equal(queueLimits(current).limited,false);
+  assert.ok(hasSharedCallbackLimit(initial[0]));
+  const compressed = trimCallbackDiagnostics(initial[0],0);
+  assert.equal(snapshotDependencies(a,compressed).sharedCallbackLimit,true);
+  cache.seed([a,b],[compressed,initial[1]]);
+  assert.deepEqual(targets(replay(changed),'m.runB').map(ref=>ref.name),['oneB']);
+});
+
+test('the queue sample cap retains a source warning for every affected file', () => {
+  const raw = Array.from({length:callbackSampleLimit + 2},(_,i) =>
+    independentQueue(String(i),'int n=1; stepK(&n);'));
+  const expanded = analyzer.expand(raw);
+  const result = suggestQueueCallbacks(expanded,expanded);
+  assert.equal(result.reduce((sum,f)=>sum+(f.callbackDiagnostics?.length ?? 0),0),callbackSampleLimit);
+  assert.ok(result.every(file=>file.issues.filter(issue=>issue.startsWith('Callback queue work limit')).length===1));
+  assert.equal(queueLimits(result).callbackFiles,raw.length);
+  assert.equal(queueLimits(result).samplesOmitted,true);
+  const repeated = suggestQueueCallbacks(expanded,result);
+  assert.equal(repeated.reduce((sum,f)=>sum+(f.callbackDiagnostics?.length ?? 0),0),callbackSampleLimit);
+  assert.deepEqual(repeated.map(file=>file.issues),result.map(file=>file.issues));
+});
+
+test('identical messages reuse receiver work without hiding a changed callback', () => {
+  const {expanded,unresolved} = replayInput(channel.replace('xQueueSend(a,&m,0);',
+    'xQueueSend(a,&m,0); xQueueSend(a,&m,0); m.run=second; xQueueSend(a,&m,0);'));
+  const summaries: QueueAnalysisSummary[] = [];
+  const result = suggestQueueCallbacks(expanded,unresolved,{onQueue:value=>summaries.push(value)});
+  assert.deepEqual(targets(result,'fromA.run').map(ref=>ref.name),['first','second']);
+  assert.deepEqual(targets(result,'fromB.run').map(ref=>ref.name),['second']);
+  assert.equal(summaries.length,1);
+  assert.equal(summaries[0].runs,7); // Three surveys, one sender and three distinct deliveries.
+  assert.equal(summaries[0].added,3);
+  assert.equal(summaries[0].outcome,'completed');
+  suggestQueueCallbacks(expanded,result,{onQueue:value=>summaries.push(value)});
+  assert.equal(summaries[1].added,0);
+});
+
+test('repeated deliveries to a large receiver leave budget for other queues', () => {
+  const code = channel.replace('xQueueSend(a,&m,0);','xQueueSend(a,&m,0);'.repeat(3))
+    .replace('fromA.run();','{' + '1;'.repeat(2100) + 'fromA.run();}');
+  const {expanded,unresolved} = replayInput(code);
+  const summaries: QueueAnalysisSummary[] = [];
+  const result = suggestQueueCallbacks(expanded,unresolved,
+    {workBudget:automaticReplayBudget(10_000),onQueue:value=>summaries.push(value)});
+  assert.deepEqual(targets(result,'fromA.run'),[]);
+  assert.deepEqual(targets(result,'fromB.run').map(ref=>ref.name),['second']);
+  assert.equal(summaries[0].limited,2); // Receiver survey and first delivery.
+  assert.equal(summaries[0].outcome,'work');
+});
+
+test('a shorter proof of the same delivery can recover after the evidence limit', () => {
+  const code = channel.replace('m.run=second; m.run=first; m.skip=second;',
+    'm.run=first;' + 'm.run=m.run;'.repeat(47) + 'xQueueSend(a,&m,0); m.run=first;');
+  const {expanded,unresolved} = replayInput(code);
+  const summaries: QueueAnalysisSummary[] = [];
+  const result = suggestQueueCallbacks(expanded,unresolved,{onQueue:v=>summaries.push(v)});
+  assert.equal(summaries[0].limited,1);
+  assert.deepEqual(summaries[0].limits,{evidence:1});
+  assert.equal(result[0].callbackDiagnostics?.find(d=>d.stage === 'queue')?.symbol,'receiveA');
+  assert.deepEqual(targets(result,'fromA.run').map(ref=>ref.name),['first']);
+});
+
+test('memory pressure at the end of an unbound receiver survey stays retryable', () => {
+  const expanded = analyzer.expand([source(`
+    struct Msg {void (*fn)(void);}; int q;
+    void send(void){struct Msg m; xQueueSend(q,&m,0);}
+    void receive(int unknown){struct Msg m; xQueueReceive(unknown,&m,0);}
+  `)]);
+  const workBudget = new AnalysisWorkBudget(undefined,true);
+  const summaries: QueueAnalysisSummary[] = [];
+  suggestQueueCallbacks(expanded,expanded,{workBudget,onQueue:value=>summaries.push(value)},
+    () => workBudget.usage().callbacks > 0);
+  assert.equal(summaries[0].outcome,'memory');
+});
+
+test('a queue pass with no receiving function reports skipped once', () => {
+  const files = [source('void f(void) { xQueueSend(a,&m,0); }')];
+  const summaries: QueueAnalysisSummary[] = [];
+  let starts = 0;
+  const onQueueStart = () => { starts++; };
+  assert.equal(suggestQueueCallbacks(files,files,{onQueueStart,onQueue:value=>summaries.push(value)}),files);
+  assert.deepEqual(summaries,[{checks:0,runs:0,added:0,limited:0,outcome:'skipped'}]);
+  assert.equal(starts,0);
+  const {expanded,unresolved} = replayInput(channel);
+  suggestQueueCallbacks(expanded,unresolved,{onQueueStart,onQueue:()=>assert.equal(starts,1)});
+  assert.equal(starts,1);
+});
+
+test('queue work has its own bounded automatic pass and honors explicit hard limits', () => {
+  const {files,expanded,unresolved} = replayInput(channel);
   const id = files[0].symbols.find(s=>s.name==='post')!.id;
   const automatic = new AnalysisWorkBudget(undefined,true);
   automatic.consume(id,automatic.maximum.functionWork+1);
@@ -351,16 +625,26 @@ test('queue work has its own bounded automatic pass and honors explicit hard lim
   assert.equal(automatic.usage(id).callbacks,previous);
   for (const limits of [{projectWork:work-1,functionWork:work}, {projectWork:work,functionWork:1}]) {
     const budget = new AnalysisWorkBudget(limits);
-    assert.equal(suggestQueueCallbacks(expanded,unresolved,{workBudget:budget}),unresolved);
+    const summaries: QueueAnalysisSummary[] = [];
+    assert.equal(suggestQueueCallbacks(expanded,unresolved,{workBudget:budget,onQueue:v=>summaries.push(v)}),unresolved);
+    assert.equal(summaries.length,1);
+    assert.equal(summaries[0].outcome,'work');
+    assert.equal(summaries[0].added,0);
+    assert.deepEqual(summaries[0].limits,limits.projectWork < work ? {project:1} : {path:1});
     assert.ok(budget.usage().callbacks > 0);
     if (limits.projectWork < work) assert.equal(budget.projectExhausted,true);
   }
   for (const kind of ['shouldCancel','memoryPressure']) {
     const budget = new AnalysisWorkBudget(undefined,true);
     const stop = () => budget.usage().callbacks >= work-1;
+    const summaries: QueueAnalysisSummary[] = [];
     const result = suggestQueueCallbacks(expanded,unresolved,
-      {workBudget:budget,shouldCancel:kind === 'shouldCancel' ? stop : undefined},kind === 'memoryPressure' ? stop : undefined);
+      {workBudget:budget,onQueue:v=>summaries.push(v),shouldCancel:kind === 'shouldCancel' ? stop : undefined},
+      kind === 'memoryPressure' ? stop : undefined);
     assert.equal(result,unresolved);
+    assert.equal(summaries.length,1);
+    assert.equal(summaries[0].outcome,kind === 'shouldCancel' ? 'cancelled' : 'memory');
+    assert.equal(summaries[0].added,0);
   }
 });
 
@@ -450,4 +734,15 @@ for (const stop of ['memory','cancelled'] as const) test('a stop after registrat
   assert.equal(outcome,stop);
   assert.ok(file.callbackDiagnostics?.some(d=>d.kind===stop));
   assert.equal(targets([file],'fromA.run').length,0);
+});
+
+test('refreshing a queue limit preserves a distinct interruption at the same stage',()=>{
+  const expanded=analyzer.expand([independentQueue('A','1;'.repeat(2100))]);
+  const [limited]=suggestQueueCallbacks(expanded,expanded);
+  const first=limited.callbackDiagnostics!.find(d=>d.stage==='queue')!;
+  const interrupted={...first,kind:'cancelled' as const,message:'Callback queue analysis cancelled. Resume local analysis to retry.'};
+  const input={...limited,issues:[...limited.issues,interrupted.message],callbackDiagnostics:[first,interrupted]};
+  const [replayed]=suggestQueueCallbacks(expanded,[input]);
+  assert.ok(replayed.callbackDiagnostics?.some(d=>d===interrupted));
+  assert.equal(replayed.callbackDiagnostics?.filter(d=>d.kind==='work').length,1);
 });

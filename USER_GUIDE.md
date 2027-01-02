@@ -588,6 +588,17 @@ and simple structure copies. Basic analysis runs independently of the deep
 pointer work budget. Ambiguous objects or overwrites can prevent a link.
 The runtime choice still depends on state and execution order.
 
+**Level 3** follows assignment order and pointer values. For example,
+`svc_send_event(..., handler)` provides an argument. When Dynsight can
+connect the queue, message layout and field to a receive and indirect call,
+**Callers** includes the delivery evidence. Runtime dispatch remains uncertain.
+
+**Diagnostics** shows direct registrations (Level 1), basic candidate links
+and combined basic time (Level 2), and the last ordered or candidate pass
+(Level 3). Counts cover the latest worker request, which can be incremental.
+`reused cached results` means existing detailed results were used.
+`disabled` means deep callback analysis was off.
+
 Use **Smart Analysis: Macro** to control macro expansion and full callback
 propagation for indexed files. **Include Function Arguments** remains a
 separate display preference. Explicit registrations and simple local
@@ -786,11 +797,18 @@ shared fields each function reads. Passing a different pointer to an unused
 parameter or changing a discarded return value does not by itself rerun that
 function. Writes through pointers still affect callers. Several pointers can
 share a destination and still count separately toward the work limit.
-When the automatic ordered pass spends at least 1,000,000 callback work units
-and reaches a function, alias or loop limit, Dynsight follows the candidate
-graph once. It fills gaps at affected calls and keeps targets from the ordered
-pass. Earlier assignments and other callers can contribute candidates, so
+After automatic propagation settles, a function, alias or loop limit
+can leave an indirect call or callback argument without a target. Dynsight
+checks the candidate graph once for those gaps even on small projects.
+At 1,000,000 callback work units it runs this check for any of these limits.
+The check preserves known targets and explicit clears from the ordered pass. Earlier assignments and other callers can contribute candidates, so
 these links remain unverified. A matching queue trace takes precedence.
+
+**Queue tracing** reports links added and checks performed. The limited
+count records interruptions to paths, including multiple visits to the same
+queue. The breakdown distinguishes project work, path work or storage,
+evidence length and recursion or depth. An automatic cutoff preserves
+completed, independent traces. See **Analysis notices** for affected files.
 
 **Index ready · Callback candidates after ordered analysis limits** means
 the extra pass finished. **Diagnostics → Candidate analysis** shows how many

@@ -1,6 +1,6 @@
-import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
-import { callbackCandidate } from './callback-graph';
-import { callbackSite } from './callback-diagnostics';
+import { CallbackAnalysisOptions, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowProgram, FlowStatement, Location, QueueAnalysisSummary, ReferenceRecord, SymbolRecord, fileKey, locationKey, omittedCallbackSamples } from './model';
+import { callbackCandidate, callbackQueueLimit } from './callback-graph';
+import { callbackSampleLimit, callbackSite, trimCallbackDiagnostics } from './callback-diagnostics';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { RelationIndex } from './relations';
 import { mayHaveCalls, reviseAnalysis } from './worker-references';
@@ -13,6 +13,57 @@ interface Channel { key: string; taskContext?: boolean }
 interface Message { channel: string; fields: [string, Value][] }
 const sends = /^(?:MPU_)?xQueue(?:GenericSend|Send(?:ToBack|ToFront)?|Overwrite)(?:FromISR)?$/;
 const receives = /^(?:MPU_)?xQueueReceive(?:FromISR)?$/;
+const limitPriority = {depth:1,evidence:2,path:3,project:4};
+type QueueLimit = keyof typeof limitPriority;
+interface QueueSample {
+  cause: QueueLimit; counts: Record<QueueLimit,number>;
+  symbol?: string; location: Location; scopeEvaluations: number; scopeElapsedMs: number;
+}
+
+// Unchanged files can outlive an edit to any other queue. Preserve one warning
+// per source even when the project has no room for another detailed example.
+function queueWarnings(files: FileAnalysis[], samples: Map<string, QueueSample>, primary: QueueSample,
+  evaluations: number, elapsedMs: number): FileAnalysis[] {
+  // A replay can receive an earlier result. Replace that file's prior queue
+  // warning before reserving slots, or each replay displaces another sample.
+  let remaining = 0;
+  const base = files.map(file => {
+    if (samples.has(fileKey(file)) && file.issues.some(issue=>issue.startsWith(callbackQueueLimit)))
+      file = reviseAnalysis(file,{issues:file.issues.filter(issue=>!issue.startsWith(callbackQueueLimit)),
+        callbackDiagnostics:file.callbackDiagnostics?.filter(detail=>!detail.message.startsWith(callbackQueueLimit))});
+    remaining += file.callbackDiagnostics?.length ?? 0;
+    return file;
+  });
+  remaining = Math.min(remaining,callbackSampleLimit-1);
+  let extras = callbackSampleLimit-remaining-1; // Reserve the highest priority stop.
+  return base.map(original => {
+    const file = trimCallbackDiagnostics(original,remaining);
+    const diagnostics = file.callbackDiagnostics ?? [];
+    remaining -= diagnostics.length;
+    const sample = samples.get(fileKey(file));
+    if (!sample) return file;
+    const {cause,counts:{project,path,evidence,depth},location,symbol,scopeElapsedMs,scopeEvaluations} = sample;
+    const message = `${callbackQueueLimit} (${cause}, project=${project}, path=${path}, evidence=${evidence}, depth=${depth}). Some targets may be missing.`;
+    if (sample !== primary) {
+      if (!extras) return reviseAnalysis(file,{issues:[...file.issues,message + omittedCallbackSamples]});
+      extras--;
+    }
+    const detail: CallbackDiagnostic = {kind:'work',stage:'queue',message,location,symbol,
+      evaluations,elapsedMs,scopeElapsedMs,scopeEvaluations};
+    return reviseAnalysis(file,{issues:[...file.issues,message],callbackDiagnostics:[...diagnostics,detail]});
+  });
+}
+
+// Each receiver starts with a fresh store. The channel and callback fields
+// determine its calls, and the evidence lengths determine the path limits.
+// A shorter proof can succeed after a long one was cut off.
+function sameDelivery(a: Message, b: Message) {
+  return a.channel === b.channel && a.fields.length === b.fields.length &&
+    a.fields.every(([path,data],i) => {
+      const [otherPath,other] = b.fields[i];
+      return path === otherPath && data.target?.id === other.target?.id && data.steps?.length === other.steps?.length;
+    });
+}
 
 function uncast(expr: Expr): Expr {
   while (expr.kind === 'cast') expr = expr.object;
@@ -32,11 +83,27 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
   options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean): FileAnalysis[] {
   const budget = options.workBudget ?? new AnalysisWorkBudget(options.workLimits, options.workLimits === undefined);
   const queueLimit = budget.maximum.projectWork;
-  const stopped = () => options.shouldCancel?.() || budget.projectExhausted || memoryPressure?.();
+  const summary: QueueAnalysisSummary = {checks:0,runs:0,added:0,limited:0,outcome:'completed'};
+  const now = options.now ?? (() => performance.now()), started = now();
+  const samples = new Map<string,QueueSample>();
+  let primary: QueueSample | undefined;
+  function finish(result = derived) {
+    if (primary && summary.outcome === 'work')
+      result = queueWarnings(result,samples,primary,summary.checks,Math.max(0,Math.round(now()-started)));
+    options.onQueue?.(summary);
+    return result;
+  }
+  function stopped() {
+    if (options.shouldCancel?.()) summary.outcome = 'cancelled';
+    else if (memoryPressure?.()) summary.outcome = 'memory';
+    else if (budget.projectExhausted) summary.outcome = 'work';
+    else return false;
+    return true;
+  }
   const senders = new Set<string>(), receivers = new Set<string>(), hosts = new Set<FileAnalysis>();
   const active: FileAnalysis[] = [];
   for (const file of expanded) {
-    if (stopped()) return derived;
+    if (stopped()) return finish();
     if (!file.programs?.length || file.analysisPolicy?.propagateCallbacks === false || !mayHaveCalls(file)) continue;
     active.push(file);
     for (const ref of file.references) {
@@ -47,10 +114,14 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
       hosts.add(file);
     }
   }
-  if (!senders.size || !receivers.size) return derived;
+  if (!senders.size || !receivers.size) {
+    summary.outcome = 'skipped';
+    return finish();
+  }
+  options.onQueueStart?.();
   const index = new RelationIndex('bindings');
   for (const file of expanded) {
-    if (stopped()) return derived;
+    if (stopped()) return finish();
     index.update(file);
   }
   function resolve(expr: Name) {
@@ -62,7 +133,7 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
   const callers = new Map<string, Set<string>>();
   const queueNames = new Set([...senders,...receivers].map(id => index.symbol(id)?.name));
   for (const file of active) {
-    if (stopped()) return derived;
+    if (stopped()) return finish();
     // A caller in a different file can supply the concrete queue object.
     // Outside the transport files retain only those direct callers.
     const host = hosts.has(file), selected = new Set<string>();
@@ -127,29 +198,71 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
       inference:{expression:display(call.callee), evidence, incomplete:true, reasons:[queueReason,...(ref.inference?.reasons ?? [])]}});
     output.set(file, additions);
   }
-  const interrupted = {}, overLimit = {};
-  let order = 0, checks = 0;
+  const interrupted = {}, overLimit = {}, projectLimit = {};
+  let order = 0, lastDelivery: Message | undefined;
   function step(location: Location, reason: string) { return {location,reason,order:order++}; }
-  function withStep(value: Value, frame: Step, route: Step[] = []) {
-    if (!value.target) return value;
-    if (value.steps!.length + route.length > 48) throw overLimit;
-    return {...value, steps:[...route,...value.steps!,frame]};
-  }
   function run(root: string, argumentsAtSite: Value[], message?: Message) {
+    summary.runs++;
     // The store contains only callback cells and aliases of this invocation.
     // No project-wide heap, queued values or function summaries are retained.
     let memory = new Map<string, Value>(), work = 0, serial = 0;
     const stack = new Set<string>();
     function execute(id: string, args: Value[], dispatch: Step[] = [], payload?: string) {
       const program = programs.get(id);
-      if (!program || stack.size >= 10 || stack.has(id) || (!budget.selective && budget.exhausted(id))) return;
-      function check() {
-        if ((++checks > queueLimit && budget.progressive) || ((checks & 127) === 0 && stopped())) throw interrupted;
+      if (!program) return;
+      const entered = now(), previous = summary.checks;
+      function noteLimit(cause: QueueLimit, at?: Location) {
+        const limits = summary.limits ??= {};
+        limits[cause] = (limits[cause] ?? 0) + 1;
+        summary.limited++;
+        summary.outcome = 'work';
+        if (!budget.selective) return;
+        const symbol = index.symbol(id), location = at ?? symbol?.location;
+        if (!location) return;
+        const key = locationKey(location), prior = samples.get(key);
+        const counts = prior?.counts ?? {project:0,path:0,evidence:0,depth:0};
+        counts[cause]++;
+        if (prior && limitPriority[cause] <= limitPriority[prior.cause]) return;
+        const sample = {cause,counts,location,symbol:symbol?.name,scopeEvaluations:summary.checks-previous,
+          scopeElapsedMs:Math.max(0,Math.round(now()-entered))};
+        samples.set(key,sample);
+        if (!primary || limitPriority[cause] > limitPriority[primary.cause]) primary = sample;
+      }
+      if (!budget.selective && budget.exhausted(id)) return noteLimit('path');
+      // Record the call that could not be followed, then resume its caller.
+      function invoke(next: string, at: Location, actual: Value[], route: Step[], received?: string) {
+        if (stack.size >= 10 || stack.has(next)) {
+          if (programs.has(next)) noteLimit('depth',at);
+          return;
+        }
+        execute(next,actual,route,received);
+      }
+      function withStep(value: Value, frame: Step, route: Step[] = []) {
+        if (!value.target) return value;
+        if (value.steps!.length + route.length > 48) {
+          noteLimit('evidence',frame.location);
+          throw overLimit;
+        }
+        return {...value, steps:[...route,...value.steps!,frame]};
+      }
+      function check(expr: Expr) {
+        if ((summary.checks & 127) === 0 && stopped()) throw interrupted;
+        if (budget.progressive && summary.checks >= queueLimit) {
+          noteLimit('project',expr.location);
+          throw projectLimit;
+        }
         // The automatic replay has a separate bounded allowance, including
         // functions whose general pointer propagation has already stopped.
         const result = budget.selective ? budget.consumeProject(1,'callbacks') : budget.consume(id,1,'callbacks');
-        if (result !== 'ok') throw interrupted;
-        if (++work > 4096 || memory.size > 256) throw overLimit;
+        summary.checks++;
+        if (result !== 'ok') {
+          noteLimit(result === 'project-limit' ? 'project' : 'path',expr.location);
+          throw projectLimit;
+        }
+        if (++work > 4096 || memory.size > 256) {
+          noteLimit('path',expr.location);
+          throw overLimit;
+        }
       }
       stack.add(id);
       const prefix = ++serial + '/';
@@ -191,7 +304,7 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
         if (rhs.kind === 'initializer') {
           reset(at);
           for (const {path,value} of rhs.entries) {
-            check();
+            check(value);
             if (path.length && path.every(p => typeof p === 'string' && p !== '*'))
               assign(at + '.' + path.join('.'),value,write);
           }
@@ -271,10 +384,14 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
         if (!fields.length) return;
         const roots = byChannel.get(key);
         if (!roots || (queue.taskContext && roots.size !== 1)) return;
-        for (const receiver of roots) run(receiver,[],{channel:key,fields});
+        // Keep one message so replay storage is independent of project size.
+        const delivery = {channel:key,fields};
+        if (budget.selective && lastDelivery && sameDelivery(lastDelivery,delivery)) return;
+        for (const receiver of roots) run(receiver,[],delivery);
+        lastDelivery = delivery;
       }
       function visit(expr: Expr) {
-        check();
+        check(expr);
         if (expr.kind === 'assign') {
           visit(expr.right);
           const at = slot(expr.left);
@@ -301,7 +418,7 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
           const route = !message && (entry.has(callee.target.id) || callee.steps?.length)
             ? [...dispatch,...(callee.steps ?? []),step(expr.location,'Forward to ' + callee.target.name)] : dispatch;
           const actual = expr.args.map((arg,n) => {
-            check();
+            check(arg);
             return withStep(value(arg),step(arg.location,'Argument ' + (n+1) + ' to ' + callee.target!.name));
           });
           if (callee.received) {
@@ -311,15 +428,15 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
             const chain = [...dispatch,...callee.steps!,step(expr.location,'Invoke ' + display(expr.callee))];
             publish(expr,callee.target,chain);
             if (actual.some(arg => arg.pointer === callee.received))
-              execute(callee.target.id,actual,chain,callee.received);
+              invoke(callee.target.id,expr.location,actual,chain,callee.received);
           } else if (entry.has(callee.target.id) || receivers.has(callee.target.id) || actual.some(arg => arg.pointer || arg.target)) {
-            execute(callee.target.id,actual,route,payload);
+            invoke(callee.target.id,expr.location,actual,route,payload);
           }
         }
       }
       function scan(body: FlowStatement[]): boolean {
         for (const statement of body) {
-          check();
+          check(statement.kind === 'branch' || statement.kind === 'loop' ? statement.condition : statement.value);
           if (statement.kind === 'branch') {
             visit(statement.condition);
             const before = new Map(memory);
@@ -346,16 +463,18 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
       stack.delete(id);
     }
     try { execute(root,argumentsAtSite); }
-    catch (error) { if (error !== overLimit) throw error; }
+    catch (error) {
+      if (error !== overLimit) throw error;
+    }
   }
   try {
     // Index matching receive sites first. Replaying every consumer against
     // every send is quadratic even for completely independent queues.
     for (const receiver of receiverRoots) run(receiver,[],survey);
-    if (!byChannel.size) return derived;
+    if (stopped() || !byChannel.size) return finish();
     for (const id of entry) run(id,[]);
     for (const file of derived) {
-      if (stopped()) return derived;
+      if (stopped()) return finish();
       if (file.analysisPolicy?.propagateCallbacks === false) continue;
       const supplies = new Map<string,{id:string; args:Value[]}>();
       for (const ref of file.functionArguments ?? []) {
@@ -371,9 +490,15 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
       }
       for (const supply of supplies.values()) run(supply.id,supply.args);
     }
-  } catch (error) { if (error === interrupted) return derived; throw error; }
-  if (stopped() || !output.size) return derived;
-  return derived.map(file => {
+  } catch (error) {
+    if (error === interrupted) return finish();
+    if (error !== projectLimit) throw error;
+    // Only automatic replay can retain already witnessed indirect calls.
+    // Explicit hard limits still reject the entire pass.
+    if (!budget.selective) return finish();
+  }
+  if (stopped() || !output.size) return finish();
+  const result = derived.map(file => {
     const additions = output.get(fileKey(file));
     if (!additions) return file;
     // A traced send/receive chain is more specific than a join across
@@ -389,9 +514,11 @@ export function suggestQueueCallbacks(expanded: FileAnalysis[], derived: FileAna
     });
     for (const ref of refs) if (ref.kind === 'call' && ref.targetId) additions.delete(targetKey(ref));
     if (!additions.size) return file;
+    for (const ref of additions.values()) if (ref.targetId) summary.added++;
     const retained = localCalls.size ? refs.map(ref => localCalls.has(ref.id) ? {...ref, kind:'reference' as const} : ref) : refs;
     const pass = file.callbackFallback;
     const callbackFallback = pass && superseded.size ? {...pass, added:Math.max(0, pass.added - superseded.size)} : pass;
     return reviseAnalysis(file, {references:[...retained,...additions.values()], callbackFallback});
   });
+  return finish(result);
 }

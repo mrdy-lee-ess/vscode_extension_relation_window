@@ -210,3 +210,69 @@ test('a constant branch return or a non-entered loop cannot supply an argument',
     assert.deepEqual(query(parser.basic(files)).targets('run'),want,action);
   }
 });
+
+test('one analysis can reuse basic paths with the same full input and still prefer ordered evidence',()=>{
+  const raw=sources(store+'void init(void){set_cb(a);} void run(void){selected();}void local(void){CB cb=b;cb();}')
+    .map(f=>parser.analyze(f.uri,f.text));
+  const session={};
+  const run=(files:FileAnalysis[])=>{
+    let reused=false;
+    const result=parser.derive(files,undefined,undefined,true,{registrationSession:session,onProgress:p=>{
+      if(p.stage==='registrations' && p.cached) reused=true;
+    }});
+    return {result,reused};
+  };
+  parser.basic(raw,{registrationSession:session});
+  const warm=run(raw);
+  assert.equal(warm.reused,true);
+  assert.deepEqual(warm.result,parser.derive(raw));
+  const calls=warm.result[0].references.filter(r=>r.kind==='call'&&r.targetId&&r.name==='b');
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].callKind,'inferred');
+  assert.equal(run(raw.map(f=>parser.analyze(f.uri,f.text.replace('set_cb(a)','set_cb(b)')))).reused,false);
+});
+
+test('a cancelled basic scan cannot supply a registration session',()=>{
+  const files=sources(store+'void init(void){set_cb(a);}void run(void){selected();}');
+  const registrationSession={};
+  parser.basic(files,{registrationSession,shouldCancel:()=>true});
+  const r=parser.derive(files,undefined,undefined,false,{registrationSession});
+  assert.deepEqual(query(r).targets('run'),['a']);
+});
+
+test('registrations are recalculated when directives or an include can change the binding',()=>{
+  for(const directive of ['#define HOOK a','#include "callbacks.h"','#include <callbacks.h>']){
+    const files=[parser.analyze('file:///static/macro.c',directive+'\ntypedef void(*CB)(void);'+store+
+      'void init(void){set_cb(HOOK);}void run(void){selected();}')];
+    const registrationSession={};
+    parser.basic(files,{registrationSession});
+    let reused=false;
+    const result=parser.derive(files,undefined,undefined,true,{registrationSession,onProgress:p=>{
+      if(p.stage==='registrations' && p.cached)reused=true;
+    }});
+    assert.equal(reused,false,directive);
+    assert.deepEqual(result,parser.derive(files),directive);
+  }
+});
+
+for (const reason of ['cancelled','memory'] as const) for (const stage of ['registrations','queue'] as const)
+  test('one queue stop reports its own checks · '+reason+' after '+stage,()=>{
+    const raw=parser.analyze('file:///stop.c','typedef void(*CB)(void); struct Msg{CB cb;};static int q;'+
+      'void a(void){} void post(void){struct Msg msg;msg.cb=a;xQueueSend(q,&msg,0);}'+
+      'void handle(void){struct Msg msg;xQueueReceive(q,&msg,0);msg.cb();}');
+    let stop=false, checks=-1;
+    const completions: {stage:string; evaluations:number}[]=[];
+    const [file]=parser.derive([raw],()=>stop&&reason==='memory',undefined,true,{
+      shouldCancel:()=>stop&&reason==='cancelled',
+      onProgress:p=>{
+        if(p.stage===stage && (stage==='registrations' ? !!p.outcome : !p.outcome))stop=true;
+        if(p.outcome===reason) completions.push({stage:p.stage,evaluations:p.evaluations});
+      },
+      onQueue:summary=>{checks=summary.checks;}
+    });
+    assert.ok(checks>=0);
+    assert.deepEqual(completions,[{stage:'queue',evaluations:checks}]);
+    const detail=file.callbackDiagnostics?.find(d=>d.kind===reason);
+    assert.equal(detail?.stage,'queue');
+    assert.equal(detail?.evaluations,checks);
+  });

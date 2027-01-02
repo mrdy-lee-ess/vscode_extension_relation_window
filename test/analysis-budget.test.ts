@@ -80,6 +80,16 @@ test('alias depth limit retains a later concrete callback and marks its forwarde
   assert.ok(inferred[0].inference?.reasons.some(reason => reason.includes('alias work limit')));
 });
 
+test('an alias limit alone can recover an empty pointer member before a full project batch', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = deepForwardingSource('void', 'x->cb();').replace('forward_2(&fallback);', '');
+  const budget = new AnalysisWorkBudget(undefined, true);
+  const [result] = parser.derive([parser.analyze('file:///deep-empty.c', source)], undefined, undefined, true, {workBudget: budget});
+  assert.ok(budget.usage().callbacks < defaultWorkLimits.projectWork);
+  assert.equal(result.callbackFallback?.added, 1);
+  assert.deepEqual(result.references.filter(r => r.callKind === 'inferred').map(r => [r.name, r.inference?.incomplete]), [['target', true]]);
+});
+
 for (const [route, write] of [
   ['direct', '*slot = replacement;'],
   ['helper', 'replace(slot);'],
@@ -255,7 +265,11 @@ test('a failed continuation reports the effective callback cap and preserves ind
   const id = raw.symbols.find(symbol => symbol.name === 'busy')!.id;
   const budget = new AnalysisWorkBudget(undefined, true);
   assert.equal(budget.consume(id, 399_999, 'callbacks', () => true), 'ok');
-  const [result] = parser.derive([raw], undefined, undefined, true, { workBudget: budget });
+  const stages = new Set<string>();
+  const [result] = parser.derive([raw], undefined, undefined, true, {
+    workBudget: budget, onProgress: p => stages.add(p.stage)
+  });
+  assert.equal(stages.has('candidates'), false, 'no indirect call depends on the stopped function');
   const detail = result.callbackDiagnostics?.find(d => d.symbol === 'busy' && d.message.includes('function work limit'));
   assert.equal(detail?.work?.limits.functionWork, 400_000);
   assert.equal(detail?.work?.scope.callbacks, 400_001);
@@ -633,8 +647,8 @@ test('a discarded return does not replay the caller, but later effects still rea
   assert.ok(work >= 100 && work < 200, 'caller replayed for an unused return, work=' + work);
 });
 
-for (const stop of ['none','memory','cancelled','explicit'] as const) test(
-  'callback candidate continuation after project-wide work pressure · ' + stop, async () => {
+for (const large of [false, true]) for (const stop of ['none','memory','cancelled','explicit'] as const) test(
+  `callback candidate continuation ${large ? 'after' : 'before'} a full project batch · ${stop}`, async () => {
   const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
   const source = [
     'typedef void (*CB)(void); static void hit(void){} static void stale(void){}',
@@ -644,7 +658,7 @@ for (const stop of ['none','memory','cancelled','explicit'] as const) test(
   ].join('\n');
   const raw = parser.analyze('file:///candidates.c',source,true,{expandMacros:false,propagateCallbacks:true});
   const budget = new AnalysisWorkBudget(stop === 'explicit' ? defaultWorkLimits : undefined,true);
-  budget.consumeProject(defaultWorkLimits.projectWork,'callbacks');
+  if (large) budget.consumeProject(defaultWorkLimits.projectWork,'callbacks');
   for (const name of ['busy', 'missing']) {
     const id = raw.symbols.find(symbol => symbol.name === name)!.id;
     budget.consume(id,100_000);
@@ -656,6 +670,8 @@ for (const stop of ['none','memory','cancelled','explicit'] as const) test(
     onProgress: p => { if (p.stage === 'candidates') started = true; }
   });
   assert.equal(started, stop !== 'explicit');
+  if (!large) assert.ok(budget.usage().callbacks < defaultWorkLimits.projectWork);
+  assert.equal(budget.usage(raw.symbols.find(s => s.name === 'busy')!.id).callbacks, stop === 'explicit' ? 100_001 : 400_001);
   const at = (expr:string) => file.references.filter(ref => ref.location.start === source.indexOf(expr) && ref.kind === 'call');
   assert.deepEqual(at('fn()').map(r=>[r.name,r.inference?.incomplete]),[['hit',false]]);
   assert.ok(file.callbackDiagnostics?.some(d=>d.kind==='work'));

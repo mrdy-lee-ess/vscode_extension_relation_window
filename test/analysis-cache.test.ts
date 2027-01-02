@@ -811,7 +811,7 @@ test('complete caches from the previous callback pass keep source facts but refr
   assert.ok((await cache.save([record])).saved);
   const pathName=path.join(directory,'manifest.json');
   const previous=JSON.parse(await readFile(pathName,'utf8'));
-  previous.callbackPass=1;
+  previous.callbackPass=2;
   await writeFile(pathName,JSON.stringify(previous));
   await writeFile(path.join(directory,'manifest.backup.json'),JSON.stringify(previous));
   const upgrade=await AnalysisCache.open(directory,'levels');

@@ -18,9 +18,10 @@ const projectionCache = new WeakMap<FileAnalysis, { signature: string; result: F
 
 // A written registration is useful evidence even when full pointer propagation is
 // disabled or incomplete. This deliberately does not prove a runtime invocation.
-export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnalysis[], options: CallbackAnalysisOptions = {}, expanded: FileAnalysis[] = [], bindings?: RelationIndex): FileAnalysis[] {
+export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnalysis[], options: CallbackAnalysisOptions = {}, expanded: FileAnalysis[] = [], bindings?: RelationIndex, prepared?: FileAnalysis[]): FileAnalysis[] {
   const now = options.now ?? (() => performance.now()), started = now();
   const cancelled = {}, added = new Map<string, ReferenceRecord[]>(), registrations = new Map<string, Map<string, ReferenceRecord>>();
+  const reused = !!prepared;
   let stopped = false, symbol: SymbolRecord | undefined, scopeStarted = started, operations = 0, scopeOperations = 0;
   let functionsDone = 0, functionsTotal = 0, lastProgress = -Infinity;
   const progress = (force = false, outcome?: 'completed' | 'cancelled') => {
@@ -28,7 +29,7 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     const at = now();
     if (force || at - lastProgress >= 500) {
       lastProgress = at;
-      options.onProgress({ stage: 'registrations', elapsedMs: Math.max(0, Math.round(at - started)),
+      options.onProgress({ stage: 'registrations', ...(reused && {cached:true}), elapsedMs: Math.max(0, Math.round(at - started)),
         round: 0, maxRounds: 0, functionsDone, functionsTotal, evaluations: operations, symbol: symbol?.name,
         scopeElapsedMs: symbol ? Math.max(0, Math.round(at - scopeStarted)) : 0, scopeEvaluations: symbol ? operations - scopeOperations : 0, outcome });
     }
@@ -37,10 +38,53 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     if (options.shouldCancel?.()) throw cancelled;
     if ((++operations & 255) === 0) progress();
   };
-  try {
+  function collectRegistrations() {
   check();
   functionsTotal = raw.reduce((count, file) => count + (file.packedRegistrations?.programCount ?? (file.registrationPrograms ?? file.programs)?.length ?? 0), 0);
   progress(true);
+  const existing = new Set<string>(), complete = new Set<string>();
+  const siteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
+  const boundFiles = new Map((expanded.length ? expanded : raw).map(f=>[fileKey(f),f]));
+  const macroSites = new Map<string, Set<number>>();
+  for (const file of derived) {
+    if (!mayHaveCalls(file, 'boundCalls')) continue;
+    const key = fileKey(file);
+    const starts = !prepared && file === boundFiles.get(key) ? new Set<number>() : undefined;
+    if (starts) macroSites.set(key,starts);
+    for (const ref of file.references) {
+      check();
+      if (ref.macroIds?.length || ref.macroUncertain) starts?.add(ref.location.start);
+      if (ref.kind !== 'call' || !ref.access) continue;
+      if (ref.targetId) existing.add(`${siteKey(ref)}:${ref.targetId}`);
+      if (ref.callKind === 'inferred' && !ref.inference?.incomplete) complete.add(siteKey(ref));
+    }
+  }
+  if (prepared) {
+    // Reapply only witnessed calls. The new ordered pass may have identified
+    // the same target or a different complete target.
+    for (const file of prepared) {
+      check();
+      const key = fileKey(file);
+      if (file.callbackRegistrations?.length) {
+        const written = new Map<string,ReferenceRecord>();
+        for (const ref of file.callbackRegistrations) { check(); written.set(ref.id,ref); }
+        registrations.set(key,written);
+      }
+      if (!mayHaveCalls(file,'boundCalls')) continue;
+      for (const ref of file.references) {
+        check();
+        if (ref.kind !== 'call' || ref.callKind !== 'registered' || !ref.targetId) continue;
+        const site = siteKey(ref);
+        if (complete.has(site) || existing.has(site + ':' + ref.targetId)) continue;
+        existing.add(site + ':' + ref.targetId);
+        const rows = added.get(key) ?? [];
+        rows.push(ref);
+        added.set(key,rows);
+      }
+    }
+    functionsDone = functionsTotal;
+    return;
+  }
   const index = bindings ?? new RelationIndex('bindings');
   if (!bindings) raw.forEach(file => { check(); index.update(file); });
   function arrayAt(symbol: SymbolRecord | undefined, layer = 0) {
@@ -72,23 +116,6 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     for (const [key, parts] of paths) {
       check();
       if (object.path.every((part, n) => part === '*' ? typeof parts[n] === 'number' : parts[n] === part)) bindings.set(key, []);
-    }
-  }
-  const existing = new Set<string>(), complete = new Set<string>();
-  const siteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
-  const boundFiles = new Map((expanded.length ? expanded : raw).map(f=>[fileKey(f),f]));
-  const macroSites = new Map<string, Set<number>>();
-  for (const file of derived) {
-    if (!mayHaveCalls(file, 'boundCalls')) continue;
-    const key = fileKey(file);
-    const starts = file === boundFiles.get(key) ? new Set<number>() : undefined;
-    if (starts) macroSites.set(key,starts);
-    for (const ref of file.references) {
-      check();
-      if (ref.macroIds?.length || ref.macroUncertain) starts?.add(ref.location.start);
-      if (ref.kind !== 'call' || !ref.access) continue;
-      if (ref.targetId) existing.add(`${siteKey(ref)}:${ref.targetId}`);
-      if (ref.callKind === 'inferred' && !ref.inference?.incomplete) complete.add(siteKey(ref));
     }
   }
   const resolve = (value: Extract<Expr, { kind: 'name' }>) => index.resolveReference({
@@ -499,7 +526,10 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
   }
   paths.finish((root, path) => initial.get(storageKey({root,path})) ?? [], (source, registration) =>
     addCandidate(source, registration,'Level 2 registration path. Execution order and later registrations are unknown.'));
-  check();
+  }
+  try {
+    collectRegistrations();
+    check();
   } catch (error) {
     if (error !== cancelled) throw error;
     stopped = true;

@@ -7,7 +7,9 @@ import { RelationIndex } from './relations';
 import { FunctionArguments } from './function-arguments';
 
 type Evidence = { location: Location; reason: string };
+interface LoopInput { changing: boolean }
 interface Value {
+  readonly loopInputs?: ReadonlySet<LoopInput>;
   readonly excluded?: ReadonlySet<number>;
   readonly shared?: boolean;
   readonly omittedSupply?: boolean;
@@ -112,6 +114,18 @@ function withAliasUncertainty(value: Value, source: Pick<Value, 'aliasLimited' |
   return source.shared && !value.shared ? {...value, shared: true} : value;
 }
 const frames = (items: Evidence[]) => items.filter((item, i) => items.findIndex(other => other.location.uri === item.location.uri && other.location.start === item.location.start && other.reason === item.reason) === i).slice(-8);
+function mergeLoopInputs(a: Value['loopInputs'], b: Value['loopInputs']) {
+  if (!a || a === b) return b;
+  if (!b) return a;
+  const combined = new Set([...a, ...b]);
+  return combined.size <= 64 ? combined : new Set([{changing:true}]);
+}
+// A field or element depends on which object or index was selected, even
+// when the current contents of the selected slot are a definite null.
+function selectedValue(value: Value, base: Value, index?: Value) {
+  if (!base.loopInputs && !index?.loopInputs) return value;
+  return {...value, loopInputs:mergeLoopInputs(value.loopInputs, mergeLoopInputs(base.loopInputs, index?.loopInputs))};
+}
 function union(...values: Value[]): Value {
   if (!values.length) return empty;
   const first = values[0];
@@ -119,6 +133,7 @@ function union(...values: Value[]): Value {
   // freshly constructed object sets before reusing an immutable value.
   if (values.every(value => value === first) && first.targets.size <= 64 && first.objects.size <= 64 && first.params.size <= 64 && first.numbers.size <= 64) return first;
   let targets: Map<string, Evidence[]> | undefined, objects: Set<string> | undefined, params: Set<string> | undefined, numbers: Set<number> | undefined;
+  let loopInputs: ReadonlySet<LoopInput> | undefined;
   let unknown = false, nil = false, aliasLimited = false, shared = false, omittedSupply = false, unbound = false;
   const evidence: Evidence[] = [], reasons: string[] = [];
   for (const value of values) {
@@ -137,6 +152,7 @@ function union(...values: Value[]): Value {
       }
     }
     unknown ||= value.unknown; nil ||= value.nil;
+    if (value.loopInputs) loopInputs = mergeLoopInputs(loopInputs, value.loopInputs);
     aliasLimited ||= value.aliasLimited === true;
     shared ||= value.shared === true;
     omittedSupply ||= value.omittedSupply === true;
@@ -144,7 +160,7 @@ function union(...values: Value[]): Value {
     evidence.push(...value.evidence); reasons.push(...value.reasons);
   }
   return { targets: targets ?? empty.targets, objects: coalesceObjects(objects ?? empty.objects), params: params ?? empty.params, numbers: numbers ?? empty.numbers,
-    unknown, nil, aliasLimited, shared, omittedSupply, unbound, evidence: frames(evidence), reasons: [...new Set(aliasLimited ? [aliasWorkLimit, ...reasons] : reasons)].slice(0, 8) };
+    unknown, nil, loopInputs, aliasLimited, shared, omittedSupply, unbound, evidence: frames(evidence), reasons: [...new Set(aliasLimited ? [aliasWorkLimit, ...reasons] : reasons)].slice(0, 8) };
 }
 function evidence(value: Value, frame: Evidence): Value {
   const out = union(value);
@@ -183,6 +199,7 @@ function sameAnnotations(a: Value, b: Value) {
 }
 function covers(a: Value, b: Value) {
   return (!a.excluded || a.excluded === b.excluded) && (!b.unknown || a.unknown) && (!b.nil || a.nil) &&
+    (!b.loopInputs || a.loopInputs && containsKeys(a.loopInputs, b.loopInputs)) &&
     (!b.unbound || a.unbound) && (!b.omittedSupply || a.omittedSupply) && (!b.shared || a.shared) && (!b.aliasLimited || a.aliasLimited) && containsCandidates(a, b);
 }
 const joined = (a: Value, b: Value): Value => a === b || covers(a, b) ? a : covers(b, a) ? b : union(a, b);
@@ -1244,8 +1261,8 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     return result;
   }
   const trackedSupplies = new Set<string>();
-  const localCalls = new Set<string>();
-  const indirectSuppliers = new Map<string, string>();
+  const indirectCalls = new Map<string, string>();
+  const indirectSuppliers = new Set<string>();
   function scalarKey(record: SymbolRecord) {
     const owner = record.memberOf && index.symbol(record.memberOf);
     if (!owner) return record.id;
@@ -1308,9 +1325,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (expr.right.kind === 'address') linkScalar(right, left);
       if (!layouts.length || layouts.some(layout => !layout.scalar)) for (const key of right) scalarReads.add(key);
     } else if (expr.kind === 'call') {
-      if (expr.callee.kind === 'name' && expr.callee.localId) localCalls.add(expr.key);
       const direct = expr.callee.kind === 'name' && !expr.callee.localId && globalSymbols(expr.callee).every(symbol => symbol.kind === 'function');
-      if (!direct && expr.args.length && budget?.selective) indirectSuppliers.set(expr.key, ctx.program.id);
+      if (!direct) {
+        indirectCalls.set(expr.key, ctx.program.id);
+        if (expr.args.length && budget?.selective) indirectSuppliers.add(expr.key);
+      }
       const writes=footprint(ctx),callees=direct&&expr.callee.kind==='name'?globalSymbols(expr.callee):[];
       if(!callees.length||callees.some(symbol=>!byFunction.has(symbol.id)))writes.opaque=true;
       for(const callee of callees)if(writes.calls.size<256)writes.calls.add(callee.id);else writes.opaque=true;
@@ -1749,6 +1768,33 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     if (state.regions?.get(root)?.definiteStamp || state.regions?.get(slot)?.definiteStamp) return;
     return {fn, root, field: expr.field, location: expr.location};
   }
+  function knownNull(value: Value) {
+    return value.nil && !value.unknown && !value.params.size && !value.targets.size && !value.objects.size &&
+      (!value.numbers.size || value.numbers.size === 1 && value.numbers.has(0));
+  }
+  function changingInput(value: Value) {
+    if (value.loopInputs) for (const input of value.loopInputs) if (input.changing) return true;
+    return false;
+  }
+  // Follow copies from inputs that changed in the last iteration.
+  // Chains and cycles containing only zero assignments stay cleared, even
+  // when the assignment to the source comes after a read in the same loop.
+  function markChangingInputs(inputs: Map<string, LoopInput>, before: State, after: State) {
+    const changing = new Set<LoopInput>(), copies = new Map<LoopInput, LoopInput[]>();
+    for (const [slot, input] of inputs) {
+      const value = after.memory.get(slot);
+      if (!value || !sameValue(value, before.memory.get(slot)!) || changingInput(value)) changing.add(input);
+      else for (const source of value.loopInputs ?? []) {
+        const targets = copies.get(source);
+        if (targets) targets.push(input);
+        else copies.set(source, [input]);
+      }
+    }
+    for (const input of changing) {
+      input.changing = true;
+      for (const target of copies.get(input) ?? []) changing.add(target);
+    }
+  }
   function evaluate(expr: Expr, state: State, ctx: Context, discarded = false): Value {
     currentLocation = expr.location; evaluations++;
     const work = options.workBudget?.consume(activeSymbol?.id ?? 'callback-setup', 1, 'callbacks', graphScope ? allowBatch : undefined);
@@ -1802,7 +1848,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const pointer = evaluate(expr.object, state, ctx);
       if (pointer.targets.size) return pointer;
       const aliases = objects(pointer);
-      const value = union(...[...aliases.objects].map(slot => read(physical(slot), state)));
+      const value = selectedValue(union(...[...aliases.objects].map(slot => read(physical(slot), state))), pointer);
       return storedValue(expr, withAliasUncertainty(withContext(value, aliases.context), aliases), state, ctx);
     }
     if (expr.kind === 'member' || expr.kind === 'index') {
@@ -1810,7 +1856,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const aliases = objects(base), indices = expr.kind === 'index' ? evaluate(expr.index, state, ctx) : blank();
       const locations = expr.kind === 'member' ? [...aliases.objects].map(root => physical(root) + '.' + expr.field)
         : indexSlots(aliases.objects, indices, state, false);
-      let value = union(...locations.map(slot => read(slot, state)));
+      let value = selectedValue(union(...locations.map(slot => read(slot, state))), base, indices);
       if (!locations.length || (value.unknown && !value.targets.size && !value.objects.size && !value.params.size)) {
         const reason = !locations.length ? 'Object connection unavailable: ' + expressionText(expr.object)
           : 'Member value unavailable: ' + expressionText(expr);
@@ -1874,7 +1920,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       const args = expr.args.map(arg => evaluate(arg, state, ctx));
       if (memoryBuiltin(expr)) return memoryWrite(expr, args, state, ctx);
       for (const [n, value] of args.entries()) {
-        const cleared = budget?.selective && value.nil && !value.unknown && expr.args[n].kind !== 'number';
+        const cleared = budget?.selective && value.nil && (!value.unknown || changingInput(value)) && expr.args[n].kind !== 'number';
         if (!cleared && !value.targets.size && (!value.params.size || value.objects.size)) continue;
         dependencies?.arguments.add(expr.key);
         let observation = argumentObservations.get(expr.key);
@@ -1889,7 +1935,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         const previous = observations.get(expr.key);
         const observed=ctx.program.incomplete?.length?union(resolved,...ctx.program.incomplete.map(unknown)):resolved;
         observations.set(expr.key, { value: previous ? union(previous.value, observed) : observed, expression: expressionText(expr.callee),
-          cleared: (!previous || previous.cleared) && observed.nil && !observed.unknown && !observed.params.size && !observed.targets.size,
+          cleared: (!previous || previous.cleared) && knownNull(observed),
           member: previous?.member ?? memberRead(expr.callee, state, ctx),
           kind: ['name', 'member', 'index', 'dereference'].includes(expr.callee.kind) ? 'variable' : 'unknown' });
       }
@@ -2033,9 +2079,21 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         const passes = budget?.selective ? 12 : 4;
         for (let n = 0; n < passes; n++) {
           if (n >= 4 && expired(true)) break;
-          const before = clone(combined); evaluate(statement.condition, before, ctx);
+          const before = clone(combined);
+          // Track the final iteration's inputs without replaying the body.
+          // Copies preserve dependencies, while strong assignments replace them.
+          let inputs: Map<string, LoopInput> | undefined;
+          if (budget?.selective && n === passes - 1) for (const slot of writes) {
+            const value = before.memory.get(slot);
+            if (!value || (!value.objects.size && !value.numbers.size && !knownNull(value))) continue;
+            const input = { changing:false };
+            (inputs ??= new Map()).set(slot, input);
+            before.memory.set(slot, {...value, loopInputs:new Set([input])});
+          }
+          evaluate(statement.condition, before, ctx);
           const after = execute(statement.body, before, ctx), next = joinStates(state, after);
           stable = [...next.memory].every(([key, value]) => combined.memory.has(key) && sameValue(value, combined.memory.get(key)!));
+          if (inputs && !stable && !timedOut) markChangingInputs(inputs, combined, next);
           combined = next; if (stable) break;
         }
         ctx.loopWrites = outerWrites;
@@ -2047,7 +2105,9 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           // An earlier iteration can feed another slot in a later iteration.
           // Include assignments whose value has not changed *yet*.
           for (const slot of writes) {
-            const widened = union(read(slot, combined), unknown(reason));
+            const value = read(slot, combined);
+            if (budget?.selective && knownNull(value) && !changingInput(value)) continue;
+            const widened = union(value, unknown(reason));
             memorySet(combined.memory, slot, widened);
             if (!slot.startsWith('$arg:') && !localSlot(slot, ctx.locals)) put(heap, slot, widened);
           }
@@ -2091,10 +2151,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }, sparse ? () => { releaseFlowPages(files[0]); pagesReleased = true; } : undefined,
     sparse ? undefined : (key, n) => {
       const value = argumentObservations.get(key)?.values.get(n);
-      // A later function cutoff adds uncertainty to earlier observations.
-      // Preserve the per-variant assignment (including an explicit null).
+      // A function-wide warning does not undo an observed overwrite or null.
+      // Inside a truncated loop, later iterations can still supply new values.
       if (!value || value.params.size || value.objects.size || (!value.nil && !value.targets.size) ||
-          value.reasons.some(reason => reason !== 'Callback function work limit reached')) return;
+          value.reasons.some(reason => reason !== 'Callback function work limit reached' &&
+            (changingInput(value) || !reason.startsWith('Callback loop propagation limit:')))) return;
       return value.targets.keys();
     });
     if (sparse && !pagesReleased) releaseFlowPages(files[0]);
@@ -2381,17 +2442,36 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (error !== graphLimit) throw error;
     } finally { finalReads = undefined; }
   }
-  // After a full project batch, do not keep replaying expensive ordered
-  // paths. Propagate each reachable (slot, target) pair once. Publish only
-  // after convergence, so a stop or storage guard cannot certify coverage.
+  // Propagate each reachable (slot, target) pair once. Publish only after
+  // convergence, so a stop or storage guard cannot certify coverage.
   let fallback: { calls: Map<string, Observation>; args: FunctionArguments } | undefined;
   const missingCallers = new Set<string>();
   function limitedFunction(id: string) {
     const reasons = localUncertainty.get(id);
     return reasons && Array.from(reasons).some(orderedCallbackLimit);
   }
+  function affectedValue(value: Value) {
+    return !!value.omittedSupply || value.reasons.some(reason => orderedCallbackLimit(reason) || reason === missingWrite);
+  }
+  // Small projects need a graph only for a skipped call or an affected,
+  // unresolved read. The read can be in a different function from the limit.
+  function hasCandidateGap() {
+    for (const observation of argumentObservations.values()) {
+      if (expired()) return false;
+      for (const value of observation.values.values())
+        if (changingInput(value) && !value.targets.size && affectedValue(value)) return true;
+    }
+    for (const [key, fn] of indirectCalls) {
+      if (expired()) break;
+      const observation = observations.get(key);
+      if (!observation) {
+        if (limitedFunction(fn)) return true;
+      } else if ((!observation.cleared || changingInput(observation.value)) && !observation.value.targets.size && affectedValue(resultValue(observation.value))) return true;
+    }
+    return false;
+  }
   if (!sparse && converged && !timedOut && !projectIncomplete && budget?.selective &&
-      budget.usage().callbacks >= budget.maximum.projectWork && [...notices].some(orderedCallbackLimit)) {
+      [...notices].some(orderedCallbackLimit) && (budget.usage().callbacks >= budget.maximum.projectWork || hasCandidateGap())) {
     stage = 'candidates'; functionsDone = 0; progress(true);
     if (!expired(true)) {
       const calls = new Map<string, Observation>();
@@ -2399,8 +2479,8 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (propagateCandidates(args, calls) && !expired(true) && !notices.has(callbackTargetLimit)) {
         // A skipped indirect call has no direct callee in the write footprint.
         // Match the recovered destination before considering parameter reads.
-        for (const [key, fn] of indirectSuppliers) {
-          if (observations.has(key) || !limitedFunction(fn)) continue;
+        for (const key of indirectSuppliers) {
+          if (observations.has(key) || !limitedFunction(indirectCalls.get(key)!)) continue;
           for (const target of calls.get(key)?.value.targets.keys() ?? []) missingCallers.add(target);
         }
         // Follow direct forwarding through wrappers once per reachable
@@ -2437,7 +2517,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       let observation = ref.kind === 'call' && ref.flowKey ? observations.get(ref.flowKey) : undefined;
       if (!observation && ref.kind === 'call' && ref.functionId && ref.flowKey) {
         const reasons = localUncertainty.get(ref.functionId);
-        if (reasons && (ref.indirect || localCalls.has(ref.flowKey) || fallback?.calls.has(ref.flowKey) || resolvesVariable(ref)))
+        if (reasons && (ref.indirect || indirectCalls.has(ref.flowKey) || fallback?.calls.has(ref.flowKey) || resolvesVariable(ref)))
           observation = { expression: ref.name, kind: 'variable', value: union(...Array.from(reasons, unknown)) };
       }
       if (!observation) {
@@ -2453,9 +2533,8 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       let value = resultValue(observation.value);
       if (fallback && ref.flowKey) {
         const missingCaller = value.unbound && ref.functionId && missingCallers.has(ref.functionId);
-        const affected = !!missingCaller || !!value.omittedSupply ||
-          value.reasons.some(reason => orderedCallbackLimit(reason) || reason === missingWrite);
-        const candidates = observation.cleared ? empty.targets : fallback.calls.get(ref.flowKey)?.value.targets;
+        const affected = !!missingCaller || affectedValue(value);
+        const candidates = observation.cleared && !changingInput(value) ? empty.targets : fallback.calls.get(ref.flowKey)?.value.targets;
         coverage!.record(ref, observation.expression, affected, value.targets, candidates);
         // Joining callers can include stale assignments. Fill only gaps,
         // preserving ordered overwrites and the unknown alternative.

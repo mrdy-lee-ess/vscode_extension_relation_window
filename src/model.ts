@@ -94,7 +94,7 @@ export function orderedCallbackLimit(message: string) {
     message.startsWith('Callback alias work limit reached') || message.startsWith('Callback loop propagation limit:');
 }
 export interface CallbackProgress {
-  stage: 'setup' | 'initializers' | 'propagation' | 'candidates' | 'registrations';
+  stage: 'setup' | 'initializers' | 'propagation' | 'candidates' | 'registrations' | 'queue';
   elapsedMs: number; round: number; maxRounds: number;
   functionsDone: number; functionsTotal: number; evaluations: number;
   symbol?: string; scopeElapsedMs: number; scopeEvaluations: number;
@@ -103,7 +103,16 @@ export interface CallbackProgress {
   workBatches?: number;
   callbackRecovery?: {functions: number; batches: number; work: number};
 }
+export interface QueueAnalysisSummary {
+  checks: number; runs: number; added: number; limited: number;
+  limits?: Partial<Record<'depth' | 'path' | 'evidence' | 'project', number>>;
+  outcome: 'completed' | 'skipped' | 'work' | 'memory' | 'cancelled';
+}
 export interface CallbackAnalysisOptions {
+  onQueueStart?: () => void;
+  onQueue?: (summary: QueueAnalysisSummary) => void;
+  // The worker creates a new identity for each request, never across edits.
+  registrationSession?: object;
   archivedFlowWeight?: number;
   onFileProgress?: () => void;
   storageLimit?: number;

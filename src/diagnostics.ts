@@ -1,5 +1,5 @@
 import type { CacheIncompatibility } from './analysis-cache';
-import type { CallbackProgress, CallbackFallback } from './model';
+import type { CallbackProgress, CallbackFallback, QueueAnalysisSummary } from './model';
 
 export const analysisPhases = ['sources', 'build', 'macros', 'callbacks', 'transfer'] as const;
 export type AnalysisPhase = typeof analysisPhases[number];
@@ -69,6 +69,13 @@ export interface WorkerDiagnostics {
   firstLimit?: { phase: AnalysisPhase | 'idle'; sample: MemorySample };
   counts: { files: number; sourceChars: number; references: number; programs: number; macroFiles: number };
   callbacks?: CallbackProgress;
+  callbackLevels?: {
+    basic?: { ready: boolean; files: number; registrations: number; candidates: number; elapsedMs: number };
+    ordered?: Pick<CallbackProgress,'stage' | 'outcome' | 'evaluations' | 'functionsDone' | 'functionsTotal' | 'cached'>;
+    queue?: QueueAnalysisSummary;
+    detail?: 'disabled' | 'cached' | 'pending' | 'cancelled' | 'skipped';
+    reusedRegistrations?: boolean;
+  };
 }
 export interface Diagnostics {
   environment: string;

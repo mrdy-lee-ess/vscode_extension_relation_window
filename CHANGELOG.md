@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Recover missed callback and argument candidates on smaller projects when ordered analysis hits a limit. Preserve known local clears and retain independent queue traces after automatic cutoffs.
+- Show basic registration counts, candidate links, deep analysis and queue work separately in Diagnostics. Keep queue limits visible across incremental edits and cache restores.
+
 - Show registered callback candidates for fixed slots, conditional assignments, table getters, forwarded fields and simple structure copies during basic analysis. Refresh older v41 relations once and reparse only inputs that need the newer syntax facts.
 
 - Keep explicit callback registrations and optional function arguments visible while detailed analysis is pending. Recheck names after edits and flag conditional or unknown storage locations.

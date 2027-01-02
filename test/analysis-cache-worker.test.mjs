@@ -34,10 +34,10 @@ const sources = [
   ['file:///slot.c', 'typedef void (*CB)(void);void one(void){}void two(void){}CB slot=one;'],
   ['file:///unrelated.c', 'void unrelated(void){}']
 ];
-async function build(connection, inputs = sources) {
+async function build(connection, inputs = sources, expandMacros = false) {
   const versions = [];
   for (const [uri, text] of inputs) {
-    const job = connection.request({ uri, text, skip: true, expandMacros: false }); await job.promise;
+    const job = connection.request({ uri, text, skip: true, expandMacros }); await job.promise;
     versions.push([uri, job.id, -job.id]);
   }
   const derived = await connection.request({ type: 'derive', versions }).promise;
@@ -778,4 +778,35 @@ test('saving an empty index releases the last private snapshot and its dependenc
   assert.equal((await worker.request({ type: 'cache-save', versions: [] }).promise).saved, true);
   assert.deepEqual((await readdir(pages)).filter(name => name.startsWith('snapshot-')), []);
   assert.equal(worker.diagnostics.counts.files, 0);
+}));
+
+for (const expandMacros of [false,true]) test('an unrelated edit after restart keeps basic callback counts · macros '+expandMacros,async()=>temporary(async(directory,spawn)=>{
+  const inputs=[['file:///routes.c',expandMacros ?
+    'typedef void(*CB)(void);void one(void){}static CB slot;\n#define INSTALL(fn) slot=fn\nvoid init(void){INSTALL(one);}\nvoid use(void){slot();}' :
+    'typedef void(*CB)(void);void one(void){}static CB cb=one;void use(void){cb();}'],
+    ['file:///other.c','int hobby(void){return 7;}']];
+  const init={type:'cache-init',directory,key:'basic-count'};
+  const first=spawn();await first.request(init).promise;
+  const versions=await build(first,inputs,expandMacros);
+  assert.equal((await first.request({type:'cache-save',versions}).promise).saved,true);
+  const second=spawn();await second.request(init).promise;
+  const restored=[];
+  for(const [uri,text] of inputs){
+    const job=second.request({type:'cache-restore',uri,text,skip:true,expandMacros});
+    const result=await job.promise;assert.equal(result.hit,true);
+    restored.push([uri,job.id,result.stamp]);
+  }
+  assert.equal((await second.request({type:'cache-validate',versions:restored}).promise).valid,true);
+  const [uri,previous]=inputs[1];
+  const job=second.request({uri,text:previous.replace('7','8'),skip:true,expandMacros});
+  await job.promise;
+  restored[1]=[uri,job.id,-job.id];
+  const done=new Promise(resolve=>second.worker.on('message',message=>{
+    if(message.diagnostics?.phase==='idle'&&message.diagnostics.callbackLevels?.basic)resolve(message.diagnostics.callbackLevels);
+  }));
+  const changed=await second.request({type:'derive',versions:restored}).promise;
+  assert.ok(!changed.files.some(f=>f.uri===inputs[0][0]));
+  const {candidates,registrations}=(await done).basic;
+  assert.equal(candidates,expandMacros ? 0 : 1);
+  assert.equal(registrations,expandMacros ? 0 : 1);
 }));

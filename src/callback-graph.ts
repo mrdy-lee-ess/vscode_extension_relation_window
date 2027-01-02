@@ -1,5 +1,6 @@
 import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowProgram, FlowStatement, Location, SymbolRecord } from './model';
 import { CallbackFields, CallbackLinks, CallbackSlots, CallbackStack } from './callback-storage';
+import { cIdentifierNames } from './c-tokens';
 import { pagedFlow, visitArguments } from './flow-program-index';
 import type { RelationIndex } from './relations';
 import { argumentSite, type FunctionArguments } from './function-arguments';
@@ -10,9 +11,11 @@ export const callbackCandidate = 'Flow-insensitive callback candidate. Assignmen
 // while keeping graph facts and evaluation counts per slot.
 export const callbackTargetStorageLimit = 1024 * 1024;
 export const callbackTargetLimit = 'Callback target limit: shared storage for wide values exhausted. Some inferred targets may be missing.';
+export const callbackQueueLimit = 'Callback queue work limit reached';
 export function hasSharedCallbackLimit(file: Pick<FileAnalysis, 'issues'>) {
-  // A full diagnostic list adds a suffix to the project warning.
-  return file.issues.some(issue => issue.startsWith(callbackTargetLimit));
+  // Only the queue project ceiling can leave later, independent files unvisited.
+  // A full diagnostic list adds a suffix to either warning.
+  return file.issues.some(issue => issue.startsWith(callbackTargetLimit) || issue.startsWith(callbackQueueLimit + ' (project,'));
 }
 type Call = Extract<Expr, {kind:'call'}>;
 type Slot = number;
@@ -209,6 +212,39 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     if (!call) throw new Error('Missing callback expression in the original flow page');
     return call;
   }
+  // The joined slots keep all writes for aliases and late supplies. After an
+  // ordered cutoff, a simple overwrite of a private local still constrains
+  // its subsequent calls. Never replace the shared slot or assume a branch ran.
+  const privateCallbacks = new Set<string>(), lastLiteral = new Map<string,Slot>();
+  function localId(e: Expr) {
+    return e.kind === 'name' && !e.alternatives?.length && !e.globalFallback ? e.localId : undefined;
+  }
+  function invalidate(e: Expr, escape = false): void {
+    if (!privateCallbacks.size) return;
+    if (e.kind === 'cast') return invalidate(e.object, escape);
+    if (e.kind !== 'name') return;
+    const forget = (id: string) => {
+      lastLiteral.delete(id);
+      if (escape) privateCallbacks.delete(id);
+    };
+    if (e.localId) forget(e.localId);
+    e.alternatives?.forEach(forget);
+  }
+  function literal(e: Expr) {
+    while (e.kind === 'cast') e = e.object;
+    if (e.kind === 'number') return /^(?:0[xXbB])?0+[uUlL]*$/.test(e.value);
+    if (e.kind === 'address') e = e.object;
+    if (e.kind !== 'name' || e.localId) return false;
+    const found = resolve(e);
+    return found.length > 0 && found.every(s=>s.kind==='function');
+  }
+  function actual(e: Expr, joined: Slot) {
+    if (!lastLiteral.size) return joined;
+    while (e.kind === 'cast' || e.kind === 'dereference') e = e.object;
+    const id = localId(e);
+    return (id && lastLiteral.get(id)) || joined;
+  }
+  let topLevel: Expr | undefined;
   function value(e: Expr): Slot {
     evaluations++;
     checkpoint();
@@ -232,6 +268,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       }
       case 'cast': return value(e.object);
       case 'address': {
+        invalidate(e.object, true);
         out = slots.add();
         const target = value(e.object), pointee = field(out, '*');
         copy(target, pointee); edge(pointee, target);
@@ -252,7 +289,15 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       case 'unknown': for (const part of e.children ?? []) value(part); return slots.add();
       case 'initializer': out = slots.add(); initialize(out, e, []); return out;
       case 'assign': {
+        invalidate(e.left);
         const left = value(e.left);
+        const id = localId(e.left);
+        if (id && e === topLevel && e.operator === '=' && privateCallbacks.has(id) && literal(e.right)) {
+          const source = value(e.right);
+          copy(source, left);
+          lastLiteral.set(id, source);
+          return left;
+        }
         const rec = e.left.kind === 'name' && e.right.kind === 'initializer' ?
           e.left.localId ? locals.get(e.left.localId) : resolve(e.left)[0] : undefined;
         initialize(left, e.right, rec ? layouts(rec) : []); return left;
@@ -267,9 +312,9 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
           // this argument must not rewrite the shared variable slot.
           const known = orderedArgument?.(e.key, n);
           if (known) {
-            const actual = site.args[n] = slots.add();
-            for (const id of known) seed(actual, targetId(id));
-          }
+            const observed = site.args[n] = slots.add();
+            for (const id of known) seed(observed, targetId(id));
+          } else site.args[n] = actual(arg, site.args[n]);
           (site.carriers ??= []).push(owner ? n : argumentSite(e, n));
         });
 
@@ -284,7 +329,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
             return out;
           }
         }
-        const callee = value(e.callee);
+        const callee = actual(e.callee, value(e.callee));
         site.callee = callee;
         retain(site, e);
         const previous = calls.get(callee);
@@ -294,10 +339,18 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       }
     }
   }
-  function statements(body: FlowStatement[], result: Slot) {
+  let loopDepth = 0;
+  function statements(body: FlowStatement[], result: Slot, linear = false) {
     for (const stmt of body) {
-      if (stmt.kind === 'loop') { value(stmt.condition); statements(stmt.body, result); }
-      else if (stmt.kind === 'branch') { value(stmt.condition); statements(stmt.then, result); statements(stmt.otherwise, result); }
+      topLevel = linear && stmt.kind === 'expression' ? stmt.value : undefined;
+      if (stmt.kind === 'loop') {
+        // A later iteration may write a slot before a read in the next one.
+        // Unrelated locals retain their reaching assignment.
+        if (loopDepth++ === 0 && lastLiteral.size) visitArguments(stmt, () => checkpoint(), () => checkpoint(), undefined, invalidate);
+        value(stmt.condition);
+        statements(stmt.body, result);
+        loopDepth--;
+      } else if (stmt.kind === 'branch') { value(stmt.condition); statements(stmt.then, result); statements(stmt.otherwise, result); }
       else if (stmt.kind === 'return') copy(value(stmt.value), result);
       else value(stmt.value);
     }
@@ -328,10 +381,28 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       for (const local of locals.values()) {
         localIds.push(local.id);
         const m = layouts(local);
+        if (orderedArgument && m.length && m.every(callable)) privateCallbacks.add(local.id);
         if (m.length && m.every(l => !callable(l) && (l.scalar || l.fields.length || l.layers.length))) slots.markData(slot(local.id));
       }
+      if (privateCallbacks.size) {
+        for (const local of p.locals)
+          if (local.persistent || local.conditions?.length) privateCallbacks.delete(local.id);
+        // The compact statement tree does not model jumps between labels.
+        const range = index.symbol(p.id)?.extent;
+        if (!range || p.incomplete?.length) privateCallbacks.clear();
+        else {
+          const text = file.text.slice(range.start,range.end);
+          if (/\b(?:goto|switch|setjmp|longjmp)\b|\\/.test(text)) {
+            const words = cIdentifierNames(text);
+            if (['goto','switch','setjmp','longjmp'].some(word => words.has(word))) privateCallbacks.clear();
+          }
+        }
+      }
       owner = pagedFlow.has(p) ? p : undefined;
-      statements(p.body, functions.get(p.id)!.result);
+      statements(p.body, functions.get(p.id)!.result, true);
+      topLevel = undefined;
+      lastLiteral.clear();
+      privateCallbacks.clear();
       locals.clear();
       visit(p.id, evaluations);
       currentProgram = undefined;

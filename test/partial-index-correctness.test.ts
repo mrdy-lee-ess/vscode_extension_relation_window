@@ -8,12 +8,12 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 
-async function analyze(source: string, work?: number) {
+async function analyze(source: string, work?: number | AnalysisWorkBudget) {
   const analyzer = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
   const uri = 'file:///fix-review.c';
-  const raw=analyzer.analyze(uri, source, true, {expandMacros: work === undefined, propagateCallbacks: true});
-  const [file] = analyzer.derive([raw], undefined, undefined, true,
-    work === undefined ? {} : {workBudget: new AnalysisWorkBudget({functionWork: work, projectWork: 1000000}, true)});
+  const raw=analyzer.analyze(uri, source, true, {expandMacros: typeof work !== 'number', propagateCallbacks: true});
+  const workBudget=typeof work==='number'?new AnalysisWorkBudget({functionWork: work, projectWork: 1000000}, true):work;
+  const [file] = analyzer.derive([raw], undefined, undefined, true,{workBudget});
   const index = new RelationIndex(); index.update(file);
   return {raw,file, at: (call: string) => index.callbackAt(uri, source.indexOf(call) + Math.max(0, call.indexOf('(')-1))!};
 }
@@ -36,6 +36,115 @@ test('loop uncertainty follows shared results without marking a separate local c
   assert.equal(result.at('c0();').incomplete,true);
   assert.equal(result.at('shared();').incomplete,true);
   assert.equal(result.at('solo();').incomplete,false);
+  assert.equal(result.file.callbackFallback,undefined,'all affected calls already have ordered targets');
+});
+for (const inside of [false,true]) test(`recover a call ${inside?'inside':'after'} a small loop without reviving cleared or overwritten arguments`,async()=>{
+  const calls='CB cb=first;cb=0;consume(cb);cb=second;record(cb);c0();';
+  const source=delayedLoop(20).replaceAll('=first','=0')
+    .replace('void affected','static void consume(CB fn){if(fn)fn();}void record(CB);void affected')
+    .replace('}c0();',inside?calls+'}':'}'+calls);
+  const result=await analyze(source);
+  assert.ok(result.file.issues.some(m=>m.includes('loop propagation')));
+  assert.deepEqual(result.at('c0();').targets.map(t=>t.name),['second']);
+  assert.equal(result.at('c0();').incomplete,true);
+  assert.deepEqual(result.at('fn();').targets,[]);
+  assert.deepEqual(result.file.functionArguments?.map(r=>[r.argument?.callee,r.name]),[['record','second']]);
+  assert.equal(result.at('solo();').incomplete,false);
+  assert.equal(result.file.callbackFallback?.added,1);
+});
+test('late loop values reach indirect receivers through callback and structure pointer arguments',async()=>{
+  for (const pointer of [false,true]) for (const inside of [false,true]) {
+    const type=pointer?'struct Node *':'CB', call=pointer?'p->fn();':'p();';
+    const slots=Array.from({length:20},(_,i)=>'c'+i+'='+(pointer?(i===19?'&late':'&empty'):(i===19?'second':'0'))).join(';'+type+' ');
+    const moves=Array.from({length:19},(_,i)=>'c'+i+'=c'+(i+1)+';').join('');
+    const source=isolation+'struct Node{CB fn;};static void consume('+type+' p){'+call+'}'+
+      'void affected(int n){void (*send)('+type+')=consume;struct Node empty={0},late={second};'+
+      type+' '+slots+';while(n--){'+moves+(inside?'send(c0);}':'}send(c0);')+'}';
+    const result=await analyze(source);
+    assert.deepEqual(result.at(call).targets.map(t=>t.name),['second'],type);
+    assert.equal(result.at(call).incomplete,true);
+    assert.equal(result.at('solo();').incomplete,false);
+  }
+});
+function truncatedLoop(body:string, after='', declarations='') {
+  const slots = Array.from({length:16},(_,i)=>'c'+i+'='+(i===15?'late':'0')).join(',');
+  const moves = Array.from({length:15},(_,i)=>'c'+i+'=c'+(i+1)+';').join('');
+  return 'typedef void (*CB)(void);static void stale(void){}static void late(void){}'+
+    'static void take(CB fn){if(fn)fn();}static CB global;struct Msg{CB cb;};'+
+    'void affected(int n){CB cb=0,tmp=0,'+slots+';'+declarations+'while(n--){'+moves+body+'}'+after+'}';
+}
+for (const inside of [true,false]) test(`a missing argument alone can trigger recovery ${inside?'inside':'after'} a truncated loop`,async()=>{
+  const calls='record(c0);cb=stale;cb=0;record(cb);cb=late;record(cb);';
+  const source='typedef void (*Handler)(void);void record(Handler);'+
+    truncatedLoop(inside?calls:'',inside?'':calls)+'void independent(void){CB good=late;good();}';
+  const result=await analyze(source);
+  assert.ok(result.file.issues.some(m=>m.includes('loop propagation')));
+  const records=result.file.functionArguments?.filter(r=>r.argument?.callee==='record')??[];
+  assert.deepEqual(records.map(r=>[r.location.start,r.name]).sort((a,b)=>Number(a[0])-Number(b[0])),
+    [[source.indexOf('c0);'),'late'],[source.lastIndexOf('cb);'),'late']]);
+  const recovered=records.find(r=>r.inference?.expression==='c0')!;
+  assert.ok(recovered.inference?.incomplete && recovered.inference?.reasons.some(reason=>reason.includes('Flow-insensitive')));
+  assert.equal(result.at('good();').incomplete,false);
+  assert.equal(result.file.references.some(r=>r.callKind==='inferred'&&r.name==='stale'),false);
+});
+for (const clear of ['cb=0;', 'tmp=0;cb=tmp;', 'cb=tmp;tmp=0;']) for (const inside of [true,false])
+test(`a definite clear ${inside?'inside':'after'} a truncated loop cannot supply stale targets · ${clear}`,async()=>{
+  const calls='if(cb)cb();take(cb);';
+  const source=truncatedLoop('cb=stale;'+clear+(inside?calls:''),inside?'':calls);
+  const result=await analyze(source);
+  assert.ok(result.file.issues.some(m=>m.includes('loop propagation')));
+  assert.deepEqual(result.at('cb();').targets.map(t=>t.name),[]);
+  assert.deepEqual(result.at('fn();').targets.map(t=>t.name),[]);
+  assert.deepEqual((result.file.functionArguments??[]).map(r=>r.name),[]);
+  assert.equal(result.file.callbackFallback?.added??0,0);
+});
+for (const [decl, assignment, expr] of [
+  ['struct Msg x={0};','x.cb=c0;','x.cb'],
+  ['struct Msg x={0},*p=&x;','p->cb=c0;','p->cb'],
+  ['CB a[1]={0};','a[0]=c0;','a[0]'],
+  ['CB *t=&cb;','*t=c0;','(*t)'],
+  ['','global=c0;','global'],
+  ['','','((CB)c0)']
+]) test(`a delayed null in a truncated loop can still supply a target through ${expr}`,async()=>{
+  const source=truncatedLoop(assignment+'if('+expr+')'+expr+'();take('+expr+');','',decl);
+  const result=await analyze(source);
+  assert.ok(result.file.issues.some(m=>m.includes('loop propagation')));
+  const inferred=result.file.references.filter(r=>r.callKind==='inferred');
+  assert.deepEqual(inferred.map(r=>[r.name,r.inference?.incomplete]),[['late',true],['late',true]]);
+  assert.deepEqual(result.file.functionArguments?.map(r=>[r.argument?.callee,r.name]),[['take','late']]);
+  assert.equal(result.file.callbackFallback?.added,2);
+});
+for (const [declaration, prefix, expr] of [
+  ['struct Msg empty={0},full={late},','*','c0->cb'],
+  ['CB empty=0,full=late,','*','(*c0)'],
+  ['CB table[2]={0,late};int ','','table[c0]']
+]) for (const inside of [true,false]) test(`a delayed selector resolves ${expr} ${inside?'inside':'after'} a truncated loop`,async()=>{
+  const slots=Array.from({length:16},(_,i)=>prefix+'c'+i+'='+(prefix?(i===15?'&full':'&empty'):(i===15?'1':'0'))).join(',');
+  const moves=Array.from({length:15},(_,i)=>'c'+i+'=c'+(i+1)+';').join('');
+  const calls='if('+expr+')'+expr+'();take('+expr+');';
+  const source='typedef void (*CB)(void);static void late(void){}static void take(CB fn){if(fn)fn();}'+
+    'struct Msg{CB cb;};void affected(int n){'+declaration+slots+';while(n--){'+moves+(inside?calls+'}':'}'+calls)+'}';
+  for (const work of [0,1_000_000]) {
+    const budget=new AnalysisWorkBudget(undefined,true);
+    budget.consumeProject(work,'callbacks');
+    const {file}=await analyze(source,budget);
+    assert.ok(file.issues.some(m=>m.includes('loop propagation')));
+    assert.deepEqual(file.references.filter(r=>r.callKind==='inferred').map(r=>[r.name,r.inference?.incomplete]),[['late',true],['late',true]]);
+    assert.deepEqual(file.functionArguments?.map(r=>[r.argument?.callee,r.name]),[['take','late']]);
+    // After the loop, the widened numeric index already visits both elements.
+    if (!inside && expr==='table[c0]') {
+      assert.equal(file.callbackFallback?.added??0,0);
+      if (!work) assert.equal(file.callbackFallback,undefined);
+    } else assert.equal(file.callbackFallback?.added,2);
+  }
+});
+test('a selector overwritten with a fixed empty object excludes the previous object in a truncated loop',async()=>{
+  const source=truncatedLoop('p=&full;p=&empty;', 'if(p->cb)p->cb();take(p->cb);',
+    'struct Msg empty={0},full={stale},*p=&empty;');
+  const {file}=await analyze(source);
+  assert.ok(file.issues.some(m=>m.includes('loop propagation')));
+  assert.deepEqual(file.references.filter(r=>r.callKind==='inferred').map(r=>r.name),[]);
+  assert.deepEqual(file.functionArguments??[],[]);
 });
 test('distinct small caller supplies can share bounded traversal bookkeeping',async()=>{
   const n=35;

@@ -13,7 +13,7 @@ import { getHeapStatistics, serialize, deserialize } from 'node:v8';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { createAnalyzer } from './analyzer';
 import { clearMacroCache } from './project-analysis';
-import { FileAnalysis, ReferenceRecord, SymbolRecord, fileKey, symbolRevision } from './model';
+import { FileAnalysis, ReferenceRecord, SymbolRecord, QueueAnalysisSummary, fileKey, symbolRevision } from './model';
 import { AnalysisPhase, WorkerDiagnostics } from './diagnostics';
 import { AnalysisCache, CachedAnalysis, CacheSaveResult, maxGenerationBytes, PinnedRecord } from './analysis-cache';
 import { SearchStore } from './search-store';
@@ -142,23 +142,26 @@ const stamps = new WeakMap<FileAnalysis, number>(); let serial = 0;
 const publishedSymbols = new WeakMap<FileAnalysis, object>();
 // An unedited caller can acquire or lose a registration when another source
 // changes. Keep only a digest, so paging out a result releases its references.
-const publishedCalls = new WeakMap<FileAnalysis, string>();
-const callDigests = new WeakMap<FileAnalysis, string>();
+interface BasicCalls { digest: string; candidates: number; registrations: number }
+const noCalls: BasicCalls = {digest:'', candidates:0, registrations:0};
+const publishedCalls = new WeakMap<FileAnalysis, BasicCalls>();
+const callDigests = new WeakMap<FileAnalysis, BasicCalls>();
 const editedInputs = new WeakSet<FileAnalysis>();
 const detailSources = new WeakMap<FileAnalysis, string[]>();
-type SourceRecord = CachedAnalysis & { basicCallbackDigest?: string };
+type SourceRecord = CachedAnalysis & { basicCallbackDigest?: string; basicCallbackCandidates?: number; basicRegistrations?: number };
 function callbackDigest(file: FileAnalysis) {
   const known = callDigests.get(file);
   if (known !== undefined) return known;
-  let hash: ReturnType<typeof createHash> | undefined;
+  let hash: ReturnType<typeof createHash> | undefined, candidates = 0;
   if (mayHaveCalls(file, 'boundCalls')) for (const ref of file.references) {
     if (ref.kind !== 'call' || (ref.callKind !== 'registered' && ref.callKind !== 'inferred')) continue;
+    if (ref.callKind === 'registered') candidates++;
     hash ??= createHash('sha256');
     hash.update(JSON.stringify([ref.location.start, ref.location.end, ref.targetId, ref.name, ref.inference?.evidence]));
   }
-  const digest = hash?.digest('hex') ?? '';
-  callDigests.set(file, digest);
-  return digest;
+  const summary = {digest: hash?.digest('hex') ?? '', candidates, registrations: file.callbackRegistrations?.length ?? 0};
+  callDigests.set(file,summary);
+  return summary;
 }
 function rememberDetailSources(original: FileAnalysis, file: FileAnalysis) {
   // If only detailed analysis found a target, two empty basic results can
@@ -180,9 +183,10 @@ function rememberDetailSources(original: FileAnalysis, file: FileAnalysis) {
 function restoreCallbackDigest(original: FileAnalysis, record: SourceRecord) {
   // The detailed pass may replace a registration with stronger evidence or
   // additional targets. Compare successive basic results, including on restart.
-  const digest = record.basicCallbackDigest ?? callbackDigest(record.derived);
-  publishedCalls.set(original, digest);
-  callDigests.set(record.derived, digest);
+  const basic = record.basicCallbackDigest === undefined ? callbackDigest(record.derived) :
+    {digest:record.basicCallbackDigest, candidates:record.basicCallbackCandidates ?? 0, registrations:record.basicRegistrations ?? 0};
+  publishedCalls.set(original,basic);
+  callDigests.set(record.derived,basic);
   rememberDetailSources(original, record.derived);
 }
 function sourceStamp(file: FileAnalysis, original: FileAnalysis, version: number) {
@@ -545,7 +549,9 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
                 next.dependencies.set(uri, snapshotDependencies(input.file, derived));
               }
               yield { raw: input.file, derived, skip: input.skip, expandMacros: input.expandMacros, flowWeight: weight,
-                basicCallbackDigest: publishedCalls.get(input.file) ?? '' };
+                basicCallbackDigest: publishedCalls.get(input.file)?.digest ?? '',
+                basicCallbackCandidates: publishedCalls.get(input.file)?.candidates ?? 0,
+                basicRegistrations: publishedCalls.get(input.file)?.registrations ?? 0 };
             }
           }
           const reusable = new Set(versions.filter(([uri, id, stamp]) => savedVersions.get(uri)?.id === id && savedVersions.get(uri)?.stamp === stamp).map(([uri]) => uri));
@@ -617,8 +623,24 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           phase('idle');
         };
         diagnostics.callbacks = undefined;
+        const levels: NonNullable<WorkerDiagnostics['callbackLevels']> = {};
+        diagnostics.callbackLevels = levels;
         let lastSent: WorkerDiagnostics['callbacks'];
         const control = {
+          registrationSession: {},
+          onQueue: (summary: QueueAnalysisSummary) => {
+            const prior = levels.queue;
+            if (!prior) { levels.queue = {...summary}; return; }
+            // Multiple dirty components may run in one worker request.
+            const order = ['skipped','completed','work','memory','cancelled'];
+            if (order.indexOf(summary.outcome) > order.indexOf(prior.outcome)) prior.outcome = summary.outcome;
+            for (const key of ['checks','runs','added','limited'] as const) prior[key] += summary[key];
+            if (summary.limits) {
+              const counts = prior.limits ??= {};
+              for (const why of ['project','path','evidence','depth'] as const)
+                if (summary.limits[why]) counts[why] = (counts[why] ?? 0) + summary.limits[why];
+            }
+          },
           // Whole-project diagnostic tables can export hundreds of exact slots.
           // Keep a finite bound alongside the existing work/cancellation/heap guards.
           storageLimit: 1024,
@@ -632,6 +654,12 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             if (referenceStore?.compactCallbackScratch && progress.stage === 'registrations' && diagnostics.callbacks?.stage !== 'registrations')
               referenceStore.trimMemory(true);
             diagnostics.callbacks = progress;
+            if (progress.stage === 'registrations') {
+              if (progress.cached) levels.reusedRegistrations = true;
+            } else if (progress.stage !== 'queue' && request.analyzeCallbacks !== false) {
+              const {stage,outcome,evaluations,functionsDone,functionsTotal,cached} = progress;
+              levels.ordered = {stage,outcome,evaluations,functionsDone,functionsTotal,cached};
+            }
             // Propagation reports every function, including cache hits. Coalesce
             // only the IPC messages within a round, keeping all diagnostic samples.
             const repeated = progress.stage === 'propagation' && !progress.outcome && !lastSent?.outcome &&
@@ -704,6 +732,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const basicOnly = files.length > 0 && request.analyzeCallbacks === false && !request.buildProfile && !request.buildPending &&
           files.every(file => file.expandMacros === false);
         // Bind against the complete input before isolating any edited calls.
+        const basicStart = control.now();
         const bound = !privateResult && request.buildProfile && keepIncremental() ? parser.bindBasic(files, control, memoryPressure) : undefined;
         const basic = basicOnly || privateResult ? undefined : basicIncremental.derive(files, dirty => {
           if (!bound) return parser.basic(dirty, control, memoryPressure);
@@ -737,10 +766,14 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           }, request.analyzeCallbacks, expanded);
         };
         const basicFiles: BasicRelationFile[] = [];
+        let registrations = 0, candidates = 0;
         for (const [i, file] of (basic ?? []).entries()) {
           const [, version, stamp] = versionsInUse[i];
-          const original = files[i], previous = publishedCalls.get(original) ?? '';
-          const calls = file === original ? '' : callbackDigest(file);
+          const original = files[i], previous = publishedCalls.get(original)?.digest ?? '';
+          const summary = file === original ? noCalls : callbackDigest(file);
+          const calls = summary.digest;
+          candidates += summary.candidates;
+          registrations += summary.registrations;
           const replaceCalls = (stamp >= 0 || !!previous) && (calls !== previous || detailSources.get(original)?.some(uri => {
             const source = raw.get(uri);
             return !active.has(uri) || source && editedInputs.has(source.file);
@@ -751,12 +784,15 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             const next = sourceStamp(file, files[i], version);
             if (!await transfer({ ...transferScope, type: 'derived-file', file: forIndex(file), stamp: next })) { discard(); return; }
             publishedSymbols.set(files[i], symbolRevision(file));
-            publishedCalls.set(original, calls);
+            publishedCalls.set(original, summary);
             detailSources.delete(original);
             versionsInUse[i][2] = next;
             continue;
           }
-          if (!replaceCalls && (file === original || stamp >= 0)) continue;
+          if (!replaceCalls && (file === original || stamp >= 0)) {
+            publishedCalls.set(original,summary);
+            continue;
+          }
           waitForForeground();
           const patch = workerData.isolated && shouldPage(file) ? forIndex(file) : { uri: file.uri, projectScoped: file.projectScoped,
             references: file.references.filter(ref => ref.callKind === 'registered' || ref.macroIds !== undefined), functionArguments: file.functionArguments,
@@ -764,12 +800,15 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           if (workerData.isolated) {
             if (!await transfer({ ...transferScope, type: 'basic-file', file: patch, version })) { discard(); return; }
           } else basicFiles.push(patch);
-          publishedCalls.set(original, calls);
+          publishedCalls.set(original, summary);
         }
         if (basic) {
           if (workerData.isolated) {
             if (!await transfer({ ...transferScope, type: 'basic-ready' })) { discard(); return; }
           } else send({ ...transferScope, type: 'basic-result', inputs: versionsInUse.map(([uri, id]) => [uri, id]), files: basicFiles });
+          levels.basic = {ready: !control.shouldCancel(),files:basic.length,registrations,candidates,
+            elapsedMs:Math.max(0,Math.round(control.now()-basicStart))};
+          report(true);
         }
         diagnostics.callbacks=undefined;
         let buildFiles: FileAnalysis[] | undefined, buildCacheFailed = false;
@@ -844,6 +883,21 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
               callbackDiagnostics:basicNotices.length?[...basicNotices,...(details??[])]:details}):file;
           });
         }
+        if (basicOnly) {
+          for (const [i,file] of derived.entries()) {
+            const summary = file === files[i] ? noCalls : callbackDigest(file);
+            candidates += summary.candidates;
+            registrations += summary.registrations;
+            publishedCalls.set(files[i],summary);
+          }
+          levels.basic = {ready: !cancelled, files:derived.length, registrations, candidates,
+            elapsedMs:Math.max(0, Math.round(control.now()-basicStart))};
+        }
+        if (!callbacks) levels.detail = 'disabled';
+        else if (cancelled) levels.detail = 'cancelled';
+        else if (!levels.ordered && !levels.queue)
+          levels.detail = request.buildPending && !buildFiles?.length ? 'pending' :
+            files.length || buildFiles?.length || archive.files.size ? 'cached' : 'skipped';
         const snapshot: Snapshot = new Map();
         phase('transfer');
         // Pinned pages stay in the host index and are copied intact on save.

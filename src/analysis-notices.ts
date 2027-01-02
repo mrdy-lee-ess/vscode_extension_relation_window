@@ -17,12 +17,13 @@ export function describeLimit({ cause, files, omitted, example, samplesOmitted }
 }
 
 export const limitCauses = ['Memory budget', 'Interrupted analysis', 'Macro includes', 'Macro expansion',
-  'Caller contexts', 'Pointer aliases', 'Loop propagation', 'Function work', 'Callback propagation'] as const;
+  'Caller contexts', 'Pointer aliases', 'Loop propagation', 'Function work', 'Queue tracing', 'Callback propagation'] as const;
 function limitCause(message: string): typeof limitCauses[number] | undefined {
   if (!/^(?:Callback|Macro) .*(limit|budget|cancelled)/i.test(message)) return;
   if (/memory budget/i.test(message)) return 'Memory budget';
   if (/cancelled/i.test(message)) return 'Interrupted analysis';
   if (message.startsWith('Macro ')) return /include\/event/.test(message) ? 'Macro includes' : 'Macro expansion';
+  if (message.startsWith('Callback queue work limit')) return 'Queue tracing';
   if (/caller-context/.test(message)) return 'Caller contexts';
   if (/alias/.test(message)) return 'Pointer aliases';
   if (/loop/.test(message)) return 'Loop propagation';

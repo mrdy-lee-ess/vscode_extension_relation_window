@@ -1,4 +1,4 @@
-import type { Diagnostics, EngineMemory, MemorySample, RebuildRecord } from './diagnostics';
+import type { Diagnostics, EngineMemory, MemorySample, RebuildRecord, WorkerDiagnostics } from './diagnostics';
 import { analysisPhases, copilotWaitMessages } from './diagnostics';
 import type { CallbackFallback } from './model';
 import type { ViewState } from './view-state';
@@ -15,6 +15,23 @@ export interface IssueReportInput {
 const phases = [...analysisPhases, 'idle'];
 const choice = (value: string, allowed: readonly string[]) => allowed.includes(value) ? value : 'other';
 const number = (value: number | undefined) => value !== undefined && Number.isFinite(value) && value >= 0 ? value : null;
+const callbackStages = ['setup', 'initializers', 'propagation', 'candidates', 'registrations', 'queue'];
+export function reportCallbackLevels(levels: WorkerDiagnostics['callbackLevels']) {
+  if (!levels) return;
+  const {basic,ordered,queue,detail} = levels;
+  return {
+    basic: basic && {ready:!!basic.ready, files:number(basic.files), registrations:number(basic.registrations),
+      candidates:number(basic.candidates), elapsedMs:number(basic.elapsedMs)},
+    ordered: ordered && {stage:choice(ordered.stage,callbackStages), cached:!!ordered.cached, evaluations:number(ordered.evaluations),
+      functionsDone:number(ordered.functionsDone), functionsTotal:number(ordered.functionsTotal),
+      outcome:ordered.outcome && choice(ordered.outcome,['completed','time','memory','work','cancelled','limited'])},
+    detail: detail && choice(detail,['disabled','cached','pending','cancelled','skipped']),
+    reusedRegistrations: !!levels.reusedRegistrations,
+    queue: queue && {outcome:choice(queue.outcome,['completed','work','memory','cancelled','skipped']), checks:number(queue.checks),
+      runs:number(queue.runs), added:number(queue.added), limited:number(queue.limited), limits: queue.limits && {
+        depth:number(queue.limits.depth), path:number(queue.limits.path), project:number(queue.limits.project), evidence:number(queue.limits.evidence)}}
+  };
+}
 export function reportCallbackFallback(pass?: CallbackFallback) {
   return pass && {sites:number(pass.sites), withTargets:number(pass.withTargets), added:number(pass.added), unmatched:number(pass.unmatched)};
 }
@@ -90,7 +107,7 @@ export function createIssueReport(input: IssueReportInput): string {
     } : null,
     callbackLimits: (state.callbackDiagnostics ?? []).slice(0, 64).map(detail => ({
       kind: choice(detail.kind, ['memory', 'time', 'work', 'mutation', 'loop', 'array', 'propagation', 'cancelled']),
-      stage: choice(detail.stage, ['setup', 'initializers', 'propagation', 'candidates', 'registrations']), located: !!detail.location,
+      stage: choice(detail.stage, callbackStages), located: !!detail.location,
       elapsedMs: number(detail.elapsedMs), scopeElapsedMs: number(detail.scopeElapsedMs),
       evaluations: number(detail.evaluations), scopeEvaluations: number(detail.scopeEvaluations), slots: number(detail.slots)
     })),
@@ -103,7 +120,7 @@ export function createIssueReport(input: IssueReportInput): string {
       filesByCause: reportLimitCounts(index.callbackAnalysis.filesByCause),
       fallback: reportCallbackFallback(index.callbackAnalysis.fallback),
       callbackTargetStorageLimit: number(index.callbackAnalysis.callbackTargetStorageLimit),
-      stage: choice(index.callbackAnalysis.progress?.stage ?? '', ['setup', 'initializers', 'propagation', 'candidates', 'registrations']),
+      stage: choice(index.callbackAnalysis.progress?.stage ?? '', callbackStages),
       outcome: choice(index.callbackAnalysis.progress?.outcome ?? '', ['completed', 'time', 'memory', 'work', 'cancelled', 'limited']),
       elapsedMs: number(index.callbackAnalysis.progress?.elapsedMs),
       scopeElapsedMs: number(index.callbackAnalysis.progress?.scopeElapsedMs),
@@ -137,6 +154,7 @@ export function createIssueReport(input: IssueReportInput): string {
         durationMs: record.finishedAt === undefined ? null : number(record.finishedAt - record.at) }))
     } : 'unavailable',
     worker: worker ? {
+      callbackLevels: reportCallbackLevels(worker.callbackLevels),
       phase: choice(worker.phase, phases), ...memory(worker.sample), sampledPeakMiB: number(Math.round(worker.peakHeap / 104857.6) / 10),
       guardPercent: worker.sample.analysisGuard === undefined ? 60 : number(Math.round(100 * worker.sample.analysisGuard / worker.sample.heapLimit)),
       counts: { files: number(worker.counts.files), sourceChars: number(worker.counts.sourceChars), references: number(worker.counts.references),

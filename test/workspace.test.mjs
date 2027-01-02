@@ -1809,15 +1809,19 @@ test('a previous callback pass restores full source facts without publishing sta
   assert.deepEqual(targets(next), ['target']);
 });
 
-for(const stage of ['basic','postprocessing'])test(`Stop reaches ${stage} registrations and Retry preserves all published facts`, async t => {
+for(const stage of ['basic','postprocessing','reused'])test(`Stop reaches ${stage} registrations and Retry preserves all published facts`, async t => {
   const file = uri('stop-registrations.c'), count = 5000;
-  const source = 'typedef void(*CB)(void);void target(void){}static CB cb;void setup(void){' + 'cb=target;'.repeat(count) + '}void run(void){cb();}';
+  // Include a macro for the full second scan. Plain inputs can reuse registrations.
+  const source = (stage==='postprocessing' ? '#define NOOP() ((void)0)\n' : '') +
+    'typedef void(*CB)(void);void target(void){}static CB cb;void setup(void){' + 'cb=target;'.repeat(count) +
+    (stage==='postprocessing' ? 'NOOP();' : '') + '}void run(void){cb();}';
   const { workspace } = fixture(t, [file], { sources: new Map([[file.toString(), source]]) });
   let stopped = false,sawMacros=false;
   const listener = workspace.diagnosticsChanged.event(() => {
     const analysis = workspace.diagnostics.index.callbackAnalysis;
     sawMacros ||= workspace.diagnostics.worker?.phase==='macros';
-    if (!stopped && (stage==='basic'||sawMacros) && analysis.running && analysis.progress?.stage === 'registrations' && analysis.progress.symbol === 'setup') {
+    if (!stopped && (stage==='basic'||sawMacros) && analysis.running && analysis.progress?.stage === 'registrations' &&
+        (stage==='reused' ? analysis.progress.cached && !analysis.progress.outcome : analysis.progress.symbol === 'setup')) {
       stopped = true; workspace.stopAnalysis();
     }
   });

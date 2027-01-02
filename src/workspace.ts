@@ -19,7 +19,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { ANALYSIS_CACHE_VERSION, CacheIncompatibility, CacheSaveResult, readPublishedManifest } from './analysis-cache';
 import { CallbackProgress, FileAnalysis, fileKey } from './model';
 import { AnalysisLimits } from './analysis-notices';
-import { callbackTargetStorageLimit, hasSharedCallbackLimit } from './callback-graph';
+import { callbackTargetStorageLimit, callbackTargetLimit } from './callback-graph';
 import { RelationIndex } from './relations';
 import { checkSourceSize, sourceDecoder } from './source-encoding';
 import { runNavigation, sameNavigationQuery, type NavigationQuery, type NavigationResult, type NavigationReply } from './navigation-query';
@@ -383,6 +383,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         case 'macros': return 'Expanding macros…';
         case 'callbacks': {
           if (progress?.stage === 'registrations') return 'Callback registrations…' + counts;
+          if (progress?.stage === 'queue') return 'Tracing callback queues…';
           if (progress?.stage === 'candidates') return 'Checking unresolved callback candidates…' + counts;
           if (progress?.stage === 'propagation' && progress.functionsDone === progress.functionsTotal)
             return 'Resolving callback targets…';
@@ -501,7 +502,7 @@ export class WorkspaceIndex implements vscode.Disposable {
     for (const file of index.files.values()) {
       buildUris?.add(file.uri);
       limits.recordFile(file);
-      callbackTargetStorageLimited ||= hasSharedCallbackLimit(file);
+      callbackTargetStorageLimited ||= file.issues.some(issue => issue.startsWith(callbackTargetLimit));
     }
     return this.limits = { index, version: index.version, indexedFiles: buildUris?.size ?? index.files.size,
       callbackTargetStorageLimited, ...limits.summary() };

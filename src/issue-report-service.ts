@@ -4,7 +4,7 @@ import type { RelationView } from './view';
 import path from 'node:path';
 import os from 'node:os';
 import { DiagnosticHistory, collectHostLogs } from './diagnostic-history';
-import { createIssueReport, reportCallbackFallback, reportFileCounts, reportLimitCounts, statusKind, ISSUE_URL } from './issue-report';
+import { createIssueReport, reportCallbackLevels, reportCallbackFallback, reportFileCounts, reportLimitCounts, statusKind, ISSUE_URL } from './issue-report';
 
 export function registerIssueReporting(context: vscode.ExtensionContext, workspace: WorkspaceIndex, view: RelationView) {
   const history = new DiagnosticHistory(context.storageUri?.scheme === 'file' ? path.join(context.storageUri.fsPath, 'diagnostics') : undefined);
@@ -20,6 +20,7 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
       analysisEngine: data.analysisEngine && { sampledAt: data.analysisEngine.at, processRssMiB: mib(data.analysisEngine.rss) },
       contextEngine: data.contextEngine && { sampledAt: data.contextEngine.at, processRssMiB: mib(data.contextEngine.rss) },
       worker: worker ? { sampledAt: worker.sample.at, phase: worker.phase, run: worker.run,
+        callbackLevels: reportCallbackLevels(worker.callbackLevels),
         heapMiB: mib(worker.sample.heapUsed), limitMiB: mib(worker.sample.heapLimit), peakMiB: mib(worker.peakHeap),
         externalMiB: mib(worker.sample.external), firstLimitPhase: worker.firstLimit?.phase } : undefined,
       index: index ? { sessionStartedAt: index.sessionStartedAt, rebuildCount: index.rebuildCount,

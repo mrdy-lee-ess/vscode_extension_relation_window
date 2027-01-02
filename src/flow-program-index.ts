@@ -41,15 +41,18 @@ export function registrationInference(expression: string, evidence: NonNullable<
   return { expression, evidence, incomplete: !!uncertainty, reasons };
 }
 
-export function visitArguments(value: unknown, call: (value: Call) => void, name?: (value: Name) => void, assign?: (value: Assign) => void) {
+export function visitArguments(value: unknown, call: (value: Call) => void, name?: (value: Name) => void, assign?: (value: Assign) => void,
+  write?: (storage: FlowExpression, escape: boolean) => void) {
   if (!value || typeof value !== 'object') return;
-  if (Array.isArray(value)) { for (const child of value) visitArguments(child, call, name, assign); return; }
+  if (Array.isArray(value)) { for (const child of value) visitArguments(child, call, name, assign, write); return; }
   const node = value as Record<string, unknown>;
   if (node.kind === 'name') { name?.(value as Name); return; }
   if (node.kind === 'call') call(value as Call);
+  if (write && node.kind === 'assign') write((value as Assign).left,false);
+  if (write && node.kind === 'address') write(node.object as FlowExpression,true);
   if (node.kind === 'assign' && node.operator === '=') assign?.(value as Assign);
   for (const field of Object.keys(node)) if (field !== 'location' && field !== 'type' && field !== 'path')
-    visitArguments(node[field], call, name, assign);
+    visitArguments(node[field], call, name, assign, write);
 }
 
 // Keep the written roles on source references before navigation drops the flow

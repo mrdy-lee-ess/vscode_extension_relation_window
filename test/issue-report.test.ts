@@ -209,3 +209,21 @@ test('callback limit report exposes safe cost counters without source identifier
   assert.match(report,/"stage": "propagation"/);
   assert.doesNotMatch(report,/SECRET/);
 });
+
+test('callback diagnostics report only per-level counters and allowed outcomes',()=>{
+  const value=input(), worker=value.diagnostics.worker!;
+  const diagnostic={
+    basic:{ready:true,files:22,registrations:24,candidates:7,elapsedMs:3,symbol:'hidden-name'},
+    ordered:{stage:'candidates' as const,evaluations:150,functionsDone:9,functionsTotal:9,outcome:'completed' as const},
+    queue:{checks:220,runs:25,added:3,limited:1,outcome:'work' as const,limits:{path:1,location:'hidden-path'}},
+    detail:'hidden-state' as 'pending'
+  };
+  worker.callbackLevels=diagnostic;
+  const report=createIssueReport(value);
+  const levels=JSON.parse(report.split('```json\n')[1].split('\n```')[0]).worker.callbackLevels;
+  assert.equal(levels.basic.candidates,7);
+  assert.equal(levels.ordered.evaluations,150);
+  assert.equal(levels.queue.limits.path,1);
+  assert.equal(levels.queue.outcome,'work');
+  assert.doesNotMatch(report,/hidden-/);
+});

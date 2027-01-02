@@ -152,6 +152,7 @@ export async function createAnalyzer(runtime: string, grammar: string) {
   }
   const statusCache = new WeakMap<FileAnalysis, FileAnalysis>();
   const registrationSources = new WeakMap<FileAnalysis, FileAnalysis>();
+  const registrations = new WeakMap<object, { inputs: FileAnalysis[]; basic: FileAnalysis[] }>();
   const resolveSignatures = includedSignatures((file, lookup): FileAnalysis => {
     const expanded = expandSignatures(parser, file.text, lookup);
     return expanded.length ? analyzer.analyze(file.uri, file.text, file.pendingSignatures!.skipInactive, file.analysisPolicy, undefined, expanded) : file;
@@ -712,7 +713,17 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     files = bindIncludedFunctionTypes(resolveSignatures(files, options.shouldCancel, memoryPressure));
     return bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
   }, basic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean) {
-    return analyzer.basicBound(analyzer.bindBasic(files, options, memoryPressure), options);
+    const session = options.registrationSession;
+    if (session) registrations.delete(session);
+    const basic = analyzer.basicBound(analyzer.bindBasic(files, options, memoryPressure), options);
+    // Without preprocessing, the source registration pass sees exactly the
+    // same literal statements and bindings as the basic pass. Never transfer
+    // results between build contexts or independent incremental components.
+    if (session && !options.shouldCancel?.() && files.length && files.every((file,i) =>
+        !file.context && !file.includes.length && !file.systemIncludes?.length && !file.preprocessor?.length && !file.pendingSignatures &&
+        !basic[i].callbackDiagnostics?.some(d => d.kind === 'cancelled')))
+      registrations.set(session,{inputs: files.slice(),basic});
+    return basic;
   }, basicBound(files: FileAnalysis[], options: CallbackAnalysisOptions = {}) {
     const index = new RelationIndex('bindings'); files.forEach(file=>index.update(file));
     const argumentsFound = new FunctionArguments(files,index);
@@ -752,12 +763,32 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     let memoryLimited = memoryPressure?.() === true;
     const partial = !memoryLimited && analyzeCallbacks && !options.shouldCancel?.() ? suggestPartialCallbacks(expanded, derived, memoryPressure, options.shouldCancel, now) : derived;
     const sources = macros.map((file, i) => registrationSources.get(file) ?? files[i]);
-    const registered = memoryLimited ? partial : suggestExplicitCallbacks(sources, partial, control, expanded);
+    const previous = options.registrationSession && registrations.get(options.registrationSession);
+    const reusable = previous && files.length === previous.inputs.length &&
+      files.every((f,i) => f === previous.inputs[i] && f === sources[i] &&
+        expanded[i].programs === f.programs && !expanded[i].issues.some(issue=>/^Macro /.test(issue)));
+    const registered = memoryLimited ? partial : suggestExplicitCallbacks(sources, partial, control, expanded,
+      undefined, reusable ? previous.basic : undefined);
     // Registration progress precedes the final queue traversal. A late
     // interruption must prevent a complete, reusable cache publication.
-    let cancelled = false;
-    let callbacks = !memoryLimited && analyzeCallbacks ? suggestQueueCallbacks(expanded, registered,
-      {...control, shouldCancel: () => cancelled ||= options.shouldCancel?.() === true},
+    let cancelled = false, queueChecks = 0;
+    const queueProgress = (state?: CallbackProgress['outcome']) => observed?.({
+      stage:'queue', elapsedMs:0, round:0, maxRounds:0, functionsDone:0, functionsTotal:0,
+      evaluations:queueChecks, scopeElapsedMs:0, scopeEvaluations:0, outcome:state
+    });
+    let callbacks = !memoryLimited && analyzeCallbacks ? suggestQueueCallbacks(expanded, registered, {
+      ...control, shouldCancel: () => cancelled ||= options.shouldCancel?.() === true,
+      onQueueStart() {
+        options.onQueueStart?.();
+        queueProgress();
+      },
+      onQueue(summary) {
+        queueChecks = summary.checks;
+        options.onQueue?.(summary);
+        if (summary.outcome === 'skipped' || summary.outcome === 'cancelled' || summary.outcome === 'memory') return;
+        if (lastProgress?.stage === 'queue') queueProgress(summary.outcome === 'work' ? 'work' : outcome ?? 'completed');
+      }
+    },
       () => memoryLimited ||= memoryPressure?.() === true) : registered;
     if (callbacks.length && analyzeCallbacks && (memoryLimited || cancelled)) {
       const kind = cancelled ? 'cancelled' : 'memory';
@@ -765,10 +796,9 @@ export async function createAnalyzer(runtime: string, grammar: string) {
         const message = cancelled ? 'Callback queue analysis cancelled. Resume local analysis to retry.' :
           'Callback analysis memory budget reached before queue analysis finished. Some targets may be missing.';
         const elapsedMs = Math.max(0, Math.round(now() - started));
-        const evaluations = lastProgress?.evaluations ?? 0;
-        callbacks = appendCallbackDiagnostic(callbacks, callbacks[0], {kind, stage:'registrations', message,
-          elapsedMs, evaluations, scopeElapsedMs:0, scopeEvaluations:0});
-        if (lastProgress) observed?.({...lastProgress, outcome:kind});
+        callbacks = appendCallbackDiagnostic(callbacks, callbacks[0], {kind, stage:'queue', message,
+          elapsedMs, evaluations:queueChecks, scopeElapsedMs:0, scopeEvaluations:0});
+        queueProgress(kind);
       }
     }
     return callbacks.map(file => {

@@ -750,3 +750,57 @@ test('callback progress preserves propagation rounds and completion without a me
   assert.ok(updates.some(p => p.outcome === 'completed' && p.functionsDone >= count));
   assert.ok(updates.length < count, 'sent ' + updates.length + ' progress messages');
 });
+
+test('callback diagnostics separate the published basic candidates from ordered and queue work',async t=>{
+  const assets=path.resolve('dist');
+  const worker=new Worker(path.join(assets,'analysis-worker.cjs'),{workerData:{assets}});
+  t.after(()=>worker.terminate());
+  function request(data) {
+    return new Promise((resolve,reject)=>{
+      function receive(msg) {
+        if(msg.id!==data.id)return;
+        worker.off('message',receive);
+        if(msg.error)reject(new Error(msg.error));else resolve(msg.result);
+      }
+      worker.on('message',receive);
+      worker.postMessage(data);
+    });
+  }
+  const uri='file:///routes.c';
+  const text='typedef void(*CB)(void); void one(void){} static CB cb=one; void use(void){cb();}'+
+    'struct Msg{CB run;};static int q;void post(void){struct Msg m;m.run=one;xQueueSend(q,&m,0);}'+
+    'void recv(void){struct Msg m;if(xQueueReceive(q,&m,0))m.run();}';
+  await request({id:1,uri,text,skip:true});
+  const progress=[];
+  worker.on('message',msg=>{if(msg.type==='callback-progress')progress.push(msg.progress);});
+  const first=await request({id:2,type:'derive',versions:[[uri,1,-1]]});
+  const levels=(await snapshot(worker)).callbackLevels;
+  assert.equal(levels.basic.ready,true);
+  assert.equal(levels.basic.candidates,1);
+  assert.ok(levels.basic.registrations>=2);
+  assert.ok(levels.ordered.evaluations>0);
+  assert.equal(levels.queue.outcome,'completed');
+  assert.equal(levels.queue.added,1);
+  assert.ok(levels.queue.checks>0);
+  assert.ok(progress.some(p=>p.stage==='queue' && !p.outcome));
+  const again=await request({id:5,type:'derive',versions:[[uri,1,first.versions[0][1]]]});
+  assert.equal(again.files.length,0);
+  const cached=(await snapshot(worker)).callbackLevels;
+  assert.equal(cached.detail,'cached');
+  assert.equal(cached.queue,undefined);
+  const input=await request({id:3,uri,text,skip:true,expandMacros:false,propagateCallbacks:false});
+  assert.ok(input.symbols.length);
+  await request({id:4,type:'derive',versions:[[uri,3,-3]],analyzeCallbacks:false});
+  const next=(await snapshot(worker)).callbackLevels;
+  assert.equal(next.ordered,undefined);
+  assert.equal(next.queue,undefined);
+  assert.equal(next.detail,'disabled');
+  assert.equal(next.basic.candidates,1);
+  assert.equal(next.basic.registrations,levels.basic.registrations);
+  const big=text.replace('m.run=one;', 'm.run=one;'+'1;'.repeat(2100));
+  await request({id:6,uri,text:big,skip:true});
+  const partial=await request({id:7,type:'derive',versions:[[uri,6,-6]]});
+  assert.equal((await snapshot(worker)).callbackLevels.queue.limits.path,1);
+  assert.equal(progress.at(-1).outcome,'work');
+  assert.ok(partial.files[0].issues.some(s=>s.startsWith('Callback queue work limit')));
+});

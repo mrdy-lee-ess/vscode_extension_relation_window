@@ -1920,6 +1920,11 @@ try {
   await configure({ diagnostics, linkMaps:mapStatus, inputNotices:17, issueCount:4001, status: 'Partial index: local analysis paused. Resume local analysis to retry.' });
   const limitedDiagnostics = {
     ...diagnostics,
+    worker:{ ...diagnostics.worker,callbackLevels:{
+      basic:{ready:true,files:551,registrations:79,candidates:7,elapsedMs:1800},
+      ordered:{stage:'propagation',outcome:'work',functionsDone:4203,functionsTotal:4203,evaluations:70002},
+      queue:{outcome:'work',checks:1204,runs:27,added:2,limited:1,limits:{depth:1}}
+    }},
     host: { ...diagnostics.host, processRss: 655 * MiB },
     analysisEngine: { at, rss: 722 * MiB }, contextEngine: { at, rss: 1038 * MiB },
     status: 'Partial index: analysis limits reached. See Analysis notices. · Basic navigation: build membership unknown',
@@ -1937,6 +1942,20 @@ try {
   assert.match(report, /AI context engine RSS: 1038.0 MiB/);
   assert.doesNotMatch(report, /local analysis paused/i);
   assert.match(report, /5034 indexed files/);
+  assert.match(report, /Level 1.*79 registrations/);
+  assert.match(report, /Level 2.*7 candidate links.*551 files.*1,800 ms/);
+  assert.match(report, /Level 3.*work limit.*70,002 evaluations/);
+  assert.match(report, /Queue tracing.*2 additional links.*1,204 checks.*1 limited/);
+  assert.match(report, /Basic navigation remains available/);
+  assert.match(report, /Depth or recursion 1/);
+  for (const [detail,label] of [['disabled','disabled'],['cached','reused cached results'],['pending','waiting for build inputs']]) {
+    const state={...limitedDiagnostics,worker:{...limitedDiagnostics.worker,callbackLevels:{detail}},
+      index:{...limitedDiagnostics.index,directOnly:true}};
+    await page.evaluate(diagnostics => window.dispatchEvent(new MessageEvent('message', { data: { type: 'diagnostics', diagnostics } })), state);
+    const text=await diagnosticDialog.textContent();
+    assert.ok(text.includes('Level 3 · '+label),detail);
+    assert.doesNotMatch(text,/Basic navigation remains available|70,002 evaluations|Queue tracing/);
+  }
   assert.match(report, /Macro expansion limited in 4 files/);
   assert.match(report, /Callback propagation reached the project storage limit of 1,048,576/);
   assert.match(report, /Callback analysis limited in 70 files/);

@@ -28,7 +28,8 @@ type StoredRecord = CachedAnalysis & {
 // Version 40 retains conditional macro definitions across repeated includes.
 // Version 41 scopes callback omissions and includes queue handoffs.
 export const ANALYSIS_CACHE_VERSION = 41;
-const callbackPass = 2;
+// Pass 2 fixed the compact syntax. Pass 3 refreshes callback paths and counts only.
+const callbackPass = 3;
 
 // Older flows don't distinguish a skipped while(0) from a do-while(0).
 // Reparse just the files with ambiguous loops during a callback pass upgrade.
@@ -757,7 +758,7 @@ export class AnalysisCache {
       // Earlier compact flows dropped array positions, numeric overwrites and
       // pointer updates. Previous full flows also mistook GNU ranges and
       // identifiers made up of integer suffix letters for single indices.
-      if (this.manifest.callbackPass !== callbackPass &&
+      if (this.manifest.callbackPass !== 2 && this.manifest.callbackPass !== callbackPass &&
           (record.raw.registrationPrograms?.length || record.raw.registrationInitializers?.length ||
            record.raw.programs?.some(program => program.body.some(ambiguousZeroLoop)) ||
            /\[\s*(?:[uUlL]+\b|[0-9]\w*\s*(?:\.\.\.|\/[*/]))/.test(text))) return;

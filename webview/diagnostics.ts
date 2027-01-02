@@ -7,6 +7,9 @@ const phaseNames: Record<AnalysisPhase | 'idle', string> = {
   sources: 'Source parsing', build: 'Build preprocessing', macros: 'Macro expansion', callbacks: 'Callback resolution', transfer: 'Result transfer', idle: 'Idle'
 };
 const mib = (bytes: number) => `${(bytes / 1048576).toFixed(1)} MiB`;
+const count = (n: number, noun: string) => `${n.toLocaleString('en-US')} ${noun}${n === 1 ? '' : 's'}`;
+const result = (outcome?: string) => outcome === 'work' || outcome === 'memory' || outcome === 'time'
+  ? outcome + ' limit' : outcome ?? 'running';
 const time = (at: number) => new Date(at).toLocaleTimeString('en-GB', { hour12: false });
 const rebuildNames: Record<RebuildReason, string> = { startup: 'Extension startup', configuration: 'Analysis settings changed',
   'workspace-folders': 'Workspace folders changed', command: 'Rebuild command', toolbar: 'Rebuild button', partial: 'Index without saving' };
@@ -91,10 +94,49 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
       }
       if (index.callbackAnalysis) {
         const analysis = index.callbackAnalysis, progress = analysis.progress;
+        const levels = worker?.callbackLevels;
+        const queue = levels?.queue, ordered = levels?.ordered;
+        const queueLimited = queue?.outcome === 'work';
         const paused = analysis.pauseReason === 'user' ? 'paused by Stop' : analysis.pauseReason === 'engine' ? 'interrupted by the analysis engine' : 'paused';
         const outcome = analysis.paused ? paused : analysis.running ? 'running' : analysis.interrupted ? 'previous results interrupted'
-          : analysis.limited && (!progress?.outcome || progress.outcome === 'completed') ? 'limited' : progress?.outcome ?? 'idle';
-        body.append(el('div', `Local analysis: ${outcome}${progress ? ` · ${progress.elapsedMs}ms elapsed · ${progress.stage === 'registrations' ? 'Registration candidates' : progress.stage === 'candidates' ? 'Checking unresolved callback candidates' : `Round ${progress.round}/${progress.maxRounds}`} · Functions ${progress.functionsDone}/${progress.functionsTotal} · ${progress.stage === 'registrations' ? 'Checks' : 'Evaluations'} ${progress.evaluations}${progress.symbol ? ` · Current ${progress.symbol}: ${progress.scopeElapsedMs}ms / ${progress.scopeEvaluations}` : ''}` : ''}`));
+          : (analysis.limited || queueLimited) && (!progress?.outcome || progress.outcome === 'completed') ? 'limited' : progress?.outcome ?? 'idle';
+        let status = 'Local analysis: ' + result(outcome);
+        if (progress && (analysis.running || !levels)) {
+          status += ` · ${progress.elapsedMs}ms elapsed`;
+          if (progress.stage === 'queue') status += ' · Tracing callback queues';
+          else {
+            status += progress.stage === 'registrations' ? ' · Registration candidates' :
+              progress.stage === 'candidates' ? ' · Checking unresolved callback candidates' : ` · Round ${progress.round}/${progress.maxRounds}`;
+            status += ` · Functions ${progress.functionsDone}/${progress.functionsTotal} · ${progress.stage === 'registrations' ? 'Checks' : 'Evaluations'} ${progress.evaluations}`;
+            if (progress.symbol) status += ` · Current ${progress.symbol}: ${progress.scopeElapsedMs}ms / ${progress.scopeEvaluations}`;
+          }
+        }
+        body.append(el('div',status));
+        if (levels?.basic || ordered || queue || levels?.detail) {
+          body.append(el('div', 'Callbacks in the latest worker request', 'muted'));
+          if (levels?.basic) {
+            const b = levels.basic;
+            body.append(el('div', `Level 1 · ${count(b.registrations,'registration')} · ${b.ready ? 'ready' : 'incomplete'}`));
+            body.append(el('div', `Level 2 · ${count(b.candidates,'candidate link')} · ${count(b.files,'file')} · ${b.elapsedMs.toLocaleString('en-US')} ms for both levels${levels.reusedRegistrations ? ' · Registrations reused' : ''}`));
+          }
+          if (ordered) {
+            const pass = ordered.stage === 'candidates' ? 'candidate recovery' : 'ordered analysis';
+            body.append(el('div', `Level 3 · Last pass (${pass}) · ${result(ordered.outcome)}${ordered.cached ? ' · cached' : ''} · ${count(ordered.evaluations,'evaluation')} · Functions ${ordered.functionsDone}/${ordered.functionsTotal}`));
+          } else if (levels?.detail) {
+            const label = {cached:'reused cached results', pending:'waiting for build inputs',
+              disabled:'disabled', cancelled:'cancelled', skipped:'skipped'};
+            body.append(el('div','Level 3 · ' + label[levels.detail]));
+          }
+          if (queue) body.append(el('div', queue.outcome === 'skipped' ? 'Queue tracing · skipped' :
+            `Queue tracing · ${result(queue.outcome)} · ${count(queue.added,'additional link')} · ${count(queue.checks,'check')} · ${queue.limited} limited · ${count(queue.runs,'run')}`));
+          if (queue?.limits) {
+            const {project,path,evidence,depth} = queue.limits;
+            body.append(el('div', [project && 'Project work ' + project, path && 'Path work or storage ' + path,
+              evidence && 'Evidence length ' + evidence, depth && 'Depth or recursion ' + depth].filter(Boolean).join(' · '), 'muted'));
+          }
+          if (index.basicReady && !index.directOnly && (queueLimited || analysis.limited))
+            body.append(el('div', 'Basic navigation remains available. Some callback targets may be missing.', 'muted'));
+        }
         if (progress?.callbackRecovery) {
           const { functions, batches, work } = progress.callbackRecovery;
           body.append(el('div', `Additional callback analysis · ${functions} function${functions === 1 ? '' : 's'} within the extended limit · ${batches} batch${batches === 1 ? '' : 'es'} · ${work.toLocaleString('en-US')} work units`));
