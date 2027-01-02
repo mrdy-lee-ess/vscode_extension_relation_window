@@ -874,3 +874,102 @@ test('preview budget rejects large trees and frees only trees still owned by the
   trees.clear();
   assert.equal(releases, 1);
 });
+
+test('a verified edit invalidates only consumers of its previous compiler inputs', async () => {
+  const source = '#include "config.h"\n#if OPTION\nvoid on(void){}\n#else\nvoid off(void){}\n#endif\n';
+  const f = buildFixture({'a.c':source, 'b.c':source.replace('config','other'), 'config.h':'\n','other.h':'\n'});
+  const raw = [...f.texts].map(([uri,text])=>parser.analyze(uri,text));
+  const units = await Promise.all(['a','b'].map(async name => ({
+    ...await normalizeCompileContext({profileId:'A', sourceUri:'file:///p/'+name+'.c', cwdUri:'file:///p', dialect:'posix',
+      evidence:[], argv:['gcc','-c',name+'.c','-o',name+'.o']},f.fs), emitted:[3,3]
+  })));
+  const {createHash}=await import('node:crypto');
+  const conditionInputs=raw.map(({uri,text}):[string,string]=>[uri,createHash('sha256').update(text).digest('hex')]);
+  const profile={...(await fixture()).profile,observed:true,conditionInputs,units};
+  const build = new BuildAnalysis();
+  const prepare = () => build.prepare(parser,raw,profile,new AnalysisWorkBudget(),undefined,undefined,'',undefined,
+    changed => {
+      assert.ok(changed.has('file:///p/config.h'));
+      return new Set([units[1].id]);
+    });
+  const original = await prepare();
+  const header=raw.findIndex(f=>f.uri.endsWith('config.h'));
+  raw[header]=parser.analyze(raw[header].uri,'#define OPTION 0\n');
+  const updated = await prepare();
+  const b = (files: FileAnalysis[]) => files.find(f=>f.uri.endsWith('b.c'))!;
+  assert.deepEqual(b(updated).symbols.map(s=>s.name), ['on']);
+  assert.equal(b(updated), b(original));
+  assert.deepEqual(updated.find(f=>f.uri.endsWith('a.c'))!.symbols.map(s=>s.name), ['off']);
+  const fallback=await build.prepare(parser,raw,profile,new AnalysisWorkBudget());
+  assert.deepEqual(b(fallback).symbols.map(s=>s.name), ['on','off']);
+});
+
+test('an include change in one translation unit preserves other expansions and callback results', async () => {
+  const f = buildFixture({
+    'a.c': '#include "a.h"\nvoid run(void){SEND();}',
+    'a.h': '#define SEND() first()\n', 'next.h': '#define SEND() second()\n',
+    'b.c': '#define QUEUE() target()\nstatic void target(void){} void other(void){QUEUE();void (*cb)(void)=target;cb();}'
+  });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const units = await Promise.all(['a.c', 'b.c'].map(name => normalizeCompileContext({
+    profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p', dialect: 'posix', evidence: [],
+    argv: ['gcc', '-c', name]
+  }, f.fs)));
+  const profile = { ...(await fixture()).profile, units };
+  const build = new BuildAnalysis(), cache = new IncrementalAnalysis();
+  const run = async () => {
+    const inputs = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    const expanded = parser.expand(inputs), visited: string[] = [];
+    const output = cache.derive(inputs, dirty => {
+      visited.push(...dirty.map(file => file.uri));
+      return parser.derive(dirty, undefined, undefined, true, {}, dirty.map(file => expanded[inputs.indexOf(file)]));
+    }, true, expanded);
+    const b = inputs.findIndex(file => file.uri.endsWith('/b.c'));
+    return { expansion: expanded[b], result: output[b], visited, output };
+  };
+  const before = await run();
+  raw[0] = parser.analyze(raw[0].uri, raw[0].text.replace('a.h', 'next.h'));
+  const after = await run();
+  assert.ok(after.output.some(file => file.references.some(ref => ref.name === 'second' && ref.callKind === 'expanded')));
+  assert.equal(after.expansion === before.expansion, true);
+  assert.equal(after.result === before.result, true);
+  assert.ok(!after.visited.some(uri => uri.endsWith('/b.c')));
+});
+
+test('a local dispatch edit does not revisit the entire graph through another function in the same source', async () => {
+  const f = buildFixture({
+    'a.c': '#include "dispatch.h"\n#include "shared.h"\nstatic void one(void){int i=1;i++;} static void two(void){int j=2;j--;}\n' +
+      'void send(void){SEND();} void run(void){void (*cb)(void)=HOOK;cb();}\nvoid task(void){outside();}\nvoid invoke(void (*cb)(void)){cb();}',
+    'dispatch.h': '#define HOOK one\n#define SEND() one()\n',
+    'shared.h': 'void outside(void);\n',
+    'b.c': 'void invoke(void (*cb)(void)); void other(void){} void outside(void){invoke(other);}'
+  });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const units = await Promise.all(['a.c', 'b.c'].map(name => normalizeCompileContext({
+    profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p', dialect: 'posix', evidence: [],
+    argv: ['gcc', '-c', name]
+  }, f.fs)));
+  const profile = { ...(await fixture()).profile, units };
+  const build = new BuildAnalysis(), cache = new IncrementalAnalysis();
+  const run = async () => {
+    const inputs = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    const expanded = parser.expand(inputs), visited: string[] = [];
+    const output = cache.derive(inputs, dirty => {
+      visited.push(...dirty.map(file => file.uri));
+      return parser.derive(dirty, undefined, undefined, true, {}, dirty.map(file => expanded[inputs.indexOf(file)]));
+    }, true, expanded);
+    assert.deepEqual(output, parser.derive(inputs));
+    assert.ok(output.some(file => file.uri.endsWith('a.c') &&
+      file.references.some(ref => ref.name === 'other' && ref.callKind === 'inferred')), 'keep callback from another source');
+    return visited;
+  };
+  await run();
+  for (const name of ['two', 'one']) {
+    raw[1] = parser.analyze(raw[1].uri, '#define HOOK ' + name + '\n#define SEND() ' + name + '()\n');
+    assert.ok(!(await run()).includes('file:///p/b.c'));
+  }
+  raw[0] = parser.analyze(raw[0].uri, raw[0].text.replace('outside();', 'outside();other();'));
+  assert.ok((await run()).includes('file:///p/b.c'));
+  raw[1] = parser.analyze(raw[1].uri, raw[1].text.replaceAll('one','two'));
+  assert.ok(!(await run()).includes('file:///p/b.c'), 'a wider edit must not disable subsequent local updates');
+});

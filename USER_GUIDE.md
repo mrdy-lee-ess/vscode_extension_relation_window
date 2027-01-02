@@ -214,12 +214,13 @@ After a 650 ms pause in typing, Dynsight refreshes the edited file's symbols
 and direct references. A save or disk notification shortens that wait to 100 ms.
 Cursor tracking waits for the parsed file. Compare **Source parses** and
 **Relation passes** under **Diagnostics → Rebuild history and source activity**.
-Automatic project macro/callback analysis runs one hour after the last actual
-source change. Further changes reset the wait and accumulate affected files;
-duplicate save/watch notifications do not extend it. Temporary copies that disappear before Dynsight reads them do not count as changes. Deleting an indexed file still schedules an update. Saving reuses the parsed
-buffer and keeps the wait. **Relations pending** shows the changed-file count;
-**Update now** or **Dynsight: Resume Local Analysis** skips the wait and reuses the active index while its session files are available. Save all modified C/H files in scope before requesting detail. If the
-hour expires while they are unsaved, analysis waits for save or discard.
+Dynsight automatically updates affected macros and callbacks after all modified
+C/H files in scope have been saved or discarded. It groups rapid changes and
+ignores duplicate save and watcher notifications. It reuses the parsed buffer
+and independent results when dependencies are known. Missing dependency data
+or project-wide limits can require wider analysis. Deletions also trigger updates.
+**Relations pending** shows the changed-file count. **Update now** or
+**Dynsight: Resume Local Analysis** skips the short wait.
 When the file count jumps, check **Diagnostics → Most pending files by folder**.
 It shows the three busiest folders by distinct pending files. **Review excluded
 folders…** opens the existing scope picker. Include patterns can also match copies

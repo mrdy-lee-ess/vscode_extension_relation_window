@@ -22,7 +22,7 @@ import { packRegistrations } from './registration-storage';
 import { IncrementalAnalysis } from './incremental-analysis';
 import { analyzeHeader, type HeaderRequest } from './header-context';
 import { BuildAnalysis } from './build-analysis';
-import { BuildEpoch, BuildProfile, BuildSourceScope, CompileUnitContext, fingerprintBuildInput, canonicalBuildUri } from './build-context';
+import { BuildEpoch, BuildProfile, BuildSourceScope, CompileUnitContext, fingerprintBuildInput, canonicalBuildUri, resolveBuildUri } from './build-context';
 import { fitsIncrementalGraphs, linuxHeap } from './analysis-heap';
 import { AnalysisWorkBudget, defaultWorkLimits } from './analysis-budget';
 import { checkSourceSize, largeSourceReservation, sourceDecoder } from './source-encoding';
@@ -102,7 +102,7 @@ type Request = SourceRequest
   | (HeaderRequest & {id:number})
   | { type: 'build-headers'; headers?: HeaderIndexRef }
   | { type: 'navigation-preview'; id: number; uri: string; encoding: string; digest: string; skip: boolean; unit?: CompileUnitContext }
-  | { type: 'derive'; id: number; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][]; restoreLimitedBuild?: boolean; skipBuildCacheSave?: boolean }
+  | { type: 'derive'; id: number; headerKey?: string; analyzeCallbacks?: boolean; cancellation?: SharedArrayBuffer; versions: [string, number, number][]; buildProfile?: BuildProfile; buildScope?: BuildSourceScope; buildEpoch?: BuildEpoch; buildPending?: boolean; buildVersions?: [string, number][]; restoreLimitedBuild?: boolean; skipBuildCacheSave?: boolean }
   | { type: 'cache-init'; id: number; directory: string; key: string; legacyRoots?: string[]; includeOrder?: boolean }
   | { type: 'cache-validate'; id: number; versions: [string, number, number][]; analyzeCallbacks?: boolean; buildEpoch?: BuildEpoch }
   | { type: 'cache-save'; id: number; cancellation?: SharedArrayBuffer; versions: [string, number, number][] }
@@ -647,6 +647,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           const expanded = parser.expand(inputs, memoryPressure, request.analyzeCallbacks, { ...control, workBudget: budget });
           const byKey = new Map(expanded.map(file => [fileKey(file), file]));
           return cache.derive(inputs, dirty => {
+            if (cache === buildIncremental && diagnostics.buildPass) diagnostics.buildPass.derivedContexts += dirty.length;
             // Use the raw count so checking for large inputs does not decode paged source text.
             const compact = referenceStore && dirty.some(file =>
               (raw.get(file.uri)?.counts.sourceChars ?? file.text.length) > 2_000_000);
@@ -715,12 +716,24 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           };
           const budget = new AnalysisWorkBudget(undefined, true);
           phase('build');
-          // The fallback is already published. Its macro lookup tables are
-          // keyed by source URI and cannot help the per-unit build pass.
-          clearMacroCache(parser.analyze);
+          // Macro expansion verifies raw identity, inclusion paths and its
+          // dependencies. Keep compatible expansions for the next edit.
+          if (!keepIncremental()) clearMacroCache(parser.analyze);
           referenceStore?.trimMemory(true);
-          const prepared = await buildAnalysis.prepare(parser, files, request.buildProfile, budget, control.shouldCancel, eligibleHeader, fingerprintBuildInput(scope), memoryPressure);
+          const profile = request.buildProfile;
+          const unaffected = (changed: ReadonlySet<string>) => {
+            if (!request.headerKey || !searchStore) return;
+            const canonical = (uri: string) => canonicalBuildUri(uri, scope.nocase);
+            const fromRoot = (name: string) => canonical(resolveBuildUri(root, name));
+            const safe = searchStore.independentBuildUnits(request.headerKey, new Set([...changed].map(canonical)), fromRoot);
+            const pairs = new Set(safe.map(row => JSON.stringify([fromRoot(row.source), fromRoot(row.object)])));
+            return new Set(profile.units.filter(unit => unit.outputUri &&
+              pairs.has(JSON.stringify([canonical(unit.sourceUri), canonical(unit.outputUri)]))).map(unit => unit.id));
+          };
+          const prepared = await buildAnalysis.prepare(parser, files, profile, budget, control.shouldCancel, eligibleHeader,
+            fingerprintBuildInput(scope), memoryPressure, unaffected);
           parser.clearPreviews();
+          diagnostics.buildPass = { reusedUnits: buildAnalysis.reusedUnits, contexts: prepared.length, derivedContexts: 0 };
           const cached = buildAnalysis.cachedDerived(prepared, request.restoreLimitedBuild);
           if (cached) {
             buildFiles = cached;

@@ -132,6 +132,20 @@ export class SearchStore {
       this.db.exec('COMMIT');
     } catch (error) { this.rollback(); throw error; }
   }
+  // Only units with a complete recorded header set can retain compiler
+  // evidence across edits. Unknown paths may change include resolution.
+  independentBuildUnits(key: string, changed: ReadonlySet<string>, canonical = (path: string) => path): {source: string; object: string}[] {
+    if (this.statement('SELECT key FROM build_snapshot').get()?.key !== key) return [];
+    const ids = new Set<number>();
+    for (const row of this.statement('SELECT id, name FROM build_files').all())
+      if (changed.has(canonical(String(row.name)))) ids.add(Number(row.id));
+    if (ids.size !== changed.size) return [];
+    return this.statement('SELECT source, object, ids FROM build_headers').all().flatMap(row => {
+      const source = String(row.source);
+      if (changed.has(canonical(source)) || JSON.parse(String(row.ids)).some((id: number) => ids.has(id))) return [];
+      return [{ source, object: String(row.object) }];
+    });
+  }
   buildHeaders(key: string, source: string, object: string): string[] | undefined {
     const rows = this.statement(`SELECT f.name FROM build_headers h
       LEFT JOIN json_each(h.ids) j ON TRUE LEFT JOIN build_files f ON f.id=j.value

@@ -688,6 +688,8 @@ export function bindIncludedFunctionTypes(raw: FileAnalysis[]) {
 
 // An included declaration macro may be the only evidence that a file has a
 // function body. Resolve it before either analysis skips files without calls.
+// A prepared occurrence owns the resolved macro timeline for its unit.
+// Only source-only analysis searches the full list of include paths.
 export function includedSignatures(reparse: (file: FileAnalysis, lookup: ReturnType<typeof environment>) => FileAnalysis) {
   const cache = new WeakMap<FileAnalysis, { paths: string; dependencies: Set<FileAnalysis>; result: FileAnalysis }>();
   return (raw: FileAnalysis[], shouldCancel?: () => boolean, memoryPressure?: () => boolean) => {
@@ -697,7 +699,7 @@ export function includedSignatures(reparse: (file: FileAnalysis, lookup: ReturnT
     return raw.map(file => {
       if (!file.pendingSignatures || shouldCancel?.() || memoryPressure?.()) return file;
       const previous = cache.get(file);
-      if (previous?.paths === paths && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) return previous.result;
+      if (previous && (file.context || previous.paths === paths) && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) return previous.result;
       const issues = new Set<string>(), dependencies = new Set<FileAnalysis>();
       const events = timeline(file, includes, issues, dependencies, memoryPressure, shouldCancel);
       if (issues.size) {
@@ -734,7 +736,7 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
     if (previous && symbolRevision(previous.raw) !== symbolRevision(file)) cache!.delete(fileKey(file));
     if (file.projectScoped || shouldCancel?.() || memoryPressure?.()) return file;
     if (!file.references.some(ref => ref.kind !== 'declaration' && !ref.indirect && !ref.member && !ref.targetId)) { cache!.delete(fileKey(file)); return file; }
-    if (previous?.raw === file && previous.names === nameKey && previous.paths === paths && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) {
+    if (previous?.raw === file && previous.names === nameKey && (file.context || previous.paths === paths) && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep)) {
       // An unavailable header can bind to definitions outside the include graph.
       const valid = !previous.fallbacks || [...previous.fallbacks].every(([name, ids]) => {
         const current = definitions.get(name)!;
@@ -843,7 +845,7 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
     if (file.expandMacros === false) { cache!.delete(fileKey(file)); return file; }
     if (!file.functions?.length && !file.initializers?.length) { cache!.delete(fileKey(file)); return file; }
     const previous = cache!.get(fileKey(file));
-    if (!shouldCancel?.() && previous?.raw === file && !previous.result.issues.some(issue=>/work limit|cancelled/i.test(issue)) && previous.analyzeCallbacks === analyzeCallbacks && previous.paths === paths && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep) &&
+    if (!shouldCancel?.() && previous?.raw === file && !previous.result.issues.some(issue=>/work limit|cancelled/i.test(issue)) && previous.analyzeCallbacks === analyzeCallbacks && (file.context || previous.paths === paths) && [...previous.dependencies].every(dep => files.get(fileKey(dep)) === dep) &&
       (!previous.result.issues.includes(macroMemoryLimit) || memoryPressure?.())) return previous.result;
     const dependencies = new Set<FileAnalysis>();
     const issues = new Set<string>();

@@ -175,7 +175,9 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     }
     control.checkMemory?.(source.length);
     const entryEnvironmentFingerprint = envFingerprint(env);
-    const key = fingerprintBuildInput([unit.id, uri, entryEnvironmentFingerprint, ++serial]);
+    // Keep include-site identities stable across edits. The environment is
+    // a revision input (including the disk context digest), not a site ID.
+    const key = fingerprintBuildInput([unit.id, unit.fingerprint, uri, ++serial]);
     if (control.shouldCancel?.() || depth > 32 || serial > 40_000) {
       addIssue(control.shouldCancel?.() ? 'cancelled' : 'preprocessor-limit', `Preprocessor traversal stopped at ${uri}`); opaque(env); return;
     }

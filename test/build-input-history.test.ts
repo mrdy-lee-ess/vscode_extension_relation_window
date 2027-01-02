@@ -51,6 +51,12 @@ test('search stores the observed header set per object across incremental builds
   const first=initial(), prior=index(first);
   assert.deepEqual(prior('main'),['one/a.h']);
   assert.deepEqual(prior('aux'),['one/b.h']);
+  const independent=(...names:string[])=>store.independentBuildUnits(first.headerIndex!.key,new Set(names));
+  assert.deepEqual(independent('one/a.h'),[{source:'one/aux.c',object:'one/build/obj/aux.o'}]);
+  assert.deepEqual(independent('one/main.c','one/b.h'),[]);
+  assert.deepEqual(independent('one/new.h'),[]);
+  assert.deepEqual(store.independentBuildUnits(first.headerIndex!.key,new Set(['ONE/A.H']),s=>s.toUpperCase()),independent('one/a.h'));
+
   assert.ok(!JSON.stringify(first.headerIndex).includes('one/a.h'));
   compile('one','main','c.h'); link('one');
   const changed=observe(), current=index(changed);
@@ -58,6 +64,7 @@ test('search stores the observed header set per object across incremental builds
   assert.equal(readBuildHeaders(first.headerIndex!),undefined);
   assert.deepEqual(current('main'),['one/c.h']);
   assert.deepEqual(current('aux'),['one/b.h']);
+  assert.deepEqual(independent('one/a.h'),[], 'an older snapshot must not authorize reuse');
   assert.equal(observe().headerIndex?.key,changed.headerIndex?.key);
   compile('two','main','a.h'); link('two',['main']);
   index(observe('B'));

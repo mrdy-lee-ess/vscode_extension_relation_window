@@ -27,7 +27,9 @@ import { BuildEpoch, BuildProfile, BuildSourceScope, canUseCompileOptions, canon
 import { BuildStatus, CopilotWaitReason, Diagnostics, IndexDiagnostics, RebuildReason, RebuildRecord, SourceEvent, WorkerDiagnostics } from './diagnostics';
 
 const sourcePattern = '**/*.{c,h,C,H}';
-const relationUpdateDelay = 60 * 60 * 1000;
+// Fold the save and its filesystem echo into one pass. Dirty documents
+// still block publication until all local edits are saved or discarded.
+const relationUpdateDelay = 240;
 const typingDelay = 650;
 const editorNavigationLimitMs = 3000;
 
@@ -1591,7 +1593,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       return 'Partial index: memory budget reached. Narrow Include/Exclude, then Rebuild index.';
     if (this.fileLimitReached) return 'Partial index: source metadata limit reached' + (this.storagePath ? '. Cache not saved. See Diagnostics.' : '');
     if (this.failures.size) return `Partial index: ${this.failures.size} file(s) failed. See Analysis notices.`;
-    if (this.pendingRelations.size) return `Relations pending · ${this.pendingRelations.size} changed C/H file(s) · Updates 1 hour after the last change.${this.pendingWriteError ? ' Pending update could not be saved for restart.' : ''}`;
+    if (this.pendingRelations.size) return `Relations pending · ${this.pendingRelations.size} changed C/H file(s) · Updating affected relations automatically.${this.pendingWriteError ? ' Pending update could not be saved for restart.' : ''}`;
     const { macroFiles, callbackFiles, interrupted } = this.analysisLimits();
     if (interrupted)
       return 'Partial index: callback analysis interrupted. See Analysis notices.';
@@ -1637,6 +1639,7 @@ export class WorkspaceIndex implements vscode.Disposable {
         const request = this.request<RelationResult>({ type: 'derive', versions,
           skipBuildCacheSave: this.temporaryIndex || this.fileLimitReached,
           restoreLimitedBuild: this.restoringCache && this.savedRevision === revision,
+          headerKey: this.buildProjection === this.observedBuild ? this.headerIndex?.key : undefined,
           analyzeCallbacks: this.analyzeCallbacks, buildProfile:this.buildProjection, buildScope:this.buildScope(), buildEpoch:this.buildEpoch, buildPending:this.buildPending,
           buildVersions: this.appliedBuild.size ? [...this.appliedBuild] : undefined });
         const active = this.activeAnalysis = { id: request.id, revision, epoch, key, cancelled: false };

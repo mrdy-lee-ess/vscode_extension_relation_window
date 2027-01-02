@@ -299,11 +299,8 @@ export async function run() {
   await document.save();
   await new Promise(resolve => setTimeout(resolve, 300)); await api.workspace.whenIdle();
   assert.equal(api.workspace.diagnostics.index.sourceParses, beforeTyping.sourceParses + 1, 'save reuses the parsed buffer');
-  assert.equal(api.workspace.diagnostics.index.relationPasses, beforeTyping.relationPasses, 'save keeps project relations deferred for one hour');
-  assert.match(api.workspace.status, /Relations pending/);
-  assert.equal(api.workspace.diagnostics.index.deferredUpdate.files, 1);
-  await api.view.handleMessage({ type: 'localResume' }); await api.workspace.whenIdle();
-  assert.equal(api.workspace.diagnostics.index.relationPasses, beforeTyping.relationPasses + 1, 'Update now derives relations once without reparsing');
+  assert.equal(api.workspace.diagnostics.index.deferredUpdate, undefined);
+  assert.equal(api.workspace.diagnostics.index.relationPasses, beforeTyping.relationPasses + 1, 'save derives relations once without reparsing');
   const tempUri = vscode.Uri.joinPath(root, 'delete-me.c');
   await vscode.workspace.fs.writeFile(tempUri, Buffer.from('void extra(void){check_fault(1);}'));
   await new Promise(resolve => setTimeout(resolve, 500));
@@ -1210,9 +1207,8 @@ export async function run() {
   savedWorker.on('message', collectSavedProgress);
   try {
     await savedDocument.save(); await new Promise(resolve => setTimeout(resolve, 300)); await api.workspace.whenIdle();
-    assert.equal(api.workspace.diagnostics.index.relationPasses, savedBefore.relationPasses, 'native save waits for idle time');
-    assert.ok(api.workspace.diagnostics.index.deferredUpdate);
-    await api.view.handleMessage({ type: 'localResume' }); await api.workspace.whenIdle();
+    assert.equal(api.workspace.diagnostics.index.relationPasses, savedBefore.relationPasses + 1, 'native save updates relations automatically');
+    assert.equal(api.workspace.diagnostics.index.deferredUpdate, undefined);
   }
   finally { saveEvents.dispose(); savedWorker.off('message', collectSavedProgress); }
   const savedAfter = api.workspace.diagnostics.index;

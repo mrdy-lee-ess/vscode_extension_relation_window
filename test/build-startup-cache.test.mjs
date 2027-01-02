@@ -535,7 +535,7 @@ for (const version of [21, 23, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 3
   assert.equal(reopened.workspace.diagnostics.index.relationPasses, 0);
 });
 
-test('selected build preserves the one-hour wait across save and restart before manual update', async t => {
+test('selected build automatically refreshes saved changes and restores them on restart', async t => {
   const s = await scenario(t), profile = await s.seed(), next = s.open(); await next.settle();
   const initial = next.workspace.diagnostics.index, messageCount = next.messages.length;
   const filename = s.profileManifest(profile.id), before = await readFile(filename, 'utf8');
@@ -551,15 +551,11 @@ test('selected build preserves the one-hour wait across save and restart before 
   assert.match(next.workspace.status, /Unsaved.*Save/i);
   document.isDirty = false; s.files.set(root + '/main.c', text); next.savedDocument.fire(document); await next.settle();
   assert.equal(next.workspace.diagnostics.index.sourceParses, initial.sourceParses + 1);
-  assert.equal(next.workspace.diagnostics.index.relationPasses, initial.relationPasses);
-  assert.equal(await readFile(filename, 'utf8'), before);
-  const deadline = next.workspace.diagnostics.index.deferredUpdate.at;
-  await next.close(); const pending = s.open(); await pending.settle();
-  assert.equal(pending.workspace.diagnostics.index.relationPasses, 0);
-  assert.equal(pending.workspace.diagnostics.index.deferredUpdate.at, deadline);
-  await pending.workspace.resumeAnalysis(); await pending.settle();
-  assert.deepEqual(targetNames(pending.workspace), ['second']);
-  await pending.close(); const reopened = s.open(); await reopened.settle();
+  await new Promise(resolve => setTimeout(resolve, 350)); await next.settle();
+  assert.equal(next.workspace.diagnostics.index.relationPasses, initial.relationPasses + 1);
+  assert.equal(next.workspace.diagnostics.index.deferredUpdate, undefined);
+  assert.deepEqual(targetNames(next.workspace), ['second']);
+  await next.close(); const reopened = s.open(); await reopened.settle();
   assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
   assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
   assert.deepEqual(targetNames(reopened.workspace), ['second']);
@@ -604,8 +600,7 @@ test('saving one selected source retains unrelated build index entries using the
   const progress = [], collect = message => { if (message.type === 'callback-progress') progress.push(message.progress); };
   next.workspace.worker.on('message', collect);
   document.isDirty = false; s.files.set(root + '/main.c', text); next.savedDocument.fire(document); await next.settle();
-  assert.equal(next.workspace.diagnostics.index.relationPasses, initial.relationPasses);
-  await next.workspace.resumeAnalysis(); await next.settle();
+  assert.equal(next.workspace.diagnostics.index.relationPasses, initial.relationPasses + 1);
   next.workspace.worker.off('message', collect);
   assert.equal(next.workspace.index, index, 'saving updates the existing contextual index');
   assert.equal(next.workspace.index.files.get(beta[0].context.key), beta[0], 'unrelated contextual facts keep their host identity');

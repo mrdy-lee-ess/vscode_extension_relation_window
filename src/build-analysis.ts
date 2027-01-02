@@ -69,7 +69,9 @@ export function contextualizeFacts(file: FileAnalysis, context: NonNullable<File
 export class BuildAnalysis {
   constructor(private store?: WorkerReferences) {}
   private cache = new Map<string, PreparedUnit>();
+  reusedUnits = 0;
   private configuration?: string;
+  private hashes = new WeakMap<FileAnalysis, string>();
   private disk?: AnalysisCache;
   private restored = new Map<string, { raw: FileAnalysis; derived: FileAnalysis }>();
   async setCache(directory: string, key: string) {
@@ -103,7 +105,8 @@ export class BuildAnalysis {
     return result;
   }
   async prepare(parser: Awaited<ReturnType<typeof createAnalyzer>>, files: FileAnalysis[], profile: BuildProfile, budget: AnalysisWorkBudget,
-    shouldCancel?: () => boolean, eligibleHeader: (uri: string) => boolean = () => true, scopeKey = '', memoryPressure?: (reserve?: number) => boolean): Promise<FileAnalysis[]> {
+    shouldCancel?: () => boolean, eligibleHeader: (uri: string) => boolean = () => true, scopeKey = '', memoryPressure?: (reserve?: number) => boolean,
+    independentUnits?: (changed: ReadonlySet<string>) => ReadonlySet<string> | undefined): Promise<FileAnalysis[]> {
     const checkMemory = (chars = 0) => {
       if (memoryPressure?.(largeSourceReservation(chars)))
         throw new Error('Build preprocessing memory budget reached; relationships are unavailable.');
@@ -117,13 +120,22 @@ export class BuildAnalysis {
       localTimeline(occurrence);
       this.store!.retainTimeline(occurrence);
     });
-    // An unsaved header edit can affect every branch, even through includes
-    // outside the bounded traversal. Drop compiler evidence for the whole view.
-    const verified=profile.observed && !!profile.conditionInputs?.length && profile.conditionInputs.every(([uri,hash])=>{
-      const file=sources.get(canonicalBuildUri(uri));
-      return file && createHash('sha256').update(file.text).digest('hex')===hash;
-    });
-    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey, verified]);
+    // Compiler line evidence belongs to a translation unit. Without the
+    // exact dependency snapshot, conservatively invalidate all of it.
+    const recorded = profile.observed && profile.conditionInputs?.length ? profile.conditionInputs : undefined;
+    const changed = new Set<string>();
+    for (const [uri, hash] of recorded ?? []) {
+      const key = canonicalBuildUri(uri), file = sources.get(key);
+      if (!file) { changed.add(key); continue; }
+      let digest = this.hashes.get(file);
+      if (!digest) {
+        digest = createHash('sha256').update(file.text).digest('hex');
+        this.hashes.set(file, digest);
+      }
+      if (digest !== hash) changed.add(key);
+    }
+    const unaffected = changed.size ? independentUnits?.(changed) : undefined;
+    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey]);
     if (this.configuration !== configurationFingerprint) {
       this.clear();
       this.configuration = configurationFingerprint;
@@ -131,14 +143,19 @@ export class BuildAnalysis {
     const getSource=(uri:string)=>sources.get(canonicalBuildUri(uri));
     const unavailable=new Set(profile.unresolvedArtifacts?.map(uri=>canonicalBuildUri(uri)));
     const fs: BuildFileSystem = { readText: async uri => unavailable.has(canonicalBuildUri(uri))?undefined:getSource(uri)?.text, list: async () => [] };
+    this.reusedUnits = 0;
     for (const unit of profile.units) {
       if(unit.membership!=='included')continue;
       if (shouldCancel?.()) break;
       checkMemory();
       const source = getSource(unit.sourceUri); if (!source) continue;
-      const signature = fingerprintBuildInput([unit.fingerprint, profile.fingerprint, scopeKey]);
+      const evidence = unit.macroConditions || unit.emitted;
+      const verified = !!recorded && !!evidence && (!changed.size ||
+        (!changed.has(canonicalBuildUri(unit.sourceUri)) && unaffected?.has(unit.id) === true));
+      const signature = fingerprintBuildInput([unit.fingerprint, configurationFingerprint, verified]);
       const previous = this.cache.get(unit.id);
       if (previous?.unit === signature && previous.source === source && [...previous.dependencies].every(([uri, file]) => getSource(uri) === file)) {
+        this.reusedUnits++;
         result.push(...previous.files); next.set(unit.id, previous); continue;
       }
       const useOptions = canUseCompileOptions(unit);

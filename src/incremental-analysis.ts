@@ -1,3 +1,4 @@
+import { localDispatch } from './local-dispatch';
 import { registrationField } from './registration-storage';
 import { includeSuffix } from './include-path';
 import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey } from './model';
@@ -30,7 +31,18 @@ export class IncrementalAnalysis {
       const previous = cold.dependencies ?? cold.results;
       if (sameInputs && (cold.files === previous) === (files === dependencyFiles) &&
           files.every((_, i) => dependencyFiles[i] === previous[i]) && !this.limited(cold.results)) return cold.results.slice();
-      if (!sharedLimit) this.seedComponents(cold.files, cold.results, previous, cold.callbacks);
+      if (!sameInputs && analyzeCallbacks && !sharedLimit && cold.dependencies && cold.dependencies !== cold.files &&
+          dependencyFiles !== files && files.length === cold.files.length &&
+          files.every((file, i) => file.context && fileKey(file) === fileKey(cold.files[i]))) {
+        const updated = localDispatch(previous, dependencyFiles, cold.results, files, derive);
+        if (updated) {
+          this.cached.clear();
+          this.cold = { files: files.slice(), dependencies: dependencyFiles.slice(), results: updated, callbacks: true };
+          return updated.slice();
+        }
+      }
+      if (sharedLimit) this.cached.clear();
+      else if (!this.cached.size) this.seedComponents(cold.files, cold.results, previous, cold.callbacks);
     }
     this.cold = undefined;
     const remember = (results: FileAnalysis[]) => {
@@ -77,7 +89,12 @@ export class IncrementalAnalysis {
       }
     }
     this.cached = next;
-    return files.map(file => results.get(fileKey(file))!);
+    const output = files.map(file => results.get(fileKey(file))!);
+    // A wider edit can still be followed by a function-local edit. Keep
+    // references to the last prepared inputs alongside the partition.
+    if (analyzeCallbacks && files[0]?.context && dependencyFiles !== files)
+      this.cold = { files: files.slice(), dependencies: dependencyFiles.slice(), results: output.slice(), callbacks: true };
+    return output;
   }
 
   // Only call after the disk cache has validated the complete source/settings
