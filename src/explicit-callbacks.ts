@@ -2,7 +2,8 @@ import { mayHaveCalls, persistentLocals, reviseAnalysis } from './worker-referen
 import { registrationField } from './registration-storage';
 import { literalArguments, literalRegistrations, registrationInference } from './flow-program-index';
 import { appendCallbackDiagnostic } from './callback-diagnostics';
-import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowStatement, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
+import { callbackCandidate } from './callback-graph';
+import { callbackPropagationLimit, CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowStatement, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 import { RegistrationPaths } from './registration-paths';
 import { builtinTypeKeyword } from './c-tokens';
@@ -38,12 +39,18 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     if (options.shouldCancel?.()) throw cancelled;
     if ((++operations & 255) === 0) progress();
   };
+  const siteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
+  const provisional = new Set<string>();
+  function withRegistrations(file: FileAnalysis, refs: ReferenceRecord[]) {
+    if (!provisional.size) return [...file.references, ...refs];
+    const supplied = new Set(refs.map(ref => siteKey(ref) + ':' + ref.targetId));
+    return [...file.references.filter(ref => !provisional.has(ref.id) || !supplied.has(siteKey(ref) + ':' + ref.targetId)), ...refs];
+  }
   function collectRegistrations() {
   check();
   functionsTotal = raw.reduce((count, file) => count + (file.packedRegistrations?.programCount ?? (file.registrationPrograms ?? file.programs)?.length ?? 0), 0);
   progress(true);
   const existing = new Set<string>(), complete = new Set<string>();
-  const siteKey = (ref: ReferenceRecord) => `${locationKey(ref.location)}:${ref.location.start}:${ref.location.end}`;
   const boundFiles = new Map((expanded.length ? expanded : raw).map(f=>[fileKey(f),f]));
   const macroSites = new Map<string, Set<number>>();
   for (const file of derived) {
@@ -55,7 +62,11 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       check();
       if (ref.macroIds?.length || ref.macroUncertain) starts?.add(ref.location.start);
       if (ref.kind !== 'call' || !ref.access) continue;
-      if (ref.targetId) existing.add(`${siteKey(ref)}:${ref.targetId}`);
+      // A witnessed registration preserves the actual assignment path.
+      // Prefer it over the same target from a non-converged graph fallback.
+      if (ref.callKind === 'inferred' && ref.inference?.reasons.includes(callbackPropagationLimit) &&
+          ref.inference.reasons.includes(callbackCandidate)) provisional.add(ref.id);
+      else if (ref.targetId) existing.add(`${siteKey(ref)}:${ref.targetId}`);
       if (ref.callKind === 'inferred' && !ref.inference?.incomplete) complete.add(siteKey(ref));
     }
   }
@@ -545,14 +556,14 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       if (!refs?.length && !written.length) return file;
       const retained = new Map((file.callbackRegistrations ?? []).map(ref => [ref.id, ref]));
       for (const ref of written) retained.set(ref.id, ref);
-      return reviseAnalysis(file, { ...(refs?.length ? { references: [...file.references, ...refs] } : {}),
+      return reviseAnalysis(file, { ...(refs?.length ? { references: withRegistrations(file, refs) } : {}),
         callbackRegistrations: retained.size ? [...retained.values()] : undefined });
     }
     const same = JSON.stringify(written) === JSON.stringify(file.callbackRegistrations ?? []);
     if (!refs?.length && same) return file;
     const signature = JSON.stringify([refs, written]), previous = projectionCache.get(file);
     if (!stopped && previous?.signature === signature) return previous.result;
-    const result = reviseAnalysis(file, { ...(refs?.length ? { references: [...file.references, ...refs] } : {}),
+    const result = reviseAnalysis(file, { ...(refs?.length ? { references: withRegistrations(file, refs) } : {}),
       callbackRegistrations: same ? file.callbackRegistrations : written.length ? written : undefined });
     if (!stopped) projectionCache.set(file, { signature, result });
     return result;

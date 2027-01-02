@@ -29,7 +29,7 @@ interface State {
 }
 interface Context { program: FlowProgram; locals: Map<string, FlowLocal>; exits: State[]; returned: Value; loopWrites?: Set<string>; escaped?: Set<string> }
 interface MemberRead { fn: string; root: string; field: string; location: Location }
-interface Observation { cleared?: boolean; value: Value; expression: string; kind: 'variable' | 'unknown'; member?: MemberRead }
+interface Observation { tableCopy?: boolean; cleared?: boolean; value: Value; expression: string; kind: 'variable' | 'unknown'; member?: MemberRead }
 interface ArgumentObservation { call: Extract<Expr, { kind: 'call' }>; values: Map<number, Value> }
 // A trailing @ denotes an address of one object/element, rather than an array
 // value that decays to its first element. It is never part of a memory slot.
@@ -855,10 +855,16 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         const reusable = budget?.selective && shared.version >= 0 &&
           shared.keys.length > 0 && !canHideLinks(state, root);
         if (reusable && shared.links) {
-          // Reuse saves the field reads. Distinct source pointers still
-          // count toward the graph limit even when they share a destination.
-          chargeGraph(1 + shared.links.edges);
-          for (const object of shared.links.roots) enqueue(object, pathDefinite, exported, context, root);
+          // Charge full fan-out on first expansion. A second table can
+          // already be covered in this walk, at equal or greater strength.
+          const {roots, edges} = shared.links;
+          const paths = exported ? exportedPaths : callerPaths;
+          if (edges > roots.length && roots.every(slot => pathDefinite ? paths.get(slot) === true : paths.has(slot))) {
+            chargeGraph(1 + roots.length);
+          } else {
+            chargeGraph(1 + edges);
+            for (const object of roots) enqueue(object, pathDefinite, exported, context, root);
+          }
         } else {
           const capacity = Math.min(storageLimit, maxCachedLinks - cachedLinks);
           let outgoing = reusable && capacity > 0 ? new Set<string>() : undefined;
@@ -1063,7 +1069,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       if (cached) return cached;
       const before = truncated;
       const output = new Set<string>();
-      const material = materialize(input, reads);
+      // A generic pointer can carry the same parameter as both a value
+      // token and an object root. Walking both would count intermediate
+      // parameters as destinations before their actual addresses are known.
+      const viaObjects = input.params.size && [...input.params].every(token => input.objects.has('$arg:' + token));
+      const material = viaObjects ? input : materialize(input, reads);
       context ??= material.evidence.find(frame => frame.reason === contextReason);
       aliasLimited ||= material.aliasLimited === true;
       shared ||= material.shared === true;
@@ -2160,15 +2170,15 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }, (id, total) => {
       activeSymbol = undefined; evaluations = base + total; done.add(id); functionsDone = done.size;
       functionStart = now(); functionStartEvaluations = evaluations;
-    }, (call, candidates) => {
+    }, (call, candidates, copySite) => {
       const reason = callbackCandidate;
       const targets = new Map<string, Evidence[]>();
       for (const [id, location] of candidates) {
         let chain = evidence.get(id);
         if (!chain) evidence.set(id, chain = [{location, reason}]);
-        targets.set(id, chain);
+        targets.set(id, copySite ? [...chain,{location:copySite,reason:'Indexed callback table copy'}] : chain);
       }
-      output.set(call.key, { expression: expressionText(call.callee), kind: 'variable', value: {...unknown(reason), targets} });
+      output.set(call.key, { tableCopy:!!copySite, expression: expressionText(call.callee), kind: 'variable', value: {...unknown(reason), targets} });
     }, () => {
       // Joins also happen after the last function visit. That function is
       // not necessarily responsible for the limit.
@@ -2185,7 +2195,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
           value.reasons.some(reason => reason !== 'Callback function work limit reached' &&
             (changingInput(value) || !reason.startsWith('Callback loop propagation limit:')))) return;
       return value.targets.keys();
-    });
+    }, !sparse && !converged);
     if (sparse && !pagesReleased) releaseFlowPages(files[0]);
     return complete;
   }
@@ -2498,7 +2508,10 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     }
     return false;
   }
-  if (!sparse && converged && !timedOut && !projectIncomplete && budget?.selective &&
+  // The independent candidate graph has its own fixed point. A pass
+  // limit on the ordered analysis must not suppress unrelated local gaps.
+  const passLimitOnly = !converged && projectNotices.size === 1 && projectNotices.has(callbackPropagationLimit);
+  if (!sparse && !timedOut && ((converged && !projectIncomplete) || passLimitOnly) && budget?.selective &&
       [...notices].some(orderedCallbackLimit) && (budget.usage().callbacks >= budget.maximum.projectWork || hasCandidateGap())) {
     stage = 'candidates'; functionsDone = 0; progress(true);
     if (!expired(true)) {
@@ -2566,8 +2579,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
       let value = resultValue(observation.value);
       if (fallback && ref.flowKey) {
         const missingCaller = value.unbound && ref.functionId && missingCallers.has(ref.functionId);
-        const affected = !!missingCaller || affectedValue(value);
-        const candidates = observation.cleared && !changingInput(value) ? empty.targets : fallback.calls.get(ref.flowKey)?.value.targets;
+        const suggestion = fallback.calls.get(ref.flowKey);
+        const affected = !!missingCaller || affectedValue(value) || !!suggestion?.tableCopy;
+        const recovered = observation.cleared && !changingInput(value) ? empty.targets : suggestion?.value.targets;
+        // Until ordered propagation settles, never join competing writers.
+        const candidates = passLimitOnly && !suggestion?.tableCopy && recovered && recovered.size > 1 ? undefined : recovered;
         coverage!.record(ref, observation.expression, affected, value.targets, candidates);
         // Joining callers can include stale assignments. Fill only gaps,
         // preserving ordered overwrites and the unknown alternative.
@@ -2595,7 +2611,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
     const argumentsFound = functionArguments.forFile(fileKey(file));
     const callbackFallback = coverage?.summary(warnings.some(orderedCallbackLimit));
     if (callbackFallback?.unmatched) unmatched = true;
-    if (fallback) {
+    if (fallback && !passLimitOnly) {
       const known = new Set(argumentsFound.map(row => row.id));
       for (const row of fallback.args.forFile(fileKey(file))) {
         if (row.functionId && row.argument?.inferred && !known.has(row.id) && limitedFunction(row.functionId))

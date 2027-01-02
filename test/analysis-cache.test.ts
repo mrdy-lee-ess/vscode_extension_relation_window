@@ -810,7 +810,7 @@ test('old work-limit caches reuse parsed sources and refresh relations once', as
   assert.deepEqual((await next.restore(record.raw.uri,record.raw.text,true,false))?.derived.callbackFallback,callbackFallback);
 }));
 
-for(const pass of [2,3]) test('callback pass '+pass+' keeps source facts but refreshes relations once',async()=>temporary(async directory=>{
+for(const pass of [2,3,5]) test('callback pass '+pass+' keeps source facts but refreshes relations once',async()=>temporary(async directory=>{
   const cache=await AnalysisCache.open(directory,'levels'), record=entry();
   const compact=entry('file:///compact.c');
   compact.raw.analysisPolicy={expandMacros:false,propagateCallbacks:false};

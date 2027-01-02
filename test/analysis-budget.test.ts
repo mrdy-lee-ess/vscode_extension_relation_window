@@ -813,3 +813,74 @@ void busy(void){1;1;struct Msg msg;xQueueReceive(q,&msg,0); CB cb=hit; CALL();}`
   assert.deepEqual(targets.map(r=>r.inference!.expression.replaceAll(' ','')).sort(),['cb','msg.run']);
   assert.ok(targets.some(r=>r.inference?.evidence.some(frame=>/xQueueSend/.test(frame.reason))));
 });
+
+test('forwarded pointer parameters do not consume the alias cap twice for one object',async()=>{
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const source = 'typedef void (*CB)(void); struct Ops {CB cb;}; static void hit(void){} static struct Ops table={hit};'+
+    'static void dispatch(void *p){ ((struct Ops*)p)->cb(); }'+
+    Array.from({length:9},(_,i)=>'static void mid'+i+'(void *p){dispatch(p);}'+
+      Array.from({length:9},(_,j)=>'static void forward'+i+'_'+j+'(void *p){mid'+i+'(p);}'+
+        'void start'+i+'_'+j+'(void){forward'+i+'_'+j+'(&table);}').join('')).join('');
+  const [file] = parser.derive([parser.analyze('file:///fan-in.c',source)]);
+  const targets = file.references.filter(ref=>ref.callKind==='inferred');
+  assert.deepEqual(targets.map(ref=>ref.name),['hit']);
+  assert.equal(targets[0].inference?.incomplete,false);
+});
+
+const slowChain='static CB chain[18];'+Array.from({length:17},(_,i)=>
+  'void step'+i+'(void){chain['+i+']=chain['+(i+1)+'];}').join('')+'void setup(void){chain[17]=hit;}';
+
+test('a separate propagation limit still permits a single skipped callback candidate',async()=>{
+  const file=await limitedCaller('static CB cb; void busy(void){1;1;cb=hit;}void invoke(void){cb();}'+slowChain);
+  assert.ok(file.issues.some(s=>s.startsWith('Callback propagation limit')));
+  const calls=file.references.filter(r=>r.callKind==='inferred');
+  assert.deepEqual(calls.map(r=>r.name),['hit']);
+  assert.ok(calls[0].inference?.incomplete && calls[0].inference.reasons.some(r=>r.includes('Flow-insensitive')));
+  assert.ok(file.references.some(r=>r.callKind==='indirect'));
+});
+
+test('a project propagation stop cannot select competing assignments or bypass an explicit clear',async()=>{
+  for(const source of [
+    'static CB cb; void busy(void){1;1;cb=hit;cb=0;}void invoke(void){cb();}',
+    'static CB cb; void busy(void){1;1;cb=hit;CB *p=&cb;*p=0;}void invoke(void){cb();}',
+    'static CB cb; void busy(void){1;1;cb=hit;cb=stale;}void invoke(void){cb();}',
+    'static CB cb; void busy(void){1;1;cb=hit;}void invoke(void){cb=0;cb();}'
+  ]) {
+    const file=await limitedCaller(source+slowChain);
+    assert.ok(file.issues.some(s=>s.startsWith('Callback propagation limit')));
+    assert.deepEqual(file.references.filter(r=>r.callKind==='inferred').map(r=>r.name),[]);
+  }
+});
+
+test('two cached tables reaching one destination expand the shared region only once per walk',async()=>{
+  const links = '{'+'&cb,'.repeat(64)+'}';
+  const file = await limitedCaller('static CB cb=hit; struct Group{CB *links[64];};'+
+    'static struct Group a={'+links+'}, b={'+links+'};'+
+    'struct Root{struct Group *a,*b;}; static struct Root root={&a,&b};'+
+    'extern void opaque(void*); void warm(void){opaque(&root);}'+
+    'void busy(void){opaque(&root);CB local=hit;local();}',399_900);
+  assert.ok(!file.issues.some(s=>s.includes('function work limit')),file.issues.join());
+  assert.ok(file.references.some(r=>r.callKind==='inferred' && r.name==='hit'));
+});
+
+test('after a propagation stop, indexed copies keep the source table and the receiver path',async()=>{
+  const source='struct Entry{CB cb;}; struct Owner{struct Entry a[2],b[2];};'+
+    'static void also(void){} static CB left[]={hit,also},right[]={stale}; static struct Owner obj;'+
+    'void run(struct Owner *p,int i){p->a[i].cb();p->b[i].cb();}'+
+    'void start(int i){run(&obj,i);}';
+  for(const extra of ['', 'obj.a[i].cb=0;', 'obj.a[i].cb=right[i];',
+    'struct Entry *e=&obj.a[i];e->cb=0;', 'struct Entry *e=&obj.a[i];e->cb=stale;']) {
+    const file=await limitedCaller(source+
+      'void busy(int i){1;1;obj.a[i].cb=left[i];obj.b[i].cb=right[i];'+extra+'}'+slowChain);
+    const at=(expr:string)=>file.references.filter(r=>r.callKind==='inferred'&&r.location.start===file.text.indexOf(expr));
+    assert.deepEqual(at('p->a').map(r=>r.name).sort(),extra?[]:['also','hit']);
+    assert.deepEqual(at('p->b').map(r=>r.name),['stale']);
+    assert.ok(at('p->b')[0].inference?.evidence.some(e=>e.location.start===file.text.indexOf('obj.b')));
+  }
+});
+
+test('a bounded candidate graph cannot replace registration evidence for the same call',async()=>{
+  const file=await limitedCaller('static CB cb;void busy(CB p){1;1;cb=p;}void install(void){busy(hit);}void invoke(void){cb();}'+slowChain);
+  const calls=file.references.filter(r=>r.kind==='call'&&r.targetId&&r.location.start===file.text.indexOf('cb();'));
+  assert.deepEqual(calls.map(r=>r.callKind),['registered']);
+});

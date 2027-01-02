@@ -19,7 +19,9 @@ export function hasSharedCallbackLimit(file: Pick<FileAnalysis, 'issues'>) {
 }
 type Call = Extract<Expr, {kind:'call'}>;
 type Slot = number;
+interface TableField { base: Slot; path: string; subscript?: string }
 interface Site {
+  table?: TableField;
   carriers?: (number | ReturnType<typeof argumentSite>)[]; args: Slot[]; result: Slot; callee?: Slot;
   call: Call | string; owner?: FlowProgram | FileAnalysis;
 }
@@ -31,8 +33,8 @@ type Layout = ReturnType<RelationIndex['layout']>[number];
 export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args: FunctionArguments,
   options: CallbackAnalysisOptions, check: (force?: boolean, evaluations?: number, program?: string) => boolean,
   visit: (id: string, evaluations: number) => void,
-  observe: (call: Call, targets: Map<string, Location>) => void, onLimit: () => void, release?: () => void,
-  orderedArgument?: (key: string, position: number) => Iterable<string> | undefined) {
+  observe: (call: Call, targets: Map<string, Location>, copySite?: Location) => void, onLimit: () => void, release?: () => void,
+  orderedArgument?: (key: string, position: number) => Iterable<string> | undefined, orderedPassStopped = false) {
   const storage = new Map<string, Slot>(), functions = new Map<string, {params: Slot[]; result: Slot}>();
   const sites: Site[] = [], calls = new Map<Slot, Site[]>();
   const slots = new CallbackSlots(), queue = new CallbackStack();
@@ -244,6 +246,33 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     const id = localId(e);
     return (id && lastLiteral.get(id)) || joined;
   }
+  // A shared field slot can contain targets from sibling arrays. Retain
+  // the original table read before unifying the destination with its peers.
+  const cleared = new Set<Slot>(), otherWrites = new Set<Slot>();
+  const writes: {field: TableField; source: Slot; location: Location}[] = [];
+  function tableField(e: Expr): TableField | undefined {
+    if (!orderedPassStopped || e.kind !== 'member' || e.arrow || e.object.kind !== 'index') return;
+    const sub = e.object.index;
+    let base = e.object.object, path = '[].' + e.field;
+    if (base.kind !== 'member') return;
+    for (;;) {
+      const arrow = base.arrow;
+      path = '.' + base.field + path;
+      if (base.object.kind !== 'member') break;
+      if (arrow) return;
+      base = base.object;
+    }
+    const name = base.object;
+    if (name.kind !== 'name' || name.alternatives?.length || name.globalFallback) return;
+    const records = name.localId ? [locals.get(name.localId)] : resolve(name);
+    const record = records.length === 1 && records[0];
+    if (!record) return;
+    const type = layouts(record)[0]?.name;
+    if (!type) return;
+    const object = slot(name.localId ?? record.id);
+    return {base:base.arrow ? field(object,'*') : object, path:type+path,
+      subscript:sub.kind === 'name' && !sub.alternatives?.length && !sub.globalFallback ? sub.localId : undefined};
+  }
   let topLevel: Expr | undefined;
   function value(e: Expr): Slot {
     evaluations++;
@@ -291,6 +320,22 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
       case 'assign': {
         invalidate(e.left);
         const left = value(e.left);
+        const table = tableField(e.left);
+        if (orderedPassStopped) {
+          if (!table && e.left.kind !== 'name' && !slots.data(left)) otherWrites.add(left);
+          let rhs = e.right;
+          while (rhs.kind === 'cast') rhs = rhs.object;
+          if ((rhs.kind === 'number' && literal(rhs)) || (rhs.kind === 'name' && rhs.name === 'NULL')) cleared.add(left);
+        }
+        if (table) {
+          const rhs = e.right;
+          const matched = e.operator === '=' && table.subscript && rhs.kind === 'index' &&
+            rhs.index.kind === 'name' && rhs.index.localId === table.subscript && !rhs.index.alternatives?.length && !rhs.index.globalFallback &&
+            rhs.object.kind === 'name' && !rhs.object.localId && layout(rhs.object)?.layers[0] === 'array';
+          const source = matched ? value(rhs) : 0;
+          writes.push({field:table,source,location:e.location});
+          if (source) { copy(source,left); return left; }
+        }
         const id = localId(e.left);
         if (id && e === topLevel && e.operator === '=' && privateCallbacks.has(id) && literal(e.right)) {
           const source = value(e.right);
@@ -331,6 +376,7 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
         }
         const callee = actual(e.callee, value(e.callee));
         site.callee = callee;
+        if (orderedPassStopped) site.table = tableField(e.callee);
         retain(site, e);
         const previous = calls.get(callee);
         if (previous) previous.push(site); else calls.set(callee, [site]);
@@ -439,6 +485,19 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
   while (queue.pop(forward)) {
     if (stopped()) return false;
   }
+  // An address taken before a store can leave distinct slots for *p and
+  // its pointee. Follow the existing value edges, including late aliases.
+  for (const blocked of [cleared, otherWrites]) for (const s of blocked) {
+    if (stopped()) return false;
+    if (slots.targets(s)) uses.each(slots.edges(s), next => blocked.add(next));
+  }
+  const tableKey = (field: TableField) => root(field.base) + ':' + field.path;
+  const copies = new Map<string, typeof writes[number] | undefined>();
+  for (const write of writes) {
+    if (stopped()) return false;
+    const key = tableKey(write.field);
+    copies.set(key, copies.has(key) || !write.source ? undefined : write);
+  }
   functions.clear(); uses.clear(); fields.clear(); calls.clear(); queue.clear();
   release?.();
   const reason = callbackCandidate;
@@ -447,8 +506,15 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
     const callee = site.callee;
     if (callee) {
       const targets = new Map<string, Location>();
-      eachTarget(callee, id => targets.set(id, index.symbol(id)!.location));
-      observe(readSite(site), targets);
+      if (!cleared.has(callee)) eachTarget(callee, id => targets.set(id, index.symbol(id)!.location));
+      const write = site.table?.subscript && !otherWrites.has(callee) && copies.get(tableKey(site.table));
+      if (site.table) {
+        const selected = new Map<string, Location>();
+        if (write && targets.size) eachTarget(write.source, id => {
+          if (targets.has(id)) selected.set(id, targets.get(id)!);
+        });
+        observe(readSite(site), selected, write ? write.location : undefined);
+      } else observe(readSite(site), targets);
     }
     site.carriers?.forEach(carrier => {
       const n = typeof carrier === 'number' ? carrier : carrier.n;

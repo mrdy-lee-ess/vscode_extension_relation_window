@@ -30,7 +30,8 @@ type StoredRecord = CachedAnalysis & {
 export const ANALYSIS_CACHE_VERSION = 41;
 // Pass 2 fixed compact slot positions. Pass 4 also keeps member increments.
 // Pass 5 preserves compound literal assignments and zero-offset dereferences.
-const callbackPass = 5;
+// Pass 6 refreshes callback relations without changing stored syntax.
+const callbackPass = 6;
 
 function needsPointerReparse(text: string) {
   if (!/[=*]\s*[(\/]/.test(text)) return false;
@@ -778,7 +779,7 @@ export class AnalysisCache {
       if (!record) return;
       // Pre-pass-5 trees lost these expressions. Keep other source pages
       // and recompute their relations once with the new alias rules.
-      if (this.manifest.callbackPass !== callbackPass && (record.raw.programs?.length || record.raw.registrationPrograms?.length) &&
+      if ((this.manifest.callbackPass ?? 0) < 5 && (record.raw.programs?.length || record.raw.registrationPrograms?.length) &&
           needsPointerReparse(text)) return;
       // Compact programs used to omit member updates. Unresolved receivers
       // and generic selections can lack a classified read/write reference.
