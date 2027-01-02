@@ -65,6 +65,31 @@ test('an indexed write excludes the index and a subsequent comma expression from
   assert.deepEqual(trace(index,'dest').items.filter(t=>t.kind==='input').map(t=>t.name),['src']);
 });
 
+test('local symbol search ranks a phrase in order without building callers or value paths', t => {
+  const index=project('int command_start_tick; void handle_start_command(void){} void start_motor(void){handle_start_command();}');
+  const relations=t.mock.method(index,'relations');
+  const result=runNavigation(index,{kind:'question',question:'start command 시작위치 알려줘',symbolsOnly:true});
+  assert.deepEqual(result.terms,['start','command']);
+  assert.equal(result.hits[0]?.name,'handle_start_command');
+  assert.equal(relations.mock.callCount(),0);
+  assert.deepEqual(result.links,[]);
+  assert.equal(runNavigation(index,{kind:'question',question:'handle_start_command',symbolsOnly:true}).hits[0]?.name,'handle_start_command');
+});
+
+test('combined names stay discoverable beyond the per-word candidate budget',()=>{
+  const crowded=Array.from({length:180},(_,n)=>`int start_unit_${n}; int command_set_${n};`).join('\n');
+  const index=project(crowded+'\nvoid handle_start_command(void){} void processStartCommand(void){}');
+  for (const symbolsOnly of [true,false]) {
+    const {hits}=runNavigation(index,{kind:'question',question:'start command 시작위치 알려줘',symbolsOnly});
+    assert.deepEqual(hits.slice(0,2).map(h=>h.name),['handle_start_command','processStartCommand']);
+  }
+});
+
+test('a macro definition is a source candidate when looking for a command',()=>{
+  const index=project('#define START_COMMAND 123\n');
+  assert.equal(runNavigation(index,{kind:'question',question:'start command',symbolsOnly:true}).hits[0]?.name,'START_COMMAND');
+});
+
 test('a mixed-language question finds separate entry, persisted settings and decision candidates without naming a function',()=>{
   const index=project([
     'int savedLimit, flashLimit, fanSpeed;',
@@ -126,4 +151,161 @@ test('an external SDK can be searched by call names and macros in local code eve
 test('interrupt synonyms work in both directions while preserving the original identifier for exact matches',()=>{
   const index=project('void uart1_isr(void){gpio_set(); uart_recv(); uart_send();}');
   assert.equal(runNavigation(index,{kind:'question',question:'수신한 뒤 보내는 IRQ GPIO'}).hits[0]?.name,'uart1_isr');
+});
+
+test('direct navigation ignores a previous macro expansion and follows the current header and ordinary calls',()=>{
+  const index=new RelationIndex(), header='file:///wrapper.h', uri='file:///control.c';
+  const caller='#include "wrapper.h"\nint value; void control(void){value=DISPATCH(); log_call();}';
+  for (const file of analyzer.derive([
+    analyzer.analyze(header,'#define DISPATCH() start_command()\n'),
+    analyzer.analyze(uri,caller),
+    analyzer.analyze('file:///targets.c','int start_command(void){return 0;} int stop_command(void){return 1;} void log_call(void){}')
+  ])) index.update(file);
+  const {id,name}=index.symbolsNamed('control')[0], start=index.symbolsNamed('start_command')[0];
+  const graph={kind:'graph',root:{id,name,uri},mode:'callees',depth:2,expanded:{},filter:'all',sort:'source',includeFunctionArguments:true} as const;
+  assert.ok(runNavigation(index,graph).graph!.root.children.some(n=>n.name==='start_command'));
+  index.update(analyzer.analyze(header,'#define UNRELATED 0\n#define DISPATCH() stop_command()\n'));
+  const items=runNavigation(index,{kind:'investigate',id,directOnly:true})!.items;
+  assert.ok(!items.some(item=>item.name==='start_command'));
+  assert.ok(items.some(item=>item.kind==='call' && item.name==='log_call'));
+  const value=runNavigation(index,{kind:'investigate',id:index.symbolsNamed('value')[0].id,directOnly:true})!;
+  assert.ok(value.items.some(item=>item.kind==='write' && item.name==='control'));
+  assert.ok(!value.items.some(item=>item.kind==='input' && item.name==='start_command'));
+  const children=runNavigation(index,{...graph,directOnly:true}).graph!.root.children;
+  assert.ok(!children.some(n=>n.name==='start_command'));
+  assert.ok(children.some(n=>n.name==='log_call'));
+  const selection=runNavigation(index,{kind:'selection',key:uri,uri,offset:caller.indexOf('DISPATCH'),directOnly:true});
+  assert.deepEqual(selection.candidates.map(symbol=>[symbol.name,symbol.location.line]),[['DISPATCH',1]]);
+  for (const mode of ['callers','references'] as const) {
+    const incoming=runNavigation(index,{kind:'salgu',id:start.id,mode,filter:'all',sort:'name',directOnly:true});
+    assert.deepEqual(incoming.items,[]);
+  }
+});
+
+test('direct selection keeps the pointer reference without carrying a previous callback target across an edit',()=>{
+  const caller='extern void (*select_command)(void); void control(void){select_command();}';
+  const targets='void start_command(void){} void stop_command(void){} void (*select_command)(void)=start_command;';
+  const index=project(caller,targets), uri='file:///demo/0.c';
+  const selection={kind:'selection',key:uri,uri,offset:caller.lastIndexOf('select_command')} as const;
+  assert.deepEqual(runNavigation(index,selection).callback?.targets.map(t=>t.name),['start_command']);
+  index.update(analyzer.analyze('file:///demo/1.c',targets.replace('=start_command','=stop_command')));
+  const result=runNavigation(index,{...selection,directOnly:true});
+  assert.deepEqual(result.callback?.targets ?? [],[]);
+  assert.deepEqual(result.candidates.map(t=>[t.name,t.definition]),[['select_command',true]]);
+  const id=index.symbolsNamed('control')[0].id;
+  const items=runNavigation(index,{kind:'investigate',id,directOnly:true})!.items;
+  assert.ok(!items.some(item=>item.name==='start_command'));
+  assert.ok(items.some(item=>item.name==='select_command' && item.next===result.candidates[0].id));
+  const stop=runNavigation(index,{kind:'investigate',id:index.symbolsNamed('stop_command')[0].id,directOnly:true})!;
+  assert.ok(stop.items.some(item=>item.kind==='reference' && item.next===result.candidates[0].id));
+});
+
+test('direct navigation checks that a macro did not supply the call parentheses',()=>{
+  const index=new RelationIndex(), header='file:///wrapper.h', uri='file:///caller.c';
+  const text='#include "wrapper.h"\nvoid run(void){start_command OPEN; log_call /* keep */ ();}';
+  for (const file of analyzer.derive([
+    analyzer.analyze(header,'#define OPEN ()\n'),
+    analyzer.analyze(uri,text),
+    analyzer.analyze('file:///targets.c','void start_command(void){} void log_call(void){}')
+  ])) index.update(file);
+  const id=index.symbolsNamed('run')[0].id;
+  const query={kind:'salgu',mode:'callees',id,filter:'all',sort:'source'} as const;
+  assert.deepEqual(runNavigation(index,query).items.map(item=>item.name),['start_command','log_call']);
+  index.update(analyzer.analyze(header,'#define OPEN\n'));
+  assert.deepEqual(runNavigation(index,{...query,directOnly:true}).items.map(item=>item.name),['log_call']);
+});
+
+test('direct callers and callees recover the source invocation after its header macro disappears',()=>{
+  const index=new RelationIndex(), header='file:///h.h', uri='file:///caller.c';
+  const text='#include "h.h"\nvoid caller(void){DISPATCH();}';
+  for (const file of analyzer.derive([
+    analyzer.analyze(header,'#define DISPATCH() bar()\n'),
+    analyzer.analyze(uri,text),
+    analyzer.analyze('file:///x.c','void DISPATCH(void){} void bar(void){}')
+  ])) index.update(file);
+  const caller=index.symbolsNamed('caller')[0], target=index.symbolsNamed('DISPATCH').find(s=>s.kind==='function')!;
+  const selector={kind:'selection',uri,key:uri,offset:text.indexOf('DISPATCH'),directOnly:true} as const;
+  const query={kind:'salgu',mode:'callees',id:caller.id,filter:'all',sort:'source',directOnly:true} as const;
+  assert.deepEqual(runNavigation(index,selector).candidates.map(s=>s.kind),['macro']);
+  index.update(analyzer.analyze(header,''));
+  assert.deepEqual(runNavigation(index,selector).candidates.map(s=>s.id),[target.id]);
+  assert.deepEqual(runNavigation(index,query).items.map(item=>item.name),['DISPATCH']);
+  assert.deepEqual(runNavigation(index,{...query,id:target.id,mode:'callers'}).items.map(item=>item.name),['caller']);
+  const trace=runNavigation(index,{kind:'investigate',id:caller.id,directOnly:true})!;
+  assert.deepEqual(trace.items.filter(item=>item.name==='DISPATCH').map(item=>item.kind),['call']);
+});
+
+test('repeated includes respect header guards and an explicit guard reset',()=>{
+  const index=new RelationIndex(), main='file:///caller.c', wrapper='file:///wrapper.h';
+  const source='#include "h.h"\n#undef DISPATCH\n#include "wrapper.h"\nvoid caller(void){DISPATCH();}';
+  for (const file of analyzer.derive([
+    analyzer.analyze('file:///h.h','#ifndef H_H\n#define H_H\n#define DISPATCH() bar()\n#endif\n'),
+    analyzer.analyze(wrapper,''),analyzer.analyze(main,source),
+    analyzer.analyze('file:///other.c','void DISPATCH(void){} void bar(void){}')
+  ])) index.update(file);
+  const select=()=>runNavigation(index,{kind:'selection',key:main,uri:main,offset:source.lastIndexOf('DISPATCH'),directOnly:true})
+    .candidates.map(s=>s.kind);
+  assert.deepEqual(select(),['function']);
+  index.update(analyzer.analyze(wrapper,'#include "h.h"\n'));
+  assert.deepEqual(select(),['function']);
+  index.update(analyzer.analyze(wrapper,'#undef H_H\n#include "h.h"\n'));
+  assert.deepEqual(select(),['macro']);
+});
+
+test('guarded include paths share one definition without exhausting the traversal limit',()=>{
+  const index=new RelationIndex();
+  for (let i=0;i<16;i++) {
+    const body=i===0 ? '#define DISPATCH() bar()' : '#include "h'+(i-1)+'.h"'+(i>1?'\n#include "h'+(i-2)+'.h"':'');
+    index.update(analyzer.analyze('file:///h'+i+'.h','#ifndef GUARD_'+i+'\n#define GUARD_'+i+'\n'+body+'\n#endif\n'));
+  }
+  const key='file:///main.c',source='#include "h15.h"\nvoid caller(void){DISPATCH();}';
+  index.update(analyzer.analyze(key,source));
+  index.update(analyzer.analyze('file:///other.c','void DISPATCH(void){}'));
+  const result=runNavigation(index,{kind:'selection',key,uri:key,offset:source.indexOf('DISPATCH'),directOnly:true});
+  assert.deepEqual(result.candidates.map(s=>s.kind),['macro']);
+});
+
+test('direct navigation observes source order for a macro definition and undef',()=>{
+  const text=['void before(void){DISPATCH();}', '#define DISPATCH() bar()', 'void during(void){DISPATCH();}',
+    '#undef DISPATCH', 'void after(void){DISPATCH();}'].join('\n');
+  const index=project(text,'void DISPATCH(void){} void bar(void){}'), uri='file:///demo/0.c';
+  for (const [name,kind] of [['before','function'],['during','macro'],['after','function']]) {
+    const offset=text.indexOf('DISPATCH',text.indexOf(name));
+    const selection=runNavigation(index,{kind:'selection',uri,key:uri,offset,directOnly:true});
+    assert.deepEqual(selection.candidates.map(s=>s.kind),[kind],name);
+  }
+  const id=index.symbolsNamed('DISPATCH').find(s=>s.kind==='function')!.id;
+  const query={kind:'salgu',mode:'callers',id,filter:'all',sort:'source',directOnly:true} as const;
+  assert.deepEqual(runNavigation(index,query).items.map(item=>item.name),['after','before']);
+});
+
+test('an included undef cancels a macro from a nested or previous include',()=>{
+  const wrapper='file:///w.h', header='file:///h.h', uri='file:///caller.c';
+  for (const nested of [true,false]) {
+    const index=new RelationIndex(), include='#include "h.h"\n';
+    const text=(nested?'':include)+'#include "w.h"\nvoid caller(void){DISPATCH();}';
+    for (const file of analyzer.derive([
+      analyzer.analyze(header,'#define DISPATCH() bar()\n'),
+      analyzer.analyze(wrapper,(nested?include:'')+'#undef DISPATCH\n'),
+      analyzer.analyze(uri,text),
+      analyzer.analyze('file:///x.c','void DISPATCH(void){} void bar(void){}')
+    ])) index.update(file);
+    const selection=runNavigation(index,{kind:'selection',uri,key:uri,offset:text.indexOf('DISPATCH'),directOnly:true});
+    assert.deepEqual(selection.candidates.map(s=>s.kind),['function']);
+  }
+});
+
+test('a newly included macro can shadow a static function and a conditional undef leaves both candidates',()=>{
+  const index=new RelationIndex(), header='file:///w.h', uri='file:///caller.c';
+  const text='static void DISPATCH(void){}\n#include "w.h"\nvoid caller(void){DISPATCH();}';
+  for (const file of analyzer.derive([analyzer.analyze(header,''),analyzer.analyze(uri,text)])) index.update(file);
+  const query={kind:'selection',uri,key:uri,offset:text.lastIndexOf('DISPATCH'),directOnly:true} as const;
+  const definition='#define DISPATCH() bar()\n';
+  index.update(analyzer.analyze(header,definition));
+  assert.deepEqual(runNavigation(index,query).candidates.map(s=>s.kind),['macro']);
+  index.update(analyzer.analyze(header,definition+'#if OPTIONAL\n#undef DISPATCH\n#endif\n'));
+  assert.deepEqual(runNavigation(index,query).candidates.map(s=>s.kind).sort(),['function','macro']);
+  const id=index.symbolsNamed('DISPATCH').find(s=>s.kind==='function')!.id;
+  const {items}=runNavigation(index,{kind:'salgu',id,mode:'callers',filter:'all',sort:'source',directOnly:true});
+  assert.deepEqual(items.map(i=>[i.name,i.candidate]),[['caller',true]]);
 });

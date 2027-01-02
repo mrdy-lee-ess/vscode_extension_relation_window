@@ -47,7 +47,7 @@ function rhs(text:string, write:Location) {
   }
 }
 
-export function investigate(index: RelationIndex, id: string): Investigation | undefined {
+export function investigate(index: RelationIndex, id: string, directOnly = false): Investigation | undefined {
   const root=index.symbol(id);
   if (!root) return;
   const result:Investigation={name:root.name,items:[],truncated:false};
@@ -64,8 +64,10 @@ export function investigate(index: RelationIndex, id: string): Investigation | u
       via:ref?.argument?.callee ?? ref?.inference?.expression, next:other?.id,
       candidate:candidate || !!conditions.length || !!ref?.inference?.incomplete});
   }
-  function follow(ref:ReferenceRecord, kind:EvidenceKind) {
-    const symbols=index.resolveReference(ref);
+  function follow(row:ReferenceRecord, kind:EvidenceKind) {
+    const ref=directOnly ? index.directReference(row) : row;
+    if (!ref) return;
+    const symbols=index.resolveReference(ref,directOnly);
     const next=symbols.length===1 ? symbols[0] : undefined;
     add(kind,ref.name,ref.location,ref,next,!next);
   }
@@ -81,7 +83,8 @@ export function investigate(index: RelationIndex, id: string): Investigation | u
   add(root.definition?'definition':'declaration',root.name,root.location);
   const fn=root.kind==='function';
   const argumentsAt=new Set<string>();
-  const groups=index.relations(id,fn?'callers':'references','all','source',true);
+  const related=(mode:'callers'|'callees'|'references')=>index.relations(id,mode,'all','source',true,false,{directOnly});
+  const groups=related(fn?'callers':'references');
   for (const group of groups) for (const site of group.sites) {
     if (site.callKind==='ai-candidate') continue;
     const file=index.fileAt(site.location.uri,site.location.context);
@@ -91,19 +94,19 @@ export function investigate(index: RelationIndex, id: string): Investigation | u
     if (file && (kind==='write' || kind==='elementWrite') && !result.truncated) inputs(file,site);
   }
   if (fn) {
-    for (const group of index.relations(id,'references')) for (const site of group.sites) {
+    for (const group of related('references')) for (const site of group.sites) {
       if (site.kind==='reference' && !argumentsAt.has(JSON.stringify([site.location.uri,site.location.start])))
         add('reference',group.name,site.location,site,group.symbol,site.ambiguous);
     }
-    for (const group of index.relations(id,'callees','all','source',true)) for (const site of group.sites) {
+    for (const group of related('callees')) for (const site of group.sites) {
       if (site.callKind==='ai-candidate') continue;
-      const kind=callKind(site,'call');
+      const kind=directOnly && group.symbol?.kind==='variable' ? 'read' : callKind(site,'call');
       add(kind,group.name,site.location,site,group.symbol,site.ambiguous || kind==='indirect' || kind==='registration' || !group.symbol);
     }
     const file=index.fileAt(root.location.uri,root.location.context);
     for (const ref of file?.references ?? []) {
       if (result.truncated) break;
-      if (ref.functionId===id && ref.kind==='reference' && ref.access) follow(ref,access(ref,file?.text));
+      if (ref.functionId===id && ref.kind==='reference' && ref.access && !(directOnly && ref.flowKey)) follow(ref,access(ref,file?.text));
     }
   }
   result.items.sort((a,b)=>a.location.uri.localeCompare(b.location.uri) || a.location.start-b.location.start);

@@ -335,7 +335,7 @@ for (const state of ['version', 'settings', 'manifest', 'record']) test('selecte
     await writeFile(path.join(path.dirname(manifest), data.generation, data.entries[0].name), 'damaged');
   }
   const before = await readFile(manifest, 'utf8'), next = s.open(); await next.settle();
-  assert.match(next.workspace.status, state === 'version' ? /14.*39/ : state === 'settings' ? /settings changed/ : /damaged/);
+  assert.match(next.workspace.status, state === 'version' ? /14.*41/ : state === 'settings' ? /settings changed/ : /damaged/);
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   assert.equal(await readFile(manifest, 'utf8'), before, 'restoration must not replace rejected cache data');
@@ -524,18 +524,18 @@ for (const version of [21, 23, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 3
   const s = await scenario(t), first = s.open(); await first.settle(); await first.close();
   await updateManifest(s.base, data => { data.analysisVersion = version; });
   const next = s.open(); await next.settle();
-  assert.match(next.workspace.status, new RegExp(`${version} → 39`));
+  assert.match(next.workspace.status, new RegExp(`${version} → 41`));
   assert.equal(next.discoveries, 0);
   assert.equal(next.workspace.diagnostics.index.sourceParses, 0);
   await next.workspace.reindex(); await next.workspace.whenIdle(); await next.close();
   const reopened = s.open(); await reopened.settle();
-  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 39);
+  assert.equal(reopened.workspace.diagnostics.index.cache.savedVersion, 41);
   assert.equal(reopened.workspace.diagnostics.index.cache.state, 'restored');
   assert.equal(reopened.workspace.diagnostics.index.sourceParses, 0);
   assert.equal(reopened.workspace.diagnostics.index.relationPasses, 0);
 });
 
-test('selected build preserves the one-hour wait across save and restart before manual update', async t => {
+test('selected build preserves the idle delay across save and restart before manual update', async t => {
   const s = await scenario(t), profile = await s.seed(), next = s.open(); await next.settle();
   const initial = next.workspace.diagnostics.index, messageCount = next.messages.length;
   const filename = s.profileManifest(profile.id), before = await readFile(filename, 'utf8');
@@ -572,7 +572,7 @@ test('typing cannot replace a rejected selected cache or clear its rebuild requi
   const document = { uri: Uri.parse(root + '/main.c'), isClosed: false, isDirty: true, getText: () => source + '\n' };
   next.adapter.textDocuments = [document]; next.edited.fire({ document, contentChanges: [{}] }); await next.settle();
   assert.equal(next.workspace.copilotWaitReason, 'cache-rebuild-required');
-  assert.match(next.workspace.status, /14.*39/);
+  assert.match(next.workspace.status, /14.*41/);
   assert.equal(await readFile(filename, 'utf8'), before);
 });
 test('discarded unsaved edits do not defer an unchanged selected-build cache after restart', async t => {

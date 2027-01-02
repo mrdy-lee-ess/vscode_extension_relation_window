@@ -198,17 +198,41 @@ test('unchanged restart restores full callback results without source or relatio
   assert.equal((await second.request({ type: 'cache-validate', versions: restored.slice(0, 1) }).promise).valid, false, 'deleted dependencies cannot restore the old graph');
 }));
 
-test('a fixed callback limit survives restart and allows explicit reanalysis and edits', async () => temporary(async (directory, spawn) => {
-  const init = { type: 'cache-init', directory, key: 'fixed-limit' }, uri = 'file:///cycle.c';
+function recursiveCallbacks() {
   const signature = n => `static void f${n}(struct Ops *a, struct Ops *b)`;
-  const text = [
+  return [
     'typedef void (*CB)(void); struct Ops { CB cb; }; static void target(void) {} static struct Ops ops = { target };',
     ...Array.from({ length: 19 }, (_, n) => signature(n) + ';'),
     'void start(void) { f0(&ops, &ops); }',
     ...Array.from({ length: 18 }, (_, n) => `${signature(n)} { f${n+1}(a,b); f${n+1}(b,a); }`),
     `${signature(18)} { f0(a,b); a->cb(); }`
   ].join('\n');
-  const first = spawn();
+}
+
+test('an isolated private edit in a limited project keeps unrelated pages and explicit retry semantics',async()=>temporary(async(directory,spawn)=>{
+  const worker=spawn(await mkdtemp(path.join(directory,'writer-')));
+  await worker.request({type:'cache-init',directory,key:'limited-reuse'}).promise;
+  const main='file:///value.c',before='static int isolated_local_count(void){ return 7; }';
+  const versions=await build(worker, [['file:///cycle.c',recursiveCallbacks()],[main,before]]);
+  assert.ok((await worker.request({type:'cache-save',versions}).promise).saved);
+  const edit=worker.request({uri:main,text:before.replace('7','8'),skip:true,expandMacros:false});
+  await edit.promise;
+  versions[1]=[main,edit.id,-edit.id];
+  const change=await worker.request({type:'derive',versions}).promise;
+  assert.equal(change.stale, false);
+  assert.ok(!change.files.some(f=>f.uri==='file:///cycle.c'),'the unrelated cycle must stay archived');
+  for(const [key,stamp] of change.versions) versions.find(([uri])=>uri===key)[2]=stamp;
+  assert.ok((await worker.request({type:'cache-save',versions}).promise).saved);
+  const manifest=JSON.parse(await readFile(path.join(directory,'manifest.json'),'utf8'));
+  assert.equal(manifest.callbackPolicy,'work-limit');
+  const retry=await worker.request({type:'derive',versions}).promise;
+  assert.ok(retry.files.find(f=>f.uri==='file:///cycle.c')?.issues.some(m=>m.includes('alias work limit')));
+}));
+
+test('a fixed callback limit survives restart and allows explicit reanalysis and edits', async () => temporary(async (directory, spawn) => {
+  const init = { type: 'cache-init', directory, key: 'fixed-limit' }, uri = 'file:///cycle.c';
+  const text = recursiveCallbacks();
+  const first = spawn(await mkdtemp(path.join(directory, 'writer-')));
   await first.request(init).promise;
   const versions = await build(first, [[uri, text]]);
   assert.equal((await first.request({ type: 'cache-save', versions }).promise).saved, true);
@@ -221,6 +245,10 @@ test('a fixed callback limit survives restart and allows explicit reanalysis and
   assert.ok(file.references.some(ref => ref.name === 'target' && ref.inference?.incomplete));
   assert.equal((await next.request({ type: 'cache-validate', versions: restored }).promise).valid, true);
   assert.deepEqual(next.diagnostics.phases, {});
+  const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  assert.ok((await readdir(path.join(directory, manifest.generation))).some(file => file.startsWith('navigation-')),
+    'limited projects publish a restart page while preserving the original warning');
+  assert.equal(next.diagnostics.residentFiles, 0, 'restoring limited results avoids loading the raw graph');
   const retry = await next.request({ type: 'derive', versions: restored }).promise;
   assert.ok(retry.files[0].issues.some(issue => issue.includes('alias work limit')));
   const edit = next.request({ uri, text: text.replace('f0(a,b); ', ''), skip: true, expandMacros: false });
@@ -594,6 +622,53 @@ test('complete saved and restored snapshots release resident IR and reload just 
     assert.equal((await worker.request({type:'cache-save',versions:ids}).promise).saved,true);
     assert.equal(worker.diagnostics.residentFiles,0);
   }
+}));
+
+test('paged callback diagnostics share 64 samples across independent edits and restarts', async () => temporary(async (directory, spawn) => {
+  const { analysisNotices } = requireTs('../src/analysis-notices.ts', import.meta.url);
+  function loops(tag, count) {
+    // A value moves one slot per pass, beyond the loop propagation bound.
+    const slots = Array.from({length: 16}, (_, i) => `c${i}=${i === 15 ? 'last' : 'first'}${tag}`).join(',');
+    const moves = Array.from({length: 15}, (_, i) => `c${i}=c${i + 1};`).join('');
+    return `typedef void (*CB${tag})(void); static void first${tag}(void){} static void last${tag}(void){}\n` +
+      Array.from({length: count}, (_, i) =>
+        `void run${tag}_${i}(int again){ CB${tag} ${slots}; while(again){${moves}} c0(); }`).join('\n');
+  }
+  const inputs = [['file:///held.c', loops('A', 63)], ['file:///edit.c', 'int b;'], ['file:///later.c', 'int c;']];
+  const init = { type: 'cache-init', directory, key: 'callback-samples' };
+  const first = spawn(await mkdtemp(path.join(directory, 'writer-')));
+  await first.request(init).promise;
+  const versions = await build(first, inputs);
+  assert.ok((await first.request({ type: 'cache-save', versions }).promise).saved);
+  const edit = async (worker, rows, index, text, expected) => {
+    const [uri] = inputs[index];
+    inputs[index][1] = text;
+    const job = worker.request({ uri, text, skip: true, expandMacros: false });
+    await job.promise;
+    rows[index] = [uri, job.id, -job.id];
+    const changed = await worker.request({ type: 'derive', versions: rows }).promise;
+    assert.deepEqual(changed.files.map(file => file.uri), [uri], 'unrelated files stay archived');
+    assert.equal(changed.files[0].callbackDiagnostics?.length ?? 0, expected);
+    assert.match(changed.files[0].issues.join('\n'), /loop propagation limit.*additional examples omitted/i);
+    rows[index][2] = changed.versions[0][1];
+    assert.ok((await worker.request({ type: 'cache-save', versions: rows }).promise).saved);
+  };
+  await edit(first, versions, 1, loops('B', 2), 1);
+  const second = spawn(await mkdtemp(path.join(directory, 'reader-')));
+  await second.request(init).promise;
+  const restored = [], files = [];
+  for (const [uri, text] of inputs) {
+    const job = second.request({ type: 'cache-restore', uri, text, skip: true, expandMacros: false });
+    const { file, stamp } = await job.promise;
+    restored.push([uri, job.id, stamp]);
+    files.push(file);
+  }
+  assert.ok((await second.request({ type: 'cache-validate', versions: restored }).promise).valid);
+  assert.deepEqual(files.map(file => file.callbackDiagnostics?.length ?? 0), [63, 1, 0]);
+  const limit = analysisNotices(files, uri => uri).limits.find(group => group.cause === 'Loop propagation');
+  assert.equal(limit.files, 2);
+  assert.equal(limit.samplesOmitted, true);
+  await edit(second, restored, 2, loops('C', 1), 0);
 }));
 
 test('deleting the last large input re-evaluates survivors when propagation changes mode', async () => temporary(async (directory, spawn) => {

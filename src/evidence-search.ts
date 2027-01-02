@@ -1,7 +1,8 @@
 import type { Parser } from 'web-tree-sitter';
 import type { RelationIndex } from './relations';
-import type { FileAnalysis, Location, SymbolRecord } from './model';
+import { fileKey, locationKey, type FileAnalysis, type Location, type SymbolRecord } from './model';
 import { locationIn } from './c-tokens';
+import { askCode } from './code-question';
 
 // Only the navigation worker builds the row index. The extension receives
 // short source ranges and, on an explicit AI request, a bounded prompt.
@@ -31,6 +32,7 @@ export interface EvidenceItem {
 }
 export interface EvidenceResult {
   items: EvidenceItem[];
+  scoped?: boolean;
   directives?: EvidenceItem[];
   status: 'local' | 'supported' | 'partial' | 'unknown' | 'limited';
   answer?: string;
@@ -71,7 +73,7 @@ function parseAnswer(text: string) {
   };
 }
 
-type Search = (question: string, answers?: string[]) => EvidenceResult;
+type Search = (question: string, answers?: string[], candidateUris?: string[]) => EvidenceResult;
 const limited: Search = () => ({ status: 'limited', items: [] });
 // Keep source offsets and line numbers stable while omitting known inactive code.
 function activeText(text: string, ranges: FileAnalysis['inactive']) {
@@ -96,7 +98,49 @@ function activeText(text: string, ranges: FileAnalysis['inactive']) {
   return lines.join('\n');
 }
 
-export function createEvidenceSearch(index: RelationIndex, parser: Parser): Search {
+const scopedFileLimit = 24;
+function selectedFiles(index: RelationIndex, question: string, candidateUris?: string[]) {
+  const candidates = candidateUris ?? askCode(index, question, true).hits.map(hit => locationKey(hit.location));
+  const selected = new Set<string>();
+  for (const key of new Set(candidates)) {
+    if (index.files.has(key)) selected.add(key);
+    else for (const file of index.contextsAt(key)) {
+      selected.add(fileKey(file));
+      if (selected.size === scopedFileLimit) break;
+    }
+    if (selected.size === scopedFileLimit) break;
+  }
+  return [...selected];
+}
+
+export function createEvidenceSearch(index: RelationIndex, parser: Parser, directOnly = false): Search {
+  const version = index.version;
+  // Reading even text.length inflates an entire paged source. Bound the
+  // number of pages inspected before falling back to ranked symbols.
+  if (index.files.size <= 256) {
+    const full = prepare(index, parser, [...index.files.keys()].sort(), false, directOnly);
+    if (full) return full;
+  }
+
+  // The preview, send and reply share the same source selection and row IDs.
+  // Retain just one question in the worker's revision-bound cache.
+  let current: { question: string; keys: string[]; search: Search } | undefined;
+  return (question, answers, candidateUris) => {
+    if (!question.trim() || question.length > 512 || version !== index.version)
+      return { status: 'partial', items: [] };
+    const keys = current?.question === question && !candidateUris
+      ? current.keys : selectedFiles(index, question, candidateUris);
+    if (current?.question !== question || current.keys.length !== keys.length ||
+        current.keys.some((key, i) => key !== keys[i])) {
+      if (answers?.length && current) return { status: 'unknown', items: [], scoped: true };
+      current = { question, keys, search: prepare(index, parser, keys, true, directOnly) ?? limited };
+    }
+    return { ...current.search(question, answers), scoped: true };
+  };
+}
+
+function prepare(index: RelationIndex, parser: Parser, selected: string[], scoped: boolean, directOnly: boolean): Search | undefined {
+  const charLimit = (scoped ? 2 : 20) * 1024 * 1024;
   const version = index.version;
   // One compact document per compilation context. Paged symbol access returns
   // fresh objects, so retain function identities across the two syntax passes.
@@ -104,11 +148,15 @@ export function createEvidenceSearch(index: RelationIndex, parser: Parser): Sear
   const names = new Map<string, string>(),
     keys = new Map<string, string>();
   let chars = 0;
-  for (const key of [...index.files.keys()].sort()) {
+  for (const key of selected) {
     const f = index.files.get(key)!;
-    const text = activeText(f.text, f.inactive);
-    chars += text.length;
-    if (chars > 20 * 1024 * 1024) return limited;
+    const source = f.text;
+    if (chars + source.length > charLimit) {
+      if (scoped) continue;
+      return;
+    }
+    chars += source.length;
+    const text = activeText(source, f.inactive);
     const name = String(keys.size) + '/' + f.uri.split('/').at(-1);
     names.set(key, name);
     keys.set(name, key);
@@ -117,20 +165,21 @@ export function createEvidenceSearch(index: RelationIndex, parser: Parser): Sear
       text,
       symbols: f.symbols.filter((s) => s.kind === 'function' && s.definition),
       get references() {
-        return f.references;
+        return directOnly ? f.references.flatMap(ref => index.directReference(ref) ?? []) : f.references;
       }
     };
     documents.set(key, doc);
   }
+  if (scoped && !documents.size) return selected.length ? limited : () => ({ status: 'local', items: [] });
   const adapter = {
     index: { fileAt: (key: string) => documents.get(key) },
     parser,
     file: (name: string) => keys.get(name),
     rel: (key: string) => names.get(key),
-    nav: ({ key, offset }: { key: string; offset: number }) => index.selectionAt(key, offset)
+    nav: ({ key, offset }: { key: string; offset: number }) => index.selectionAt(key, offset, directOnly)
   };
   const rows = engine(adapter, documents.keys());
-  if (rows.limited) return limited;
+  if (rows.limited) return;
   const service = make(adapter, rows);
   function item(r: Row, extra: string[] = []): EvidenceItem {
     const key = keys.get(r.file)!;
@@ -144,7 +193,7 @@ export function createEvidenceSearch(index: RelationIndex, parser: Parser): Sear
     // Keep the normal editor follower (including its lock) in charge. A
     // selection starting on "if" or "return" would leave the previous graph.
     for (const word of line.slice(0, 512).matchAll(/\b[A-Za-z_]\w*/g)) {
-      const { candidates } = index.selectionAt(key, base + word.index);
+      const { candidates } = index.selectionAt(key, base + word.index, directOnly);
       if (candidates.length) {
         const exact = candidates.filter((s) => s.definition && s.location.uri === f.uri &&
           s.location.start === base + word.index && s.location.context === f.context?.key);

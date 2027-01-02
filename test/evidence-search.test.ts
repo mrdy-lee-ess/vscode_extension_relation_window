@@ -2,6 +2,7 @@ import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
+import { contextualizeFacts } from '../src/build-analysis';
 import { RelationIndex } from '../src/relations';
 import { observationParser } from '../src/source-observations';
 import { createEvidenceSearch } from '../src/evidence-search';
@@ -37,6 +38,123 @@ function project() {
 }
 const question = 'update_count 에서 count 증가 조건';
 const response = (id: number) => JSON.stringify({ s: 'ok', a: 'enabled 조건에서 증가합니다.', q: '', e: [id] });
+const startQuestion = 'start command 시작위치 알려줘';
+test('evidence opens the moved header macro instead of its argument while details are pending', () => {
+  const index = new RelationIndex(), header = 'file:///private/demo/h.h';
+  const macro = '#define START_COMMAND(x) bar(x)\n';
+  const text = '#include "h.h"\nint other;\nvoid caller(void){\n START_COMMAND(other);\n}';
+  for (const f of analyzer.derive([analyzer.analyze(header, macro), analyzer.analyze(uri, text)])) index.update(f);
+  index.update(analyzer.analyze(header, '\n' + macro));
+  const result = createEvidenceSearch(index, parser, true)('START_COMMAND other');
+  const call = result.items.find(item => item.location.uri === uri && item.location.line === 3);
+  assert.equal(call?.location.start, text.indexOf('START_COMMAND'));
+});
+const startUri = 'file:///project/last/control.c';
+const startSource = [
+  '// 시작 명령',
+  'int running;',
+  'void start_command(void) {',
+  '  running = 1;',
+  '}'
+].join('\r\n');
+function oversizedProject() {
+  const index = new RelationIndex();
+  const padding = analyzer.analyze('file:///project/first/padding.c', '');
+  padding.text = ' '.repeat(20 * 1024 * 1024 + 1);
+  index.update(padding);
+  index.update(analyzer.analyze(startUri, startSource));
+  return index;
+}
+test('a definition beyond the total text limit retains its real URI, CRLF range and relation', () => {
+  const index = oversizedProject();
+  const result = createEvidenceSearch(index, parser)(startQuestion);
+  const hit = result.items.find(x => x.scope === 'start_command');
+  assert.ok(hit, 'expected start_command in the selected evidence');
+  assert.equal(result.status, 'local');
+  assert.equal(result.scoped, true);
+  assert.equal(result.prompt, undefined);
+  assert.equal(hit.location.uri, startUri);
+  const line = startSource.split('\r\n')[hit.location.line];
+  assert.equal(hit.source, line.trim());
+  assert.equal(startSource.slice(hit.location.start, hit.location.end), line.slice(hit.location.column));
+  assert.equal(index.symbol(hit.relationId!)?.name, 'start_command');
+});
+test('a 5,034-file index only opens a bounded set of ranked candidates from the active view', () => {
+  const index = new RelationIndex();
+  const padding = analyzer.analyze('file:///project/padding.c', '');
+  const opened = new Set<string>();
+  const candidates = ['file:///other/excluded.c', startUri, startUri];
+  for (let i = 0; i < 5033; i++) {
+    const key = 'file:///project/' + i + '.c';
+    if (i >= 5000) candidates.push(key);
+    index.update({ ...padding, uri: key, get text() { opened.add(key); return ' '.repeat(4200); } });
+  }
+  index.update(analyzer.analyze(startUri, startSource));
+  const lookup = createEvidenceSearch(index, parser);
+  const result = lookup(startQuestion, undefined, candidates);
+  assert.ok(result.items.some(x => x.location.uri === startUri));
+  assert.equal(result.scoped, true);
+  assert.ok(opened.size < 24, 'the selected set exceeded its file budget');
+  assert.ok([...opened].every(key => candidates.includes(key)));
+});
+test('scoped evidence retains the submitted file selection only for that question and revision', () => {
+  const index = oversizedProject();
+  index.update(analyzer.analyze(uri, source));
+  index.update(analyzer.analyze('file:///project/other.c', source.replace('count++;', 'count--;')));
+  const lookup = createEvidenceSearch(index, parser);
+  const local = lookup(question, undefined, [uri]);
+  assert.ok(local.items.length && local.items.every(x => x.location.uri === uri));
+  const packet = lookup(question, []);
+  assert.deepEqual(packet.sources, [uri]);
+  assert.equal(packet.scoped, true);
+  const { groups } = JSON.parse(packet.prompt!.slice(packet.prompt!.indexOf('{"question"')));
+  const [id] = groups.flatMap((g: any[]) => g[2]).find((r: any[]) => r[1] === 'count++;');
+  assert.equal(lookup(question, [response(id)], ['file:///project/other.c']).answer, undefined);
+  const answer = lookup(question, [response(id)]);
+  assert.equal(answer.status, 'supported');
+  assert.equal(answer.scoped, true);
+  assert.ok(answer.items.every(x => x.location.uri === uri));
+  const changed = lookup(startQuestion, [], [startUri]);
+  assert.deepEqual(changed.sources, [startUri]);
+  assert.ok(changed.prompt?.includes('running = 1;') && !changed.prompt.includes('count++'));
+  assert.equal(lookup(question, [response(id)], [uri]).answer, undefined, 'stale reply from prior question');
+  const absent = lookup(startQuestion, [], []);
+  assert.deepEqual(absent.items, []);
+  assert.equal(absent.prompt, undefined);
+  assert.equal(absent.status, 'local');
+  index.update(analyzer.analyze(startUri, 'int replacement;'));
+  assert.equal(lookup(startQuestion, [response(id)]).answer, undefined);
+  assert.equal(lookup(startQuestion, []).prompt, undefined);
+});
+test('a ranked source URI can resolve to an active build context without exposing its internal key', () => {
+  const index = oversizedProject();
+  const key = 'unit-a#load';
+  index.update(contextualizeFacts(analyzer.analyze(uri, source), {
+    profileId: 'p', unitId: 'a', key,
+    prepared: { key, uri, text: source, maskedText: source, entryEnvironmentFingerprint: '',
+      inactive: [], timeline: [], resolvedIncludes: [] }
+  }));
+  const lookup = createEvidenceSearch(index, parser);
+  const packet = lookup(question, [], [uri]);
+  assert.deepEqual(packet.sources, [uri]);
+  assert.ok(packet.prompt && !packet.prompt.includes(key));
+  assert.ok(packet.items.length && packet.items.every(x => x.location.context === key && x.location.uri === uri));
+});
+test('files outside the source budget cannot crowd out smaller matches or produce an AI packet', () => {
+  const index = oversizedProject();
+  const largeUri = 'file:///project/wide.c';
+  const large = analyzer.analyze(largeUri, startSource);
+  large.text += ' '.repeat(2 * 1024 * 1024);
+  index.update(large);
+  const lookup = createEvidenceSearch(index, parser);
+  const both = lookup(startQuestion, [], [largeUri, startUri]);
+  assert.deepEqual(both.sources, [startUri]);
+  const onlyLarge = lookup('start_command', [], [largeUri]);
+  assert.equal(onlyLarge.status, 'limited');
+  assert.equal(onlyLarge.scoped, true);
+  assert.equal(onlyLarge.prompt, undefined);
+  assert.deepEqual(onlyLarge.items, []);
+});
 test('local candidates do not prepare a send. A cited increment gains its guard from the same function', () => {
   const index = project(),
     search = createEvidenceSearch(index, parser);

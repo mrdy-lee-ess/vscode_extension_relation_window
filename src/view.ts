@@ -420,9 +420,10 @@ export class RelationView implements vscode.Disposable {
       editor.document.offsetAt(currentPosition) !== editor.document.offsetAt(position)) return false;
     const { callback: foundCallback, callbackText, candidates, selectedType } = reply.value;
     // A call may initially resolve to a prototype or the first of several
-    // definitions. Keep following it until the remaining files arrive.
+    // definitions. Recheck it while the next files arrive, including edits
+    // that publish direct references ahead of the saved analysis.
     const symbol = match?.symbol ?? candidates[0];
-    const provisional = (this.workspace.navigationPreview || this.workspace.basicReady === false) &&
+    const provisional = (this.workspace.navigationPreview || this.workspace.savedBasicReady === false) &&
       (!symbol?.definition || symbol.location.uri !== uri || symbol.location.start !== offset);
     const recheck = selectedType || provisional ? 'dependencies' : undefined;
     this.pendingTrack = recheck;
@@ -527,6 +528,8 @@ export class RelationView implements vscode.Disposable {
       this.workspace.failures, maps?.compiledSources ?
         uri => this.workspace.isLinkedSource?.(uri) || this.workspace.isBuildDependency?.(uri) : undefined);
     this.state.inputNotices = notices.inputNotices;
+    this.state.noticeCounts = notices.noticeCounts;
+    this.state.noticeLimits = notices.limits;
     this.state.issues = notices.issues;
     this.state.issueCount = notices.issueCount;
     if (this.root) {
@@ -1006,6 +1009,9 @@ export class RelationView implements vscode.Disposable {
     if (m.type === 'contextGit') return this.contextGitMessage(m);
     if (typeof m.type === 'string' && ['saveSlot', 'recallSlot', 'lockSlot', 'clearSlot'].includes(m.type)) return this.slotAction(m);
     if (m.type === 'selectBuildConfiguration') { await vscode.commands.executeCommand('dynsight.selectBuildConfiguration'); return; }
+    if (m.type === 'editBuildScriptArguments') { await vscode.commands.executeCommand('dynsight.editBuildScriptArguments'); return; }
+    if (m.type === 'showBuildInputs') { await vscode.commands.executeCommand('dynsight.showBuildInputs'); return; }
+    if (m.type === 'manageBuildIndex') { await vscode.commands.executeCommand('dynsight.manageBuildIndex'); return; }
     if (m.type === 'rescanLinkMaps') { await this.linkMaps?.scan(); return; }
     if (m.type === 'selectLinkMap' && typeof m.value === 'string') { await this.linkMaps?.select(m.value); return; }
     if(m.type === 'copyFunctionName') {

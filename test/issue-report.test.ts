@@ -119,10 +119,26 @@ test('browser URL is fixed and never carries diagnostic data or requires a templ
   assert.ok(ISSUE_URL.length < 700);
 });
 
+test('callback reports retain exact file counts by cause without including samples or private names', () => {
+  const value = input();
+  value.diagnostics.index = {sessionStartedAt: now, rebuildCount: 0, sourceParses: 0, relationPasses: 0, rebuilds: [],
+    callbackAnalysis: {running: false, paused: false, callbackFiles: 70, samplesOmitted: true,
+      fallback: {sites:12,withTargets:7,added:5,unmatched:1},
+      filesByCause: {'Pointer aliases': 67, 'Function work': 61, SECRET: 42}}};
+  const report = createIssueReport(value);
+  const { localAnalysis } = JSON.parse(report.split('```json\n')[1].split('\n```')[0]);
+  assert.equal(localAnalysis.callbackFiles, 70);
+  assert.deepEqual(localAnalysis.fallback, {sites:12,withTargets:7,added:5,unmatched:1});
+  assert.equal(localAnalysis.locationsOmitted, false);
+  assert.equal(localAnalysis.samplesOmitted, true);
+  assert.deepEqual(localAnalysis.filesByCause, {'Pointer aliases': 67, 'Function work': 61});
+  assert.doesNotMatch(report, /SECRET/);
+});
+
 test('cache and AI diagnostics expose bounded counters without model names or source data', () => {
   const value = input();
   value.diagnostics.index = { sessionStartedAt: now, rebuildCount: 0, sourceParses: 0, relationPasses: 0, rebuilds: [],
-    cache: { state: 'restored', restored: 196, saved: 196 }, callbackAnalysis: { running: true, paused: false,
+    cache: { state: 'restored', restored: 196, saved: 196 }, callbackAnalysis: { running: true, paused: false, locationsOmitted:true,
       progress: { stage: 'propagation', elapsedMs: 12000, round: 2, maxRounds: 12, functionsDone: 10, functionsTotal: 100,
         evaluations: 500, symbol: 'SECRET_CURRENT_FUNCTION', scopeElapsedMs: 7000, scopeEvaluations: 80 } } };
   value.diagnostics.copilot = { state: 'model-selection-required', requests: 5, cacheHits: 7, remaining: 2, failures: 1,
@@ -130,6 +146,7 @@ test('cache and AI diagnostics expose bounded counters without model names or so
   const report = createIssueReport(value), data = JSON.parse(report.split('```json\n')[1].split('\n```')[0]);
   assert.equal(data.diskCache.restored, 196);
   assert.equal(data.localAnalysis.scopeElapsedMs, 7000);
+  assert.equal(data.localAnalysis.locationsOmitted, true);
   assert.doesNotMatch(report, /SECRET_CURRENT_FUNCTION/);
   assert.equal(data.copilot.state, 'model-selection-required');
   assert.equal(data.copilot.requests, 5);

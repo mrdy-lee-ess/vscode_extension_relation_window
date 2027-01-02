@@ -1,6 +1,8 @@
 import type { Diagnostics, EngineMemory, MemorySample, RebuildRecord } from './diagnostics';
 import { analysisPhases, copilotWaitMessages } from './diagnostics';
+import type { CallbackFallback } from './model';
 import type { ViewState } from './view-state';
+import { limitCauses } from './analysis-notices';
 
 export const ISSUE_URL = 'https://github.com/mrdylee/vscode_extension_relation_window/issues/new?' + new URLSearchParams({
   title: '[Bug] ', body: 'Paste the reviewed summary or attach the saved Dynsight report here. Describe the problem and reproduction steps. Review screenshots and code before posting: this issue is public.'
@@ -13,6 +15,13 @@ export interface IssueReportInput {
 const phases = [...analysisPhases, 'idle'];
 const choice = (value: string, allowed: readonly string[]) => allowed.includes(value) ? value : 'other';
 const number = (value: number | undefined) => value !== undefined && Number.isFinite(value) && value >= 0 ? value : null;
+export function reportCallbackFallback(pass?: CallbackFallback) {
+  return pass && {sites:number(pass.sites), withTargets:number(pass.withTargets), added:number(pass.added), unmatched:number(pass.unmatched)};
+}
+export function reportLimitCounts(counts?: Record<string, number>) {
+  return counts && Object.fromEntries(limitCauses.filter(cause => counts[cause] !== undefined)
+    .map(cause => [cause, number(counts[cause])]));
+}
 export function reportFileCounts(files: RebuildRecord['files']) {
   return files ? { searchResults: number(files.searchResults), selected: number(files.selected),
     discoveryComplete: files.discoveryComplete === true, indexed: number(files.indexed),
@@ -32,7 +41,7 @@ function noticeKind(text: string) {
 }
 export function statusKind(status: string) {
   if (status.includes('memory budget')) return 'partial-memory-budget';
-  if (status === 'Index ready') return 'ready';
+  if (status === 'Index ready' || status.startsWith('Index ready · Callback candidates')) return 'ready';
   if (status.startsWith('Indexing C sources')) return 'indexing';
   if (status.startsWith('Resolving calls')) return 'resolving';
   if (status.startsWith('Partial index')) return 'partial';
@@ -81,7 +90,7 @@ export function createIssueReport(input: IssueReportInput): string {
     } : null,
     callbackLimits: (state.callbackDiagnostics ?? []).slice(0, 64).map(detail => ({
       kind: choice(detail.kind, ['memory', 'time', 'work', 'mutation', 'loop', 'array', 'propagation', 'cancelled']),
-      stage: choice(detail.stage, ['setup', 'initializers', 'propagation', 'registrations']), located: !!detail.location,
+      stage: choice(detail.stage, ['setup', 'initializers', 'propagation', 'candidates', 'registrations']), located: !!detail.location,
       elapsedMs: number(detail.elapsedMs), scopeElapsedMs: number(detail.scopeElapsedMs),
       evaluations: number(detail.evaluations), scopeEvaluations: number(detail.scopeEvaluations), slots: number(detail.slots)
     })),
@@ -89,8 +98,12 @@ export function createIssueReport(input: IssueReportInput): string {
       paused: index.callbackAnalysis.paused, running: index.callbackAnalysis.running, interrupted: !!index.callbackAnalysis.interrupted,
       pauseReason: index.callbackAnalysis.pauseReason ?? null,
       macroFiles: number(index.callbackAnalysis.macroFiles), callbackFiles: number(index.callbackAnalysis.callbackFiles),
+      locationsOmitted: !!index.callbackAnalysis.locationsOmitted,
+      samplesOmitted: !!index.callbackAnalysis.samplesOmitted,
+      filesByCause: reportLimitCounts(index.callbackAnalysis.filesByCause),
+      fallback: reportCallbackFallback(index.callbackAnalysis.fallback),
       callbackTargetStorageLimit: number(index.callbackAnalysis.callbackTargetStorageLimit),
-      stage: choice(index.callbackAnalysis.progress?.stage ?? '', ['setup', 'initializers', 'propagation', 'registrations']),
+      stage: choice(index.callbackAnalysis.progress?.stage ?? '', ['setup', 'initializers', 'propagation', 'candidates', 'registrations']),
       outcome: choice(index.callbackAnalysis.progress?.outcome ?? '', ['completed', 'time', 'memory', 'work', 'cancelled', 'limited']),
       elapsedMs: number(index.callbackAnalysis.progress?.elapsedMs),
       scopeElapsedMs: number(index.callbackAnalysis.progress?.scopeElapsedMs),

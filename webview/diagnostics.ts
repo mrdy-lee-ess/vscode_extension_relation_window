@@ -1,6 +1,7 @@
 import type { Diagnostics, AnalysisPhase, RebuildReason } from '../src/diagnostics';
 import { analysisPhases, copilotWaitMessage } from '../src/diagnostics';
 import type { ViewState } from '../src/view-state';
+import { describeLimit, limitFileCount } from '../src/analysis-notices';
 
 const phaseNames: Record<AnalysisPhase | 'idle', string> = {
   sources: 'Source parsing', build: 'Build preprocessing', macros: 'Macro expansion', callbacks: 'Callback resolution', transfer: 'Result transfer', idle: 'Idle'
@@ -58,7 +59,14 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
         index.callbackAnalysis?.paused || index.callbackAnalysis?.interrupted || (outcome && outcome !== 'completed');
       const blocked = index.rebuildRequired || data.workerError || (index.basicWaitReason && !['indexing', 'source-update', 'relations', 'analysis-deferred'].includes(index.basicWaitReason));
       const basic = index.basicReady ? 'ready' : blocked ? 'blocked' : 'preparing';
-      if(index.basicReady !== undefined)body.append(el('div',`Basic navigation: ${basic} · Detailed results: ${index.detailedCurrent ? partial ? 'current (partial)' : 'current' : 'pending or partial'}`));
+      if (index.sourceSearchReady !== undefined) {
+        const updated = index.sourceUpdatedAt ? ' · Last source update ' + time(index.sourceUpdatedAt) : '';
+        body.append(el('div', 'Local search and Ask About Code: ' + (index.sourceSearchReady ? 'ready' : blocked ? 'blocked' : 'preparing') + updated));
+      }
+      const direct = index.directOnly ? ' (direct calls and references)' : '';
+      if(index.basicReady !== undefined)body.append(el('div',`Basic navigation: ${basic}${direct} · Detailed results: ${index.detailedCurrent ? partial ? 'current (partial)' : 'current' : 'pending or partial'}`));
+      if (index.directOnly && index.basicWaitReason === 'unsaved-sources')
+        body.append(el('div', 'Save modified files to resume detailed analysis. Local search includes parsed editor changes.'));
       if (index.failedSources) body.append(el('div', `Source failures: ${index.failedSources}. Check Analysis notices for affected files.`, 'warning'));
       if (index.rebuildRequired === 'session-files') body.append(el('div', 'Temporary index files are missing. Rebuild index recreates the search database and analysis engine.', 'warning'));
       else if (index.basicReady === false && index.basicWaitReason && index.basicWaitReason !== 'source-limit') body.append(el('div', copilotWaitMessage(index.basicWaitReason)));
@@ -86,10 +94,23 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
         const paused = analysis.pauseReason === 'user' ? 'paused by Stop' : analysis.pauseReason === 'engine' ? 'interrupted by the analysis engine' : 'paused';
         const outcome = analysis.paused ? paused : analysis.running ? 'running' : analysis.interrupted ? 'previous results interrupted'
           : analysis.limited && (!progress?.outcome || progress.outcome === 'completed') ? 'limited' : progress?.outcome ?? 'idle';
-        body.append(el('div', `Local analysis: ${outcome}${progress ? ` · ${progress.elapsedMs}ms elapsed · ${progress.stage === 'registrations' ? 'Registration candidates' : `Round ${progress.round}/${progress.maxRounds}`} · Functions ${progress.functionsDone}/${progress.functionsTotal} · ${progress.stage === 'registrations' ? 'Checks' : 'Evaluations'} ${progress.evaluations}${progress.symbol ? ` · Current ${progress.symbol}: ${progress.scopeElapsedMs}ms / ${progress.scopeEvaluations}` : ''}` : ''}`));
+        body.append(el('div', `Local analysis: ${outcome}${progress ? ` · ${progress.elapsedMs}ms elapsed · ${progress.stage === 'registrations' ? 'Registration candidates' : progress.stage === 'candidates' ? 'Checking unresolved callback candidates' : `Round ${progress.round}/${progress.maxRounds}`} · Functions ${progress.functionsDone}/${progress.functionsTotal} · ${progress.stage === 'registrations' ? 'Checks' : 'Evaluations'} ${progress.evaluations}${progress.symbol ? ` · Current ${progress.symbol}: ${progress.scopeElapsedMs}ms / ${progress.scopeEvaluations}` : ''}` : ''}`));
+        if (progress?.callbackRecovery) {
+          const { functions, batches, work } = progress.callbackRecovery;
+          body.append(el('div', `Additional callback analysis · ${functions} function${functions === 1 ? '' : 's'} within the extended limit · ${batches} batch${batches === 1 ? '' : 'es'} · ${work.toLocaleString('en-US')} work units`));
+        }
         if (analysis.callbackTargetStorageLimit) body.append(el('div', `Callback propagation reached the project storage limit of ${analysis.callbackTargetStorageLimit.toLocaleString('en-US')} additional stored candidates. Some targets may be missing.`, 'warning'));
-        else if (analysis.callbackFiles) body.append(el('div', `Callback analysis limited in ${analysis.callbackFiles} file${analysis.callbackFiles === 1 ? '' : 's'}. See Analysis notices.`, 'warning'));
+        if (analysis.fallback) {
+          const {sites, withTargets, added, unmatched} = analysis.fallback;
+          body.append(el('div', `Ordered callback analysis reached a limit in ${limitFileCount(analysis.callbackFiles ?? 0, analysis.locationsOmitted)}. See Analysis notices.`));
+          body.append(el('div', `Candidate analysis · ${sites} call sites checked · ${added} additional target links · ${sites - withTargets} without a target before queue tracing. Candidates may include earlier assignments and other callers.`));
+          if (unmatched) body.append(el('div', `${unmatched} call sites could not be checked. Some targets may be missing.`, 'warning'));
+        } else if (analysis.callbackFiles) body.append(el('div', `Callback analysis limited in ${limitFileCount(analysis.callbackFiles, analysis.locationsOmitted)}. See Analysis notices.`, 'warning'));
+        if (analysis.locationsOmitted) body.append(el('div', 'Only the first 64 callback diagnostics have been retained. Additional locations were omitted.', 'muted'));
+        else if (analysis.samplesOmitted) body.append(el('div', 'Up to 64 callback examples are shown. Counts include all affected files.', 'muted'));
         if (analysis.macroFiles) body.append(el('div', `Macro expansion limited in ${analysis.macroFiles} file${analysis.macroFiles === 1 ? '' : 's'}. See Analysis notices.`, 'warning'));
+        for (const limit of state?.noticeLimits ?? [])
+          body.append(el('div', describeLimit(limit), 'muted'));
       }
       const build = data.build;
       if (build) {
@@ -117,6 +138,8 @@ export function createDiagnostics(version: string, refresh: () => void, reportIs
       }
       if (index.cache) {
         const cache = index.cache;
+        if (index.upgradedFrom !== undefined) body.append(el('div',
+          `Startup rebuild · v${index.upgradedFrom} used older macro and C parsing rules.`));
         const compatibility = cache.version === undefined ? '' : ` · Analysis v${cache.version} / saved ${cache.savedVersion === undefined ? 'unversioned' : `v${cache.savedVersion}`}`;
         body.append(el('div', `Disk cache: ${cache.state}${cache.reason ? ` (${cache.reason})` : ''}${compatibility} · Restored: ${cache.restored} · Saved: ${cache.saved}`));
       }

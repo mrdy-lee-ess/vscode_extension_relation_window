@@ -1,21 +1,102 @@
-import type { FlowExpression, FlowLocal, FlowProgram } from './model';
+import type { FileAnalysis, FlowExpression, FlowLocal, FlowProgram, ReferenceRecord } from './model';
 
 type Call = Extract<FlowExpression, { kind: 'call' }>;
 type Name = Extract<FlowExpression, { kind: 'name' }>;
+type Assign = Extract<FlowExpression, { kind: 'assign' }>;
 export function literalArguments(value: FlowExpression, accept: (value: Name, conditional: boolean) => void, conditional = false) {
   if (value.kind === 'address' || value.kind === 'cast') literalArguments(value.object, accept, conditional);
   else if (value.kind === 'choice') value.values.forEach(part => literalArguments(part, accept, true));
   else if (value.kind === 'sequence' && value.values.length) literalArguments(value.values.at(-1)!, accept, conditional);
   else if (value.kind === 'name' && (!value.localId || value.globalFallback)) accept(value, conditional);
 }
-export function visitArguments(value: unknown, call: (value: Call) => void, name?: (value: Name) => void) {
+
+// Preserve the expression span for casts and address-of. Positional entries
+// identify storage in a declared array, but cannot name a struct member.
+export function literalRegistrations(value: FlowExpression, expression: string,
+  accept: (name: Name, span: FlowExpression, expression: string, uncertainty?: string) => void,
+  check?: () => void, array = false, uncertainty?: string) {
+  check?.();
+  let inner = value;
+  while (inner.kind === 'cast' || inner.kind === 'address') inner = inner.object;
+  if (inner.kind === 'name' && !inner.localId) accept(inner, value, expression, uncertainty);
+  else if (inner.kind === 'sequence' && inner.values.length)
+    literalRegistrations(inner.values.at(-1)!, expression, accept, check, array, uncertainty);
+  else if (inner.kind === 'choice') {
+    for (const part of inner.values) literalRegistrations(part, expression, accept, check, array, uncertainty ?? 'Conditional registration expression');
+  } else if (inner.kind === 'initializer') {
+    for (const entry of inner.entries) {
+      if (entry.value.kind === 'number' || entry.value.kind === 'unknown') continue;
+      if (!entry.path.length && (!array || entry.value.kind === 'initializer')) continue;
+      const path = entry.path.map(part => typeof part === 'number' || part === '*' ? '[' + part + ']' : '.' + part).join('');
+      const unknownSlot = !entry.path.length || entry.path.includes('*');
+      literalRegistrations(entry.value, expression + path, accept, check, false,
+        unknownSlot ? 'The exact aggregate field or index is unknown' : uncertainty);
+    }
+  }
+}
+
+export function registrationInference(expression: string, evidence: NonNullable<ReferenceRecord['inference']>['evidence'], uncertainty?: string) {
+  const reasons = ['Explicit function registration; not proof of invocation.'];
+  if (uncertainty) reasons.push(uncertainty);
+  return { expression, evidence, incomplete: !!uncertainty, reasons };
+}
+
+export function visitArguments(value: unknown, call: (value: Call) => void, name?: (value: Name) => void, assign?: (value: Assign) => void) {
   if (!value || typeof value !== 'object') return;
-  if (Array.isArray(value)) { for (const child of value) visitArguments(child, call, name); return; }
+  if (Array.isArray(value)) { for (const child of value) visitArguments(child, call, name, assign); return; }
   const node = value as Record<string, unknown>;
   if (node.kind === 'name') { name?.(value as Name); return; }
   if (node.kind === 'call') call(value as Call);
+  if (node.kind === 'assign' && node.operator === '=') assign?.(value as Assign);
   for (const field of Object.keys(node)) if (field !== 'location' && field !== 'type' && field !== 'path')
-    visitArguments(node[field], call, name);
+    visitArguments(node[field], call, name, assign);
+}
+
+// Keep the written roles on source references before navigation drops the flow
+// programs. No target IDs or propagated values are valid across file edits.
+export function markWrittenRoles(file: FileAnalysis, derived?: FileAnalysis) {
+  const roles = new Map<number, NonNullable<ReferenceRecord['written']>>();
+  const text = file.text;
+  // A retained slice of a long expression could pin a whole translation unit.
+  const spelling = (value: FlowExpression) => value.kind === 'name' ? value.name :
+    text.slice(value.location.start, value.location.end);
+  function registration(name: Name, _span: FlowExpression, expression: string, uncertainty?: string) {
+    roles.set(name.location.start, { registration: detachText(expression), uncertainty });
+  }
+  const programs = file.programs ?? file.registrationPrograms ?? [];
+  const initializers = file.initializers ?? file.registrationInitializers ?? [];
+  if (initializers.length) {
+    const owners = new Map<string, Pick<FlowLocal, 'name' | 'type'>>();
+    for (const symbol of file.symbols) if (symbol.kind === 'variable') owners.set(symbol.id, symbol);
+    for (const program of programs) for (const local of program.locals) if (local.persistent) owners.set(local.id, local);
+    for (const init of initializers) {
+      const owner = owners.get(init.id);
+      if (owner) literalRegistrations(init.value, owner.name, registration, undefined, owner.type?.layers[0] === 'array');
+    }
+  }
+  const arrays = new Set<number>();
+  for (const program of programs) {
+    for (const local of program.locals) if (local.type?.layers[0] === 'array') arrays.add(local.location.start);
+    visitArguments(program.body, call => {
+      let callee: string | undefined;
+      call.args.forEach((arg, n) => literalArguments(arg, (name, conditional) => {
+        callee ??= detachText(spelling(call.callee));
+        roles.set(name.location.start, { callee, position: n + 1, location: call.callee.location,
+          conditional: conditional || name.globalFallback || undefined });
+      }));
+    }, undefined, ({left, right}) => literalRegistrations(right, spelling(left), registration, undefined, arrays.has(left.location.start)));
+  }
+  function mark(rows: ReferenceRecord[]) {
+    for (const row of rows) {
+      if (row.kind !== 'reference' || !row.access || row.expansion || row.member || row.flowKey || row.callKind) continue;
+      const role = roles.get(row.location.start);
+      if (role && text.slice(row.location.start, row.location.end) === row.name) row.written = role;
+    }
+  }
+  if (roles.size) {
+    mark(file.references);
+    if (derived && derived.references !== file.references) mark(derived.references);
+  }
 }
 export function readFormal(program: FlowProgram, name: Name, read: number[]) {
   for (const id of [name.localId, ...(name.alternatives ?? [])]) {

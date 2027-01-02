@@ -24,7 +24,7 @@ function ordered(source: string, functionWork: number, storageLimit?: number) {
   const raw = analyzer.analyze('file:///callback-index/work.c', prelude + source, true, {expandMacros: false, propagateCallbacks: true});
   const workBudget = new AnalysisWorkBudget({functionWork, projectWork: 1_000_000}, true);
   const [result] = analyzer.derive([raw], undefined, undefined, true, {workBudget, storageLimit});
-  const run = raw.symbols.find(symbol => symbol.name === 'run')!;
+  const run = raw.symbols.find(symbol => symbol.name === 'run' && symbol.definition)!;
   return {result, work: workBudget.usage(run.id).callbacks};
 }
 
@@ -44,6 +44,21 @@ test('new arguments refresh callback consumers without replaying unaffected call
   assert.ok(targets.some(ref => ref.inference?.expression === 'local' && !ref.inference.incomplete));
 });
 
+test('a repeated write beyond the same target cap does not exhaust an unchanged reader', () => {
+  const functions = Array.from({length: 65}, (_, i) => 'f' + i);
+  const {result, work} = ordered('static CB selected;' +
+    functions.map(name => `static void ${name}(void){}`).join('') +
+    'static void seed(void){' + functions.map(name => `selected=${name};`).join('') + '}' +
+    'void run(void){selected();' + '1;'.repeat(800) + 'CB local=foo;local();}void repeat(void){seed();}', 1200);
+  assert.deepEqual(result.issues, []);
+  assert.ok(work < 1200);
+  const selected = result.references.filter(ref => ref.inference?.expression === 'selected');
+  assert.equal(selected.filter(ref => ref.callKind === 'inferred').length, 64);
+  assert.ok(selected.some(ref => ref.callKind === 'indirect' &&
+    ref.inference?.reasons.some(reason => reason.includes('Target limit'))));
+  assert.ok(result.references.some(ref => ref.callKind === 'inferred' && ref.name === 'foo' && !ref.inference?.incomplete));
+});
+
 test('opaque calls follow external pointers without rereading every numeric array element', () => {
   const {result, work} = ordered('void opaque(void*);static CB selected=foo;' +
     'struct Data{unsigned values[128];CB *next;};static struct Data data={{' + '1,'.repeat(128) + '},&selected};' +
@@ -52,6 +67,27 @@ test('opaque calls follow external pointers without rereading every numeric arra
   assert.ok(work < 100, 'only pointer-bearing fields can reach other storage');
   assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['bar']);
   assert.ok(result.references.some(ref => ref.callKind === 'indirect' && ref.inference?.expression === 'selected'));
+});
+
+test('opaque writes to a table traverse outward links without following each element back to itself', () => {
+  const {result, work} = ordered('void opaque(void*);static CB linked=foo;' +
+    'struct Row{CB cb;CB *link;};static struct Row rows[128]={' + '{foo,0},'.repeat(127) + '{foo,&linked}};' +
+    'void run(void){opaque(rows);rows[0].cb();linked();CB independent=bar;independent();}', 500);
+  assert.deepEqual(result.issues, []);
+  assert.ok(work < 200, `traversing a single outgoing pointer cost ${work} units`);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'indirect').map(ref => ref.inference?.expression),
+    ['rows[0].cb', 'linked']);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'inferred').map(ref => ref.name), ['bar']);
+});
+
+test('a late wildcard link refreshes the entire table traversal', () => {
+  const {result} = ordered('void opaque(void*);static CB linked=foo;struct Row{CB *link;};' +
+    'static struct Row rows[3]={{0},{0},{0}};void run(void){opaque(rows);linked();CB local=bar;local();}' +
+    'void supply(int i){rows[i].link=&linked;}', 1000);
+  assert.deepEqual(result.issues, []);
+  assert.deepEqual(result.references.filter(ref => ref.callKind === 'indirect' || ref.callKind === 'inferred')
+    .map(ref => [ref.callKind, ref.name, ref.inference?.incomplete]),
+    [['indirect', 'linked', true], ['inferred', 'bar', false]]);
 });
 
 test('one incomplete call traverses shared storage once while preserving its uncertainty', () => {
@@ -320,6 +356,25 @@ test('repeated pointer reads observe later callers without losing callback evide
   assert.ok(calls.every(r => r.inference?.evidence.length));
 });
 
+test('a late supply changes a forwarded opaque write from definite to possible', () => {
+  const depth = 9;
+  const declaration = (i: number) => `static void forward_${i}(struct Slot *p)`;
+  const source = [
+    'struct Slot{CB cb;};static struct Slot one={foo},two={bar};void opaque(void*);',
+    ...Array.from({length: depth + 1}, (_, i) => declaration(i) + ';'),
+    'void run(void){forward_0(&one);}',
+    ...Array.from({length: depth}, (_, i) => `${declaration(i)}{forward_${i + 1}(p);}`),
+    `${declaration(depth)}{opaque(p);p->cb();}`,
+    'void late(void){forward_0(&two);}'
+  ].join('\n');
+  const {result} = ordered(source, 100_000);
+  assert.deepEqual(result.issues, []);
+  const calls = result.references.filter(ref => ref.inference?.expression === 'p->cb');
+  assert.deepEqual(calls.filter(r => r.callKind === 'inferred').map(r => r.name).sort(), ['bar', 'foo']);
+  assert.ok(calls.some(r => r.callKind === 'indirect'));
+  assert.ok(calls.every(r => r.inference?.incomplete && r.inference.reasons.some(reason => reason.includes('may modify'))));
+});
+
 test('reusing aliases still charges repeated opaque calls against the function work limit', () => {
   const source = 'struct Slot{CB cb;};static struct Slot object={foo};void opaque(void*);' +
     'static void run(struct Slot *p){' + 'opaque(p);'.repeat(8) + 'p->cb();}void caller(void){run(&object);}';
@@ -328,4 +383,29 @@ test('reusing aliases still charges repeated opaque calls against the function w
   assert.ok(limited.result.issues.some(issue => issue.includes('function work limit')));
   const full = ordered(source, 100_000);
   assert.ok(full.result.issues.every(issue => !issue.includes('function work limit')));
+});
+
+test('many reads through a forwarding cycle retain later supplies and the alias warning', () => {
+  const depth = 18, reads = 300;
+  const name = (n: number) => n === depth ? 'run' : 'forward_' + n;
+  const declaration = (n: number) => `static void ${name(n)}(struct Slot *a,struct Slot *b)`;
+  const source = [
+    'struct Slot{CB cb;};static struct Slot one={foo},two={bar};',
+    ...Array.from({length: depth + 1}, (_, n) => declaration(n) + ';'),
+    'void entry(void){forward_0(&one,&one);}',
+    ...Array.from({length: depth}, (_, n) => `${declaration(n)}{${name(n+1)}(a,b);${name(n+1)}(b,a);}`),
+    `${declaration(depth)}{forward_0(a,b);${'a->cb();'.repeat(reads)}}`,
+    'void late(void){forward_0(&two,&two);}'
+  ].join('\n');
+  const started = process.cpuUsage();
+  const {result, work} = ordered(source, 10_000_000);
+  const cpu = process.cpuUsage(started);
+  assert.ok(result.issues.some(issue => issue.includes('alias work limit')));
+  assert.ok(work > reads * 4096, 'each traversal must still count against the function budget');
+  for (const target of ['foo', 'bar']) {
+    const sites = result.references.filter(r => r.callKind === 'inferred' && r.name === target);
+    assert.equal(new Set(sites.map(site => site.location.start)).size, reads);
+    assert.ok(sites.every(site => site.inference?.incomplete));
+  }
+  assert.ok(cpu.user + cpu.system < 2_000_000, 'a repeated cycle should take less than two CPU seconds');
 });

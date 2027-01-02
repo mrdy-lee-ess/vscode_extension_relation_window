@@ -3,7 +3,7 @@ import path from 'node:path';
 import { analysisScope } from './analysis-policy';
 
 export type InputWindow = {
-  root: string; since: number; until: number; include?: string[]; exclude?: string[];
+  root: string; since: number; until: number; include?: string[]; exclude?: string[]; localHeaders?:string[];
 };
 type Dependency = { input:string; output:string; file:string };
 type Rule = { dep?: Dependency; target: string; inputs: string[]; cwd?: string; mtime?: bigint };
@@ -114,6 +114,7 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
   const settings: Record<string,unknown> = {include:window.include, exclude:window.exclude};
   const scope = analysisScope({get: (key, fallback) => (settings[key] ?? fallback) as typeof fallback});
   const metadata = analysisScope({get: (key, fallback) => (key === 'exclude' ? window.exclude ?? [] : fallback) as typeof fallback});
+  const localHeaders=new Set(window.localHeaders), usedHeaders=new Set<string>();
   const relativeName = (file: string) => path.relative(root,file).split(path.sep).join('/');
   const rules: Rule[] = [];
   let unresolved = 0, remapped = 0, entries = 0, bytes = 0;
@@ -227,7 +228,10 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
         return;
       }
       const name = relativeName(file);
-      if (!scope.matches(name)) { blocked.add(name); return; }
+      if (!scope.matches(name)) {
+        if (!name.endsWith('.h') || !localHeaders.has(name) || !metadata.matches(name)) { blocked.add(name); return; }
+        usedHeaders.add(name);
+      }
       files.add(name);
       return name;
     });
@@ -238,5 +242,9 @@ export function scanBuildInputs(window: InputWindow, select?: (artifacts: Map<st
   }
   const matched = matches.map(m => relativeName(m.output));
   if (new Set(matched).size !== matched.length) unresolved++;
-  return { files: [...files].sort(), units, matched, unresolved, remapped, blocked: blocked.size, external: external.size };
+  const blockedSources=[...blocked].filter(name=>name.endsWith('.c')).length;
+  // Keep a bounded local explanation when even one filtered header prevents a verified scope.
+  return { files: [...files].sort(), units, matched, unresolved, remapped, blocked: blocked.size,
+    ...(usedHeaders.size ? {localHeaders:[...usedHeaders].sort()} : {}),
+    ...(blocked.size ? { blockedExamples: [...blocked].slice(0, 8),blockedSources } : {}), external: external.size };
 }

@@ -38,6 +38,35 @@ test('disk cache restores raw flow and partial derived notices after reopening',
   assert.equal(second.matches(['file:///main.c', 'file:///added.c']), false);
 }));
 
+test('cached programs recover direct registrations and arguments without a new analysis', async () => temporary(async directory => {
+  const { createAnalyzer } = await import('../src/analyzer');
+  const { RelationIndex } = await import('../src/relations');
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const text = 'void target(void){} struct Ops{void (*cb)(void);};static const struct Ops ops={.cb=target};' +
+    'void setup(void){send(0,target);ops.cb();}';
+  for (const legacy of [true, false]) {
+    const raw = parser.analyze('file:///cached.c', text, true, { expandMacros: false, propagateCallbacks: false });
+    if (legacy) {
+      delete raw.writtenRoles;
+      for (const ref of raw.references) delete ref.written;
+    }
+    const [derived] = parser.basic([raw]);
+    const cache = await AnalysisCache.open(directory, 'cached-callbacks');
+    assert.ok((await cache.save([{ raw, derived, skip: true, expandMacros: false }])).saved);
+    const reopened = await AnalysisCache.open(directory, 'cached-callbacks');
+    assert.equal(reopened.matches([raw.uri]), true);
+    const restored = await reopened.restore(raw.uri, text, true, false, false);
+    assert.ok(restored);
+    for (const file of [restored.raw, restored.derived]) {
+      const index = new RelationIndex();
+      index.update(file);
+      const groups = index.relations(index.symbolsNamed('target')[0].id, 'callers', 'all', 'name', true, false, {directOnly: true});
+      assert.deepEqual(groups.map(g => [g.name, g.sites.length, g.sites[0].argument?.position ?? g.sites[0].inference?.expression]),
+        [['ops', 1, 'ops.cb'], ['setup', 1, 2]]);
+    }
+  }
+}));
+
 test('large repetitive analysis records take less disk space and restore from a new cache instance', async () => temporary(async directory => {
   const cache = await AnalysisCache.open(directory, 'workspace-v1'), record = entry();
   const define = 'PIN_가'.repeat(128);
@@ -752,4 +781,27 @@ test('a restored header keeps the same macro event count as a fresh parse withou
   const fresh = parser.expand([source, header])[0];
   assert.ok(!fresh.issues.includes('Macro include/event limit reached'));
   assert.deepEqual(parser.expand([source, restored!.raw])[0].issues, fresh.issues);
+}));
+
+test('old work-limit caches reuse parsed sources and refresh relations once', async () => temporary(async directory => {
+  const first = await AnalysisCache.open(directory,'ordered');
+  const record = entry();
+  record.derived.issues = ['Callback function work limit reached'];
+  assert.ok((await first.save([record])).saved);
+  const filename = path.join(directory,'manifest.json');
+  const prior = JSON.parse(await readFile(filename,'utf8'));
+  delete prior.callbackPass;
+  await writeFile(filename, JSON.stringify(prior));
+  await writeFile(path.join(directory,'manifest.backup.json'), JSON.stringify(prior));
+  const upgrade = await AnalysisCache.open(directory,'ordered');
+  assert.equal(upgrade.state,'ready');
+  assert.equal(upgrade.canValidateRelations,false);
+  assert.deepEqual(upgrade.publishedOrder,[record.raw.uri]);
+  const restored = await upgrade.restore(record.raw.uri,record.raw.text,true,false);
+  assert.deepEqual(restored?.raw.programs,record.raw.programs);
+  const callbackFallback = {sites:2,withTargets:1,added:1};
+  assert.ok((await upgrade.save([{...record,derived:{...record.derived,callbackFallback}}])).saved);
+  const next = await AnalysisCache.open(directory,'ordered');
+  assert.ok(next.canValidateRelations);
+  assert.deepEqual((await next.restore(record.raw.uri,record.raw.text,true,false))?.derived.callbackFallback,callbackFallback);
 }));

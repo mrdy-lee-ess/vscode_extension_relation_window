@@ -9,16 +9,19 @@ import { linkedObjects } from './build-archive';
 import { scanBuildInputs, type InputWindow, type ObservedInputs } from './build-input-discovery';
 
 export type BuildRequest = InputWindow & {
+  selectedMap?:string; variant?:string; legacyCache?:string;
   event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[]; ninjaCommands?:string[]; preprocessorPath?:string;
 };
 type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]; compilation?:Compilation[]};
-type Snapshot = Summary & {
-  invocation?:string;
+type CommandEvidence = {invocation?:string; variant?:string; equivalentInvocations?:string[]};
+type Snapshot = Summary & CommandEvidence & {
   target: string; basis:'map'|'inferred'|'link'; fingerprint:string; objects:string[]; hashes?:string[]; saved:number;
 };
 type History = { active:string; records:Snapshot[]; commands:Record<string,string> };
 type Target = { file:string; objects:Set<string>; basis:Snapshot['basis']; missing?:boolean; libraries?:Set<string> };
-export type BuildObservation = Summary & {
+export type BuildObservation = Summary & CommandEvidence & {
+  navigationOnly?:'selected-map'|'filtered-headers'|'previous';
+  pendingHeaderEvidence?:boolean;
   commandAudit?:ReturnType<typeof auditCommands>;
   conditionInputs?:[string,string][];
   decision:'captured'|'retained'|'reused'|'restored'|'candidate'; target?:string;
@@ -48,6 +51,7 @@ function save(cache:string|undefined,history:History) {
     if (discard<0) {
       if (!history.records[0]?.compilation) throw Error('Build cache limit');
       delete history.records[0].compilation;
+      delete history.records[0].equivalentInvocations;
     } else {
       const [old]=history.records.splice(discard,1);
       for (const [key,target] of Object.entries(history.commands)) if (target===old.target) delete history.commands[key];
@@ -65,11 +69,21 @@ function save(cache:string|undefined,history:History) {
 function mappedTarget(root:string, map:string, artifacts:Map<string,number>):Target|undefined {
   if (statSync(map).size > 32*1024*1024) return;
   const text = readFileSync(map,'utf8');
-  const declared = /^OUTPUT\((.+?)\s+\S+\)\s*$/m.exec(text)?.[1];
-  if (!declared) return;
+  const outputs=text.matchAll(/^OUTPUT\((.+?)\s+\S+\)\s*$/gm);
+  const declared=outputs.next().value?.[1];
+  if (!declared || !outputs.next().done) return;
   const dir = path.dirname(map);
-  const file = [path.resolve(dir,declared),path.join(dir,path.basename(declared))].find(p=>artifacts.has(p));
-  if (!file) return;
+  // Relative OUTPUT is usually relative to the linker's cwd. Accept a sibling
+  // of the MAP only if the *entire* declared path suffix agrees.
+  const suffix=path.normalize(declared).replace(/^(?:\.\.[\\/])+/,'');
+  const candidates=new Set([path.resolve(dir,declared)]);
+  if (!path.isAbsolute(declared)) {
+    const sibling=path.join(dir,path.basename(declared));
+    if (sibling.endsWith(path.sep+suffix)) candidates.add(sibling);
+  }
+  const matches=[...candidates].filter(p=>artifacts.has(p));
+  if (matches.length!==1) return;
+  const file=matches[0];
   const objects = new Set<string>();
   let missing = false;
   for (const [,input] of text.matchAll(/^LOAD (.+?\.(?:o|obj))\s*$/gmi)) {
@@ -85,6 +99,32 @@ function view(record:Snapshot|undefined, decision:BuildObservation['decision'],r
   if (!record) return {...empty,decision:'candidate',reason};
   const {objects,fingerprint,hashes,...summary} = record;
   return {...summary,decision,reason};
+}
+
+function equivalents(old:Snapshot|undefined, next:Snapshot) {
+  if (!old?.invocation || !next.invocation || old.target!==next.target ||
+      old.basis==='inferred' || next.basis==='inferred' ||
+      (old.variant??old.invocation)!==(next.variant??next.invocation) ||
+      !old.compilation?.length || old.compilation.length!==next.compilation?.length) return;
+  const prior=new Map(old.compilation.map(row=>[row.object,row]));
+  for (const row of next.compilation) {
+    const before=prior.get(row.object);
+    if (!before?.stamp || !row.stamp || before.source!==row.source || before.cwd===undefined || before.cwd!==row.cwd ||
+        !before.argv?.length || !row.argv?.length || estimated(before) || estimated(row) ||
+        !sameCompilerOptions(before.argv,row.argv)) return;
+  }
+  const aliases=[old.invocation,...old.equivalentInvocations??[]].filter(id=>id!==next.invocation);
+  return aliases.length ? aliases.slice(0,16) : undefined;
+}
+
+// A command can move to a different target while the old one remains on disk.
+function pruneBindings(history:History) {
+  for (const record of history.records) {
+    if (record.invocation && history.commands[record.invocation]!==record.target) delete record.invocation;
+    if (!record.equivalentInvocations) continue;
+    record.equivalentInvocations=record.equivalentInvocations.filter(id=>history.commands[id]===record.target);
+    if (!record.equivalentInvocations.length) delete record.equivalentInvocations;
+  }
 }
 
 // These hashes describe disk contents at observation time. They cannot prove
@@ -137,7 +177,8 @@ function auditCommands(expected:Pick<Compilation,'source'|'object'>[], rows:Comp
 export function observeBuild(request:BuildRequest & {preprocessorPath?:undefined}):BuildObservation;
 export function observeBuild(request:BuildRequest):BuildObservation|Promise<BuildObservation>;
 export function observeBuild(request:BuildRequest):BuildObservation|Promise<BuildObservation> {
-  const history = load(request.cache);
+  const history = load(request.legacyCache??request.cache);
+  pruneBindings(history);
   if (!request.preprocessorPath) for (const record of history.records) {
     for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.macroConditions || estimated(row)) {
       if (estimated(row)) { delete row.argv; delete row.origin; delete row.cwd; }
@@ -154,15 +195,31 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   const relative = (file:string) => path.relative(root,file).split(path.sep).join('/');
   const fresh = (t:number) => t >= request.since && t < request.until+1;
   const alias = request.command && history.commands[request.command];
-  const known = request.event==='restore' ? last : alias ? find(alias) : undefined;
+  const candidate=alias ? find(alias) : undefined;
+  const known = request.event==='restore' ? last : candidate && request.command &&
+    (candidate.invocation===request.command || candidate.equivalentInvocations?.includes(request.command)) ? candidate : undefined;
   let selected:Target|undefined, reuse:Snapshot|undefined, reason='', fingerprint='';
   let inventory=new Map<string,number>();
   let local:ReadonlySet<string>=new Set(), nonC:ReadonlySet<string>=new Set();
-  const observed = scanBuildInputs(request, (artifacts,files,other) => {
+  const startupMap = request.event==='restore' && !last ? request.selectedMap : undefined;
+  // Include older .d paths for the selected output only. This is a source
+  // inventory, never an inferred command, a successful build or a cache write.
+  const observed = scanBuildInputs(startupMap ? {...request,since:0} : request, (artifacts,files,other) => {
     inventory=artifacts;
     nonC=other;
     local=files;
     if (request.event==='files') return;
+    if (startupMap) {
+      if (artifacts.has(startupMap) && /\.map$/i.test(startupMap)) {
+        const linked=mappedTarget(root,startupMap,artifacts);
+        if (linked && linked.objects.size && !linked.missing) {
+          selected=linked;
+          return new Set([...linked.objects,...linked.libraries ?? []]);
+        }
+      }
+      reason='Selected MAP has no matching local output';
+      return new Set();
+    }
     const changed = [...artifacts].filter(([name,mtime])=>request.event==='success' && fresh(mtime) && !/\.i$/i.test(name)).map(([f])=>f);
     const outputs = new Set(changed.filter(f=>/\.(?:elf|axf|out)$/i.test(f)));
     const options:Target[] = [];
@@ -229,7 +286,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     const inputs=[...reuse.files,...reuse.libraryFiles ?? []];
     if (inputs.some(name=>!local.has(path.join(root,name)))) return retain('Saved input missing or no longer local');
     const restore = request.event==='restore';
-    if (!restore) {
+    if (!restore || request.legacyCache) {
       history.active=reuse.target;
       save(request.cache,history);
     }
@@ -250,21 +307,48 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     const conditionInputs=verifiedInputs(compilation,changedSince?.length===0 && !unverified.length);
     // The saved table includes a row even for an unmatched dependency pair.
     const commandAudit=reuse.basis!=='inferred' && reuse.compilation && compilation ? auditCommands(reuse.compilation,compilation) : undefined;
+    if (unverified.length || !commandAudit || commandAudit.matched!==commandAudit.expected) delete info.equivalentInvocations;
     return {...info,compilation,changedSince,unverified,rebuilt:[],conditionInputs,commandAudit};
   }
-  if (!selected) return last ? retain(reason) : {...summary,decision:'candidate',reason};
+  if (!selected) {
+    if (!last) return {...summary,decision:'candidate',reason};
+    const previous=retain(reason);
+    if (request.event==='restore' && last.basis!=='inferred' &&
+        [...last.files,...last.libraryFiles??[]].every(name=>local.has(path.join(root,name))))
+      previous.navigationOnly='previous';
+    return previous;
+  }
   const target=relative(selected.file), previous=find(target);
   const found=new Set(matched), sources=new Set([...local].filter(f=>f.endsWith('.c')).map(f=>path.parse(f).name));
   // A disappearing .d must not shrink the denominator, including local archive members.
   const missing = previous?.objects.some(name=>!found.has(name) &&
     (selected!.objects.has(path.join(root,name)) || selected!.libraries?.has(path.join(root,name))));
-  const incomplete=[...selected.objects].some(object=>{
+  const linkedFiles=[...selected.objects,...selected.libraries??[]];
+  const incomplete=linkedFiles.some(object=>{
     if (found.has(relative(object))) return false;
     const stem=path.parse(object).name;
     return !/\.(s|asm|cc|cpp|cxx)$/i.test(stem) && (!nonC.has(stem) || sources.has(stem));
   });
-  if (incomplete || selected.missing || missing || !fingerprint || !matched.length || !summary.files.length || summary.unresolved || summary.blocked) {
-    if (last) return retain('Incomplete dependency evidence');
+  const completeObjects=!incomplete && !selected.missing && !missing && matched.length>0 &&
+    units.length===matched.length && !summary.blockedSources && !summary.unresolved && !!summary.files.length;
+  if (completeObjects && startupMap) {
+    const linkedAt=Math.min(inventory.get(startupMap)!,inventory.get(selected.file)!);
+    if (linkedFiles.every(file=>inventory.get(file)!<=linkedAt) &&
+        units.every(u=>u.dep && inventory.get(u.dep.file)!<=linkedAt))
+      return {...summary,target,basis:'map',decision:'candidate',navigationOnly:'selected-map',
+        reason:'Selected MAP and dependency files for navigation only. Build options unverified.'};
+  }
+  if (!completeObjects || !fingerprint || summary.blocked) {
+    const onlyHeaders=!startupMap && completeObjects && !!fingerprint && !!summary.blocked && selected.basis!=='inferred';
+    if (last) {
+      // These dependencies belong to the new scan, never to the retained snapshot.
+      const sameBuild=last.basis!=='inferred' && last.target===target && last.invocation===request.command;
+      return {...retain('Incomplete dependency evidence'),blocked:summary.blocked,blockedExamples:summary.blockedExamples,
+        ...(onlyHeaders && sameBuild ? {pendingHeaderEvidence:true} : {})};
+    }
+    if (onlyHeaders)
+      return {...summary,target,basis:selected.basis,invocation:request.command,variant:request.variant,decision:'candidate',navigationOnly:'filtered-headers',
+        reason:'Some dependency headers are outside the configured scope. Navigation only.'};
     return {...summary,decision:'candidate',reason:'Incomplete dependency evidence'};
   }
   const inputs=[...summary.files,...summary.libraryFiles??[]];
@@ -326,12 +410,17 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     return row;
   });
   if (hashes) inputs.forEach((name,i)=>{hashes[i]=versions.get(name)??hashes[i];});
-  const record:Snapshot = {...summary,target,invocation:request.command,objects:matched,hashes,basis:selected.basis,fingerprint,saved:request.until};
+  const record:Snapshot = {...summary,target,invocation:request.command,variant:request.variant,objects:matched,hashes,basis:selected.basis,fingerprint,saved:request.until};
   history.active=target;
   history.records=[record,...history.records.filter(r=>r.target!==target)].slice(0,32);
   if (request.command) history.commands[request.command]=target;
-  for (const [key,file] of Object.entries(history.commands)) if (!find(file)) delete history.commands[key];
   const publish=():BuildObservation=>{
+    if (!unverified.length) record.equivalentInvocations=equivalents(previous,record);
+    for (const [key,file] of Object.entries(history.commands)) {
+      if (!find(file) || (file===target && key!==request.command && !record.equivalentInvocations?.includes(key)))
+        delete history.commands[key];
+    }
+    pruneBindings(history);
     save(request.cache,history);
     reason=record.basis==='link'?'Observed link command and compiler dependencies':
       record.basis==='map' ? 'Linker MAP and compiler dependencies' : 'Inferred from observed objects without a linker MAP';

@@ -5,6 +5,7 @@ import fs, { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
+import { applyCallbackHints } from '../src/copilot-relations';
 import { RelationIndex } from '../src/relations';
 import { encodeNavigation, isNavigationPacket, recordsFromPacket } from '../src/navigation-pages';
 import { SearchStore } from '../src/search-store';
@@ -75,6 +76,92 @@ test('paged symbol search ranks exact, prefix, and partial names across files', 
   assert.equal(new Set(results.filter(({ name }) => name === 'count').map(({ location }) => location.uri)).size, 2);
   assert.equal(runNavigation(index, { kind: 'symbols', text: 'count', limit: 2 }).length, 2);
   assert.deepEqual(runNavigation(index, { kind: 'symbols', text: ' ', limit: 5 }), []);
+  assert.equal(index.findSymbols('COUNT', 1, undefined, true)[0]?.kind, 'macro');
+});
+
+test('direct queries on the host and observed pages omit projections and rebind calls against the current definitions', options, async t => {
+  const store = SearchStore.temporary('portable'), host = new RelationIndex('paged', store);
+  const reader = new SearchStore(store.filename, undefined, true), observed = new RelationIndex('paged', reader, host.navigationView!.id);
+  t.after(() => { reader.close(); host.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const uri = 'file:///control.c', other = 'file:///targets.c';
+  const targets = 'void first(void){} void second(void){} void (*select_command)(void)=first; void send(void){}';
+  const source = 'extern void (*select_command)(void); void control(void){select_command(); send(); attach(first);}';
+  for (const file of parser.basic([parser.analyze(uri, source), parser.analyze(other, targets)])) host.update(file);
+  const site = host.files.get(uri)!.references.find(r => r.name === 'select_command' && r.kind === 'call')!;
+  applyCallbackHints(host, [{ key: 'one', callsite: site.location, expression: site.name, status: 'candidates', cached: false,
+    candidates: [{ targetId: host.symbolsNamed('second')[0].id, evidence: [], reason: 'candidate' }] }]);
+  const { id, name } = host.symbolsNamed('control')[0];
+  const graph = { kind: 'graph', root: { id, name, uri }, mode: 'both', depth: 2, expanded: {},
+    filter: 'all', sort: 'source', includeFunctionArguments: true } as const;
+  const before = runNavigation(host, graph).graph!.root.children.flatMap(node => node.sites);
+  assert.ok(before.some(site => site.callKind === 'registered'));
+  assert.ok(before.some(site => site.callKind === 'ai-candidate'));
+  assert.ok(before.some(site => site.argument));
+  observed.observeNavigation(host.navigationView!.version);
+  host.update(parser.analyze(other, targets.replace('=first;', '=second;\n')));
+  observed.observeNavigation(host.navigationView!.version);
+  const send = host.symbolsNamed('send')[0];
+  for (const index of [host, observed]) {
+    const children = runNavigation(index, { ...graph, directOnly: true }).graph!.root.children;
+    assert.deepEqual(children.find(n => n.name === 'send')?.location, send.location);
+    assert.deepEqual(children.find(n => n.name === 'first')?.sites.map(s => [s.kind, s.argument?.callee]), [['reference', 'attach']]);
+    assert.ok(!children.some(n => n.name === 'second'));
+    assert.ok(!children.some(n => n.sites.some(s => s.callKind === 'registered' || s.callKind === 'ai-candidate')));
+    const trace = runNavigation(index, { kind: 'investigate', id, directOnly: true })!;
+    assert.ok(!trace.items.some(t => t.kind === 'registration' || t.name === 'second'));
+    assert.ok(trace.items.some(t => t.name === 'first' && t.kind === 'argument'));
+    assert.ok(trace.items.some(t => t.name === 'first' && t.kind === 'read'), 'retain the source argument as a reference');
+    const request = { kind: 'salgu', mode: 'callers', id: send.id, filter: 'all', sort: 'name', directOnly: true } as const;
+    assert.deepEqual(runNavigation(index, request).items.map(i => i.name), ['control']);
+    assert.ok(runNavigation(index, graph).graph!.root.children.some(n => n.callKind === 'ai-candidate'), 'a direct query must not mutate the published view');
+  }
+});
+
+test('direct navigation restores source calls on later pages and honors include and undef order', options, async t => {
+  const store = SearchStore.temporary('portable'), host = new RelationIndex('paged', store);
+  const reader = new SearchStore(store.filename, undefined, true), index = new RelationIndex('paged', reader, host.navigationView!.id);
+  t.after(() => { reader.close(); host.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const uri = 'file:///calls.c', header = 'file:///wrapper.h';
+  const source = ['void before(void){DISPATCH();}', '#include "wrapper.h"',
+    'void filler(void){' + 'tick();'.repeat(300) + '}', 'void during(void){DISPATCH();}', '#undef DISPATCH',
+    'void after(void){DISPATCH();}'].join('\n');
+  for (const file of parser.derive([parser.analyze(uri, source), parser.analyze(header, '#define DISPATCH() bar()\n'),
+    parser.analyze('file:///targets.c', 'void DISPATCH(void){} void bar(void){}')])) host.update(file);
+  index.observeNavigation(host.navigationView!.version);
+  const { id, name } = index.symbolsNamed('during')[0];
+  const graph = { kind: 'graph', root: { id, name, uri }, mode: 'callees', depth: 1, expanded: {},
+    filter: 'all', sort: 'source', includeFunctionArguments: false, directOnly: true } as const;
+  const callers = { kind: 'salgu', id: index.symbolsNamed('DISPATCH').find(s => s.kind === 'function')!.id,
+    mode: 'callers', filter: 'all', sort: 'source', directOnly: true } as const;
+  assert.deepEqual(runNavigation(index, callers).items.map(row => row.name), ['after', 'before']);
+  assert.deepEqual(runNavigation(index, graph).graph!.root.children.map(node => node.kind), ['macro']);
+  host.remove(header);
+  index.observeNavigation(host.navigationView!.version);
+  assert.deepEqual(runNavigation(index, graph).graph!.root.children.map(node => node.kind), ['function']);
+  assert.deepEqual(runNavigation(index, callers).items.map(row => row.name), ['after', 'before', 'during']);
+});
+
+test('an omitted undef list keeps both macro and function candidates on portable pages', options, async t => {
+  const store = SearchStore.temporary('portable'), host = new RelationIndex('paged', store);
+  const reader = new SearchStore(store.filename, undefined, true), observed = new RelationIndex('paged', reader, host.navigationView!.id);
+  t.after(() => { reader.close(); host.dispose(); store.cleanup(); });
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const uri = 'file:///calls.c', header = 'file:///wrapper.h';
+  const source = 'static void DISPATCH(void){}\n#include "wrapper.h"\nvoid caller(void){DISPATCH();}';
+  host.update(parser.analyze(uri, source));
+  host.update(parser.analyze(header, '#define DISPATCH() bar()\n' + '#undef OTHER\n'.repeat(256) + '#undef DISPATCH\n'));
+  observed.observeNavigation(host.navigationView!.version);
+  assert.equal(observed.files.get(header)!.macroUndefs, null);
+  assert.equal(observed.files.get(header)!.preprocessor, undefined);
+  for (const index of [host, observed]) {
+    const query = { kind: 'selection', uri, key: uri, offset: source.lastIndexOf('DISPATCH'), directOnly: true } as const;
+    assert.deepEqual(runNavigation(index, query).candidates.map(s => s.kind).sort(), ['function', 'macro']);
+    const id = index.symbolsNamed('DISPATCH').find(s => s.kind === 'function')!.id;
+    const calls = runNavigation(index, { kind: 'salgu', mode: 'callers', id, filter: 'all', sort: 'source', directOnly: true });
+    assert.deepEqual(calls.items.map(item => [item.name, item.candidate]), [['caller', true]]);
+  }
 });
 
 test('shared page packets carry descriptors and retained snapshots survive replacement and writer exit', options, async t => {

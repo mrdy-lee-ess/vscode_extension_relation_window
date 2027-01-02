@@ -1,9 +1,10 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, statSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { observeBuild, type BuildRequest } from '../src/build-input-history';
+import { observedProfile } from '../src/observed-compiler';
 
 function project(t: TestContext) {
   const temp = mkdtempSync(path.join(os.tmpdir(),'input-history-'));
@@ -17,8 +18,8 @@ function project(t: TestContext) {
     utimesSync(f,time,time);
     return f;
   }
-  function observe(command = 'A', event:BuildRequest['event']='success', commands:string[]=[]) {
-    const r = observeBuild({root,cache,command,event,commands,since:time*1000-500,until:time*1000+500});
+  function observe(command = 'A', event:BuildRequest['event']='success', commands:string[]=[], variant?:string) {
+    const r = observeBuild({root,cache,command,event,commands,variant,since:time*1000-500,until:time*1000+500});
     time += 5;
     return r;
   }
@@ -33,8 +34,167 @@ function project(t: TestContext) {
     put(dir+'/build/app.map',objects.map(s=>'LOAD ./build/obj/'+s+'.o').join('\n')+'\nOUTPUT(build/app.elf elf32-littlearm)\n');
   }
   function initial() {compile('one','main','a.h'); compile('one','aux','b.h'); link('one'); return observe();}
-  return {put,observe,compile,link,initial,cache};
+  return {root,put,observe,compile,link,initial,cache};
 }
+
+test('a selected MAP can seed source navigation without claiming a successful build or reading a blocked header', t=>{
+  const {root,put,compile,link,cache}=project(t);
+  compile('one','main','common.h');compile('one','aux','allowed.h');link('one');
+  put('Tools/Polyspace/noise.h');
+  const options={root,cache,since:110000000,until:110000010,event:'restore' as const,selectedMap:path.join(root,'one/build/app.map')};
+  assert.equal(observeBuild({...options,selectedMap:undefined}).navigationOnly,undefined);
+  const all=observeBuild(options);
+  assert.equal(all.navigationOnly,'selected-map');
+  assert.equal(all.files.length,4);
+  const limited=observeBuild({...options,exclude:['**/common.h']});
+  assert.equal(limited.decision,'candidate');
+  assert.equal(limited.navigationOnly,'selected-map');
+  assert.deepEqual(limited.files,['one/allowed.h','one/aux.c','one/main.c']);
+  assert.deepEqual(limited.blockedExamples,['one/common.h']);
+  assert.equal(limited.compilation,undefined);
+  assert.equal(limited.saved,undefined);
+  assert.equal(existsSync(cache),false);
+  for (const exclude of [['**/main.c'],['**/*.map'],['./one/build']])
+    assert.equal(observeBuild({...options,exclude}).navigationOnly,undefined);
+  assert.equal(observeBuild({...options,selectedMap:path.join(root,'two/build/app.map')}).navigationOnly,undefined);
+  const object=path.join(root,'one/build/obj/main.o');
+  utimesSync(object,100100,100100);
+  assert.equal(observeBuild(options).navigationOnly,undefined,'newer object cannot prove MAP inputs');
+  utimesSync(object,100000,100000);
+  rmSync(path.join(root,'one/.dep/main.d'));
+  assert.equal(observeBuild(options).navigationOnly,undefined,'all C objects need dependency records');
+});
+
+test('a selected MAP cannot borrow an output with the same name or choose among declarations', t=>{
+  const {root,compile,link,put}=project(t);
+  compile('one','main','a.h');link('one',['main']);
+  for(const output of ['/outside/app.elf','different/app.elf','build/app.elf elf32)\nOUTPUT(build/other.elf']) {
+    const selectedMap=put('one/build/app.map','LOAD ./build/obj/main.o\nOUTPUT('+output+' elf32)\n');
+    assert.equal(observeBuild({root,selectedMap,event:'restore',since:0,until:110000000}).navigationOnly,undefined,output);
+  }
+});
+
+test('an additional blocked C dependency is never a filtered header even after the example limit',t=>{
+  const {root,put,compile,link}=project(t);
+  compile('one','main','a.h');link('one',['main']);
+  const blocked=Array.from({length:9},(_,n)=>'blocked/'+n+'.h').concat('blocked/hidden.c');
+  for(const name of blocked) put('one/'+name);
+  put('one/.dep/main.d','build/obj/main.o: main.c a.h '+blocked.join(' '));
+  for (const event of ['restore','success'] as const) {
+    const r=observeBuild({root,event,since:0,until:110000000,exclude:['**/blocked/**'],selectedMap:path.join(root,'one/build/app.map')});
+    assert.equal(r.blocked,10);
+    assert.equal(r.navigationOnly,undefined);
+  }
+});
+
+test('a last successful file list remains available when the binary disappears, only while all inputs are local',t=>{
+  const {root,initial,observe}=project(t);
+  initial();
+  rmSync(path.join(root,'one/build/app.elf'));
+  assert.equal(observe('','restore').navigationOnly,'previous');
+  rmSync(path.join(root,'one/main.c'));
+  assert.equal(observe('','restore').navigationOnly,undefined);
+});
+
+test('a filtered header can limit first-build navigation but a partial inventory cannot overwrite successful history', t=>{
+  const {root,compile,link,cache,observe}=project(t);
+  compile('one','main','hidden.h');link('one',['main']);
+  const request={root,cache,since:99999000,until:100001000,event:'success' as const,command:'debug',exclude:['**/hidden.h']};
+  const limited=observeBuild(request);
+  assert.equal(limited.navigationOnly,'filtered-headers');
+  assert.equal(limited.invocation,'debug');
+  assert.deepEqual(limited.files,['one/main.c']);
+  assert.equal(existsSync(cache),false);
+  assert.equal(observeBuild({...request,exclude:['**/main.c']}).navigationOnly,undefined);
+  compile('one','main','valid.h');link('one',['main']);observe('debug');
+  const before=readFileSync(cache,'utf8');
+  compile('one','main','hidden.h');link('one',['main']);
+  const previous=observeBuild({...request,since:100004000,until:100006000});
+  assert.equal(previous.decision,'retained');
+  assert.equal(previous.navigationOnly,undefined);
+  assert.equal(previous.pendingHeaderEvidence,true);
+  assert.deepEqual(previous.files,['one/main.c','one/valid.h']);
+  assert.deepEqual(previous.blockedExamples,['one/hidden.h']);
+  const other=observeBuild({...request,since:100004000,until:100006000,command:'release'});
+  assert.equal(other.pendingHeaderEvidence,undefined,'a different command does not borrow the retained target');
+  rmSync(path.join(root,'one/hidden.h'));
+  const missing=observeBuild({...request,since:100004000,until:100006000});
+  assert.equal(missing.pendingHeaderEvidence,undefined);
+  assert.equal(readFileSync(cache,'utf8'),before);
+});
+
+test('an observed profile is stable under enumeration and dependency bookkeeping changes but preserves include order',async()=>{
+  const profile=(options:string[], reverse=false)=>{
+    const rows=['main','aux'].map(file=>({source:file+'.c',object:file+'.o',stamp:'s',cwd:'',
+      argv:['gcc','-c',file+'.c',...options,'-o',file+'.o']}));
+    const hashes=rows.map(r=>[r.source,'hash'] as [string,string]);
+    return observedProfile('file:///p','app',reverse?rows.reverse():rows,reverse?hashes.reverse():hashes);
+  };
+  const initial=await profile(['-Ione','-Itwo','-MMD']);
+  const clean=await profile(['-Ione','-Itwo','-MD','-MF','unit.d'],true);
+  assert.ok(initial && clean);
+  assert.equal(initial.fingerprint,clean.fingerprint);
+  assert.deepEqual(initial.units.map(u=>u.id),clean.units.map(u=>u.id));
+  assert.ok(clean.units.every(u=>u.argv.includes('unit.d')));
+  assert.notEqual(clean.fingerprint,(await profile(['-Itwo','-Ione','-MMD']))?.fingerprint);
+});
+
+test('a clean variant inherits a command only with identical per-object flags and loses the association on a conflict', t=>{
+  const {compile,link,observe}=project(t);
+  function build(command:string,debug:string,suffix:string,variant?:string) {
+    compile('one','main','a.h');compile('one','aux','b.h');link('one');
+    return observe(command,'success',[
+      'gcc -DDEBUG=1 -c main.c -o build/obj/main.o',
+      'gcc -DDEBUG='+debug+' -Iinc '+suffix+' -c aux.c -o build/obj/aux.o'
+    ],variant);
+  }
+  assert.equal(build('debug','1','-MMD').commandAudit?.matched,2);
+  const clean=build('clean-debug','1','-MD -MF aux.d','debug');
+  assert.deepEqual(clean.equivalentInvocations,['debug']);
+  assert.deepEqual(observe('','restore').equivalentInvocations,['debug']);
+  assert.equal(observe('debug').decision,'reused');
+  const different=build('other-clean-debug','0','-MMD','debug');
+  assert.equal(different.equivalentInvocations,undefined);
+  assert.equal(observe('debug').decision,'retained');
+  assert.equal(build('release','0','-MMD').equivalentInvocations,undefined);
+});
+
+test('moving a command to a different output revokes old aliases across reuse and reload',t=>{
+  const {compile,link,observe}=project(t);
+  function build(dir:string,command:string,value:string) {
+    compile(dir,'main','a.h');link(dir,['main']);
+    return observe(command,'success',['gcc -D'+value+' -c main.c -o build/obj/main.o'],'debug');
+  }
+  build('one','debug','OLD');
+  assert.deepEqual(build('one','clean-debug','OLD').equivalentInvocations,['debug']);
+  build('two','debug','NEW');
+  assert.equal(observe('clean-debug').equivalentInvocations,undefined);
+  assert.equal(observe('','restore').equivalentInvocations,undefined);
+  assert.equal(build('one','second-clean','OLD').equivalentInvocations?.includes('debug'),false);
+  assert.equal(observe('debug').target,'two/build/app.elf');
+});
+
+test('an unobserved object does not prove two commands equivalent', t=>{
+  const {compile,link,observe}=project(t);
+  for(const command of ['debug','clean-debug']) {
+    compile('one','main','a.h');compile('one','aux','b.h');link('one');
+    const r=observe(command,'success',['gcc -DDEBUG=1 -c main.c -o build/obj/main.o'],'debug');
+    assert.equal(r.commandAudit?.matched,1);
+    assert.equal(r.equivalentInvocations,undefined);
+  }
+});
+
+test('restoring an output preserves the invocation that actually generated it', t => {
+  const {compile,link,observe}=project(t);
+  compile('one','main','a.h'); link('one',['main']);
+  assert.equal(observe('debug-id').invocation,'debug-id');
+  assert.equal(observe('','restore').invocation,'debug-id');
+  compile('one','main','b.h'); link('one',['main']);
+  assert.equal(observe('release-id').invocation,'release-id');
+  const wrong=observe('debug-id');
+  assert.notEqual(wrong.invocation,'debug-id');
+  assert.equal(wrong.decision,'retained');
+});
 
 test('partial recompile replaces header edges, reuses siblings, drops unlinked objects and restores after reload', t => {
   const {initial,compile,link,observe} = project(t);
@@ -148,7 +308,7 @@ test('a no-op after a rapid header edit retains actual inputs and reports on-dis
 });
 
 test('only the byte-identical local member of a linked archive supplements the compiler inputs', t=>{
-  const {compile,put,observe}=project(t);
+  const {root,compile,put,observe}=project(t);
   compile('one','main','a.h');
   put('one/lib.c'); put('one/lib.o','body');put('one/lib.d','lib.o: lib.c');
   put('one/wrong.o','unrelated');put('one/wrong.d','wrong.o: wrong.c');put('one/wrong.c');
@@ -156,6 +316,11 @@ test('only the byte-identical local member of a linked archive supplements the c
   put('one/lib.a','!<arch>\n'+member('lib.o')+member('wrong.o'));
   put('one/build/app.elf','exe');
   put('one/build/app.map','lib.a(lib.o)\nlib.a(wrong.o)\nLOAD build/obj/main.o\nLOAD lib.a\nOUTPUT(build/app.elf elf32)\n');
+  rmSync(path.join(root,'one/lib.d'));
+  const options={root,since:0,until:100000010,selectedMap:path.join(root,'one/build/app.map')};
+  assert.equal(observeBuild({...options,event:'restore'}).navigationOnly,undefined);
+  assert.equal(observeBuild({...options,event:'success'}).decision,'candidate');
+  put('one/lib.d','lib.o: lib.c');
   const hit=observe();
   assert.deepEqual(hit.files,['one/a.h','one/main.c']);
   assert.deepEqual(hit.libraryFiles,['one/lib.c']);

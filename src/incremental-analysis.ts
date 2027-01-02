@@ -4,8 +4,10 @@ import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey } f
 import { RelationIndex } from './relations';
 import { cIdentifierNames, identifier, tokenizeC } from './c-tokens';
 import { hasSharedCallbackLimit } from './callback-graph';
+import { callbackSampleLimit, trimCallbackDiagnostics } from './callback-diagnostics';
 
-interface Facts { uses: Set<string>; macroUses: Set<string>; pasting: Set<string>; runtime: boolean; flowNames: { name: string; location: ReferenceRecord['location'] }[]; globalFallback: Set<string>; fields: Set<string> }
+interface MacroUse { name: string; uses: string[]; paste: boolean }
+interface Facts { uses: Set<string>; macros?: MacroUse[]; runtime: boolean; hasFlow: boolean; flowNames: { name: string; location: ReferenceRecord['location'] }[]; globalFallback: Set<string>; fields: Set<string> }
 interface Group { inputs: FileAnalysis[]; members: FileAnalysis[] }
 interface Component extends Group { results: FileAnalysis[]; analyzeCallbacks: boolean; complete: boolean }
 
@@ -64,6 +66,18 @@ export class IncrementalAnalysis {
     if (dirty.size || !files.length) {
       const fresh = derive(files.filter(file => dirty.has(file)));
       const analyzed = new Map(fresh.map(file => [fileKey(file), file]));
+      // Keep the current batch's stop reason. Reused components share its
+      // remaining diagnostic slots, including when the snapshot is cached.
+      let remaining = callbackSampleLimit - fresh.reduce((total, file) => total + (file.callbackDiagnostics?.length ?? 0), 0);
+      if (remaining < callbackSampleLimit) for (const component of next.values()) {
+        for (const [n, file] of component.results.entries()) {
+          if (!file.callbackDiagnostics?.length) continue;
+          const retained = trimCallbackDiagnostics(file, remaining);
+          remaining -= retained.callbackDiagnostics?.length ?? 0;
+          component.results[n] = retained;
+          results.set(fileKey(file), retained);
+        }
+      }
       for (const [key, group] of groups) if (!next.has(key)) {
         const output = group.members.map(file => analyzed.get(fileKey(file))!);
         output.forEach(file => results.set(fileKey(file), file));
@@ -105,7 +119,6 @@ export class IncrementalAnalysis {
 
   private dependencies(file: FileAnalysis, references: ReferenceRecord[]): Facts {
     const cached = this.facts.get(file); if (cached) return cached;
-    const tokens = (text: string) => tokenizeC(text, () => ({ uri: '', start: 0, end: 0, line: 0, column: 0, endLine: 0, endColumn: 0 }));
     const uses = cIdentifierNames(file.context?.prepared.maskedText ?? file.text);
     const known = new Set<string>(), flowNames: Facts['flowNames'] = [];
     const fields = new Set(file.symbols.filter(symbol => symbol.memberOf).map(symbol => symbol.name));
@@ -115,7 +128,8 @@ export class IncrementalAnalysis {
       known.add(`${ref.name}:${ref.location.start}`);
       if (ref.member) fields.add(ref.member.name);
     }
-    const pending: unknown[] = [file.programs, file.initializers, registrationField(file, 'registrationPrograms'), registrationField(file, 'registrationInitializers'), file.argumentPrograms], seen = new Set<object>(), globalFallback = new Set<string>();
+    const programs = file.programs, initializers = file.initializers;
+    const pending: unknown[] = [programs, initializers, registrationField(file, 'registrationPrograms'), registrationField(file, 'registrationInitializers'), file.argumentPrograms], seen = new Set<object>(), globalFallback = new Set<string>();
     while (pending.length) {
       const value = pending.pop(); if (!value || typeof value !== 'object' || seen.has(value)) continue;
       seen.add(value);
@@ -130,17 +144,10 @@ export class IncrementalAnalysis {
       }
       for (const [key, child] of Object.entries(value)) if (key !== 'location' && child && typeof child === 'object') pending.push(child);
     }
-    const macroUses = new Set<string>(), pasting = new Set<string>();
-    for (const event of file.preprocessor ?? []) {
-      if (event.kind !== 'define') continue;
-      const body = tokens(event.macro.body), parameters = new Set([...(event.macro.parameters ?? []), event.macro.variadic]);
-      for (const token of body) if (identifier.test(token.text) && !parameters.has(token.text)) macroUses.add(token.text);
-      if (body.some(token => token.text === '##')) pasting.add(event.macro.name);
-    }
-    const runtime = !!file.functions?.length || !!file.programs?.length || !!file.initializers?.length ||
+    const runtime = !!file.functions?.length || !!programs?.length || !!initializers?.length ||
       file.symbols.some(symbol => symbol.definition && (symbol.kind === 'function' ||
         symbol.kind === 'variable' && symbol.storage !== 'local' && !symbol.memberOf));
-    const facts = { uses, macroUses, pasting, runtime, flowNames, globalFallback, fields };
+    const facts = { uses, runtime, hasFlow: !!programs || !!initializers, flowNames, globalFallback, fields };
     this.facts.set(file, facts); return facts;
   }
 
@@ -166,6 +173,7 @@ export class IncrementalAnalysis {
       }
     });
     const fieldOwners = new Map<string, number[]>(), unknownFields = new Set<string>();
+    const uncertain = new Set<number>();
     dependencyFiles.forEach((file, i) => {
       this.checkpoint?.();
       const references = file.references, fact = this.dependencies(file, references);
@@ -193,7 +201,12 @@ export class IncrementalAnalysis {
       for (const ref of references) if (ref.kind !== 'declaration') bind(ref);
       for (const { name, location } of fact.flowNames) bind({ id: '', name, location, kind: 'reference', conditions: [] });
       if (fact.runtime) for (const name of fact.globalFallback) for (const owner of values.get(name) ?? []) join(i, owner);
-      if (analyzeCallbacks && dependencyFiles === files) for (const name of fact.macroUses) for (const owner of values.get(name) ?? []) context[i].add(owner);
+      // Disk snapshots omit flow programs. A macro assignment can be
+      // absent from all navigation references even after a successful pass.
+      if (analyzeCallbacks && fact.runtime && (dependencyFiles === files || !fact.hasFlow ||
+          file.issues.some(issue => /^Macro.*(limit|cancelled|unavailable|opaque|budget)/i.test(issue)))) {
+        uncertain.add(i);
+      }
       if (file.context) { for (const include of file.context.prepared.resolvedIncludes) { const target = include.key ? uris.get(include.key) : undefined; if (target !== undefined) context[i].add(target); } return; }
       for (const include of file.includes) {
         const relative = uris.get(new URL(include, file.uri).href);
@@ -205,9 +218,40 @@ export class IncrementalAnalysis {
       }
     });
     for (const name of unknownFields) { const owners = fieldOwners.get(name)!; owners.forEach(owner => join(owners[0], owner)); }
-    const opaque = dependencyFiles === files || dependencyFiles.some(file => file.issues.some(issue => /^Macro.*(limit|cancelled|unavailable|opaque|budget)/i.test(issue)));
-    if (opaque && analyzeCallbacks && facts.some(fact => [...fact.pasting].some(name => facts.some(other => other.runtime && other.uses.has(name)))))
-      files.forEach((_, i) => join(0, i));
+    // Prepared expansions already expose generated names in references and
+    // flow. Only an unexpanded consumer can hide a dependency behind ##.
+    // Follow wrappers across headers, including aliases and cycles.
+    if (analyzeCallbacks && (dependencyFiles === files || uncertain.size)) {
+      const definitions = new Map<string, MacroUse[]>();
+      dependencyFiles.forEach((file, i) => {
+        this.checkpoint?.();
+        const macros = facts[i].macros ??= macroUses(file);
+        for (const macro of macros) {
+          if (dependencyFiles === files) for (const name of macro.uses) for (const owner of values.get(name) ?? []) context[i].add(owner);
+          const entries = definitions.get(macro.name) ?? [];
+          entries.push(macro); definitions.set(macro.name, entries);
+        }
+      });
+      follow: for (const i of uncertain) {
+        this.checkpoint?.();
+        const pending = new Set(facts[i].uses);
+        for (const name of pending) for (const macro of definitions.get(name) ?? []) {
+          if (macro.paste) {
+            files.forEach((_, i) => join(0, i));
+            break follow;
+          }
+          for (const use of macro.uses) {
+            pending.add(use);
+            // Reconstruct possible writes missing from a restored snapshot.
+            // Later deletion of the invocation must also invalidate readers.
+            if (!facts[i].hasFlow) {
+              for (const owner of values.get(use) ?? []) join(i, owner);
+              for (const owner of fieldOwners.get(use) ?? []) join(i, owner);
+            }
+          }
+        }
+      }
+    }
     const groups = new Map<number, number[]>();
     files.forEach((_, i) => { const key = root(i), group = groups.get(key) ?? []; group.push(i); groups.set(key, group); });
     return new Map([...groups.values()].map(members => {
@@ -218,4 +262,21 @@ export class IncrementalAnalysis {
       return [JSON.stringify(output.map(fileKey)), { members: output, inputs: files.filter((_, i) => needed.has(i)) }];
     }));
   }
+}
+
+function macroUses(file: FileAnalysis): MacroUse[] {
+  const result: MacroUse[] = [];
+  for (const event of file.preprocessor ?? []) {
+    if (event.kind !== 'define') continue;
+    const macro = event.macro, body = tokenizeC(macro.body, () => macro.location);
+    const uses: string[] = [];
+    let paste = false;
+    for (const { text } of body) {
+      if (text === '##') paste = true;
+      else if (identifier.test(text) && text !== macro.variadic && !macro.parameters?.includes(text)) uses.push(text);
+    }
+    // A literal register constant cannot refer to a provider or another macro.
+    if (paste || uses.length) result.push({ name: macro.name, uses, paste });
+  }
+  return result;
 }

@@ -7,6 +7,7 @@ import type { SearchRevision, SearchStore } from './search-store';
 import { FileAnalysis, ReferenceRecord, SymbolRecord, inheritedMacroSummary } from './model';
 import { createScratchDirectory } from './scratch-directory';
 import { builtinTypeKeyword, identifier } from './c-tokens';
+import { hasNonGuardCondition } from './preprocessor-branches';
 
 type Row = SymbolRecord | ReferenceRecord;
 // A tag or typedef can precede the first declarator on a page.
@@ -66,13 +67,25 @@ export function recordsFromPacket<K extends Field>(packet: NavigationPacket, fie
     : readBlock({ ...block, file: { filename: store!.pageFile(packet.navigation.search!.paged!) }, portable: packet.navigation.portable })) : packet[field];
 }
 
+// Definitions and includes already have navigation records. Keep only the
+// missing undef positions, with a bounded fallback for generated headers.
+export function navigationUndefs(file: FileAnalysis): FileAnalysis['macroUndefs'] {
+  if (file.macroUndefs !== undefined) return file.macroUndefs;
+  const rows: NonNullable<FileAnalysis['macroUndefs']> = [];
+  for (const event of file.preprocessor ?? []) if (event.kind === 'undef') {
+    if (rows.length >= 256 || event.name.length > 256) return null;
+    rows.push([event.name, event.location.start, hasNonGuardCondition(file.guard, event.location.start, event.conditions)]);
+  }
+  return rows;
+}
+
 function queryPacket(packet: NavigationPacket, source?: Block) {
   const { uri, context, projectScoped, includes, systemIncludes, includeSites, guard } = packet;
   // The host view keeps this snapshot file alive while the revision is active.
   const navigation = !source ? packet.navigation : { ...packet.navigation, source: {
     offset: source.offset, bytes: source.bytes, portable: !!source.portable, snapshotPath: source.file.filename
   } };
-  return JSON.stringify({ uri, projectScoped, includes, systemIncludes, includeSites, inactive:packet.inactive, guard, navigation, issues: [],
+  return JSON.stringify({ uri, projectScoped, includes, systemIncludes, includeSites, inactive:packet.inactive, guard, navigation, issues: [], macroUndefs: navigationUndefs(packet),
     text: navigation.source ? '' : packet.text, symbols: packet.symbols, references: packet.references,
     functionArguments: packet.functionArguments, callbackRegistrations: packet.callbackRegistrations,
     context: context && { ...context, macroSummary: undefined, prepared: { key: context.key, uri, text: '', maskedText: '',
@@ -355,13 +368,13 @@ export class NavigationPages {
   get<T extends Row>(id: number): T {
     return this.read(this.pages.get(Math.floor(id / pageSize))!)[id % pageSize] as T;
   }
-  candidates<K extends 'symbols' | 'references'>(file: FileAnalysis, field: K, offset: number): FileAnalysis[K] | undefined {
+  candidates<K extends 'symbols' | 'references'>(file: FileAnalysis, field: K, offset: number, end = offset + 1): FileAnalysis[K] | undefined {
     const table = this.tables.get(file)?.tables.find(table => table.field === field);
     if (!table) return;
     const rows: Row[] = [];
     for (const page of table.pages) {
-      if (offset < page.start || offset >= page.end) continue;
-      for (const row of this.read(page)) if (selectionStart(row) <= offset && offset < row.location.end) rows.push(row);
+      if (end <= page.start || offset >= page.end) continue;
+      for (const row of this.read(page)) if (selectionStart(row) < end && offset < row.location.end) rows.push(row);
     }
     return rows as FileAnalysis[K];
   }

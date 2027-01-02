@@ -246,7 +246,7 @@ scenario('recovery and cache', 'same URI changes from exact back to capped', uri
   checkCall(parser.derive([capped])[0], 'x->cb', ['alternate'], true);
 });
 
-for (const mode of ['reject v22', 'round-trip v39', 'source text changed', 'indexed dependency removed']) {
+for (const mode of ['reject v22', 'round-trip v41', 'source text changed', 'indexed dependency removed']) {
   scenario('recovery and cache', mode, async uri => {
     const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-alias-matrix-'));
     try {
@@ -269,7 +269,7 @@ for (const mode of ['reject v22', 'round-trip v39', 'source text changed', 'inde
       } else {
         const restored = await current.restore(uri, raw.text, true, true);
         assert.ok(restored);
-        assert.equal(current.savedVersion, 39);
+        assert.equal(current.savedVersion, 41);
         checkCall(restored.derived, 'x->cb', ['alternate'], true);
         assert.ok(restored.raw.programs?.length);
         assert.ok(restored.derived.issues.some(issue => issue.includes(aliasLimit)));

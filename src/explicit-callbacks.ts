@@ -1,5 +1,7 @@
 import { mayHaveCalls, persistentLocals, reviseAnalysis } from './worker-references';
 import { registrationField } from './registration-storage';
+import { literalRegistrations, registrationInference } from './flow-program-index';
+import { appendCallbackDiagnostic } from './callback-diagnostics';
 import { CallbackAnalysisOptions, FileAnalysis, FlowExpression as Expr, FlowStatement, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { RelationIndex } from './relations';
 
@@ -83,36 +85,28 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     }
     return conditions.get(start) ?? [];
   }
-  function register(value: Expr, ownerId: string, functionId: string | undefined, expression: string) {
-    check();
-    if (value.kind === 'choice') {
-      value.values.forEach(part => register(part, ownerId, functionId, expression)); return;
-    }
-    if (value.kind === 'initializer') {
-      for (const entry of value.entries) {
-        if (!entry.path.length || entry.path.some(part => typeof part !== 'string' || part === '*')) continue;
-        register(entry.value, ownerId, functionId, expression + '.' + entry.path.join('.'));
+  function register(value: Expr, ownerId: string, functionId: string | undefined, expression: string, array: boolean) {
+    literalRegistrations(value, expression, (name, span, path, uncertainty) => {
+      for (const registration of direct(name)) {
+        const key = locationKey(span.location);
+        const conditions = conditionsAt(key, name.location.start);
+        const refs = registrations.get(key) ?? new Map<string, ReferenceRecord>();
+        const id = `${key}@${span.location.start}:registration:${registration.targetId}`;
+        refs.set(id, { id, name: name.name, kind: 'reference', callKind: 'registered', targetId: registration.targetId,
+          ownerId, functionId, location: span.location, conditions,
+          inference: registrationInference(path, registration.evidence, uncertainty) });
+        registrations.set(key, refs);
       }
-      return;
-    }
-    for (const registration of direct(value)) {
-      const target = index.symbol(registration.targetId)!;
-      const file = index.files.get(locationKey(value.location))!;
-      const conditions = conditionsAt(fileKey(file), registration.evidence[0].location.start);
-      const refs = registrations.get(fileKey(file)) ?? new Map<string, ReferenceRecord>();
-      const id = `${fileKey(file)}@${value.location.start}:registration:${target.id}`;
-      refs.set(id, { id, name: target.name, kind: 'reference', callKind: 'registered', targetId: target.id,
-        ownerId, functionId, location: value.location, conditions,
-        inference: { expression, evidence: registration.evidence, incomplete: false,
-          reasons: ['Explicit function registration; not proof of invocation.'] } });
-      registrations.set(fileKey(file), refs);
-    }
+    }, check, array);
   }
   function collect(value: Expr, functionId: string) {
     check();
     if (value.kind === 'assign') {
-      if (value.operator === '=') register(value.right, functionId, functionId,
-        index.files.get(locationKey(value.left.location))!.text.slice(value.left.location.start, value.left.location.end));
+      if (value.operator === '=') {
+        const { location } = value.left, key = locationKey(location);
+        const array = value.right.kind === 'initializer' && index.symbol(`${key}#${location.start}`)?.type?.layers[0] === 'array';
+        register(value.right, functionId, functionId, index.files.get(key)!.text.slice(location.start, location.end), array);
+      }
       collect(value.left, functionId); collect(value.right, functionId);
     } else if (value.kind === 'call') { collect(value.callee, functionId); value.args.forEach(arg => collect(arg, functionId)); }
     else if (value.kind === 'initializer') value.entries.forEach(entry => collect(entry.value, functionId));
@@ -151,17 +145,18 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
       initializer(field, entry.value, bindings);
     }
   }
-  const persistentOwners = new Map<string, { functionId: string; name: string }>();
+  const persistentOwners = new Map<string, { functionId: string; name: string; array: boolean }>();
   for (const file of raw) for (const program of registrationField(file, 'registrationPrograms') ?? file.programs ?? []) for (const local of persistentLocals(program)) {
     check();
-    persistentOwners.set(local.id, { functionId: program.id, name: local.name });
+    persistentOwners.set(local.id, { functionId: program.id, name: local.name, array: local.type?.layers[0] === 'array' });
   }
   for (const file of raw) for (const init of registrationField(file, 'registrationInitializers') ?? file.initializers ?? []) {
     check();
     const symbol = index.symbol(init.id);
     const local = persistentOwners.get(init.id);
     if (symbol?.kind === 'variable' || local) {
-      register(init.value, local?.functionId ?? init.id, local?.functionId, symbol?.name ?? local!.name);
+      register(init.value, local?.functionId ?? init.id, local?.functionId, symbol?.name ?? local!.name,
+        local?.array ?? symbol?.type?.layers[0] === 'array');
       const object = { root: init.id, path: [], evidence: [], address: false };
       initializer(object, init.value, initial);
     }
@@ -340,15 +335,10 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
   if (stopped && !result.some(file => file.callbackDiagnostics?.some(detail => detail.kind === 'cancelled')) && result.length) {
     const target = result.find(file => fileKey(file) === (symbol && locationKey(symbol.location))) ?? result[0];
     const message = 'Callback registration analysis cancelled; targets may be incomplete. Resume local analysis to retry.';
-    let remaining = 63;
-    result = result.map(file => {
-      const callbackDiagnostics = file.callbackDiagnostics?.slice(0, remaining);
-      remaining -= callbackDiagnostics?.length ?? 0;
-      return file === target ? reviseAnalysis(file, { issues: [...file.issues, message], callbackDiagnostics: [...(callbackDiagnostics ?? []), {
-        kind: 'cancelled' as const, stage: 'registrations' as const, message, symbol: symbol?.name, location: symbol?.location,
-        elapsedMs: Math.max(0, Math.round(now() - started)), scopeElapsedMs: symbol ? Math.max(0, Math.round(now() - scopeStarted)) : 0,
-        evaluations: operations, scopeEvaluations: symbol ? operations - scopeOperations : 0
-      }] }) : callbackDiagnostics?.length === file.callbackDiagnostics?.length ? file : reviseAnalysis(file, { callbackDiagnostics });
+    result = appendCallbackDiagnostic(result, target, {
+      kind:'cancelled', stage:'registrations', message, symbol:symbol?.name, location:symbol?.location,
+      elapsedMs: Math.max(0, Math.round(now() - started)), scopeElapsedMs: symbol ? Math.max(0, Math.round(now() - scopeStarted)) : 0,
+      evaluations: operations, scopeEvaluations: symbol ? operations - scopeOperations : 0
     });
   }
   symbol = undefined; progress(true, stopped ? 'cancelled' : 'completed');

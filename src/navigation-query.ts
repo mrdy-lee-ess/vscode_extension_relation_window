@@ -5,9 +5,9 @@ import { investigate, type Investigation } from './code-investigation';
 import type { RelationIndex } from './relations';
 import type { NavigationViewVersion } from './search-store';
 
-export type NavigationQuery =
-  | { kind: 'evidence'; question: string; answers?: string[] }
-  | { kind: 'question'; question: string }
+export type NavigationQuery = { directOnly?: boolean } & (
+  | { kind: 'evidence'; question: string; answers?: string[]; candidateUris?: string[] }
+  | { kind: 'question'; question: string; symbolsOnly?: boolean }
   | { kind: 'investigate'; id: string }
   | { kind: 'selection'; uri: string; key: string; offset: number }
   | { kind: 'symbol'; id: string }
@@ -15,7 +15,7 @@ export type NavigationQuery =
   | { kind: 'graph'; root: { id: string; name: string; uri: string }; mode: RelationMode; depth: number;
       expanded: Record<string, number>; filter: AccessFilter; sort: CalleeSort; includeFunctionArguments: boolean; links?: GraphLinks }
   | { kind: 'functions'; text: string; limit: number }
-  | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] };
+  | { kind: 'symbols'; text: string; limit: number; excludeUris?: string[] });
 
 interface NavigationResults {
   evidence: EvidenceResult | undefined;
@@ -47,11 +47,11 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
   switch (query.kind) {
     // Never materialize a second row index on the extension host during fallback.
     case 'evidence': return undefined;
-    case 'question': return askCode(index, query.question);
-    case 'investigate': return investigate(index, query.id);
+    case 'question': return askCode(index, query.question, query.symbolsOnly || query.directOnly);
+    case 'investigate': return investigate(index, query.id, query.directOnly);
     case 'selection': {
-      const callback = index.callbackAt(query.key, query.offset);
-      const selection = index.selectionAt(query.key, query.offset);
+      const callback = query.directOnly ? undefined : index.callbackAt(query.key, query.offset);
+      const selection = index.selectionAt(query.key, query.offset, query.directOnly);
       return callback ? { callback, ...selection,
         callbackText: index.fileAt(query.uri, callback.location.context)?.text.slice(callback.location.start, callback.location.end) } : selection;
     }
@@ -60,7 +60,7 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
     case 'symbols': return index.findSymbols(query.text, query.limit, query.excludeUris);
     case 'salgu': {
       // Filter before graph limits and AI substitutions. Only return the locations the guide can show.
-      const groups = index.guideRelations(query.id, query.mode, query.filter, query.sort, query.links);
+      const groups = index.guideRelations(query.id, query.mode, query.filter, query.sort, query.links, query.directOnly);
       const items: NavigationResults['salgu']['items'] = [];
       const callSites = new Set<string>();
       for (const group of groups) for (const site of group.sites) {
@@ -86,7 +86,7 @@ export function runNavigation(index: RelationIndex, query: NavigationQuery): Nav
       }
       if (!symbol) return {};
       const expanded = symbol.id === root.id ? query.expanded : {};
-      return { symbol, graph: index.graph(symbol.id, query.mode, query.depth, expanded, query.filter, query.sort, query.includeFunctionArguments, query.links) };
+      return { symbol, graph: index.graph(symbol.id, query.mode, query.depth, expanded, query.filter, query.sort, query.includeFunctionArguments, query.links, query.directOnly) };
     }
   }
 }

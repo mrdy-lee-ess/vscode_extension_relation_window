@@ -81,7 +81,7 @@ export class MacroExpander {
   readonly issues = new Set<string>();
   private operations = 0;
   private scans = 0;
-  private spelling = 0;
+  private spelling?: '#' | '##';
   private templates?: WeakMap<MacroDefinition, { source: string; tokens: CToken[]; signature?: string }>;
   private template(macro: MacroDefinition) {
     this.templates ??= new WeakMap();
@@ -227,6 +227,12 @@ export class MacroExpander {
         const token = variant.tokens[variant.index];
         if (token.directive || !identifier.test(token.text) || token.hidden?.includes(token.text)) { variant.index++; continue; }
         let choices = this.lookup(token.text, token.location.start);
+        // Rescanning a pasted name (or a returned callee) must respect the
+        // branch that selected it, before equivalent bodies are collapsed.
+        if (this.factor && choices.length > 1 && variant.branches.length) {
+          choices = choices.filter(choice => combineBranches(variant.branches, choice.branches));
+          if (!choices.length) { branched = true; break; }
+        }
         if (choices.length > 1 && (this.factor || choices.some(c => c.branches[0]?.key.startsWith('joined:')))) {
           if (!choices.some(c => c.macro && (!c.macro.parameters || variant.tokens[variant.index + 1]?.text === '('))) { variant.index++; continue; }
           const distinct = new Map<string, MacroChoice>();
@@ -241,17 +247,21 @@ export class MacroExpander {
             }
             if (!distinct.has(key)) distinct.set(key, choice);
           }
-          // An absent definition keeps the original call and flow as an
-          // alternative. Do not duplicate the whole body at every optional use.
-          // Exact aggregate variants can reuse the same visible definition on later
-          // uses. A representative of several equivalent choices cannot constrain them.
-          const keepBranches = hasInitializer && distinct.size === choices.length && !distinct.has('');
-          // An initializer needs the original operand at this position only.
-          // Reusing the entire table would undo unrelated definite macros.
-          if (!this.initializer && distinct.size > 1 && distinct.has('')) { this.keepSource = true; distinct.delete(''); }
-          choices = [...distinct.values()];
-          if (!keepBranches) choices = choices.map(c => ({...c,branches:[]}));
-          if (choices.length === 1 && !choices[0].macro) { variant.index++; continue; }
+          // Preserve correlated ## operands and repeated calls of a returned
+          // name. Equivalent spellings can share the same replacement.
+          const invocation = macroArguments(variant.tokens, variant.index + 1);
+          const called = invocation && variant.tokens[invocation.end]?.text === '(';
+          if (distinct.size === 1 || this.spelling !== '##' && !called) {
+            // Exact aggregate variants can reuse the same definition on later
+            // uses. A representative of several choices cannot constrain them.
+            const keepBranches = hasInitializer && distinct.size === choices.length && !distinct.has('');
+            // An absent definition keeps the original flow as an alternative.
+            // An initializer needs the original operand at this position only.
+            if (!this.initializer && distinct.size > 1 && distinct.has('')) { this.keepSource = true; distinct.delete(''); }
+            choices = [...distinct.values()];
+            if (!keepBranches) choices = choices.map(c => ({...c,branches:[]}));
+            if (choices.length === 1 && !choices[0].macro) { variant.index++; continue; }
+          }
         }
         if (!choices.length) { variant.index++; continue; }
         const options: typeof pending = [];
@@ -321,7 +331,8 @@ export class MacroExpander {
               if (i + 1 < parts.length) joined.push(mark('if'), mark('('), mark('0'), mark(')'));
               joined.push(mark('{'), ...part, mark(';'), mark('}'));
             }
-          } else if (!initializer && !['.', '->'].includes(variant.tokens[variant.index - 1]?.text)) {
+          // A following call needs each generated callee name for rescan.
+          } else if (!initializer && variant.tokens[end]?.text !== '(' && !['.', '->'].includes(variant.tokens[variant.index - 1]?.text)) {
             joined.push(mark('('));
             for (const [i, part] of parts.entries()) {
               if (i) joined.push(mark(':'));
@@ -362,6 +373,51 @@ export class MacroExpander {
     return output;
   }
 
+  // Follow the actual argument through forwarding macros. A paste on a
+  // different formal must not multiply the variants of ordinary arguments.
+  private forwardedSpelling(body: CToken[], name: string, offset: number) {
+    let spelling = this.spelling;
+    const pending = [{ body, name }], seen = new Map<MacroDefinition, Set<string>>();
+    let work = 0;
+    for (const current of pending) {
+      const tokens = current.body;
+      // Bound speculative lookahead. Keep exact operands if the proof is
+      // too large and let the ordinary expansion limits govern the result.
+      if ((work += tokens.length) > 40_000 || this.shouldCancel?.()) return '##';
+      for (const [i, token] of tokens.entries()) {
+        if (token.text === current.name) {
+          if (tokens[i - 1]?.text === '##' || tokens[i + 1]?.text === '##') return '##';
+          if (tokens[i - 1]?.text === '#') spelling = '#';
+        }
+        if (tokens[i + 1]?.text !== '(' || !identifier.test(token.text)) continue;
+        let args: Arguments | undefined;
+        const aliases = new Set([token.text]);
+        for (const callee of aliases) for (const { macro } of this.lookup(callee, offset)) {
+          if (!macro) continue;
+          if (++work > 40_000 || this.shouldCancel?.()) return '##';
+          if (!macro.parameters) {
+            const alias = macro.body.trim();
+            if (identifier.test(alias)) aliases.add(alias);
+            continue;
+          }
+          // Nested calls have overlapping argument lists. Charge the entire
+          // scanned span even when the eventual expansion discards the input.
+          args ??= macroArguments(tokens, i + 1);
+          if (!args || (work += args.end - i) > 40_000) return '##';
+          for (const [n, arg] of args.values.entries()) {
+            const formal = macro.parameters[n] ?? macro.variadic;
+            if (!formal || !arg.some(part => part.text === current.name)) continue;
+            const visited = seen.get(macro) ?? new Set<string>();
+            if (visited.has(formal)) continue;
+            visited.add(formal); seen.set(macro, visited);
+            pending.push({ body: this.template(macro).tokens, name: formal });
+          }
+        }
+      }
+    }
+    return spelling;
+  }
+
   private substitute(macro: MacroDefinition, values: CToken[][], invocation: CToken, nesting: number, branches: MacroBranch[]): ExpansionVariant[] {
     const raw = new Map<string, CToken[]>();
     macro.parameters?.forEach((name, i) => raw.set(name, values[i] ?? []));
@@ -390,14 +446,13 @@ export class MacroExpander {
     for (const [name, tokens] of raw) {
       const used = body.some((token, i) => token.text === name && body[i - 1]?.text !== '#' && body[i - 1]?.text !== '##' && body[i + 1]?.text !== '##');
       const next: typeof variants = [];
-      const spelling = this.factor && used && body.some((part, i) => body[i+1]?.text === '(' && identifier.test(part.text) &&
-        this.lookup(part.text, invocation.location.start).some(c => c.macro?.body.includes('#')));
-      if (spelling) this.spelling++;
+      const previous = this.spelling;
+      if (this.factor && used && previous !== '##') this.spelling = this.forwardedSpelling(body, name, invocation.location.start);
       for (const variant of variants) for (const choice of used ? this.expand(tokens, nesting + 1, variant.branches) : [{ tokens, conditions: [], changed: false, branches: variant.branches }]) {
         if (next.length >= this.alternativeLimit) { this.issues.add(`Macro argument alternative limit: ${this.alternativeLimit} candidates`); break; }
         next.push({ args: new Map(variant.args).set(name, choice.tokens), conditions: [...variant.conditions, ...choice.conditions], branches: choice.branches });
       }
-      if (spelling) this.spelling--;
+      this.spelling = previous;
       variants = next;
     }
     return variants.map(variant => {

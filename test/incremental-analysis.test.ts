@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
 import { IncrementalAnalysis } from '../src/incremental-analysis';
+import { analysisNotices } from '../src/analysis-notices';
 import { FileAnalysis } from '../src/model';
 
 let parser: Awaited<ReturnType<typeof createAnalyzer>>;
@@ -14,6 +15,18 @@ function harness() {
     batches.push(dirty.map(file => file.uri));
     return parser.derive(dirty, undefined, undefined, callbacks);
   }, callbacks);
+  return { cache, batches, derive };
+}
+
+function preparedHarness() {
+  const cache = new IncrementalAnalysis(), batches: string[][] = [];
+  const derive = (files: FileAnalysis[]) => {
+    const expanded = parser.expand(files), byKey = new Map(expanded.map(file => [file.uri, file]));
+    return cache.derive(files, dirty => {
+      batches.push(dirty.map(file => file.uri));
+      return parser.derive(dirty, undefined, undefined, true, {}, dirty.map(file => byKey.get(file.uri)!));
+    }, true, expanded);
+  };
   return { cache, batches, derive };
 }
 
@@ -44,6 +57,27 @@ test('unrelated edits reuse derived objects and batch all dirty components under
   assert.deepEqual(batches[1], [a.uri]);
   assert.equal(next[1], first[1]);
   assert.equal(next[0].text, changed.text);
+});
+
+test('an incremental merge reserves the new cancellation and caps reused callback samples across components', () => {
+  const cache = new IncrementalAnalysis();
+  const a = source('a.c', 'int alpha;'), b = source('b.c', 'int beta;');
+  const message = 'Callback mutation limit: 1 slots per function';
+  const detail = {kind:'mutation' as const, stage:'propagation' as const, message, location:a.symbols[0].location,
+    elapsedMs:1, scopeElapsedMs:1, evaluations:1, scopeEvaluations:1};
+  const old = {...a, issues:[message], callbackDiagnostics:Array(64).fill(detail)};
+  cache.seed([a,b], [old,b], true);
+  const edited = source('b.c', 'int beta=1;');
+  const stopped = {...detail, kind:'cancelled' as const, message:'Callback analysis cancelled', location:edited.symbols[0].location};
+  const merged = cache.derive([a,edited], dirty => {
+    assert.deepEqual(dirty.map(file => file.uri), [b.uri]);
+    return [{...edited, issues:[stopped.message], callbackDiagnostics:[stopped]}];
+  });
+  assert.equal(merged.flatMap(file => file.callbackDiagnostics ?? []).length, 64);
+  assert.equal(merged[1].callbackDiagnostics?.[0].kind, 'cancelled');
+  assert.equal(old.callbackDiagnostics.length, 64);
+  const summary = analysisNotices(merged, uri => uri);
+  assert.equal(summary.limits.find(group => group.cause === 'Callback propagation')?.samplesOmitted, true);
 });
 
 test('header edits invalidate quoted and system include consumers', () => {
@@ -166,15 +200,11 @@ test('an unrelated edit retains a limited component until that component changes
 });
 
 test('prepared macro dependencies follow target changes, additions and deletions without touching unrelated outputs', () => {
-  const cache = new IncrementalAnalysis(), batches: string[][] = [];
+  const { derive, batches } = preparedHarness();
   const header = source('select.h', '#define PICK(name) name##1\n');
   const consumer = source('consumer.c', '#include "select.h"\ntypedef void(*CB)(void);void run(void){CB cb=PICK(target);cb();}');
   const first = source('first.c', 'void target1(void){}'), second = source('second.c', 'void target2(void){}');
   const other = source('other.c', 'void unrelated(void){}');
-  const derive = (files: FileAnalysis[]) => {
-    const expanded = parser.expand(files), byKey = new Map(expanded.map(file => [file.uri, file]));
-    return cache.derive(files, dirty => { batches.push(dirty.map(file => file.uri)); return parser.derive(dirty, undefined, undefined, true, {}, dirty.map(file => byKey.get(file.uri)!)); }, true, expanded);
-  };
   const original = derive([header, consumer, first, second, other]);
   const changedFirst = source('first.c', 'void target1(void){int edited=1;}');
   let files = [header, consumer, changedFirst, second, other], next = derive(files);
@@ -188,6 +218,60 @@ test('prepared macro dependencies follow target changes, additions and deletions
     assert.equal(batches.at(-1)!.includes(other.uri), false);
     assert.deepEqual(next, parser.derive(files));
   }
+});
+
+test('a prepared complete edit reuses generated references without rescanning macro bodies', () => {
+  const header = source('select.h', '#define PICK(name) name##1\n');
+  const consumer = source('consumer.c', '#include "select.h"\nvoid run(void){PICK(target)();}');
+  const target = source('target.c', 'void target1(void){}');
+  const edit = source('target.c', 'void target1(void){int n;}');
+  const before = [header, consumer, target], after = [header, consumer, edit];
+  const expanded = parser.expand(before), next = parser.expand(after);
+  const event = header.preprocessor![0];
+  assert.equal(event.kind, 'define');
+  const body = event.macro.body;
+  let reads = 0;
+  Object.defineProperty(event.macro, 'body', { get() { reads++; return body; } });
+  const cache = new IncrementalAnalysis();
+  cache.derive(before, files => files, true, expanded);
+  cache.derive(after, files => files, true, next);
+  assert.equal(reads, 0);
+});
+
+test('an unrelated macro limit does not join prepared token-paste consumers to every edit', () => {
+  const header = source('select.h', '#define PICK(name) name##1\n');
+  const consumer = source('consumer.c', '#include "select.h"\nvoid run(void){void (*cb)(void)=PICK(target);cb();}');
+  const target = source('target.c', 'void target1(void){}');
+  const limited = source('limited.c', 'void limited(void){other();}');
+  limited.issues.push('Macro include/event limit reached');
+  const unrelated = source('unrelated.c', 'int value(void){return 1;}');
+  const { derive, batches } = preparedHarness();
+  const original = derive([header, consumer, target, limited, unrelated]);
+  const edit = source('unrelated.c', 'int value(void){return 2;}');
+  const next = [header, consumer, target, limited, edit], result = derive(next);
+  assert.deepEqual(batches.at(-1), [edit.uri]);
+  assert.equal(result[1], original[1]);
+  assert.equal(result[3], original[3]);
+  assert.deepEqual(result, parser.derive(next));
+  const removed = [header, consumer, limited, edit];
+  assert.deepEqual(derive(removed), parser.derive(removed));
+  assert.ok(batches.at(-1)!.includes(consumer.uri));
+});
+
+test('an opaque consumer can reach a paste through a wrapper in another header', () => {
+  const paste = source('paste.h', '#define JOIN(a,b) a##b\n');
+  const wrapper = source('wrapper.h', '#include "paste.h"\n#define PICK(a) JOIN(a,1)\n');
+  const consumer = source('consumer.c', '#include "wrapper.h"\nvoid run(void){void (*cb)(void)=PICK(target);cb();}');
+  consumer.issues.push('Macro include/event limit reached');
+  const target = source('target.c', 'void target1(void){}');
+  const cache = new IncrementalAnalysis(), batches: string[][] = [];
+  const run = (files: FileAnalysis[]) => cache.derive(files, dirty => {
+    batches.push(dirty.map(file => file.uri));
+    return dirty;
+  }, true, files.slice());
+  run([paste, wrapper, consumer]);
+  run([paste, wrapper, consumer, target]);
+  assert.ok(batches.at(-1)!.includes(consumer.uri));
 });
 
 test('basic relation groups do not follow function names that occur only in a shared macro definition', () => {
@@ -225,6 +309,28 @@ test('validated restored results seed reuse on the first subsequent file edit', 
   const result = derive([source('a.c', 'int alpha=1;'), b]);
   assert.deepEqual(batches, [[a.uri]]);
   assert.equal(result[1], restored[1]);
+});
+
+for (const [kind, definition] of [
+  ['token-pasted', '#define INIT() sl##ot=ri##ght'],
+  ['ordinary', '#define INIT() slot=right'],
+  ['forwarded', '#define SET(fn) slot=fn\n#define INIT() SET(right)'],
+] as const) test(`a restored snapshot without flow cannot hide a removed ${kind} write`, () => {
+  const api = source('shared.h', 'extern void (*slot)(void);');
+  const helpers = source('paste.h', '#include "shared.h"\n' + definition);
+  const writer = source('writer.c', '#include "paste.h"\nvoid setup(void){INIT();}');
+  const target = source('target.c', 'void right(void){}');
+  const caller = source('caller.c', '#include "shared.h"\nvoid run(void){right();slot();}');
+  const files = [api, helpers, writer, target, caller];
+  const restored = parser.derive(files).map(file => ({ ...file, programs: undefined, initializers: undefined,
+    argumentPrograms: undefined, registrationPrograms: undefined, registrationInitializers: undefined }));
+  assert.ok(restored[4].references.some(ref => ref.callKind === 'inferred' && ref.name === 'right'));
+  const { cache, derive } = preparedHarness();
+  cache.seed(files, restored);
+  const edit = source('writer.c', writer.text.replace('INIT();', ''));
+  const after = [api, helpers, edit, target, caller];
+  const next = derive(after);
+  assert.deepEqual(next[4].references, parser.derive(after)[4].references);
 });
 
 test('removed components are not retained as reusable old generations', () => {

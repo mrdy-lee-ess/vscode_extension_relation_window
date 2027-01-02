@@ -963,6 +963,87 @@ test('repeated unguarded conditional tables preserve ordered writes, token pasti
   assert.deepEqual(calls(index).map(g => g.name).sort(), ['a1', 'b2']);
 });
 
+test('reopened guarded tables keep branch pairs and the unguarded postlude without replaying unrelated definitions', () => {
+  const filler = Array.from({ length: 160 }, (_, i) => `#if FLAG_${i}\n#define D_${i} 1\n#endif\n`).join('');
+  const table = '#ifndef TABLE_H\n#define TABLE_H\n#include <external.h>\n' + filler +
+    '#if MODE\n#define A left\n#define B 1\n#else\n#define A right\n#define B 2\n#endif\n#endif\n#undef TAIL\n#define TAIL() tail()\n';
+  const source = '#define CAT_(a,b) a##b\n#define CAT(a,b) CAT_(a,b)\n' +
+    '#undef TABLE_H\n#include "table.h"\n'.repeat(260) +
+    '#undef TAIL\n#define TAIL() stale()\n#include "table.h"\nvoid run(void){CAT(A,B)();TAIL();}';
+  const index = project({'main.c': source, 'table.h': table});
+  assert.deepEqual(index.files.get('file:///demo/main.c')!.issues.filter(issue => /Macro .*limit/.test(issue)), []);
+  assert.deepEqual(calls(index).map(group => group.name).sort(), ['left1', 'right2', 'tail']);
+});
+
+for (const call of ['CAT', 'FORWARD', 'ALIASED']) test(`a pasted call keeps its selected branch during rescan via ${call}`, () => {
+  const definitions = '#if FEATURE\n#define A left\n#define B 1\n#define left1() yes()\n#define right2() impossible1()\n' +
+    '#else\n#define A right\n#define B 2\n#define left1() impossible2()\n#define right2() no()\n#endif\n';
+  const filler = Array.from({ length: 40 }, (_, i) => `#define D_${i} 0\n`).join('');
+  const source = '#include "options.h"\n' + filler +
+    '#define CAT_(a,b) a##b\n#define CAT(a,b) CAT_(a,b)\n#define FORWARD(a,b) CAT(a,b)\n' +
+    '#define ALIAS CAT_\n#define ALIASED(a,b) ALIAS(a,b)\n' +
+    `void run(void){${call}(A,B)();}`;
+  const index = project({'main.c': source, 'options.h': definitions});
+  const main = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(main.issues, []);
+  assert.deepEqual(calls(index).map(group => group.name).sort(), ['no', 'yes']);
+});
+
+test('forwarded arguments stop at cyclic object aliases', () => {
+  const filler = Array.from({ length: 40 }, (_, i) => `#define D_${i} 0\n`).join('');
+  const source = '#include "options.h"\n' + filler +
+    '#define FIRST SECOND\n#define SECOND FIRST\n#define RUN(x) FIRST(x)\nvoid run(void){RUN(A);done();}';
+  const index = project({'main.c': source, 'options.h': '#define A 1\n'});
+  assert.deepEqual(index.files.get('file:///demo/main.c')!.issues, []);
+  assert.ok(calls(index).some(group => group.name === 'done'));
+});
+
+test('repeated calls of the selected macro result reuse one branch decision', () => {
+  const header = '#if TEST\n#define PICK() one\n#else\n#define PICK() two\n#endif\nvoid one(void){}void two(void){}';
+  const filler = Array.from({ length: 40 }, (_, i) => `#define D_${i} 0\n`).join('');
+  const source = '#include "options.h"\n' + filler + 'void run(void){' + 'PICK()();'.repeat(33) + '}';
+  const index = project({'main.c': source, 'options.h': header});
+  assert.deepEqual(index.files.get('file:///demo/main.c')!.issues, []);
+  assert.deepEqual(calls(index).map(group => [group.name, group.sites.length]).sort(), [['one', 33], ['two', 33]]);
+});
+
+test('identical branches in forwarded token-paste arguments do not consume independent alternatives', () => {
+  const definitions = Array.from({ length: 6 }, (_, i) =>
+    `#if TEST_${i}\n#define B_${i} 1\n#else\n#define B_${i} 1\n#endif\n`).join('');
+  const filler = Array.from({ length: 40 }, (_, i) => `#define D_${i} 0\n`).join('');
+  const source = '#include "options.h"\n' + filler +
+    '#define CAT_(a,b,c,d,e,f) target_##a##b##c##d##e##f\n#define CAT(a,b,c,d,e,f) CAT_(a,b,c,d,e,f)\n' +
+    'void run(void){CAT(B_0,B_1,B_2,B_3,B_4,B_5)();}';
+  const index = project({'main.c': source, 'options.h': definitions});
+  const main = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(main.issues.filter(issue => /Macro .*limit/.test(issue)), []);
+  assert.deepEqual(main.references.filter(ref => ref.kind === 'call').map(ref => ref.name), ['target_111111']);
+});
+
+test('stringifying an assertion does not require a separate candidate for each optional constant', () => {
+  const definitions = Array.from({ length: 6 }, (_, i) => `#if TEST_${i}\n#define B_${i} 1\n#endif\n`).join('');
+  const filler = Array.from({ length: 40 }, (_, i) => `#define D_${i} 0\n`).join('');
+  const source = '#include "options.h"\n' + filler +
+    '#define STR(x) #x\n#define CHECK(x) do {if (!(x)) log_error(STR(x));} while(0)\n' +
+    'void run(void){CHECK(B_0+B_1+B_2+B_3+B_4+B_5);}';
+  const index = project({'main.c': source, 'options.h': definitions});
+  const main = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(main.issues.filter(issue => /Macro .*limit/.test(issue)), []);
+  assert.ok(main.references.some(ref => ref.kind === 'call' && ref.name === 'log_error'));
+});
+
+test('a pasted callee name does not force alternatives for its ordinary argument', () => {
+  const definitions = Array.from({ length: 6 }, (_, i) => `#if TEST_${i}\n#define B_${i} 1\n#endif\n`).join('');
+  const filler = Array.from({ length: 40 }, (_, i) => `#define D_${i} 0\n`).join('');
+  const source = '#include "options.h"\n' + filler +
+    '#define INVOKE(name,param) Call_##name(param)\n#define RUN(x) INVOKE(handler,x)\n' +
+    'void run(void){RUN(B_0+B_1+B_2+B_3+B_4+B_5);}';
+  const index = project({'main.c': source, 'options.h': definitions});
+  const main = index.files.get('file:///demo/main.c')!;
+  assert.deepEqual(main.issues, []);
+  assert.ok(main.references.some(ref => ref.kind === 'call' && ref.name === 'Call_handler'));
+});
+
 test('a conditional table tail cannot re-enable an arm excluded before the last include', () => {
   const table = '#if FEATURE\n#include <external.h>\n#else\n#define PICK() impossible()\n#endif\n' +
     Array.from({length: 1024}, (_, n) => `#define KEY_${n} 1\n`).join('');

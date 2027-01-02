@@ -239,9 +239,9 @@ async function linkSources(map: LinkMap, uris: string[], current: () => boolean,
   return linked;
 }
 
-const storageKey = 'linkMap-v1';
-export function registerLinkMaps(context: vscode.ExtensionContext, workspace: WorkspaceIndex) {
-  let mode = context.workspaceState.get<string>(storageKey) ?? 'auto';
+export const linkMapStorageKey = 'linkMap-v1';
+export function registerLinkMaps(context: vscode.ExtensionContext, workspace: WorkspaceIndex, onSelect?:()=>Promise<void>) {
+  let mode = context.workspaceState.get<string>(linkMapStorageKey) ?? 'auto';
   let status: LinkMapStatus = { mode, files: [], scanning: true }, active: LinkMap | undefined;
   let revision = 0, observedGeneration = workspace.generation, disposed = false, timer: ReturnType<typeof setTimeout> | undefined;
   const dirtySources = new Set<string>();
@@ -316,7 +316,8 @@ export function registerLinkMaps(context: vscode.ExtensionContext, workspace: Wo
     } else if (value !== 'auto' && value !== 'off' && !status.files.some(f => f.valid && f.uri === value)) return;
     if (disposed) return;
     mode = value;
-    await Promise.all([context.workspaceState.update(storageKey, mode), scan()]);
+    const saved=context.workspaceState.update(linkMapStorageKey,mode);
+    await Promise.all([scan(),saved.then(()=>!disposed && mode===value ? onSelect?.() : undefined)]);
   }
   // A superseded scan may still be waiting for its current batch. Queue the
   // next scan behind it so generations and MAP selections share the I/O bound.

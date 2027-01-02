@@ -39,6 +39,7 @@ function fixture() {
       workerError: 'ERR_WORKER_OUT_OF_MEMORY PRIVATE', index: { rebuilds: [{ number: 1, at: 1, reason: 'startup', outcome: 'completed', settings: ['include', 'PRIVATE_PATTERN'], rawError: 'PRIVATE',
       files: { searchResults: 1800, selected: 1800, discoveryComplete: true, indexed: 297, failed: 1503, missing: 0, paths: ['PRIVATE'] }
     }], fileLimitReached: true, metadataLimitBytes: 33554432,
+      callbackAnalysis: { callbackFiles:70, samplesOmitted:true, fallback:{sites:4,withTargets:2,added:5,PRIVATE:1}, filesByCause:{'Pointer aliases':70, PRIVATE:1} },
       cache: { state: 'blocked', reason: 'source-metadata-limit', version: 38, savedVersion: 34, saved: 0, path: 'PRIVATE' },
       lastSourceEvent: { at: 1, kind: 'editor-close', uri: 'PRIVATE' } } }, status: 'Analysis stopped',
     index: { files: new Map() }, failures: new Map(), request() { throw Error('Unexpected Worker request'); }
@@ -123,6 +124,10 @@ test('report includes saved history and host evidence without asking the Worker'
   assert.equal(f.records[0].index.lastRebuild.files.selected, 1800);
   assert.equal(f.records[0].index.lastRebuild.files.indexed, 297);
   assert.equal(f.records[0].index.fileLimitReached, true);
+  assert.equal(f.records[0].index.callbackLimitedFiles, 70);
+  assert.equal(f.records[0].index.callbackSamplesOmitted, true);
+  assert.deepEqual(f.records[0].index.callbackFallback, {sites:4,withTargets:2,added:5,unmatched:null});
+  assert.equal(f.records[0].index.filesByCause['Pointer aliases'], 70);
   assert.equal(f.records[0].index.cache.reason, 'source-metadata-limit');
   assert.equal(f.records[0].index.cache.savedVersion, 34);
   assert.doesNotMatch(JSON.stringify(f.records), /PRIVATE/);

@@ -49,14 +49,17 @@ function matches(name:string, terms:string[]) {
     (Object.hasOwn(synonyms,term) && synonyms[term].some(s=>parts.includes(s))));
 }
 
-export function askCode(index:RelationIndex, question:string):QuestionResult {
+export function askCode(index:RelationIndex, question:string, symbolsOnly=false):QuestionResult {
   const text=question.trim(), terms=text.length<=512 ? extract(text) : [];
   const result:QuestionResult={terms,links:[],hits:[],truncated:false};
   if (!terms.length && /^[A-Za-z_]\w{0,127}$/.test(text)) terms.push(text.toLowerCase());
   if (!terms.length) return result;
   const candidates=new Map<string,SymbolRecord>();
-  for (const token of new Set([...(text.match(/^[A-Za-z_]\w*$/) ?? []),...terms.flatMap(t=>[t,...Object.hasOwn(synonyms,t)?synonyms[t]:[]])])) {
-    const values=index.findSymbols(token,161);
+  // A common prefix can fill the entire per-word budget before the first
+  // compound identifier. Search snake_case and camelCase spellings separately.
+  const combined=terms.length>1 ? [terms.join('_'),terms.join('')] : [];
+  for (const token of new Set([...(text.match(/^[A-Za-z_]\w*$/) ?? []),...combined,...terms.flatMap(t=>[t,...Object.hasOwn(synonyms,t)?synonyms[t]:[]])])) {
+    const values=index.findSymbols(token,161,undefined,true);
     if (values.length>160) result.truncated=true;
     for (const symbol of values.slice(0,160)) candidates.set(symbol.id,symbol);
   }
@@ -70,13 +73,14 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
   const ranked=[...candidates.values()].flatMap(symbol=>{
     const direct=matches(symbol.name,terms), exact=symbol.name.toLowerCase()===text.toLowerCase();
     if (!exact && !direct.length) return [];
-    return [{symbol,direct,body:new Set<string>(),score:(exact?500:0)+direct.length*16+(symbol.definition?4:-20)+(symbol.storage==='local'?-3:0)}];
+    const phrase=terms.length>1 && (' '+words(symbol.name).join(' ')+' ').includes(' '+terms.join(' ')+' ');
+    return [{symbol,direct,body:new Set<string>(),score:(exact?500:0)+(phrase?6:0)+(phrase && symbol.kind==='function'?2:0)+direct.length*16+(symbol.definition?4:-20)+(symbol.storage==='local'?-3:0)}];
   });
   ranked.sort((a,b)=>b.score-a.score);
   // A dispatcher may have no descriptive name. Check only direct callers
   // of the best matching definitions, and require several terms in their body.
   const callers=new Map<string,SymbolRecord>(), named=new Set(ranked.map(row=>row.symbol.id));
-  if (terms.length>1 && ranked[0]?.score<500) {
+  if (!symbolsOnly && terms.length>1 && ranked[0]?.score<500) {
     for (const {symbol} of ranked.filter(r=>r.symbol.definition && r.symbol.kind==='function').slice(0,12)) {
       for (const {symbol:caller} of index.relations(symbol.id,'callers','all','source',true,true)) {
         if (!caller || caller.kind!=='function' || named.has(caller.id)) continue;
@@ -88,7 +92,7 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
   }
   // An SDK function or a macro may only appear at a call site. If name
   // search finds nothing, inspect a bounded sample of local functions.
-  if (!ranked.length) {
+  if (!symbolsOnly && !ranked.length) {
     const functions=index.findFunctions('',161);
     if (functions.length>160) result.truncated=true;
     for (const fn of functions.slice(0,160)) callers.set(fn.id,fn);
@@ -98,7 +102,7 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
   // Read a bounded number of indexed function bodies in the navigation worker.
   // cIdentifierNames skips comments and literal strings.
   let checked=0;
-  for (const row of [...parents,...ranked]) {
+  for (const row of symbolsOnly ? [] : [...parents,...ranked]) {
     const {symbol:s,direct,body}=row;
     if (s.kind!=='function' || !s.definition || direct.length===terms.length) continue;
     if (++checked>160) { result.truncated=true; break; }
@@ -119,7 +123,7 @@ export function askCode(index:RelationIndex, question:string):QuestionResult {
     a.symbol.location.uri.localeCompare(b.symbol.location.uri) || a.symbol.location.start-b.symbol.location.start);
   // Look for shared variables between matching functions. The same field
   // can refer to different instances, so these remain candidates.
-  if (terms.length>1 && ranked[0]?.score<500) {
+  if (!symbolsOnly && terms.length>1 && ranked[0]?.score<500) {
     const readers=new Map(ranked.filter(r=>r.symbol.kind==='function' && r.symbol.definition).map(r=>[r.symbol.id,r]));
     const promoted=new Set<string>(), visited=new Set<string>();
     outer: for (const {symbol:s,direct,body} of [...readers.values()].slice(0,12)) {

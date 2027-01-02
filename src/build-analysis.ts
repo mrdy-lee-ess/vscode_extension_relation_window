@@ -1,16 +1,24 @@
 import { createHash } from 'node:crypto';
 import type { createAnalyzer } from './analyzer';
-import { AnalysisWorkBudget } from './analysis-budget';
+import { AnalysisWorkBudget, defaultWorkLimits } from './analysis-budget';
 import { BuildProfile, BuildFileSystem, fingerprintBuildInput, canonicalBuildUri, canUseCompileOptions } from './build-context';
 import { FileAnalysis, fileKey } from './model';
 import { preparePreprocessorContext, type PreparedOccurrence } from './preprocessor-context';
 import { cIdentifierNames } from './c-tokens';
 import { AnalysisCache } from './analysis-cache';
 import { largeSourceReservation } from './source-encoding';
-import type { WorkerReferences } from './worker-references';
+import { reviseAnalysis, type WorkerReferences } from './worker-references';
 import { packRegistrations } from './registration-storage';
 
 interface PreparedUnit { unit: string; source: FileAnalysis; dependencies: Map<string, FileAnalysis | undefined>; files: FileAnalysis[] }
+
+// A later include can change unit-wide warnings without changing the context
+// of an earlier header. Its derived facts also depend on those warnings.
+function sameBuildNotices(issues: string[], notices: string[]) {
+  const previous = issues.filter(issue =>
+    /^(?:Build preprocessing:|Build options are incomplete|Macro analysis: Conditional include alternative limit)/.test(issue));
+  return previous.length === notices.length && previous.every((issue, i) => issue === notices[i]);
+}
 
 // The parent has already received every write. This occurrence only needs
 // definitions reachable from its own tokens, in their original order. Retain
@@ -69,7 +77,7 @@ export function contextualizeFacts(file: FileAnalysis, context: NonNullable<File
 export class BuildAnalysis {
   constructor(private store?: WorkerReferences) {}
   private cache = new Map<string, PreparedUnit>();
-  private configuration?: string;
+  private preparationScope?: string;
   private disk?: AnalysisCache;
   private restored = new Map<string, { raw: FileAnalysis; derived: FileAnalysis }>();
   async setCache(directory: string, key: string) {
@@ -123,38 +131,63 @@ export class BuildAnalysis {
       const file=sources.get(canonicalBuildUri(uri));
       return file && createHash('sha256').update(file.text).digest('hex')===hash;
     });
-    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey, verified]);
-    if (this.configuration !== configurationFingerprint) {
+    // Preserve the worker's published identity for its normal progressive budget.
+    // Other budgets must not restore its derived records, even with identical syntax.
+    const limits = budget.maximum;
+    const customBudget = profile.observed && (!budget.progressive ||
+      limits.functionWork !== defaultWorkLimits.functionWork || limits.projectWork !== defaultWorkLimits.projectWork);
+    const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey, verified,
+      ...(customBudget ? [limits, budget.progressive] : [])]);
+    // Bound repeated SDK header expansions in passive automatic builds only.
+    const headerCharacters = profile.observed ? Math.min(65536, Math.floor(2_000_000 / profile.units.length)) : undefined;
+    // An observed profile also fingerprints unrelated commands and input hashes.
+    // Keep its full identity on published facts, but invalidate preparation by unit.
+    const preparationScope = profile.observed
+      ? fingerprintBuildInput([profile.id, profile.observedTarget, scopeKey, verified, headerCharacters, limits, budget.progressive])
+      : configurationFingerprint;
+    if (this.preparationScope !== preparationScope) {
       this.clear();
-      this.configuration = configurationFingerprint;
+      this.preparationScope = preparationScope;
     }
-    const getSource=(uri:string)=>sources.get(canonicalBuildUri(uri));
-    const unavailable=new Set(profile.unresolvedArtifacts?.map(uri=>canonicalBuildUri(uri)));
-    const fs: BuildFileSystem = { readText: async uri => unavailable.has(canonicalBuildUri(uri))?undefined:getSource(uri)?.text, list: async () => [] };
+    const getSource = (uri: string) => sources.get(canonicalBuildUri(uri));
+    const unavailable = new Set(profile.unresolvedArtifacts?.map(uri => canonicalBuildUri(uri)));
+    const availableHeader = (uri: string) => {
+      const key = canonicalBuildUri(uri);
+      return unavailable.has(key) ? undefined : sources.get(key);
+    };
+    // Manual profiles already bind artifact availability in the profile fingerprint.
+    const getDependency = profile.observed ? availableHeader : getSource;
+    const fs: BuildFileSystem = { readText: async uri => availableHeader(uri)?.text, list: async () => [] };
     for (const unit of profile.units) {
       if(unit.membership!=='included')continue;
       if (shouldCancel?.()) break;
       checkMemory();
       const source = getSource(unit.sourceUri); if (!source) continue;
-      const signature = fingerprintBuildInput([unit.fingerprint, profile.fingerprint, scopeKey]);
-      const previous = this.cache.get(unit.id);
-      if (previous?.unit === signature && previous.source === source && [...previous.dependencies].every(([uri, file]) => getSource(uri) === file)) {
-        result.push(...previous.files); next.set(unit.id, previous); continue;
-      }
       const useOptions = canUseCompileOptions(unit);
+      const macroConditions = verified && useOptions ? unit.macroConditions : undefined;
+      const emitted = verified && useOptions ? unit.emitted : undefined;
+      const signature = profile.observed
+        ? fingerprintBuildInput([unit.fingerprint, unit.status, useOptions, macroConditions, emitted])
+        : unit.fingerprint;
+      const previous = this.cache.get(unit.id);
+      if (previous?.unit === signature && previous.source === source && [...previous.dependencies].every(([uri, file]) => getDependency(uri) === file)) {
+        // Do not mutate a published generation or materialize paged syntax tables.
+        const current = previous.files[0]?.context?.configurationFingerprint === configurationFingerprint ? previous :
+          { ...previous, files: previous.files.map(file => {
+            this.restored.delete(fileKey(file));
+            return reviseAnalysis(file, { context: { ...file.context!, configurationFingerprint } });
+          }) };
+        result.push(...current.files); next.set(unit.id, current); continue;
+      }
       const effective = useOptions ? unit : { ...unit, macroActions: [], includeSearch: [], forcedInputs: [] };
       const prepared = await preparePreprocessorContext(effective, fs, source.text, {
-        // Bound repeated SDK header expansions in a passive, automatic build.
-        // Manual configurations retain their original analysis limits.
-        headerCharacters: profile.observed ? Math.min(65536,Math.floor(2_000_000/profile.units.length)) : undefined,
-        macroConditions: verified && useOptions ? unit.macroConditions : undefined,
-        emitted: verified && useOptions ? unit.emitted : undefined,
+        headerCharacters, macroConditions, emitted,
         workBudget: budget, shouldCancel, eligibleHeader, checkMemory, onOccurrence: retainOccurrence
       });
       if(!prepared.occurrences.length && !shouldCancel?.())throw new Error(prepared.issues.map(issue=>issue.message).join('; ') || 'No build preprocessing facts available');
       const output: FileAnalysis[] = [];
-      const notices = prepared.issues.map(issue => issue.code === 'include-alternatives'
-        ? `Macro analysis: ${issue.message}` : `Build preprocessing: ${issue.message}`);
+      const notices = [...new Set(prepared.issues.map(issue => issue.code === 'include-alternatives'
+        ? `Macro analysis: ${issue.message}` : `Build preprocessing: ${issue.message}`))];
       if (unit.status !== 'resolved') notices.push(useOptions
         ? 'Build options are incomplete. Using explicit options with unverified GCC driver specs and system headers.'
         : 'Build options are incomplete; relationships may be incomplete.');
@@ -167,7 +200,8 @@ export class BuildAnalysis {
         const context = { profileId: profile.id, unitId: unit.id, key: occurrence.key, configurationFingerprint, prepared: occurrence };
         const restored = await this.disk?.restore(context.key, original.text, true, original.expandMacros !== false,
           original.analysisPolicy?.propagateCallbacks !== false, context);
-        const compatible = restored?.raw.context && (restored.raw.context === context || fingerprintBuildInput(restored.raw.context) === fingerprintBuildInput(context)) &&
+        const compatible = restored?.raw.context && sameBuildNotices(restored.raw.issues, notices) &&
+          (restored.raw.context === context || fingerprintBuildInput(restored.raw.context) === fingerprintBuildInput(context)) &&
           fingerprintBuildInput(restored.raw.analysisPolicy ?? null) === fingerprintBuildInput(original.analysisPolicy ?? null);
         const reusable = /\.h$/i.test(original.uri);
         const key = reusable && (!occurrence.inactive.length && occurrence.maskedText === occurrence.text
@@ -199,7 +233,7 @@ export class BuildAnalysis {
         }
         output.push(retained);
       }
-      const entry = { unit: signature, source, dependencies: new Map(prepared.dependencies.map(d => [d.uri, getSource(d.uri)])), files: output };
+      const entry = { unit: signature, source, dependencies: new Map(prepared.dependencies.map(d => [d.uri, getDependency(d.uri)])), files: output };
       // The automatic cap is fixed for this profile. Even the first over-budget
       // header is a tracked dependency. Transient work limits still require a retry.
       const transient = prepared.issues.some(i => i.code !== 'automatic-header-limit' && /limit|cancelled/.test(i.code));

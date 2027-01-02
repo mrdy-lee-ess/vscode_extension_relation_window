@@ -1,5 +1,5 @@
 import type { CacheIncompatibility } from './analysis-cache';
-import type { CallbackProgress } from './model';
+import type { CallbackProgress, CallbackFallback } from './model';
 
 export const analysisPhases = ['sources', 'build', 'macros', 'callbacks', 'transfer'] as const;
 export type AnalysisPhase = typeof analysisPhases[number];
@@ -9,7 +9,7 @@ export const copilotWaitMessages = {
   'indexing': 'Waiting for local indexing to finish.',
   'source-update': 'Waiting for source changes to finish indexing.',
   'relations': 'Waiting for local relation analysis to finish.',
-  'analysis-deferred': 'Detailed relations are waiting for one hour without source changes. Save modified files, or use Update now to skip the wait.',
+  'analysis-deferred': 'Detailed relations are waiting for edits to settle. Save modified files, or use Update now to skip the wait.',
   'cache-rebuild-required': 'Saved index is unavailable. Run Rebuild index.',
   'source-limit': 'Narrow Include or Exclude to fit the source metadata limit before rebuilding.',
   'worker-unavailable': 'Analysis Worker stopped. Run Rebuild index.',
@@ -26,6 +26,8 @@ export interface MemorySample { at: number; heapUsed: number; heapLimit: number;
 export interface EngineMemory { at: number; rss: number }
 export interface BuildStatus {
   label: string; state: 'discovering' | 'ready' | 'partial' | 'error';
+  script?: { name: string; arguments: number; matched: boolean };
+  navigation?:string;
   candidates: number; resolved: number; unresolved: number; usable?: number; reason?: string;
 }
 export type RebuildReason = 'startup' | 'configuration' | 'workspace-folders' | 'command' | 'toolbar' | 'partial';
@@ -40,14 +42,17 @@ export interface RebuildRecord {
 }
 export interface IndexDiagnostics {
   indexedFiles?: number;
+  sourceSearchReady?: boolean; sourceUpdatedAt?: number; directOnly?: boolean;
   basicReady?: boolean; detailedCurrent?: boolean;
   rebuildRequired?: 'session-files' | 'cache' | 'engine' | 'source-limit';
   deferredUpdate?: { at: number; files: number; persistenceError?: boolean; folders?: { folder: string; files: number }[] };
   failedSources?: number; basicWaitReason?: CopilotWaitReason; fileLimitReached?: boolean; metadataLimitBytes?: number;
   callbackAnalysis?: {
     paused: boolean; running: boolean; pauseReason?: 'user' | 'engine';
-    interrupted?: boolean; limited?: boolean; macroFiles?: number; callbackFiles?: number; callbackTargetStorageLimit?: number; progress?: CallbackProgress;
+    interrupted?: boolean; limited?: boolean; macroFiles?: number; callbackFiles?: number; locationsOmitted?: boolean; callbackTargetStorageLimit?: number; progress?: CallbackProgress;
+    fallback?: CallbackFallback; samplesOmitted?: boolean; filesByCause?: Record<string, number>;
   };
+  upgradedFrom?: number;
   sessionStartedAt: number; rebuildCount: number; sourceParses: number; relationPasses: number;
   rebuilds: RebuildRecord[]; lastSourceEvent?: { at: number; kind: SourceEvent };
   cache?: { state: 'disabled' | 'checking' | 'restored' | 'updated' | 'partial' | 'missing' | 'incompatible' | 'invalid' | 'deferred' | 'error' | 'blocked';

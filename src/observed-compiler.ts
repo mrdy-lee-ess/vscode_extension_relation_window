@@ -43,20 +43,20 @@ function output(argv:string[]) {return argv[argv.indexOf('-o')+1];}
 
 // The caller has already matched the source, output and working directory.
 // CMake can omit the dependency bookkeeping from compile_commands.json.
-export function sameCompilerOptions(a:string[],b:string[]) {
-  function options(argv:string[]) {
-    const input=compileArguments(argv).inputs;
-    const flags:string[]=[];
-    for(let i=0;i<argv.length;i++) {
-      const arg=argv[i];
-      if (/^-(?:o|M[FQT])$/.test(arg)) {i++;continue;}
-      if (/^-(?:c|M(?:MD|D|P)|M[FQT].+)$/.test(arg) || input.has(arg)) continue;
-      flags.push(arg);
-      if (/^-(?:[DUIx]|iquote|isystem|idirafter|include|imacros)$/.test(arg)) flags.push(argv[++i]);
-    }
-    return flags;
+function compilerOptions(argv:string[]) {
+  const input=compileArguments(argv).inputs;
+  const flags:string[]=[];
+  for(let i=0;i<argv.length;i++) {
+    const arg=argv[i];
+    if (/^-(?:o|M[FQT])$/.test(arg)) {i++;continue;}
+    if (/^-(?:c|M(?:MD|D|P)|M[FQT].+)$/.test(arg) || input.has(arg)) continue;
+    flags.push(arg);
+    if (/^-(?:[DUIx]|iquote|isystem|idirafter|include|imacros)$/.test(arg)) flags.push(argv[++i]);
   }
-  return JSON.stringify(options(a))===JSON.stringify(options(b));
+  return flags;
+}
+export function sameCompilerOptions(a:string[],b:string[]) {
+  return JSON.stringify(compilerOptions(a))===JSON.stringify(compilerOptions(b));
 }
 
 export function explicitLink(lines:readonly string[],file:string,artifacts:Map<string,number>,root:string) {
@@ -218,8 +218,8 @@ export function readCompilerLines(inventory:Map<string,number>, since:number) {
   };
 }
 
-export async function observedProfile(rootUri:string, target:string, records:Compilation[], inputs?:[string,string][]) {
-  const root=new URL(rootUri+'/'), id=fingerprintBuildInput(['observed',rootUri,target]);
+export async function observedProfile(rootUri:string, target:string, records:Compilation[], inputs?:[string,string][], script?:BuildProfile['entry']) {
+  const root=new URL(rootUri+'/'), id=script?.id ?? fingerprintBuildInput(['observed',rootUri,target]);
   const uri=(name:string)=>new URL(name.split('/').map(encodeURIComponent).join('/'),root).href;
   const units:BuildProfile['units']=[];
   const present=new Map<string,boolean>();
@@ -233,12 +233,12 @@ export async function observedProfile(rootUri:string, target:string, records:Com
     }
     return present.get(candidate)!;
   }
-  for(const row of records) {
+  for(const row of [...records].sort((a,b)=>a.object<b.object?-1:a.object>b.object?1:0)) {
     const cwdUri=row.cwd?uri(row.cwd):rootUri;
     const argv=row.argv??['unknown'];
     const unit=await normalizeCompileContext({profileId:id,sourceUri:uri(row.source),outputUri:uri(row.object),cwdUri,argv,
       dialect:'posix',evidence:[{uri:uri(row.object),line:0,expression:row.origin??'No matching compiler command'}]},
-      {list:async()=>[],readText:async()=>undefined,exists});
+      {list:async()=>[],readText:async()=>undefined,exists},compilerOptions(argv));
     if (inputs && (row.emitted || row.macroConditions) && canUseCompileOptions(unit)) {
       unit.macroConditions=row.macroConditions;
       unit.emitted=row.emitted;
@@ -247,8 +247,9 @@ export async function observedProfile(rootUri:string, target:string, records:Com
     units.push(unit);
   }
   if(!units.some(canUseCompileOptions))return;
-  const entry:BuildProfile['entry']={id,rootUri,entryUri:uri(target),cwdUri:rootUri,dialect:'make-output',args:[],evidence:[]};
-  const conditionInputs=inputs?.map(([name,hash]):[string,string]=>[uri(name),hash]);
-  return {id,entry,units,observed:true,conditionInputs,coverage:'partial',dependencies:[],issues:[],relevantEnvironment:[],
-    fingerprint:fingerprintBuildInput([id,units.map(u=>u.fingerprint),conditionInputs])} satisfies BuildProfile;
+  const entry:BuildProfile['entry']=script ?? {id,rootUri,entryUri:uri(target),cwdUri:rootUri,dialect:'make-output',args:[],evidence:[]};
+  const conditionInputs=inputs?.map(([name,hash]):[string,string]=>[uri(name),hash])
+    .sort(([a],[b])=>a<b?-1:a>b?1:0);
+  return {id,entry,units,observed:true,observedTarget:target,conditionInputs,coverage:'partial',dependencies:[],issues:[],relevantEnvironment:[],
+    fingerprint:fingerprintBuildInput([id,units.map(u=>u.fingerprint),conditionInputs,...(script?[target]:[])])} satisfies BuildProfile;
 }

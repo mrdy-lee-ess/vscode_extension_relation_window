@@ -24,6 +24,64 @@ export async function run() {
   assert.ok(tree.rows().some((item:vscode.TreeItem)=>item.label==='scope_test'));
   const target=vscode.Uri.joinPath(first.uri,'App','main.c').toString();
   const other=vscode.Uri.joinPath(first.uri,'App','alternate.c').toString();
+  const source=await vscode.workspace.openTextDocument(vscode.Uri.parse(target));
+  const alternate=await vscode.workspace.openTextDocument(vscode.Uri.parse(other));
+  const edit=async(doc:vscode.TextDocument,text:string,wait=true)=>{
+    const changes=new vscode.WorkspaceEdit();
+    changes.insert(doc.uri,doc.positionAt(doc.getText().length),'\n'+text);
+    assert.ok(await vscode.workspace.applyEdit(changes));
+    if (wait) await w.whenIdle();
+  };
+  const question='start command 시작위치 알려줘';
+  const handler=()=>tree.rows().find((item:vscode.TreeItem)=>item.label==='handle_start_command');
+  const passes=w.diagnostics.index.relationPasses;
+  await edit(source,'int command_start_tick;\nvoid handle_start_command(void){}',false);
+  assert.ok(source.isDirty);
+  await vscode.commands.executeCommand('dynsight.askCode',question);
+  assert.ok(handler()?.command,'an unsaved but indexed definition is searchable');
+  assert.match(tree.description(),/local|direct|pending/i);
+  await vscode.commands.executeCommand(handler().command.command,...handler().command.arguments);
+  assert.equal(vscode.window.activeTextEditor?.document.uri.toString(),target);
+  assert.equal(api.view.state.graph.root.name,'handle_start_command');
+  assert.equal(api.view.state.context.label,'handle_start_command');
+  assert.equal(w.copilotSnapshotReady,false);
+  await source.save();
+  await vscode.commands.executeCommand('dynsight.askCode',question);
+  assert.ok(handler()?.command,'saving does not block local questions');
+  await edit(alternate,'void other_edit(void){}');
+  assert.ok(handler()?.command,'unrelated changes preserve clickable results');
+  await vscode.commands.executeCommand(handler().command.command,...handler().command.arguments);
+  assert.equal(api.view.state.graph.root.name,'handle_start_command');
+  await alternate.save(); await w.whenIdle();
+  assert.ok(handler()?.command,'after following a result, retain its unchanged symbol when a different file is saved');
+  assert.equal(w.diagnostics.index.relationPasses,passes);
+  // Let an earlier engine reply arrive after the next question has finished.
+  const navigate=w.navigate;
+  let release!:()=>void, started!:()=>void;
+  const delay=new Promise<void>(done=>release=done);
+  const sent=new Promise<void>(done=>started=done);
+  w.navigate=async function(index:unknown,query:{kind:string;question?:string},...rest:unknown[]) {
+    const response=await navigate.call(this,index,query,...rest);
+    if (query.kind==='question' && query.question===question) {
+      started();
+      await delay;
+    }
+    return response;
+  };
+  const earlier=vscode.commands.executeCommand('dynsight.askCode',question);
+  try {
+    await Promise.race([sent,earlier]);
+    assert.match(tree.message(),/Searching local/);
+    await vscode.commands.executeCommand('dynsight.askCode','identifier_no_match_zzz');
+  } finally {
+    release();
+    w.navigate=navigate;
+    await earlier;
+  }
+  assert.ok(!handler(),'a delayed result cannot replace a newer question');
+  assert.ok(tree.rows().some((item:vscode.TreeItem)=>String(item.label).includes('No matching')));
+  await vscode.commands.executeCommand('dynsight.askCode',question);
+  assert.ok(handler()?.command);
   const record={basis:'map',target:'test.elf',files:['App/main.c'],decision:'captured',unresolved:0,blocked:0};
   await scope.update(first,record);
   await w.whenIdle();

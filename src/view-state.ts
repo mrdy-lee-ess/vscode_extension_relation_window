@@ -3,6 +3,7 @@ import { SyntaxToken } from './syntax';
 import type { BuildStatus, Diagnostics } from './diagnostics';
 import type { SlotSummary } from './relation-slots';
 import type { LinkMapStatus } from './link-map';
+import type { NoticeCounts, NoticeLimit } from './analysis-notices';
 
 export function isCallSite(site: GraphNode['sites'][number]) {
   return site.kind === 'call' && !site.argument && !site.access;
@@ -41,6 +42,8 @@ export interface ViewState {
   linkMaps?: LinkMapStatus;
   buildMatch?: string;
   status: string; fileCount: number; issues: string[]; issueCount?: number; inputNotices?: number;
+  noticeCounts?: NoticeCounts;
+  noticeLimits?: NoticeLimit[];
   mode: RelationMode; accessFilter: AccessFilter; depth: number; locked: boolean; skipInactive: boolean;
   calleeSort: CalleeSort; contextLayout: ContextLayout;
   callGraphDirection: 'callers-left' | 'callees-left';

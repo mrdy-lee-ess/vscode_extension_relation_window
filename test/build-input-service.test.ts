@@ -5,16 +5,20 @@ import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { PassThrough } from 'node:stream';
 import { runInNewContext } from 'node:vm';
+import { commandId } from '../src/build-script';
 
-function observer(childProcess?:object) {
+function observer(childProcess?:object,selectedMap?:string,include?:string[], scope?:object) {
   const workers: EventEmitter[] = [], events = new EventEmitter();
   const listen = (key: string) => (f: (...args: unknown[]) => void) => events.on(key,f);
   const folder = {uri:{scheme:'file', fsPath:'/p', toString:()=>'file:///p'}};
   const badge={text:'',tooltip:'',command:'',visible:false,show(){this.visible=true;},hide(){this.visible=false;}};
   let report='';
   const vscode = {
+    Uri:{parse:(name:string)=>new URL(name).protocol==='file:' ? {scheme:'file',fsPath:new URL(name).pathname} : {scheme:'remote'}},
     StatusBarAlignment:{Left:1},
-    workspace:{ openTextDocument:async({content}:{content:string})=>{report=content;}, isTrusted:true, workspaceFolders:[folder], getWorkspaceFolder:()=>folder, getConfiguration:()=>({}),
+    workspace:{ openTextDocument:async({content}:{content:string})=>{report=content;}, isTrusted:true, workspaceFolders:[folder], getWorkspaceFolder:()=>folder,
+      getConfiguration:():{get?:(key:string)=>unknown; inspect?:(key:string)=>unknown}=>include ? {get:(key:string)=>key==='include'?include:undefined,
+        inspect:(key:string)=>key==='include'?{workspaceValue:include}:undefined} : {},
       onDidChangeWorkspaceFolders:listen('folders'), onDidChangeConfiguration:listen('config'),
       createFileSystemWatcher:()=>({onDidChange:listen('file'), onDidCreate:listen('file')}) },
     RelativePattern:class {}, commands:{registerCommand:(id:string,fn:()=>void)=>events.on(id,fn)},
@@ -32,11 +36,137 @@ function observer(childProcess?:object) {
   runInNewContext(bundle, { module, setTimeout, clearTimeout, process:childProcess ? {platform:'darwin',env:{}} : process, require:(id:string) =>
     id==='node:child_process' && childProcess ? childProcess :
     id==='node:fs' && childProcess ? {...req(id),existsSync:()=>true} : id==='vscode' ? vscode : id==='node:worker_threads' ? {Worker} : req(id) });
-  const results = module.exports.registerBuildInputs({subscriptions:[],extensionPath:'/x'}, {});
+  const sourceChanges:string[]=[];
+  const results = module.exports.registerBuildInputs({subscriptions:[],extensionPath:'/x',workspaceState:{get:()=>selectedMap},
+    storageUri:include?{scheme:'file',fsPath:'/profile'}:undefined}, {sourceChanged:{fire:(kind:string)=>sourceChanges.push(kind)}}, scope);
   const task = {execution:{task:{scope:folder}}, exitCode:0};
   const shell = {execution:{cwd:folder.uri,commandLine:{value:'make all'}},terminal:{},exitCode:0};
-  return {badge,report:()=>report,results, events, workers, task, shell, workspace:vscode.workspace};
+  return {badge,report:()=>report,results, events, workers, task, shell, workspace:vscode.workspace,sourceChanges,
+    selectMap:(uri:string)=>{selectedMap=uri;return results.refreshSelectedMap();}};
 }
+
+test('the local input report gives the exact selected command, verification and a safe remedy before any build',()=>{
+  const script={rootUri:'file:///p',cwdUri:'file:///p',entryUri:'file:///p/build_ebsc.sh',dialect:'sh',args:[] as string[]};
+  const scope={choices:()=>({}),localHeaders:()=>[],onAutomaticMode:()=>{},apply:()=>{},describe:()=> 'Workspace',selectedScript:()=>script};
+  const {report,events}=observer(undefined,undefined,undefined,scope);
+  events.emit('dynsight.showBuildInputs');
+  assert.match(report(),/Selected command  \.\/build_ebsc\.sh\n/);
+  assert.match(report(),/Working directory.*\/p/);
+  assert.match(report(),/No arguments/);
+  assert.match(report(),/Compiler options unverified/);
+  assert.match(report(),/Edit script arguments/);
+  script.args=['--clean','--debug','two words',''];
+  events.emit('dynsight.showBuildInputs');
+  assert.match(report(),/Selected command  \.\/build_ebsc\.sh --clean --debug "two words" ""/);
+  assert.doesNotMatch(report(),/No arguments/);
+});
+
+test('local header choices are passed to the worker and cannot reuse a different scope cache',()=>{
+  function build(localHeaders?:string[]){
+    const scope={choices:()=>({localHeaders}),localHeaders:()=>localHeaders,onAutomaticMode:()=>{},apply:()=>{}};
+    const {workers}=observer(undefined,'file:///p/out/app.map',['App'],scope);
+    return (workers[0] as any).options.workerData.buildInputs;
+  }
+  const ordinary=build(), expanded=build(['lib/a.h']);
+  assert.deepEqual(Array.from(expanded.localHeaders),['lib/a.h']);
+  assert.notEqual(ordinary.cache,expanded.cache);
+  assert.equal(ordinary.cache,build([]).cache);
+  assert.equal(build(['lib/a.h','lib/b.h']).cache,build(['lib/b.h','lib/a.h']).cache);
+});
+
+test('reordering Include rules preserves the active selection and the build history key',()=>{
+  const keys=[];
+  for(const include of [['App','Lib'],['Lib','App']]){
+    const {workers,events,results}=observer(undefined,'file:///p/out/app.map',include);
+    keys.push((workers[0] as any).options.workerData.buildInputs.cache);
+    workers[0].emit('message',{decision:'candidate',navigationOnly:'selected-map',files:['App/a.c'],target:'out/app.elf'});
+    workers[0].emit('exit');
+    include.reverse();
+    events.emit('config',{affectsConfiguration:(key:string)=>key==='dynsight.include'});
+    assert.equal(results.size,1);
+    assert.equal(workers.length,1);
+  }
+  assert.equal(keys[0],keys[1]);
+});
+
+test('a shell task with separate quoted words identifies the selected command',()=>{
+  const {workers,events,task}=observer();
+  Object.assign(task.execution.task,{execution:{commandLine:undefined,command:{value:'./build_ebsc.sh'},args:['--debug',{value:'two words'}]}});
+  events.emit('start',task);events.emit('exit',task);
+  assert.equal((workers[0] as any).options.workerData.buildInputs.command,commandId('/p',['./build_ebsc.sh','--debug','two words']));
+});
+
+test('an unrelated task cannot interrupt a pending successful build scan',()=>{
+  const {events,workers,task,shell}=observer();
+  events.emit('shell',shell);events.emit('end',shell);
+  Object.assign(task.execution.task,{execution:{process:'echo',args:['done']}});
+  events.emit('start',task);events.emit('exit',task);
+  assert.equal(workers.length,1);
+});
+
+test('an unrelated task with no build activity cannot discard a verified build on success or failure',()=>{
+  for(const exitCode of [0,1]){
+    const {events,workers,results,task,shell}=observer();
+    events.emit('shell',shell);events.emit('end',shell);
+    workers[0].emit('message',{decision:'captured',files:['a.c'],target:'app.elf',saved:10});
+    workers[0].emit('exit');
+    const prior=results.get('file:///p');
+    Object.assign(task.execution.task,{execution:{process:'echo',args:['done']}});
+    events.emit('start',task);events.emit('exit',{...task,exitCode});
+    workers[1]?.emit('message',{...prior,decision:'retained',reason:'No matching successful build'});
+    assert.equal(results.get('file:///p'),prior);
+  }
+});
+
+test('MAP selection during a build or its worker coalesces to the last map and preserves successful scans',async()=>{
+  for(const exitCode of [0,1]){
+    const {events,workers,task,selectMap}=observer(undefined,'file:///p/out/a.map');
+    workers[0].emit('message',{decision:'candidate',navigationOnly:'selected-map',files:['a.c'],target:'out/a.elf'});
+    workers[0].emit('exit');
+    events.emit('start',task);
+    await selectMap('file:///p/out/b.map');
+    if(exitCode===0)events.emit('exit',task);
+    await selectMap('file:///p/out/c.map');
+    if(exitCode===0) {
+      assert.equal(workers.length,2);
+      workers[1].emit('message',{decision:'captured',files:['b.c'],target:'out/b.elf',saved:42});
+      workers[1].emit('exit');
+    } else events.emit('exit',{...task,exitCode});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(workers.length,2);
+    if(exitCode===1)assert.equal((workers[1] as any).options.workerData.buildInputs.selectedMap,'/p/out/c.map');
+  }
+});
+
+test('a failed terminal with a readable stream does not block changing the selected MAP',async()=>{
+  const {workers,events,shell,selectMap}=observer(undefined,'file:///p/out/a.map');
+  workers[0].emit('message',{decision:'candidate',navigationOnly:'selected-map',files:['a.c'],target:'out/a.elf'});
+  workers[0].emit('exit');
+  events.emit('shell',{...shell,execution:Object.assign(shell.execution,{read:async function*(){yield 'error';}})});
+  events.emit('end',{...shell,exitCode:1});
+  const ready=selectMap('file:///p/out/b.map');
+  assert.equal(workers.length,2);
+  assert.equal((workers[1] as any).options.workerData.buildInputs.selectedMap,'/p/out/b.map');
+  workers[1].emit('exit');await ready;
+});
+
+test('only an explicitly selected local MAP can bootstrap navigation without a saved build',()=>{
+  for(const value of [undefined,'off','auto','ssh://host/p/app.map']) assert.equal(observer(undefined,value).workers.length,0);
+  const {workers}=observer(undefined,'file:///p/out/app.map');
+  assert.equal(workers.length,1);
+  const inputs=(workers[0] as any).options.workerData.buildInputs;
+  assert.equal(inputs.event,'restore');
+  assert.equal(inputs.selectedMap,'/p/out/app.map');
+});
+
+test('a user MAP switch cancels startup questions even before the initial scanner has returned',async()=>{
+  const {selectMap,sourceChanges}=observer(undefined,'file:///p/out/a.map');
+  await selectMap('file:///p/out/a.map');
+  assert.deepEqual(sourceChanges,[]);
+  await selectMap('file:///p/out/b.map');
+  await selectMap('off');
+  assert.deepEqual(sourceChanges,['configuration','configuration']);
+});
 
 test('one process task with an unmatched shell start completes once, failure retains prior files', () => {
   const {events,workers,results,task,shell} = observer();
@@ -49,6 +179,31 @@ test('one process task with an unmatched shell start completes once, failure ret
   assert.match(results.get('file:///p').status,/failed/i);
   assert.equal(results.get('file:///p').rebuilt,undefined);
   assert.equal(results.get('file:///p').optionsChanged,undefined);
+});
+
+test('reused terminals can announce a Task before the Task API starts it, in either UI language',()=>{
+  for(const banner of [' *  Executing task: ', ' *  작업 실행 중: ']){
+    const {events,workers,task,shell}=observer();
+    Object.assign(task.execution.task,{execution:{process:'./build_ebsc.sh',args:['--release']}});
+    shell.execution.commandLine.value=banner+'./build_ebsc.sh --release ';
+    events.emit('shell',shell);events.emit('start',task);events.emit('exit',task);
+    events.emit('cancel',task);events.emit('end',shell);
+    assert.equal(workers.length,1);
+    assert.equal((workers[0] as any).options.workerData.buildInputs.command,commandId('/p','./build_ebsc.sh --release'));
+  }
+});
+
+test('an independent shell or a different Task announcement still indicates overlapping builds',()=>{
+  for(const taskFirst of [true,false]) for(const text of ['./build_ebsc.sh --release',' *  Executing task: ./build_ebsc.sh --debug']){
+    const {events,workers,task,shell}=observer();
+    Object.assign(task.execution.task,{execution:{process:'./build_ebsc.sh',args:['--release']}});
+    shell.execution.commandLine.value=text;
+    if(taskFirst) events.emit('start',task);
+    events.emit('shell',shell);
+    if(!taskFirst) events.emit('start',task);
+    events.emit('exit',task);events.emit('end',shell);
+    assert.equal(workers.length,0);
+  }
 });
 
 test('untrusted folders and ordinary shell commands do not trigger scans, closing a terminal releases its window', () => {
@@ -71,6 +226,7 @@ test('a delayed worker message cannot replace the status of a subsequent failed 
   workers[0].emit('message',{files:['good.c'],decision:'captured',reason:'earlier success'});
   assert.match(results.get('file:///p').status,/failed/i);
   assert.equal(results.get('file:///p').files[0],'good.c');
+  assert.equal(results.get('file:///p').navigationOnly,'previous');
 });
 
 test('streams complete compile lines only, even across chunks and an early shell exit',async()=>{
@@ -198,6 +354,50 @@ test('automatically shows the gap, opens the exact source and output list and cl
   assert.match(badge.tooltip,/previous/i);
   publish(1);
   assert.equal(badge.visible,false);
+});
+
+test('the observed script command keeps argument identity and explains a header excluded by Include',()=>{
+  const {events,workers,shell,report}=observer();
+  shell.execution.commandLine.value='./build_ebsc.sh "--debug"';
+  events.emit('shell',shell);events.emit('end',shell);
+  const request=(workers[0] as any).options.workerData.buildInputs;
+  assert.equal(request.command,commandId('/p',['./build_ebsc.sh','--debug']));
+  assert.notEqual(request.command,commandId('/p',['./build_ebsc.sh']));
+  workers[0].emit('message',{decision:'candidate',files:['App/main.c'],blocked:1,
+    blockedExamples:['common_product/include/task_category_def.h'],reason:'Incomplete dependency evidence'});
+  events.emit('dynsight.showBuildInputs');
+  assert.match(report(), /Blocked by settings 1/);
+  assert.match(report(), /common_product\/include\/task_category_def.h/);
+  assert.doesNotMatch(report(), /Allow local header/,'incomplete inventory cannot offer a local exception');
+});
+
+test('the report identifies only headers with a matching action, including permissions for the next build',async()=>{
+  const header='lib/allowed.h';
+  let actions:string[]=[];
+  const scope={choices:()=>({}),localHeaders:()=>[],onAutomaticMode:()=>{},apply:()=>{},selectedScript:()=>undefined,
+    describe:()=> 'Previous file list',adjusted:(_:unknown,data:unknown)=>data,headerActions:async()=>actions};
+  const {results,events,report}=observer(undefined,undefined,undefined,scope);
+  results.set('file:///p',{decision:'retained',pendingHeaderEvidence:true,files:['a.c'],blocked:2,until:0,blockedExamples:['private.h',header]});
+  events.emit('dynsight.showBuildInputs');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.doesNotMatch(report(),/Allow local header/);
+  actions=[header];
+  events.emit('dynsight.showBuildInputs');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(report(),/Manage Build Index.*Allow local header.*lib\/allowed.h.*next build/i);
+  assert.doesNotMatch(report(),/Allow local header.*private.h/);
+});
+
+test('cleanup is a comparison candidate; preserve the exact ordered command and the option terminator',()=>{
+  for(const [args,expected] of [['--clean --debug','--debug'],['--debug --clean','--debug'],
+    ['--release --local --clean','--release --local'],['-- --clean','-- --clean'],['--clean-other','--clean-other']]){
+    const {events,workers,shell}=observer();
+    shell.execution.commandLine.value='./build_ebsc.sh '+args;
+    events.emit('shell',shell);events.emit('end',shell);
+    const request=(workers[0] as any).options.workerData.buildInputs;
+    assert.equal(request.command,commandId('/p','./build_ebsc.sh '+args));
+    assert.equal(request.variant??request.command,commandId('/p','./build_ebsc.sh '+expected));
+  }
 });
 
 test('a healthy no-op stays quiet and a retained inventory does not claim current coverage',()=>{

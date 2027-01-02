@@ -28,7 +28,8 @@ type Layout = ReturnType<RelationIndex['layout']>[number];
 export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args: FunctionArguments,
   options: CallbackAnalysisOptions, check: (force?: boolean, evaluations?: number, program?: string) => boolean,
   visit: (id: string, evaluations: number) => void,
-  observe: (call: Call, targets: Map<string, Location>) => void, onLimit: () => void, release?: () => void) {
+  observe: (call: Call, targets: Map<string, Location>) => void, onLimit: () => void, release?: () => void,
+  orderedArgument?: (key: string, position: number) => Iterable<string> | undefined) {
   const storage = new Map<string, Slot>(), functions = new Map<string, {params: Slot[]; result: Slot}>();
   const sites: Site[] = [], calls = new Map<Slot, Site[]>();
   const slots = new CallbackSlots(), queue = new CallbackStack();
@@ -261,7 +262,15 @@ export function callbackGraph(files: FileAnalysis[], index: RelationIndex, args:
         const site: Site = {call:e,args:e.args.map(value),result:out};
         // Paged calls reload by key. Preserve argument evidence for ordinary bodies while wiring them.
         e.args.forEach((arg, n) => {
-          if (canCarry(arg)) (site.carriers ??= []).push(owner ? n : argumentSite(e, n));
+          if (!canCarry(arg)) return;
+          // Constrain the edge before connecting the receiver. Reassigning
+          // this argument must not rewrite the shared variable slot.
+          const known = orderedArgument?.(e.key, n);
+          if (known) {
+            const actual = site.args[n] = slots.add();
+            for (const id of known) seed(actual, targetId(id));
+          }
+          (site.carriers ??= []).push(owner ? n : argumentSite(e, n));
         });
 
         if (e.callee.kind === 'name' && !e.callee.localId) {

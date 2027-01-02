@@ -775,20 +775,21 @@ test('an unresolved function click follows its definition during a continuous re
   } finally { h.view.dispose(); }
 });
 
-test('a selected call is resolved again when the rebuild finds its definition after the prototype', async () => {
+for (const direct of [false,true]) test('a selected prototype follows a newly indexed definition during ' +
+    (direct ? 'deferred analysis' : 'a rebuild'), async () => {
   const h = await harness();
   try {
     const caller = 'extern void work(void); void test(void){work();}';
     const start = caller.lastIndexOf('work');
     h.index.update(analyzer.analyze(uri, caller));
-    Object.assign(h.workspace, { basicReady: false });
+    Object.assign(h.workspace, { basicReady: direct, savedBasicReady: false });
     const editor = { document: { uri: { path: '/navigation.c', toString: () => uri },
       getWordRangeAtPosition: () => ({ start }), offsetAt: (p: number) => p }, selection: { isEmpty: true, active: start } };
     await h.view.track(editor);
     assert.equal(h.view.state.context?.location.uri, uri);
     await h.view.track(editor);
     h.index.update(analyzer.analyze('file:///work.c', 'void work(void){}'));
-    Object.assign(h.workspace, { basicReady: true });
+    Object.assign(h.workspace, { basicReady: true, savedBasicReady: !direct });
     h.workspace.changed.fire();
     await new Promise(resolve => setTimeout(resolve, 125));
     assert.equal(h.view.state.graph?.root.name, 'work');

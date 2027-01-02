@@ -1,5 +1,6 @@
 import type { Access, GraphNode, Kind } from '../src/model';
 import { locationKey } from '../src/model';
+import { describeLimit } from '../src/analysis-notices';
 import type { SymbolSearchResult, ViewState } from '../src/view-state';
 import { nodePreviewId, canExpandNode, canPreviewSite, isCallSite } from '../src/view-state';
 import type { Diagnostics } from '../src/diagnostics';
@@ -90,6 +91,22 @@ function renderBuild(state: ViewState) {
   const summary = active ? `${maps?.mode === 'auto' ? 'Auto-selected' : 'Selected'} · ${label}` :
     maps?.scanning ? 'Looking for linker maps…' : maps?.message ?? 'No MAP selected.';
   buildBody.replaceChildren(el('div', 'build-summary', summary));
+  if (config?.navigation && !config.script) buildBody.append(el('div','muted',config.navigation));
+  const inputActions = el('div', 'build-actions');
+  if (config?.script) {
+    const script = config.script;
+    const count = script.arguments === 0 ? 'Default arguments' : script.arguments + (script.arguments === 1 ? ' argument' : ' arguments');
+    const section = el('div', 'build-compiler');
+    inputActions.append(button('Edit script arguments…', () => { buildPanel.close(); send('editBuildScriptArguments'); }));
+    section.append(el('strong', '', script.name + ' · ' + count),
+      el('div', 'muted', config.navigation ?? (script.matched ? 'Using verified inputs for this command.' :
+        'Using workspace files. No matching build inputs applied.')));
+    buildBody.append(section);
+  }
+  inputActions.append(button('Show observed inputs', () => { buildPanel.close(); send('showBuildInputs'); }, 'Show selected command and observed inputs'),
+    button('Manage Build Index…', () => { buildPanel.close(); send('manageBuildIndex'); },
+    'Inspect included files and resolve blocked headers'));
+  buildBody.append(inputActions);
   if (active && maps) {
     const verification = maps.verifying ? 'Checking source and dependency files…' :
       (maps.linkedSources === undefined ? undefined :
@@ -119,7 +136,8 @@ function renderBuild(state: ViewState) {
   const result = config?.selected && config.state !== 'discovering' ? !compiler
     ? 'No compile commands found. Choose a current compile_commands.json or saved Make output.'
     : `${config.resolved + config.unresolved} extracted · ${config.usable ?? config.resolved} usable · ${config.state}` : '';
-  const name = config && !config.selected && (config.state === 'ready' || config.state === 'partial')
+  const name = !config?.selected && (config?.navigation || config?.script) ? 'Compiler conditions are not applied. Check the selected command and build inputs.'
+    : config && !config.selected && (config.state === 'ready' || config.state === 'partial')
     ? `No compiler settings selected · ${config.candidates} entries found${config.state === 'partial' ? ' · Discovery incomplete' : ''}` : config?.label;
   details.append(el('div', '', name ?? 'Checking compiler settings…'));
   if (result) details.append(el('div', 'muted', result));
@@ -1081,8 +1099,20 @@ function render(state: ViewState, revealContext: boolean) {
   if (state.issues.length) {
     const details = el('details', 'warning');
     const included = state.inputNotices === undefined ? '' : ` · ${state.inputNotices} in verified build inputs`;
-    details.append(el('summary', '', `Analysis notices: ${state.issueCount ?? state.issues.length}${included}`),
-      el('pre', '', state.issues.slice(0, 100).join('\n')));
+    const total = state.issueCount ?? state.issues.length;
+    details.append(el('summary', '', `Analysis notices: ${total}${included}`));
+    const counts = state.noticeCounts;
+    if (counts) {
+      const summary = [`Source failures ${counts.failed}`, `C syntax ${counts.syntax}`, `Macros ${counts.macro}`,
+        `Callbacks ${counts.callback}`, counts.build && `Build ${counts.build}`, counts.other && `Other ${counts.other}`];
+      details.append(el('div', '', summary.filter(Boolean).join(' · ')));
+      for (const limit of state.noticeLimits ?? [])
+        details.append(el('div', '', describeLimit(limit)));
+      if (counts.syntax || counts.macro) details.append(el('div','muted','Check active defines and included headers under Build → Show observed inputs.'));
+      if (counts.callback) details.append(el('div','muted','Check the affected function and its indirect targets before relying on a call path.'));
+      if (total > state.issues.length) details.append(el('div', 'muted', `Showing ${state.issues.length} priority notices of ${total}.`));
+    }
+    details.append(el('pre', '', state.issues.slice(0, 100).join('\n')));
     footer.append(details);
   }
   if (state.graph?.truncated) {

@@ -80,7 +80,7 @@ export async function run() {
   await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
   await scopePicker;
   assert.deepEqual(vscode.workspace.getConfiguration('dynsight', root).get('include'), includeBeforePicker, 'cancelling native scope review preserves settings');
-  for (const command of ['dynsight.selectBuildConfiguration', 'dynsight.refreshBuildConfiguration']) assert.ok((await vscode.commands.getCommands()).includes(command), command);
+  for (const command of ['dynsight.selectBuildConfiguration', 'dynsight.editBuildScriptArguments', 'dynsight.refreshBuildConfiguration']) assert.ok((await vscode.commands.getCommands()).includes(command), command);
   assert.ok((await vscode.commands.getCommands()).includes('dynsight.help'), 'offline help command registered');
   for (const command of ['dynsight.helpKorean', 'dynsight.helpEnglish'])
     assert.ok((await vscode.commands.getCommands()).includes(command), `${command} opens a specific guide language`);
@@ -299,7 +299,7 @@ export async function run() {
   await document.save();
   await new Promise(resolve => setTimeout(resolve, 300)); await api.workspace.whenIdle();
   assert.equal(api.workspace.diagnostics.index.sourceParses, beforeTyping.sourceParses + 1, 'save reuses the parsed buffer');
-  assert.equal(api.workspace.diagnostics.index.relationPasses, beforeTyping.relationPasses, 'save keeps project relations deferred for one hour');
+  assert.equal(api.workspace.diagnostics.index.relationPasses, beforeTyping.relationPasses, 'save keeps project relations deferred until idle');
   assert.match(api.workspace.status, /Relations pending/);
   assert.equal(api.workspace.diagnostics.index.deferredUpdate.files, 1);
   await api.view.handleMessage({ type: 'localResume' }); await api.workspace.whenIdle();

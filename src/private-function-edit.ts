@@ -193,7 +193,7 @@ function unchangedDisplayText(file: FileAnalysis, before: string, after: string)
 function sameNavigation(a: FileAnalysis, b: FileAnalysis) {
   // JSON is the public cache representation. Omitted optional values and
   // undefined properties on freshly analyzed records mean the same thing.
-  const fields = ['symbols', 'references', 'functionArguments', 'callbackRegistrations', 'issues', 'callbackDiagnostics', 'projectScoped'] as const;
+  const fields = ['symbols', 'references', 'functionArguments', 'callbackRegistrations', 'issues', 'callbackDiagnostics', 'callbackFallback', 'projectScoped'] as const;
   return fields.every(key => isDeepStrictEqual(JSON.parse(JSON.stringify([a[key]])), JSON.parse(JSON.stringify([b[key]]))));
 }
 

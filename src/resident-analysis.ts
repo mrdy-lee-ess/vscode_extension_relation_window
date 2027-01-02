@@ -19,6 +19,7 @@ export function flowWeight(file: FileAnalysis) {
 
 export interface ArchivedFile {
   id: number; stamp: number; page: PinnedRecord; counts: FileCounts; weight?: number;
+  callbackSamples?: number;
 }
 
 // An archived entry owns the exact bytes published for this version. Its old
@@ -27,6 +28,7 @@ export class ResidentAnalysis {
   files = new Map<string, ArchivedFile>();
   dependencies = new Map<string, SnapshotDependencies>();
   validated = false;
+  workLimited = false;
   callbacks = true;
   sparse = false;
   recordMode() {
@@ -40,7 +42,8 @@ export class ResidentAnalysis {
   pin(cache: AnalysisCache, scratch: string, checkpoint: () => void) {
     if (!this.attempted) {
       this.attempted = true;
-      this.pins = cache.pin(scratch, checkpoint);
+      this.pins = cache.pin(scratch, checkpoint, true);
+      this.workLimited = !!this.pins && cache.workLimited;
     }
     return this.pins;
   }
@@ -55,7 +58,7 @@ export class ResidentAnalysis {
     const first = this.pins?.values().next().value;
     if (first) await rm(path.dirname(first.filename), { recursive: true, force: true }).catch(() => {});
     this.pins = undefined; this.attempted = false;
-    this.files.clear(); this.dependencies.clear(); this.validated = false;
+    this.files.clear(); this.dependencies.clear(); this.validated = false; this.workLimited = false;
   }
   select(raw: ReadonlyMap<string, {file: FileAnalysis}>, callbacks: boolean) {
     if (!this.validated || callbacks !== this.callbacks) return;

@@ -1,5 +1,6 @@
 import { FileAnalysis, Location, MacroBranch, SymbolRecord, fileKey } from './model';
 import { unpackRegistrations } from './registration-storage';
+import { markWrittenRoles } from './flow-program-index';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, openSync, readSync, copyFileSync, mkdtempSync, constants, createReadStream, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -14,7 +15,7 @@ import { maxIndexEntries, maxIndexMetadataBytes } from './index-budget';
 export interface CachedAnalysis { flowWeight?: number; raw: FileAnalysis; derived: FileAnalysis; skip: boolean; expandMacros: boolean; rebuildContext?: boolean }
 export interface CacheSaveResult { saved: boolean; reason?: string; limitReached?: true; skipped?: number }
 interface Entry { uri: string; name: string; digest: string; compressedDigest?: string; source: string; largeSourceChars?: number; skip: boolean; expandMacros: boolean }
-export interface PinnedRecord { filename: string; entry: Entry; bytes: number }
+export interface PinnedRecord { filename: string; entry: Entry; bytes: number; workLimited?: boolean }
 type StoredRecord = CachedAnalysis & {
   localIds?: true; removed?: (keyof FileAnalysis)[]; contextDigest?: string;
   sharedExpansions?: true; sharedReferenceFields?: true;
@@ -24,9 +25,11 @@ type StoredRecord = CachedAnalysis & {
 // Version 37 preserves visible enum macros and nested initializer alternatives.
 // Version 38 retains bodies of uniquely token-pasted functions.
 // Version 39 binds calls in build-selected function signatures split by directives.
-export const ANALYSIS_CACHE_VERSION = 39;
+// Version 40 retains conditional macro definitions across repeated includes.
+// Version 41 scopes callback omissions and includes queue handoffs.
+export const ANALYSIS_CACHE_VERSION = 41;
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
-interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; retryable?: boolean }
+interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; callbackPass?: number; retryable?: boolean }
 export const workerFields = new Set(['packedRegistrations', 'text', 'enumValues', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
 const maxRecordBytes = 64 * 1024 * 1024;
 export const maxGenerationBytes = 1024 * 1024 * 1024;
@@ -641,9 +644,10 @@ export class AnalysisCache {
   }
   // A session can outlive two publications by another window. Preserve
   // immutable bytes privately before dropping the in-memory source snapshot.
-  pin(scratch: string, checkpoint?: () => void) {
-    // Keep limited inputs resident so Re-run local can actually retry them.
-    if (!this.canValidateRelations || this.workLimited || [...this.entries.values()].some(entry => !entry.name.endsWith('.gz'))) return;
+  pin(scratch: string, checkpoint?: () => void, forNavigation = false) {
+    // A fixed work limit is safe for reading an unchanged snapshot. Only
+    // navigation knows how to reopen those inputs before another analysis.
+    if (!this.canValidateRelations || (this.workLimited && !forNavigation) || [...this.entries.values()].some(entry => !entry.name.endsWith('.gz'))) return;
     if (!this.entries.size) return new Map<string, PinnedRecord>();
     let directory: string | undefined;
     try {
@@ -659,7 +663,7 @@ export class AnalysisCache {
         copyFileSync(source, filename, constants.COPYFILE_FICLONE);
         if (statSync(filename).size !== size) throw new Error('Analysis snapshot changed');
         remaining -= size;
-        pages.set(entry.uri, { filename, entry, bytes: size });
+        pages.set(entry.uri, { filename, entry, bytes: size, workLimited: this.workLimited });
       }
       return pages;
     } catch {
@@ -756,20 +760,28 @@ export class AnalysisCache {
     for (const key of record.removed ?? []) delete record.derived[key];
     if (!validFile(record.raw, uri) || !validFile(record.derived, uri) || record.raw.text !== text ||
       record.skip !== skip || record.expandMacros !== expandMacros || (record.raw.analysisPolicy?.propagateCallbacks ?? true) !== propagateCallbacks) throw new Error('Invalid analysis cache record');
+    // Old records already contain the parsed source programs. Upgrade their
+    // navigation facts without re-parsing the project or rerunning callbacks.
+    if (!record.raw.writtenRoles && !record.raw.context) markWrittenRoles(record.raw, record.derived);
     shareMacroContext(record.raw);
     return record;
   }
   get publishedOrder() {
-    return this.canValidateRelations ? [...this.entries.keys()] : undefined;
+    // Keep the same traversal and budget allocation during a policy refresh.
+    return this.hasPublishedInputs ? [...this.entries.keys()] : undefined;
   }
   get publishedDirectory() {
     return this.canValidateRelations ? path.join(this.directory, this.manifest!.generation) : undefined;
   }
   get workLimited() { return this.manifest?.callbackPolicy === 'work-limit'; }
-  get canValidateRelations() {
-    // Fixed work limits repeat on identical inputs. Interruptions and missing records still need a new pass.
+  private get hasPublishedInputs() {
     return !this.needsRepair && this.state === 'ready' && !!this.manifest && !this.manifest.retryable &&
       (this.manifest.callbackPolicy === 'manual-stop' || this.workLimited);
+  }
+  get canValidateRelations() {
+    // A pre-continuation work-limit snapshot still has valid parsed sources.
+    // Refresh only its derived relations, once. Unaffected caches stay valid.
+    return this.hasPublishedInputs && (!this.workLimited || this.manifest?.callbackPass === 1);
   }
   matches(uris: string[]) {
     return this.canValidateRelations && uris.length === this.entries.size &&
@@ -788,13 +800,14 @@ export class AnalysisCache {
       await mkdir(directory);
       const entries: Entry[] = [], seen = new Set<string>(), compressedDigests = new Map<Entry, string>();
       const base = { legacyRoots: this.legacyRoots, schema: 2, analysisVersion: this.analysisVersion,
-        key: this.key, generation, entries, callbackPolicy: 'manual-stop' };
+        key: this.key, generation, entries, callbackPolicy: 'manual-stop', callbackPass: 1 };
       // Reserve space for a previous generation ID and the longer boolean spelling.
       let manifestBytes = Buffer.byteLength(JSON.stringify({ ...base, previous: generation, retryable: false }));
       let bytes = 0, retryable = false, skipped = 0;
       for (const record of records) {
         checkpoint?.();
         if ('reuse' in record) {
+          if (record.reuse.workLimited) base.callbackPolicy = 'work-limit';
           const { entry, filename } = record.reuse;
           if (seen.has(entry.uri) || seen.size >= maxIndexEntries || !validEntry(entry) || !entry.name.endsWith('.gz'))
             throw new Error('Invalid pinned analysis entry');

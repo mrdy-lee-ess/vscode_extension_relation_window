@@ -2,23 +2,43 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSync } from 'esbuild';
 import { createRequire } from 'node:module';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { buildFixture } from './build-fixtures';
+import { commandId } from '../src/build-script';
 
 const require = createRequire(process.cwd() + '/package.json');
-function buildService(files: Record<string, string>, folders = ['file:///p']) {
-  const bundle = buildSync({ entryPoints: ['src/build-service.ts'], bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode', 'web-tree-sitter'] }).outputFiles[0].text;
+function buildService(files: Record<string, string>, folders = ['file:///p'], startup?:{ready:Promise<void>;selected?:object}) {
+  const bundle = buildSync({ stdin: { contents: "export * from './src/build-service'; export * from './src/build-index-service';", resolveDir: process.cwd() },
+    bundle: true, write: false, platform: 'node', format: 'cjs', external: ['vscode', 'web-tree-sitter'] }).outputFiles[0].text;
   const f = buildFixture(files), commands = new Map<string, Function>(), saved = new Map();
   const disposable = { dispose() {} }, emitter = { event: () => disposable, fire() {} };
-  const uri = (value: string) => ({ toString: () => value, path: new URL(value).pathname });
+  const uri = (value: string) => ({ toString: () => value, scheme: 'file', path: new URL(value).pathname, fsPath:fileURLToPath(value) });
   let applied: any;
+  let inputs = new Map<string,Set<string>>();
   const exclude = ['**/build/**'];
   const previews: string[] = [], picks: any[][] = [], reads: string[] = [];
-  const workspace = { ready: Promise.resolve(), sourceFiles: new Map([['file:///p/App/a.c', { uri: 'file:///p/App/a.c' }]]), changed: emitter,
+  const sourceChanges:string[]=[];
+  if (startup?.selected) saved.set('buildConfiguration-v1',startup.selected);
+  const workspace = { ready: startup?.ready??Promise.resolve(), sourceFiles: new Map([['file:///p/App/a.c', { uri: 'file:///p/App/a.c' }]]), changed: emitter,
+    sourceChanged:{fire:(kind:string)=>sourceChanges.push(kind)},
     get buildSourceUris() { return [...this.sourceFiles.keys()]; }, setBuildInitializer() {},
+    observedBuild: undefined as any,
+    get buildProfile(){return applied;},
+    hasBuildInputs(root:string) { return inputs.has(root); },
+    inputNotes:new Map<string,string>(),
+    async applyInputs(targets: typeof inputs, _extra: unknown, observed: unknown, notes=new Map<string,string>()) {
+      this.inputNotes=notes;
+      inputs = targets;
+      this.observedBuild = observed;
+      if (observed) applied = observed;
+    },
     buildPending:false,setBuildProfile: async (profile: unknown) => { if(profile)assert.equal(workspace.buildPending,true,'AI stays pending while a selected configuration is refreshed');workspace.buildPending=false;applied = profile; } };
   const vscode = { FileType: { File: 1, Directory: 2, SymbolicLink: 64 }, Uri: { parse: uri },
-    workspace: { workspaceFolders: folders.map((name, index) => ({ uri: uri(name), name, index })),
+    workspace: { isTrusted: true, workspaceFolders: folders.map((name, index) => ({ uri: uri(name), name, index })),
       getConfiguration: () => ({ get: (key: string, fallback: unknown) => key === 'exclude' ? exclude : fallback }),
       onDidChangeConfiguration: () => disposable, onDidChangeWorkspaceFolders: () => disposable,
       createFileSystemWatcher: () => ({ ...disposable, onDidCreate: () => disposable, onDidChange: () => disposable, onDidDelete: () => disposable }),
@@ -31,14 +51,405 @@ function buildService(files: Record<string, string>, folders = ['file:///p']) {
         readFile: async (value: ReturnType<typeof uri>) => { reads.push(value.toString()); const text = f.texts.get(value.toString()); if (text === undefined) throw Object.assign(new Error('missing'), { code: 'FileNotFound' }); return Buffer.from(text); },
         readDirectory: async (value: ReturnType<typeof uri>) => (await f.fs.list(value.toString())).map(e => [decodeURIComponent(e.uri.split('/').pop()!), e.kind === 'file' ? 1 : 2]) },
       openTextDocument: async (options:{content:string}) => {previews.push(options.content);return{};} },
-    window: { showQuickPick: async (choices: any[]) => { picks.push(choices); return choices.find(choice => choice.entry); }, showTextDocument: async () => {}, showErrorMessage: async () => {} },
+    window: { showQuickPick: async (choices: any[]) => { picks.push(choices); return choices.find(choice => choice.entry); },
+      showInputBox: async (_options: any): Promise<string | undefined> => '', showTextDocument: async () => {}, showErrorMessage: async () => {} },
     commands: { registerCommand: (name: string, handler: Function) => { commands.set(name, handler); return disposable; } } };
   const module = { exports: {} as any };
   runInNewContext(bundle, { module, exports: module.exports, Buffer, URL, process, performance, __dirname: process.cwd() + '/src', setTimeout, clearTimeout, require: Object.assign((name: string) => name === 'vscode' ? vscode : require(name), { resolve: require.resolve }) });
-  const context = { subscriptions: [], workspaceState: { get: (key: string) => saved.get(key), update: async (key: string, value: unknown) => saved.set(key, value) } };
-  const service = module.exports.registerBuildConfigurations(context, workspace);
-  return { service, commands, saved, vscode, previews, picks, reads, exclude, get applied() { return applied; }, get label() { return (workspace as any).buildStatus.label as string; } };
+  const context = { subscriptions: [], workspaceState: { get: (key: string, fallback?: unknown) => saved.get(key) ?? fallback, update: async (key: string, value: unknown) => saved.set(key, value) } };
+  const index = module.exports.registerBuildIndex(context, workspace);
+  const service = module.exports.registerBuildConfigurations(context, workspace, index.selectProfile);
+  return { service, commands, saved, vscode, previews, picks, reads, exclude, workspace, index, sourceChanges, get inputs() { return inputs; },
+    get applied() { return applied; }, get label() { return (workspace as any).buildStatus.label as string; } };
 }
+
+test('selecting a script with optional "$@" arguments asks before parsing, remembers edits and preserves cancellation', async () => {
+  const h = buildService({ 'build_ebsc.sh': 'for option in "$@"; do\n  echo "$option"\ndone' });
+  const select = h.commands.get('dynsight.selectBuildConfiguration')!;
+  const edit = () => h.commands.get('dynsight.editBuildScriptArguments')!();
+  const prompts: any[] = [];
+  let next: string | undefined = '--debug --name "a b" ""';
+  h.vscode.window.showInputBox = async options => {
+    if (!prompts.length) assert.equal(h.reads.length, 0);
+    prompts.push(options);
+    return next;
+  };
+  try {
+    await h.service.ready;
+    await select();
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0].title, /build_ebsc\.sh/);
+    assert.ok(prompts[0].validateInput('"unfinished'));
+    const debug = h.saved.get('buildConfiguration-v1');
+    assert.deepEqual([...debug.args], ['--debug', '--name', 'a b', '']);
+    assert.match(h.previews.at(-1)!, /\.\/build_ebsc\.sh --debug --name "a b" ""/);
+    assert.doesNotMatch(JSON.stringify((h.workspace as any).buildStatus), /--debug/);
+    await h.service.refresh(true);
+    assert.equal(prompts.length, 1, 'background refresh never asks for input');
+    next = undefined;
+    await edit();
+    assert.equal(prompts.at(-1).value, '--debug --name "a b" ""');
+    assert.equal(h.saved.get('buildConfiguration-v1'), debug);
+    assert.equal(h.previews.length, 1);
+    next = '';
+    await select();
+    assert.equal(prompts.at(-1).value, '--debug --name "a b" ""');
+    assert.equal(h.applied.entry.args.length, 0);
+    assert.notEqual(h.applied.id, debug.id);
+    next = '--debug --name "a b" ""';
+    await edit();
+    assert.equal(h.applied.id, debug.id);
+    assert.equal(prompts.at(-1).value, '');
+    const profile = h.applied;
+    await edit();
+    assert.equal(h.applied, profile, 'accepting unchanged arguments keeps the active build');
+  } finally { h.service.dispose(); }
+});
+
+test('a batch script preserves spaces, empty arguments and Windows path separators on edit', async () => {
+  const h = buildService({ 'build.cmd': 'echo %1' });
+  try {
+    await h.service.ready;
+    h.vscode.window.showInputBox = async () => 'debug "C:\\sdk folder\\\\" ""';
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    const original = h.applied;
+    assert.deepEqual([...original.entry.args], ['debug','C:\\sdk folder\\','']);
+    h.vscode.window.showInputBox = async options => options.value;
+    await h.commands.get('dynsight.editBuildScriptArguments')!();
+    assert.equal(h.applied, original);
+  } finally { h.service.dispose(); }
+});
+
+test('script options choose one Make target and never execute a different target', async () => {
+  const h = buildService({ 'build.sh': 'make "$1"', Makefile: 'debug:\n\tgcc -DMODE=1 -c App/a.c\nrelease:\n\tgcc -DMODE=2 -c App/a.c' });
+  try {
+    await h.service.ready;
+    h.vscode.window.showQuickPick = async choices => choices.find(c => c.label === 'build.sh');
+    h.vscode.window.showInputBox = async () => 'debug';
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    assert.equal(h.applied.units.length, 1);
+    assert.equal(h.applied.units[0].macroActions[0].replacement, '1');
+    const fingerprint = h.applied.fingerprint;
+    h.vscode.window.showInputBox = async () => 'release';
+    await h.commands.get('dynsight.editBuildScriptArguments')!();
+    assert.equal(h.applied.units.length, 1);
+    assert.equal(h.applied.units[0].macroActions[0].replacement, '2');
+    assert.notEqual(h.applied.fingerprint, fingerprint);
+  } finally { h.service.dispose(); }
+});
+
+test('switching from workspace back to Automatic rechecks the saved MAP without a window reload', async()=>{
+  const h=buildService({}), folder=h.vscode.workspace.workspaceFolders[0];
+  try {
+    await h.service.ready;
+    await h.index.save(folder,{workspace:true});
+    h.index.onAutomaticMode(async()=>h.index.update(folder,{decision:'candidate',basis:'map',
+      navigationOnly:'selected-map',files:['App/a.c'],target:'app',blocked:0,unresolved:0}));
+    assert.equal(h.inputs.size,0);
+    await h.index.save(folder,{});
+    assert.deepEqual([...h.inputs.get('file:///p')??[]],['App/a.c']);
+  } finally { h.service.dispose(); }
+});
+
+test('only explicit target changes cancel questions while initial inputs and a saved script are settling',async()=>{
+  let ready!:()=>void;
+  const startup={ready:new Promise<void>(resolve=>{ready=resolve;}),selected:{id:'saved',rootUri:'file:///p',
+    cwdUri:'file:///p',entryUri:'file:///p/build.sh',dialect:'sh',args:['--debug'],evidence:[]}};
+  const h=buildService({'build.sh':'echo "$@"'},['file:///p'],startup), folder=h.vscode.workspace.workspaceFolders[0];
+  try{
+    await h.index.update(folder,{decision:'candidate',basis:'map',navigationOnly:'selected-map',target:'app',
+      files:['App/a.c'],blocked:0,unresolved:0});
+    await h.index.save(folder,{});
+    const edit=h.commands.get('dynsight.editBuildScriptArguments')!;
+    h.vscode.window.showInputBox=async()=>undefined;
+    await edit();
+    assert.deepEqual(h.sourceChanges,[]);
+    await h.index.save(folder,{workspace:true});
+    await h.index.save(folder,{workspace:true});
+    assert.deepEqual(h.sourceChanges,['configuration']);
+    h.vscode.window.showInputBox=async()=>'--release';
+    const edited=edit();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(h.sourceChanges,['configuration','configuration']);
+    ready();await edited;
+  }finally{ready();h.service.dispose();}
+});
+
+test('a selected MAP or a header exclusion limits navigation without certifying script flags', async () => {
+  const h=buildService({'build.sh':'make "$1"',Makefile:'debug:\n\tgcc -DDEBUG=1 -c App/a.c'});
+  const root='file:///p', folder=h.vscode.workspace.workspaceFolders[0];
+  try {
+    await h.service.ready;
+    h.vscode.window.showQuickPick=async choices=>choices.find(c=>c.label==='build.sh');
+    h.vscode.window.showInputBox=async ()=>'debug';
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    assert.equal(h.applied.units.length,1);
+    for(const navigationOnly of ['selected-map','filtered-headers']) {
+      await h.index.update(folder,{decision:'candidate',basis:'map',target:'out/app',files:['App/a.h','App/a.c'],
+        invocation:navigationOnly==='selected-map'?undefined:commandId('/p','./build.sh debug'),blocked:1,unresolved:0,navigationOnly});
+      await h.service.refresh();
+      assert.deepEqual([...h.inputs.get(root)??[]],['App/a.c','App/a.h']);
+      assert.equal(h.applied,undefined);
+      assert.equal((h.workspace as any).buildStatus.script.matched,false);
+      assert.match((h.workspace as any).buildStatus.navigation,/2 files.*1 blocked/);
+      await h.commands.get('dynsight.refreshBuildConfiguration')!();
+      assert.match(h.previews.at(-1)!,/Navigation only/);
+      assert.match(h.previews.at(-1)!,/Selected command  \.\/build\.sh debug/);
+      assert.match(h.previews.at(-1)!,/Working directory.*\/p/);
+      assert.match(h.previews.at(-1)!,/Show Observed Build Inputs/);
+      assert.doesNotMatch(h.previews.at(-1)!,/Allow local header/,'no header path was supplied');
+      await h.index.clearSelectedMap(folder);
+      assert.equal(h.inputs.has(root),navigationOnly!=='selected-map');
+    }
+    await h.index.save(folder,{workspace:true});
+    assert.equal(h.inputs.size,0);
+  } finally { h.service.dispose(); }
+});
+
+test('Manage Build Index can admit one real, observed header locally and revoke it without changing AI scope', async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'dynsight-headers-')), key=pathToFileURL(root).href;
+  const h=buildService({},[key]), folder=h.vscode.workspace.workspaceFolders[0];
+  t.after(async()=>{h.service.dispose();await rm(root,{recursive:true,force:true});});
+  const header='common_product/include/task_category_def.h', other='common_product/include/other.h';
+  await mkdir(path.join(root,'common_product/include'),{recursive:true});
+  for(const name of [header,other,'private.h']) await writeFile(path.join(root,name),'');
+  await symlink(path.join(root,'common_product'),path.join(root,'linked'),'dir');
+  const include=['App'],exclude=['private.h'];
+  Object.assign(h.vscode.workspace,{
+    getWorkspaceFolder:()=>folder,
+    getConfiguration:()=>({get:(key:string,fallback:unknown)=>key==='include'?include:key==='exclude'?exclude:fallback,
+      inspect:(key:string)=>({workspaceValue:key==='include'?include:exclude})})
+  });
+  Object.assign(h.vscode.Uri,{joinPath:(_:unknown,name:string)=>h.vscode.Uri.parse(pathToFileURL(path.join(root,name)).href)});
+  const record={decision:'candidate',basis:'map',navigationOnly:'selected-map',target:'app',files:['App/a.c'],
+    blocked:5,blockedExamples:[header,other,'private.h','../escape.h','linked/include/other.h'],unresolved:0};
+  await h.service.ready;
+  await h.index.update(folder,record);
+  const manage=h.commands.get('dynsight.manageBuildIndex')!;
+  let answer:string|undefined, beforeConfirm=()=>{};
+  Object.assign(h.vscode.window,{
+    showInformationMessage:async(message:string,options:any)=>{
+      assert.ok((message+options.detail).includes(header));
+      assert.equal(options.modal,true);
+      assert.match(options.detail,/AI/);
+      beforeConfirm();
+      return answer;
+    },
+    showWarningMessage:async()=>{}
+  });
+  let selected='Allow local header · '+header;
+  h.vscode.window.showQuickPick=async choices=>{
+    const labels=choices.map(c=>c.label);
+    assert.ok(labels.includes(selected),labels.join(', '));
+    assert.ok(!labels.some(label=>/Allow local header.*(private\.h|escape\.h|linked\/)/.test(label)));
+    return choices.find(c=>c.label===selected);
+  };
+  await manage();
+  assert.equal(h.saved.size,0);
+  answer='Allow locally'; beforeConfirm=()=>{exclude.push(header);};
+  await manage();
+  assert.equal(h.saved.size,0,'a new Exclude rule wins even during confirmation');
+  exclude.pop();beforeConfirm=()=>{};
+  await manage();
+  assert.deepEqual([...h.inputs.get(key)??[]],['App/a.c',header]);
+  assert.deepEqual([...h.index.choices(folder).localHeaders],[header]);
+  assert.match(h.index.describe(folder),/Navigation only.*2 files.*4 blocked/);
+  assert.equal(h.workspace.observedBuild,undefined);
+  assert.deepEqual(include,['App']);
+  assert.deepEqual(exclude,['private.h']);
+  await h.index.update(folder,{decision:'captured',basis:'map',target:'app',files:['App/a.c',header],
+    localHeaders:[header],blocked:0,unresolved:0,compilation:[{source:'App/a.c',object:'a.o',argv:['gcc','-DOK','-c','App/a.c']}]});
+  assert.ok(h.workspace.observedBuild);
+  await rm(path.join(root,header));
+  await symlink(path.join(root,'private.h'),path.join(root,header));
+  await h.index.apply();
+  assert.deepEqual([...h.inputs.get(key)??[]],['App/a.c'],'a saved permission cannot follow a replaced header');
+  assert.equal(h.workspace.observedBuild,undefined);
+  await rm(path.join(root,header));
+  await writeFile(path.join(root,header),'');
+  selected='Remove local header · '+header;
+  await manage();
+  assert.deepEqual([...h.inputs.get(key)??[]],['App/a.c']);
+  assert.equal(h.workspace.observedBuild,undefined);
+  assert.match(h.index.describe(folder),/Navigation only.*1 blocked/);
+});
+
+test('a retained list can allow a confirmed blocked dependency for the next build without rewriting the old inventory',async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'dynsight-retained-')), key=pathToFileURL(root).href;
+  const h=buildService({},[key]), folder=h.vscode.workspace.workspaceFolders[0];
+  t.after(async()=>{h.service.dispose();await rm(root,{recursive:true,force:true});});
+  const header='created.h';
+  await writeFile(path.join(root,header),'');
+  Object.assign(h.vscode.workspace,{getWorkspaceFolder:()=>folder,
+    getConfiguration:()=>({get:(k:string,defaultValue:unknown)=>k==='include'?['App']:defaultValue,
+      inspect:(k:string)=>k==='include'?{workspaceValue:['App']}:undefined})});
+  Object.assign(h.vscode.Uri,{joinPath:(_:unknown,name:string)=>h.vscode.Uri.parse(pathToFileURL(path.join(root,name)).href)});
+  const good={decision:'captured',basis:'map',target:'app',files:['App/a.c','App/prior.h'],blocked:0,unresolved:0,
+    compilation:[{source:'App/a.c',object:'a.o',argv:['gcc','-DOK','-c','App/a.c']}]};
+  await h.service.ready;
+  await h.index.update(folder,good);
+  assert.ok(h.workspace.observedBuild);
+  const retained={...good,decision:'retained',blocked:1,blockedExamples:[header]};
+  await h.index.update(folder,retained);
+  assert.deepEqual(Array.from(await h.index.headerActions(folder)),[]);
+  await h.index.update(folder,{...retained,pendingHeaderEvidence:true});
+  assert.deepEqual(Array.from(await h.index.headerActions(folder)),[header]);
+  h.vscode.window.showQuickPick=async choices=>choices.find(item=>item.label==='Allow local header · '+header);
+  Object.assign(h.vscode.window,{showInformationMessage:async(_:string,options:any)=>{
+    assert.match(options.detail,/next build/i);
+    return 'Allow locally';
+  }});
+  await h.commands.get('dynsight.manageBuildIndex')!();
+  assert.deepEqual([...h.index.localHeaders(folder)],[header]);
+  assert.deepEqual(Array.from(await h.index.headerActions(folder)),[]);
+  assert.deepEqual([...h.inputs.get(key)??[]],good.files);
+  assert.equal(h.workspace.observedBuild,undefined);
+  assert.match(h.index.describe(folder),/Previous file list.*Navigation only/);
+  await h.index.update(folder,{...good,files:['App/a.c',header],localHeaders:[header]});
+  assert.deepEqual([...h.inputs.get(key)??[]],['App/a.c',header]);
+  assert.ok(h.workspace.observedBuild);
+});
+
+test('a matching script and inventory with no supported command never claims verified options',async()=>{
+  const h=buildService({'build.sh':'echo "$@"'}), folder=h.vscode.workspace.workspaceFolders[0];
+  try {
+    await h.service.ready;
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    await h.index.update(folder,{decision:'captured',basis:'map',target:'out/app',files:['App/a.c'],blocked:0,unresolved:0,
+      invocation:commandId('/p','./build.sh'),compilation:[{source:'App/a.c',object:'out/a.o',argv:['unknown']}]});
+    await h.commands.get('dynsight.refreshBuildConfiguration')!();
+    assert.equal((h.workspace as any).buildStatus.script.matched,false);
+    assert.match(h.previews.at(-1)!,/Navigation only.*Compiler options unverified/);
+  } finally {h.service.dispose();}
+});
+
+test('clean requires actual option agreement and a failed or conflicting rebuild keeps the previous list only',async()=>{
+  const h=buildService({'build.sh':'echo "$@"'});
+  const root='file:///p', folder=h.vscode.workspace.workspaceFolders[0];
+  const debug=commandId('/p','./build.sh --debug');
+  const record={decision:'captured',basis:'map',target:'out/app',files:['App/a.c','App/a.h'],blocked:0,unresolved:0,
+    invocation:commandId('/p','./build.sh --clean --debug'),variant:debug,
+    compilation:[{source:'App/a.c',object:'out/a.o',argv:['gcc','-DDEBUG=1','-c','App/a.c']}]};
+  const update=async(data:object)=>{await h.index.update(folder,data);await h.service.refresh();};
+  try {
+    await h.service.ready;
+    h.vscode.window.showInputBox=async ()=>'--debug';
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    await update(record);
+    assert.deepEqual([...h.inputs.get(root)??[]],record.files);
+    assert.equal(h.applied,undefined);
+    assert.match(h.index.describe(folder),/unconfirmed/);
+    const verified={...record,equivalentInvocations:[debug]};
+    for(const conflict of [{...verified,decision:'retained'}, {...record,files:['App/wrong.c']},
+      {...record,invocation:commandId('/p','./build.sh --release'),variant:undefined,files:['App/wrong.c']}]) {
+      await update(verified);
+      assert.equal((h.applied as any).observed,true);
+      await update(conflict);
+      assert.deepEqual([...h.inputs.get(root)??[]],record.files);
+      assert.equal(h.applied,undefined);
+      assert.match(h.index.describe(folder),/Previous/);
+      if(conflict.decision==='retained'){
+        await h.index.save(folder,{workspace:true});
+        assert.equal(h.inputs.size,0);
+        await h.index.save(folder,{});
+        assert.deepEqual([...h.inputs.get(root)??[]],record.files);
+      }
+    }
+  } finally { h.service.dispose(); }
+});
+
+for (const stage of ['readDirectory','readFile'] as const) test('verified flags win when observed during '+stage,async()=>{
+  const h=buildService({'build.sh':'make "$1"',Makefile:'debug:\n\tgcc -DSTATIC=1 -c App/a.c'});
+  const folder=h.vscode.workspace.workspaceFolders[0];
+  const record={basis:'map',target:'out/app',files:['App/a.c','App/a.h'],blocked:0,unresolved:0,invocation:commandId('/p','./build.sh debug')};
+  try {
+    await h.service.ready;
+    h.vscode.window.showQuickPick=async choices=>choices.find(c=>c.label==='build.sh');
+    h.vscode.window.showInputBox=async ()=>'debug';
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    if(stage==='readDirectory'){
+      await h.index.update(folder,{...record,decision:'candidate',navigationOnly:'selected-map'});
+      await h.service.refresh();
+    }
+    const fs=h.vscode.workspace.fs, read=fs[stage];
+    let called=false;
+    (fs as any)[stage]=async (uri:any)=>{
+      if(!called) {
+        called=true;
+        await h.index.update(folder,{...record,decision:'captured',compilation:[
+          {source:'App/a.c',object:'out/a.o',argv:['gcc','-DDEBUG=1','-c','App/a.c']}]});
+      }
+      return read(uri);
+    };
+    await h.service.refresh(true);
+    await h.service.refresh();
+    assert.equal(called,true);
+    assert.equal(h.applied,h.workspace.observedBuild);
+    assert.equal(h.applied.units[0].macroActions[0].name,'DEBUG');
+  }finally{h.service.dispose();}
+});
+
+test('unavailable observed compiler options and a restored previous list cannot authorize static flags',async()=>{
+  const h=buildService({'build.sh':'make "$1"',Makefile:'debug:\n\tgcc -DSTATIC=1 -c App/a.c'});
+  const folder=h.vscode.workspace.workspaceFolders[0], root='file:///p';
+  const base={basis:'map',target:'out/app',files:['App/a.c','App/a.h'],blocked:0,unresolved:0,invocation:commandId('/p','./build.sh debug')};
+  try {
+    await h.service.ready;
+    h.vscode.window.showQuickPick=async choices=>choices.find(c=>c.label==='build.sh');
+    h.vscode.window.showInputBox=async ()=>'debug';
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    for (const data of [{decision:'retained',navigationOnly:'previous'},
+        {decision:'captured',compilation:[{source:'App/a.c',object:'out/a.o'}],commandAudit:{expected:1,matched:0}}]) {
+      await h.index.update(folder,{...base,...data});await h.service.refresh();
+      assert.deepEqual([...h.inputs.get(root)??[]],base.files);
+      assert.equal(h.applied,undefined);
+      assert.equal((h.workspace as any).buildStatus.script.matched,false);
+    }
+  } finally { h.service.dispose(); }
+});
+
+test('only the selected script, directory and options can narrow scope and supply observed compiler flags', async () => {
+  const h = buildService({ 'build_ebsc.sh': 'for option in "$@"; do\n  echo "$option"\ndone' });
+  const root = 'file:///p', folder = h.vscode.workspace.workspaceFolders[0];
+  const record = { decision:'restored', basis:'map', target:'out/ebsc', files:['App/a.c','App/a.h'], blocked:0, unresolved:0,
+    compilation:[{source:'App/a.c',object:'out/a.o',argv:['gcc','-DDEBUG=1','-c','App/a.c']}] };
+  const update = async (invocation?: string) => {
+    await h.index.update(folder,{ ...record, invocation });
+    await h.service.refresh();
+  };
+  try {
+    await h.service.ready;
+    h.vscode.window.showInputBox = async () => '--debug';
+    await h.commands.get('dynsight.selectBuildConfiguration')!();
+    const debug = h.applied.id;
+    for (const hash of [undefined, commandId('/p','./build_ebsc.sh'),commandId('/p','./other.sh --debug'),
+      commandId('/p/sub','./build_ebsc.sh --debug'),commandId('/p','./build_ebsc.sh --release')]) {
+      await update(hash);
+      assert.equal(h.inputs.size,0);
+      assert.equal(h.workspace.observedBuild,undefined);
+    }
+    const hash = commandId('/p','./build_ebsc.sh "--debug"');
+    await update(hash);
+    assert.deepEqual([...h.inputs.get(root)!],record.files);
+    assert.match(h.index.describe(folder), /selected script/);
+    assert.equal(h.applied.id,debug);
+    assert.equal(h.applied.observed,true);
+    assert.equal(h.applied.observedTarget, 'out/ebsc');
+    assert.equal(h.applied.units[0].macroActions[0].name,'DEBUG');
+    await h.commands.get('dynsight.refreshBuildConfiguration')!();
+    assert.match(h.previews.at(-1)!, /Using verified inputs/);
+    h.vscode.window.showInputBox = async () => '--release';
+    await h.commands.get('dynsight.editBuildScriptArguments')!();
+    assert.equal(h.inputs.size,0);
+    assert.notEqual(h.applied.id,debug);
+    assert.equal(h.applied.units.length,0);
+    assert.match(h.previews.at(-1)!, /Using workspace files/);
+    await h.index.save(folder,{workspace:true});
+    h.vscode.window.showInputBox = async () => '--debug';
+    await h.commands.get('dynsight.editBuildScriptArguments')!();
+    assert.equal(h.inputs.size,0,'explicit workspace mode wins even for the same script');
+  } finally { h.service.dispose(); }
+});
 
 for (const kind of ['make', 'compilation-database']) test(`${kind}: discovery stays read-only and selection applies only a proven entry`, async () => {
   const h = buildService(kind==='make' ? { Makefile: 'CC=gcc\na.o: App/a.c\n\t$(CC) -DMODE=1 -c $<' }

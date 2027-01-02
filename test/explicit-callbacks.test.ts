@@ -100,6 +100,106 @@ test('global pointer and aggregate initializers retain registration owners witho
   assert.deepEqual(index.relations(target.id, 'callers').map(group => group.name), ['bbb', 'fp']);
 });
 
+test('direct navigation retains written registrations and arguments independently of callback work', () => {
+  const text = prelude + table + 'void setup(void){void (*fp)(void)=&example_preprocess;' +
+    'svc_send_event(0,0,0,0,0,example_process);fp();}';
+  const raw = analyzer.analyze('file:///direct/level1.c', text);
+  const budget = new AnalysisWorkBudget({ functionWork: 1, projectWork: 1 });
+  const limited = analyzer.derive([raw], undefined, undefined, true, { workBudget: budget });
+  assert.ok(budget.projectExhausted);
+  for (const files of [analyzer.basic([raw]), limited, [raw]]) {
+    const index = new RelationIndex();
+    files.forEach(file => index.update(file));
+    const graph = (name: string, args = true) => index.graph(index.symbolsNamed(name)[0].id,
+      'both', 1, {}, 'all', 'source', args, undefined, true)!;
+    const registrations = graph('example_preprocess').callers!;
+    assert.deepEqual(registrations.map(node => node.name), ['bbb', 'setup']);
+    assert.deepEqual(registrations.flatMap(node => node.sites.map(site => [site.kind, site.callKind])),
+      [['reference', 'registered'], ['reference', 'registered']]);
+    assert.equal(registrations[0].sites[0].inference?.expression, 'bbb.cb_preprocess');
+    assert.deepEqual(graph('example_process', false).callers!.map(node => node.name), ['bbb']);
+    const incoming = graph('example_process').callers!.find(node => node.name === 'setup')!.sites;
+    assert.deepEqual(incoming.map(site => [site.kind, site.argument?.callee, site.argument?.position]),
+      [['reference', 'svc_send_event', 6]]);
+    const outgoing = graph('setup').root.children;
+    assert.deepEqual(outgoing.find(n => n.name === 'example_process')?.sites, incoming);
+    assert.deepEqual(outgoing.find(n => n.name === 'example_preprocess')?.sites.map(s => s.kind), ['reference']);
+    assert.ok(!graph('setup', false).root.children.some(n => n.name === 'example_process'));
+    const refs = index.relations(index.symbolsNamed('example_process')[0].id, 'references', 'all', 'name', true, false, {directOnly: true});
+    assert.equal(refs.flatMap(group => group.sites).length, 2);
+    assert.ok(refs.every(group => group.sites.every(site => !site.callKind && !site.argument)));
+  }
+});
+
+test('direct callback facts follow current definitions, including removal and local shadowing', () => {
+  const {index} = project({
+    'control.c': 'void setup(void){void (*slot)(void)=target;send(target);} void shadow(int target){send(target);}',
+    'targets.c': 'void target(void){}'
+  });
+  const replace = (text: string) => index.update(analyzer.analyze('file:///demo/targets.c', text));
+  const outgoing = () => index.relations(index.symbolsNamed('setup')[0].id, 'callees', 'all', 'name', true, false, {directOnly: true});
+  replace('void reused(void){} void target(void){}');
+  const target = index.symbolsNamed('target').find(symbol => symbol.kind === 'function')!;
+  const sites = outgoing().find(group => group.symbol?.id === target.id)?.sites;
+  assert.deepEqual(sites?.map(site => site.argument?.position ?? site.callKind), ['registered', 1]);
+  assert.ok(sites?.every(site => !site.targetId || site.targetId === target.id));
+  assert.deepEqual(index.relations(target.id, 'callers', 'all', 'name', true, false, {directOnly: true}).map(g => g.name), ['setup']);
+  for (const text of ['void reused(void){}', 'int target;']) {
+    replace(text);
+    assert.deepEqual(outgoing().map(group => group.name), ['send']);
+  }
+});
+
+test('static locals, array entries and conditional registrations survive the transition to detailed navigation', () => {
+  const text = 'void first(void){} void second(void){} static void (*table[3])(void)={[2]=first};' +
+    'static void (*list[])(void)={first,second}; void setup(int mode){static void (*sf)(void)=first;' +
+    'void (*fp)(void)=mode?first:second; send(mode?first:second);}';
+  const {index} = project({'entry.c': text});
+  for (const directOnly of [true, false]) {
+    const incoming = (name: string) => index.relations(index.symbolsNamed(name)[0].id, 'callers',
+      'all', 'source', true, false, {directOnly}).flatMap(group => group.sites);
+    const first = incoming('first');
+    assert.deepEqual(first.filter(s => s.callKind === 'registered').map(s => s.inference?.expression).sort(),
+      ['fp', 'list', 'sf', 'table[2]']);
+    assert.equal(first.find(s => s.inference?.expression === 'table[2]')?.ambiguous, false);
+    assert.ok(first.find(s => s.inference?.expression === 'list')?.inference?.reasons.some(r => r.includes('index is unknown')));
+    for (const name of ['first', 'second']) {
+      const sites = incoming(name);
+      assert.ok(sites.every(site => site.kind === 'reference'));
+      assert.equal(sites.find(s => s.inference?.expression === 'fp')?.ambiguous, true);
+      assert.equal(sites.find(s => s.argument?.position === 1)?.ambiguous, true);
+    }
+  }
+});
+
+test('positional struct entries remain references while declared local arrays show storage', () => {
+  const { index } = project({'positional.c': 'void target(void){} struct Ops {void (*cb)(void);};' +
+    'void setup(void){struct Ops ops={target};void (*slots[])(void)={target};}'});
+  const id = index.symbolsNamed('target')[0].id;
+  for (const directOnly of [true, false]) {
+    const sites = (mode: 'callers' | 'references') => index.relations(id, mode, 'all', 'name', false, false, {directOnly})
+      .flatMap(group => group.sites);
+    assert.deepEqual(sites('callers').map(s => s.inference?.expression), ['slots']);
+    assert.equal(sites('references').length, 2);
+  }
+});
+
+test('direct callback facts exclude unevaluated expressions and previous macro and pointer projections', () => {
+  const header = 'file:///direct/attach.h';
+  const code = '#include "attach.h"\nvoid handler(void){} void setup(void){void (*fp)(void);' +
+    'ATTACH(fp,handler); sizeof(fp=handler); sizeof(send(handler)); send(fp); fp();}';
+  const files = analyzer.derive([analyzer.analyze(header, '#define ATTACH(p,fn) p=fn\n'),
+    analyzer.analyze('file:///direct/attach.c', code)]);
+  const index = new RelationIndex();
+  files.forEach(file => index.update(file));
+  const id = index.symbolsNamed('handler')[0].id;
+  assert.ok(index.relations(id, 'callers').length);
+  const callers = () => index.relations(id, 'callers', 'all', 'source', true, false, {directOnly:true});
+  assert.deepEqual(callers(), []);
+  index.update(analyzer.analyze(header, '#define ATTACH(p,fn) p=0\n'));
+  assert.deepEqual(callers(), []);
+});
+
 test('simple local/global pointers and local struct members resolve with full analysis off', () => {
   for (const body of [
     'void (*fp)(void)=example_preprocess;fp();',

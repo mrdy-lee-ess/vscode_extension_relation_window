@@ -53,6 +53,7 @@ test('missing outputs, link scripts, assembly, symlinks and user restrictions do
   const result = scan(['ignored.h']);
   assert.deepEqual(result.files,['foo.c']);
   assert.equal(result.blocked, 1);
+  assert.deepEqual(result.blockedExamples, ['ignored.h']);
   assert.ok(result.unresolved > 0);
 });
 
@@ -98,6 +99,19 @@ test('an excluded metadata folder cannot supply evidence for files elsewhere', t
   const {put, scan} = project(t);
   put('a.c'); put('out/x.o'); put('separate/x.d','out/x.o: a.c');
   assert.deepEqual(scan(['separate']).files,[]);
+});
+
+test('local header exceptions are literal dependencies and cannot override Exclude or select C sources', t=>{
+  const {root,put}=project(t);
+  for(const name of ['App/a.c','Other/b.c','lib/[v1].h','lib/v.h','lib/blocked.h','lib/unrelated.h','a.o','b.o']) put(name);
+  put('a.d','a.o: App/a.c lib/[v1].h lib/v.h lib/blocked.h');
+  put('b.d','b.o: Other/b.c');
+  const result=scanBuildInputs({root,since:0,until:Date.now()+1000,include:['App'],exclude:['lib/blocked.h'],
+    localHeaders:['lib/[v1].h','lib/blocked.h','lib/unrelated.h','Other/b.c','lib/*.h']});
+  assert.deepEqual(result.files,['App/a.c','lib/[v1].h']);
+  assert.deepEqual(result.units[0].headers,['lib/[v1].h']);
+  assert.equal(result.blockedSources,1);
+  assert.equal(result.blocked,3);
 });
 
 test('Ninja checks timestamps only for the matching output path, not another object with the same name', t => {

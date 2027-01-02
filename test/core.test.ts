@@ -1453,3 +1453,38 @@ for (const [branches, expected] of [
   assert.deepEqual(derived.issues, []);
   assert.deepEqual(derived.references.filter(ref=>ref.callKind==='inferred').map(ref=>ref.name).sort(), expected);
 });
+
+test('RTOS declaration suffixes preserve prototypes, arguments and spelling without syntax noise',()=>{
+  const text=`#if FEATURE
+static void unlock(int target) PRIVILEGED_FUNCTION;
+int MPU_read(void *ctx) FREERTOS_SYSTEM_CALL;
+static void start(void) __attribute__((naked)) PRIVILEGED_FUNCTION;
+#endif
+int PRIVILEGED_FUNCTION;
+void run(void){ unlock(0); }`;
+  const f=parse(text);
+  assert.deepEqual(f.issues,[]);
+  for (const name of ['unlock','MPU_read','start']) {
+    const fn=f.symbols.find(s=>s.name===name && s.kind==='function');
+    assert.ok(fn && !fn.definition);
+    assert.equal(fn.location.start,text.indexOf(name));
+    assert.ok(fn.conditions.length);
+  }
+  assert.ok(f.symbols.some(s=>s.name==='PRIVILEGED_FUNCTION' && s.kind==='variable'));
+  assert.ok(parse('void bad(, int x) PRIVILEGED_FUNCTION;').issues.length);
+});
+
+test('packed lwIP field wrappers expose real member names, source positions and array types',()=>{
+  const text='struct frame { PACK_STRUCT_FIELD(unsigned short seq); PACK_STRUCT_FLD_8(char data[4]); PACK_STRUCT_FLD_S(struct peer addr); };';
+  const f=parse(text);
+  assert.deepEqual(f.issues,[]);
+  for (const name of ['seq','data','addr']) {
+    const field=f.symbols.find(s=>s.name===name && s.memberOf);
+    assert.ok(field?.memberOf,name);
+    assert.equal(field.location.start,text.indexOf(name));
+    if (name==='data') assert.ok(field.type?.layers.includes('array'));
+  }
+  assert.ok(parse('struct frame { PACK_STRUCT_FIELD(int @seq); };').issues.length);
+  const call=parse('void test(void){ PACK_STRUCT_FIELD(s); }');
+  assert.ok(call.references.some(ref=>ref.name==='PACK_STRUCT_FIELD' && ref.kind==='call'));
+});

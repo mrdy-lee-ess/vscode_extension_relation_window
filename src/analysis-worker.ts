@@ -4,6 +4,7 @@ import { capturePublishedNavigation, restorePublishedNavigation, readNavigationS
 import { ResidentAnalysis, fileCounts, FileCounts, flowWeight } from './resident-analysis';
 import { snapshotDependencies } from './snapshot-dependencies';
 import { reviseAnalysis, WorkerReferences } from './worker-references';
+import { callbackSampleLimit, trimCallbackDiagnostics } from './callback-diagnostics';
 import { parentPort, resourceLimits, threadId, workerData } from 'node:worker_threads';
 import path from 'node:path';
 import { open } from 'node:fs/promises';
@@ -16,7 +17,7 @@ import { FileAnalysis, ReferenceRecord, SymbolRecord, fileKey, symbolRevision } 
 import { AnalysisPhase, WorkerDiagnostics } from './diagnostics';
 import { AnalysisCache, CachedAnalysis, CacheSaveResult, maxGenerationBytes, PinnedRecord } from './analysis-cache';
 import { SearchStore } from './search-store';
-import { encodeNavigation, shouldPage, isNavigationPacket, type NavigationPacket, type PublishedSymbolPages } from './navigation-pages';
+import { encodeNavigation, navigationUndefs, shouldPage, isNavigationPacket, type NavigationPacket, type PublishedSymbolPages } from './navigation-pages';
 import { packRegistrations } from './registration-storage';
 import { IncrementalAnalysis } from './incremental-analysis';
 import { BuildAnalysis } from './build-analysis';
@@ -51,7 +52,7 @@ function send(message: object, resume?: Uint8Array) {
   parentPort!.postMessage({ id: 'id' in message ? message.id : undefined, bytes, resume, diagnostics: 'diagnostics' in message },
     resume ? [bytes.buffer as ArrayBuffer, resume.buffer as ArrayBuffer] : [bytes.buffer as ArrayBuffer]);
 }
-type BasicRelationFile = Pick<FileAnalysis, 'uri' | 'projectScoped' | 'references' | 'functionArguments' | 'callbackRegistrations' | 'callbackDiagnostics' | 'issues'>;
+type BasicRelationFile = Pick<FileAnalysis, 'uri' | 'projectScoped' | 'references' | 'functionArguments' | 'callbackRegistrations' | 'callbackDiagnostics' | 'callbackFallback' | 'issues'>;
 export type RelationTransfer = { requestId: number; buildEpoch?: BuildEpoch } & (
   { type: 'basic-file'; file: BasicRelationFile; version: number } |
   { type: 'basic-ready' } |
@@ -145,7 +146,9 @@ function navigationFacts(file: FileAnalysis): FileAnalysis {
   const descriptors = Object.getOwnPropertyDescriptors(file);
   for (const key of ['programs', 'initializers', 'argumentPrograms', 'packedRegistrations', 'registrationPrograms', 'registrationInitializers',
     'statementConditions', 'preprocessor', 'functions', 'directives', 'splitStatements'] as const) delete descriptors[key];
-  return Object.defineProperties({}, descriptors) as FileAnalysis;
+  const facts = Object.defineProperties({}, descriptors) as FileAnalysis;
+  facts.macroUndefs = navigationUndefs(file);
+  return facts;
 }
 const publishedSymbolPages: PublishedSymbolPages = new WeakMap();
 const publishedLayouts = new WeakMap<FileAnalysis, NavigationPacket['navigation']>();
@@ -389,13 +392,16 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const verified = !!pinned && cache!.verifyPinned(pinned, text, request.skip, expand);
         if (pinned && verified) {
           const snapshot = readNavigationSnapshot(directory!, pinned.entry.digest, request.uri, propagate);
+          // Older navigation snapshots omitted undef positions.
+          if (snapshot && snapshot.file.macroUndefs === undefined) snapshot.file.macroUndefs = text.includes('undef') ? null : [];
           const matches = snapshot?.counts.sourceChars === text.length;
           const packet = matches && snapshot?.pages && restorePublishedNavigation(snapshot, text, searchStore);
           if (matches && snapshot && (!snapshot.pages || packet)) {
             remove(request.uri);
             const stamp = ++serial;
             count(snapshot.counts, 1);
-            archive.files.set(request.uri, { id: request.id, stamp, page: pinned, counts: snapshot.counts, weight: snapshot.weight });
+            archive.files.set(request.uri, { id: request.id, stamp, page: pinned, counts: snapshot.counts, weight: snapshot.weight,
+              callbackSamples: snapshot.file.callbackDiagnostics?.length });
             archive.dependencies.set(request.uri, snapshot.dependencies);
             snapshot.file.text = text;
             const file = packet || (workerData.isolated ? encodeNavigation(snapshot.file, searchStore) : snapshot.file);
@@ -412,7 +418,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const page = pinned && cache?.canValidateRelations && !record.raw.context && (!pinned.entry.compressedDigest || verified) ? pinned : undefined;
         if (page) {
           const stamp = ++serial;
-          archive.files.set(request.uri, { id: request.id, stamp, page, counts, weight: record.flowWeight });
+          archive.files.set(request.uri, { id: request.id, stamp, page, counts, weight: record.flowWeight,
+            callbackSamples: record.derived.callbackDiagnostics?.length });
           archive.dependencies.set(request.uri, snapshotDependencies(record.raw, record.derived));
           report(true);
           send({ id: request.id, result: { hit: true, file: forIndex(record.derived), stamp } });
@@ -516,6 +523,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
                   }
                   next.files.set(uri, { id, stamp, page,
                     counts: held?.counts ?? raw.get(uri)!.counts,
+                    callbackSamples: held ? held.callbackSamples : derivedSnapshot!.get(uri)!.file.callbackDiagnostics?.length,
                     weight: held ? held.weight : weights.get(uri) });
                 }
                 next.validated = true; next.callbacks = callbacks; next.recordMode();
@@ -605,7 +613,9 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           if (control.shouldCancel()) { cancelRestore(); return; }
         }
         if (archive.files.size && !privateResult) {
-          const selected = !buildActive ? archive.select(raw, callbacks) : undefined;
+          // A proven private edit above cannot change another function's
+          // budget. Otherwise reopen limited inputs, including on manual retry.
+          const selected = !buildActive && !archive.workLimited ? archive.select(raw, callbacks) : undefined;
           if (!await activate(selected, control.shouldCancel)) { cancelRestore(); return; }
         }
         const residentVersions = () => request.versions.filter(([uri]) => raw.has(uri));
@@ -669,7 +679,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           waitForForeground();
           const patch = workerData.isolated && shouldPage(file) ? forIndex(file) : { uri: file.uri, projectScoped: file.projectScoped,
             references: file.references.filter(ref => ref.callKind === 'registered' || ref.macroIds !== undefined), functionArguments: file.functionArguments,
-            callbackRegistrations: file.callbackRegistrations, callbackDiagnostics: file.callbackDiagnostics, issues: file.issues };
+            callbackRegistrations: file.callbackRegistrations, callbackDiagnostics: file.callbackDiagnostics, callbackFallback: file.callbackFallback, issues: file.issues };
           if (workerData.isolated) {
             if (!await transfer({ ...transferScope, type: 'basic-file', file: patch, version })) { discard(); return; }
           } else basicFiles.push(patch);
@@ -721,7 +731,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         let derived = privateResult ? [privateResult] : basic && (buildFiles?.length || request.buildPending) ? basic : derive(files, incremental);
         const cancelled = control.shouldCancel();
         if(basic && (cancelled||derived.some(file=>file.issues.some(issue=>/memory budget/i.test(issue))))){
-          let remaining=64-basic.reduce((total,file)=>total+(file.callbackDiagnostics?.filter(detail=>detail.kind==='cancelled').length??0),0);
+          let remaining=callbackSampleLimit-basic.reduce((total,file)=>total+(file.callbackDiagnostics?.filter(detail=>detail.kind==='cancelled').length??0),0);
           derived=derived.map((file,n)=>{
           workCheckpoint();
           const key=(ref:ReferenceRecord)=>`${ref.location.uri}:${ref.location.start}:${ref.location.end}:${ref.targetId}`;
@@ -733,15 +743,22 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           const projectScoped=file.projectScoped??basic[n].projectScoped;
           const registrations=retainFacts(file.callbackRegistrations,basic[n].callbackRegistrations),argumentsFound=retainFacts(file.functionArguments,basic[n].functionArguments);
           const basicNotices=basic[n].callbackDiagnostics?.filter(detail=>detail.kind==='cancelled')??[];
-          const details=file.callbackDiagnostics?.slice(0,remaining);remaining-=details?.length??0;
-          return bindingsChanged||projectScoped!==file.projectScoped||retained.length||registrations!==file.callbackRegistrations||argumentsFound!==file.functionArguments||basicNotices.length||details?.length!==file.callbackDiagnostics?.length ?
+          file = trimCallbackDiagnostics(file, remaining);
+          const details=file.callbackDiagnostics;remaining-=details?.length??0;
+          return bindingsChanged||projectScoped!==file.projectScoped||retained.length||registrations!==file.callbackRegistrations||argumentsFound!==file.functionArguments||basicNotices.length ?
             reviseAnalysis(file, {projectScoped,references:retained.length?[...references,...retained]:references,callbackRegistrations:registrations,functionArguments:argumentsFound,
               callbackDiagnostics:basicNotices.length?[...basicNotices,...(details??[])]:details}):file;
           });
         }
         const snapshot: Snapshot = new Map();
         phase('transfer');
-        for (const [i, file] of derived.entries()) {
+        // Pinned pages stay in the host index and are copied intact on save.
+        // Count their samples before publishing the edited component.
+        let remainingSamples = callbackSampleLimit;
+        for (const held of archive.files.values()) remainingSamples -= held.callbackSamples ?? 0;
+        for (const [i, result] of derived.entries()) {
+          const file = trimCallbackDiagnostics(result, Math.max(0, remainingSamples));
+          remainingSamples -= file.callbackDiagnostics?.length ?? 0;
           const [, version, previousStamp] = versionsInUse[i];
           const stamp = sourceStamp(file, files[i], version);
           snapshot.set(file.uri, { id: version, stamp, file });

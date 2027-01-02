@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Keep explicit callback registrations and optional function arguments visible while detailed analysis is pending. Recheck names after edits and flag conditional or unknown storage locations.
+
+- Recover missing callback candidates after ordered analysis reaches its limits in large projects. Diagnostics shows checked calls, new links and remaining unknowns. Preserve queue evidence, known overwrites and explicit work limits. Refresh previous v41 work-limited relationships once using the saved parse data.
+
+- Reuse unchanged pointer paths during callback analysis. Skip reevaluation when only an unused pointer argument or discarded return value changes.
+- Trace callback candidates through supported FreeRTOS queue messages. Keep unresolved alternatives visible in the call graph.
+- Continue bounded analysis for functions and loops that need more work. Report uncertainty on affected calls and preserve independent local results.
+- Count affected files by cause even when the index retains only 64 detailed callback examples. Analysis caches v39 and v40 update automatically to v41.
+
 ## 0.1.130
 
 - **Code Guide** uses the active MAP when listing callers and callees. Switching MAPs invalidates results from the previous selection.

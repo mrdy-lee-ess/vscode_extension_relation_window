@@ -41,7 +41,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const buildInputs = registerBuildInputs(context, workspace, buildIndex);
   registerBuildConfigurations(context, workspace, buildIndex.selectProfile);
   const copilot = registerCopilotCallbacks(context, workspace);
-  const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState, registerLinkMaps(context, workspace));
+  const view = new RelationView(workspace, context.extensionUri, copilot.actions, context.workspaceState, registerLinkMaps(context, workspace,buildInputs.refreshSelectedMap));
   const investigation = registerInvestigation(context,workspace,view,copilot.questionProvider);
   registerIssueReporting(context, workspace, view);
   const reveal = () => vscode.commands.executeCommand('dynsight.explorer.focus');

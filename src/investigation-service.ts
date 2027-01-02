@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { EvidenceKind, Investigation } from './code-investigation';
-import type { Location } from './model';
+import { locationKey, type Location } from './model';
 import type { RelationIndex } from './relations';
 import type { WorkspaceIndex } from './workspace';
 import type { EvidenceItem, EvidenceResult } from './evidence-search';
@@ -14,7 +14,8 @@ const titles: Record<EvidenceKind,string> = {
 };
 type Focus = { write:Location; read:Location };
 type Entry = { detail?:string; evidence?:boolean; empty?:boolean; focus?:Focus; label:string; description?:string; source?:string; location?:Location; next?:string; select?:boolean; children?:Entry[] };
-type Page = { question?:string; evidence?:EvidenceResult; note?:string; title:string; entries:Entry[]; index:RelationIndex; version:number };
+type Page = { question?:string; evidence?:EvidenceResult; note?:string; title:string; entries:Entry[]; index:RelationIndex; version:number;
+  sources?:Map<string,number>; candidateUris?:string[] };
 type Row = vscode.TreeItem & { entry:Entry; children?:Row[] };
 const pathAt=(p:Location)=>vscode.workspace.asRelativePath(vscode.Uri.parse(p.uri))+' · '+(p.line+1);
 
@@ -63,8 +64,9 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
   const changed=new vscode.EventEmitter<void>();
   const stack:Page[]=[];
   let rows:Row[]=[], generation=0, serial=0;
-  let active:AbortController|undefined;
-  function cancel() { active?.abort(); active=undefined; generation++; }
+  let active:AbortController|undefined, searching=false;
+  let endWait:(()=>void)|undefined;
+  function cancel() { active?.abort(); active=undefined; searching=false; generation++; endWait?.(); }
   const links=new Map<number,Row>();
   const tree=vscode.window.createTreeView<Row>('dynsight.investigation',{treeDataProvider:{
     onDidChangeTreeData:changed.event,
@@ -90,17 +92,18 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
       description:role+' · '+file,
       detail:[pathAt(location),scope,...conditions,code].join('\n')};
   }
+  const latestQuestion=()=>[...stack].reverse().find(page=>page.question);
   function render(message?:string) {
     links.clear();
-    const current=stack.at(-1);
-    const question=[...stack].reverse().find(p=>p.title.endsWith(' · candidates'));
+    const current=message ? undefined : stack.at(-1);
+    const question=latestQuestion();
     const result=current?.evidence;
     const evidence=result?.items.map(evidenceRow) ?? [];
     const first=evidence.slice(0,3);
     if (evidence.length>3) first.push({label:'More evidence',description:String(evidence.length-3),children:evidence.slice(3)});
     const guards=result?.directives?.map(evidenceRow);
     if (guards?.length) first.push({label:'#if · Build conditions',description:String(guards.length),children:guards});
-    tree.description=current?.question ? current.note : undefined;
+    tree.description=current?.question ? [current.note,result?.scoped && 'Related files only'].filter(Boolean).join(' · ') : undefined;
     tree.message=message ?? (current?.question ? result?.answer || current.question :
       current && [question?.title,current.title,w.status].filter(Boolean).join('\n'));
     rows=[...first,...(current?.entries ?? []).filter(entry=>!entry.empty || !evidence.length)].map(row);
@@ -116,18 +119,43 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
   function valid(page:Page) {
     return page.version===page.index.version && (!page.question || w.index===page.index) && (w.index===page.index || w.basicIndex===page.index || w.extraIndex===page.index);
   }
-  function invalidate() {
+  function invalidate(message='Source or target changed. Run the search again.') {
     cancel();
     stack.length=0;
-    render('Source or target changed. Run the search again.');
+    render(message);
   }
-  async function present(page:Page) {
+  // A different file can invalidate a value path or an AI answer without
+  // moving a definition. Keep only unchanged file-local symbol locations.
+  function retainSymbols() {
+    const page=latestQuestion();
+    if (!page?.question || !page.sources || page.index!==w.index || !w.sourceSearchReady) return invalidate();
+    const entries=page.entries.filter(entry=>{
+      const loc=entry.location;
+      if (!entry.select || !entry.next || !loc || w.isTyping(vscode.Uri.parse(loc.uri))) return false;
+      const revision=page.sources!.get(loc.uri);
+      if (revision===undefined || revision!==w.sourceVersion(loc.uri)) return false;
+      const symbol=page.index.symbol(entry.next);
+      return symbol?.name===entry.label && locationKey(symbol.location)===locationKey(loc) &&
+        symbol.location.start===loc.start && symbol.location.end===loc.end;
+    });
+    if (!entries.length) return invalidate();
+    cancel();
+    stack.length=0;
+    stack.push({...page,entries,version:page.index.version,evidence:undefined,candidateUris:undefined,
+      note:'Unchanged symbols · Run the search again to include edits'});
+    render();
+  }
+  async function reveal() {
+    await command('setContext','dynsight.hasInvestigation',true);
+    await command('dynsight.investigation.focus',{preserveFocus:true});
+  }
+  async function present(page:Page,focus=true) {
     if (!valid(page)) return invalidate();
+    if (stack.some(p=>!valid(p))) stack.length=0;
     if (stack.length===12) stack.shift();
     stack.push(page);
     render();
-    await command('setContext','dynsight.hasInvestigation',true);
-    await command('dynsight.investigation.focus',{preserveFocus:true});
+    if (focus) await reveal();
   }
   async function trace(index:RelationIndex,id:string,focus?:Focus) {
     cancel();
@@ -143,7 +171,8 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     if (!valid(page)) return invalidate();
     const uri=vscode.Uri.parse(location.uri), doc=await vscode.workspace.openTextDocument(uri);
     if (stack.at(-1)!==page) return;
-    if (!valid(page) || doc.isDirty || location.line>=doc.lineCount ||
+    if (!valid(page) || w.isTyping(uri) || page.index.fileAt(location.uri,location.context)?.text!==doc.getText() ||
+        location.line>=doc.lineCount ||
         doc.lineAt(location.line).text.trim().slice(0,240)!==entry.source) return invalidate();
     if (view.state.evidence?.some(link=>link.key===key)) {
       await view.focusEvidence(key,true);
@@ -157,43 +186,107 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
   }
   async function start() {
     await command('dynsight.explorer.focus',{preserveFocus:true});
-    await w.ready;
-    if (!w.foreground || !w.basicReady || w.hasDirtySources || w.buildPending) {
-      void vscode.window.showInformationMessage('Dynsight: Save edits and wait for the local index. '+w.status);
+    if (!w.sourceSearchReady) await w.ready;
+    if (!w.foreground || !w.sourceSearchReady) {
+      void vscode.window.showInformationMessage('Dynsight: Local search unavailable. '+w.status);
       return false;
     }
     return true;
+  }
+  // Give a just-typed identifier time to reach the index. Do not wait for
+  // project-wide analysis, or indefinitely for an ongoing burst of edits.
+  async function waitForSources(ticket:number) {
+    const until=Date.now()+1500;
+    while (ticket===generation && w.foreground && w.updatingSources && Date.now()<until)
+      await new Promise(done=>setTimeout(done,30));
   }
   async function ask(text?:string) {
     const question=typeof text==='string'?text.trim():(await vscode.window.showInputBox({
       title:'Ask about local C code',prompt:'Describe a symptom or type a symbol. Searches the active index without AI.',
       validateInput:s=>s.trim().length>512?'Use at most 512 characters.':undefined}))?.trim();
-    if (!question || question.length>512 || !await start()) return;
+    if (!question || question.length>512) return;
     cancel();
-    const ticket=generation,index=w.index,version=index.version;
-    const result=(await w.navigate(index,{kind:'question',question}))?.value;
+    const ticket=generation;
+    searching=true;
+    render('Searching local C sources…\n'+question);
+    await command('dynsight.explorer.focus',{preserveFocus:true});
     if (ticket!==generation) return;
-    if (!result) return invalidate();
-    const entries:Entry[]=result.hits.map(hit=>({
+    await reveal();
+    if (ticket!==generation) return;
+    if (!w.sourceSearchReady) {
+      const waiting=()=> 'Waiting for local sources · '+(w.indexProgress ?? w.status)+'\n'+question;
+      render(waiting());
+      // ready also waits for the detailed pass and the disk write. Direct
+      // symbol lookup can start when the source inventory has been checked.
+      await new Promise<void>(resolve=>{
+        let stage=w.status, updated=Date.now();
+        const listener=w.changed.event(()=>{
+          if (w.sourceSearchReady) return finish();
+          // A file can generate several events. Show stage changes promptly
+          // and update the count without rebuilding the evidence tree.
+          const now=Date.now();
+          if (w.status===stage && now-updated<1000) return;
+          stage=w.status; updated=now;
+          const message=waiting();
+          if (tree.message!==message) tree.message=message;
+        });
+        const finish=()=>{
+          if (endWait!==finish) return;
+          endWait=undefined;
+          listener.dispose();
+          resolve();
+        };
+        endWait=finish;
+        void w.ready.then(finish,finish);
+      });
+    }
+    await search(question,ticket,true);
+  }
+  async function search(question:string,ticket:number,retry:boolean):Promise<void> {
+    await waitForSources(ticket);
+    if (ticket!==generation) return;
+    if (!w.foreground || !w.sourceSearchReady) return invalidate('Local search unavailable. '+w.status);
+    const index=w.index,version=index.version;
+    const symbolsOnly=!w.savedBasicReady;
+    const result=(await w.navigate(index,{kind:'question',question,symbolsOnly},()=>ticket===generation && w.foreground).catch(()=>undefined))?.value;
+    if (ticket!==generation) return;
+    if (retry && (w.index!==index || version!==index.version || (!symbolsOnly && !w.savedBasicReady)))
+      return search(question,ticket,false);
+    searching=false;
+    if (!result || !w.sourceSearchReady || w.index!==index || version!==index.version)
+      return invalidate('Search interrupted. Run the search again. '+w.status);
+    const hits=result.hits.filter(hit=>!w.isTyping(vscode.Uri.parse(hit.location.uri)));
+    const sources=new Map<string,number>();
+    const candidateUris=[...new Set(hits.map(hit=>locationKey(hit.location)))];
+    for (const key of candidateUris) {
+      const file=index.files.get(key);
+      const revision=file && w.sourceVersion(file.uri);
+      if (file && revision!==undefined) sources.set(file.uri,revision);
+    }
+    const entries:Entry[]=hits.map(hit=>({
       label:hit.name,location:hit.location,source:hit.source,next:hit.id,select:true,
       description:[hit.definition?hit.kind:'declaration',pathAt(hit.location),hit.matches.join(', '),
         hit.bodyMatches.length?'body · '+hit.bodyMatches.join(', '):''].filter(Boolean).join(' · ')
     }));
-    if (result.links.length) entries.unshift({label:'Possible value paths',description:'write → read · verify instance',
+    if (result.links.length && w.savedBasicReady) entries.unshift({label:'Possible value paths',description:'write → read · verify instance',
       children:result.links.map(link=>({label:(link.conditional?'? ':'')+link.name,location:link.write,focus:link,source:link.source,next:link.id,select:true,
         description:link.from+' L'+(link.write.line+1)+' → '+link.to+' L'+(link.read.line+1)}))});
     if (!entries.length) entries.push({empty:true,label:'No matching symbol. Try an identifier or a shorter question.'});
     if (result.truncated) entries.push({label:'Limited results. Refine the question.'});
     // Keep the existing symbol list and links accessible while the worker
     // prepares its first row index for this revision.
-    const page:Page={title:question+' · candidates',entries,version,index,question,note:'Finding source lines…'};
-    await present(page);
+    const page:Page={title:question+' · candidates',entries,version,index,question,sources,candidateUris,note:'Finding source lines…'};
+    if (w.updatingSources) {
+      page.note='Sources updating · Run the search again to include edits';
+      return present(page,false);
+    }
+    await present(page,false);
     if (ticket!==generation || stack.at(-1)!==page) return;
-    const evidence=await w.navigate(index,{kind:'evidence',question}).catch(()=>undefined);
+    const evidence=await w.navigate(index,{kind:'evidence',question,candidateUris}).catch(()=>undefined);
     if (ticket!==generation || stack.at(-1)!==page || !valid(page)) return;
     page.evidence=evidence?.value;
-    page.note=!page.evidence || page.evidence.status==='limited' ? 'Symbol search only'
-      : page.evidence.items.length ? 'Local' : undefined;
+    page.note=[!page.evidence || (page.evidence.status==='limited' && !page.evidence.items.length) ? 'Symbol search only' :
+      page.evidence.status==='partial' ? 'Partial local results' : 'Local',symbolsOnly && 'Detailed relations pending'].filter(Boolean).join(' · ');
     render();
   }
   async function explain() {
@@ -219,7 +312,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
         const listener=token.onCancellationRequested(()=>request.abort());
         try {
           while (current()) {
-            const result=(await w.navigate(index,{kind:'evidence',question,answers},current))?.value;
+            const result=(await w.navigate(index,{kind:'evidence',question,answers,candidateUris:page.candidateUris},current))?.value;
             if (!result || !current()) break;
             if (!result.prompt) {
               if (result.answer) {
@@ -255,18 +348,29 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
   async function selected() {
     const editor=vscode.window.activeTextEditor;
     if (!editor || !await start()) return;
+    const ticket=generation;
+    await waitForSources(ticket);
+    if (ticket!==generation || editor!==vscode.window.activeTextEditor) return;
     const uri=editor.document.uri.toString(), index=w.indexFor(uri), version=index.version;
+    const current=()=>ticket===generation && index===w.indexFor(uri) && version===index.version &&
+      !w.isTyping(editor.document.uri) && index.fileAt(uri)?.text===editor.document.getText();
+    if (!current()) { void vscode.window.showInformationMessage('Dynsight: Waiting for the current source file.'); return; }
     const offset=editor.document.offsetAt(editor.selection.start);
     const selection=await w.navigate(index,{kind:'selection',uri,key:uri,offset});
     const items=selection?.value.candidates.map(symbol=>({label:symbol.name,description:pathAt(symbol.location),symbol}));
     if (!items?.length) { void vscode.window.showInformationMessage('Dynsight: Select an indexed function or variable.'); return; }
     const choice=items.length===1?items[0]:await vscode.window.showQuickPick(items,{title:'Select a definition'});
-    if (choice && index.version===version) await trace(index,choice.symbol.id);
+    if (choice && current()) await trace(index,choice.symbol.id);
   }
-  context.subscriptions.push(tree,changed,{dispose:cancel},w.sourceChanged.event(()=>{ if (stack.length) invalidate(); else cancel(); }),
+  context.subscriptions.push(tree,changed,{dispose:cancel},w.sourceChanged.event(kind=>{
+    if (kind==='configuration') invalidate();
+    else if (searching) stack.length=0;
+    else if (stack.length) retainSymbols();
+    else cancel();
+  }),
     vscode.workspace.onDidChangeConfiguration(e=>{ if (active && e.affectsConfiguration('dynsight')) active.abort(); }),
     vscode.commands.registerCommand('dynsight.explainEvidence',explain),
-    w.changed.event(()=>{ if (stack.some(p=>!valid(p))) invalidate(); }),
+    w.changed.event(()=>{ if (!searching && stack.some(p=>!valid(p))) retainSymbols(); }),
     vscode.commands.registerCommand('dynsight.askCode',ask),
     vscode.commands.registerCommand('dynsight.traceSymbol',selected),
     vscode.commands.registerCommand('dynsight.openEvidence',open),

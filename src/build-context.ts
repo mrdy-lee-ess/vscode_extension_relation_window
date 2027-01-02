@@ -38,6 +38,7 @@ export interface BuildProfile {
   coverage: 'complete' | 'partial' | 'unknown'; dependencies: { uri: string; digest: string }[];
   unresolvedArtifacts?: string[];
   observed?: boolean;
+  observedTarget?: string;
   conditionInputs?: [string,string][];
   relevantEnvironment: string[]; issues: BuildIssue[];
 }
@@ -130,7 +131,8 @@ export function splitBuildWords(text: string, dialect: 'posix' | 'windows' = 'po
   if (started) words.push(word);
   return words;
 }
-export async function normalizeCompileContext(invocation: CompileInvocation, fs: BuildFileSystem): Promise<CompileUnitContext> {
+export async function normalizeCompileContext(invocation: CompileInvocation, fs: BuildFileSystem,
+    identityArgs: string[] = invocation.argv): Promise<CompileUnitContext> {
   const binary = invocation.argv[0]?.split(/[\\/]/).pop()?.replace(/\.exe$/i, '') ?? '';
   const compiler: CompileUnitContext['compiler'] = /(?:^|-)gcc$/.test(binary) ? 'gcc' : binary === 'dcc' ? 'diab' : 'unknown';
   const unit: CompileUnitContext = { ...invocation, id: '', fingerprint: '', compiler, status: 'resolved', membership: 'included', builtins: 'unknown', macroActions: [], includeSearch: [], forcedInputs: [], dependencies: [], issues: [] };
@@ -206,7 +208,7 @@ export async function normalizeCompileContext(invocation: CompileInvocation, fs:
   }
   if (specs.has('nano.specs') && unit.includeSearch.some(directory => directory.kind === 'system'))
     issue('unsupported-option', 'nano.specs may add a system directory before explicit -isystem paths.');
-  unit.id = fingerprintBuildInput([invocation.profileId, invocation.sourceUri, unit.outputUri, invocation.cwdUri, invocation.argv]);
-  unit.fingerprint = fingerprintBuildInput({ ...unit, id: undefined, fingerprint: undefined, evidence: undefined });
+  unit.id = fingerprintBuildInput([invocation.profileId, invocation.sourceUri, unit.outputUri, invocation.cwdUri, identityArgs]);
+  unit.fingerprint = fingerprintBuildInput({ ...unit, argv:identityArgs, id: undefined, fingerprint: undefined, evidence: undefined });
   return unit;
 }

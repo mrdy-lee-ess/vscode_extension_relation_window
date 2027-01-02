@@ -314,6 +314,40 @@ test('indexed macro lookup visits only the header ranges that actually write the
   assert.equal(reads, 1);
 });
 
+test('forwarding lookahead bounds nested argument spans even when the outer wrapper discards its input', async () => {
+  const { MacroExpander } = await import('../src/macro-expansion');
+  const { tokenizeC, locationIn } = await import('../src/c-tokens');
+  const text = 'OUT(9)', loc = locationIn(text, 'file:///nested.c');
+  const wrap = { name: 'WRAP', parameters: ['value'], body: '1', location: loc(0, 1), conditions: [] };
+  const outer = { ...wrap, name: 'OUT', body: 'WRAP('.repeat(1600) + 'value' + ')'.repeat(1600) };
+  let reads = 0;
+  const expander = new MacroExpander(name => {
+    if (name === 'WRAP') reads++;
+    return name === 'WRAP' || name === 'OUT' ? [{ macro: name === 'WRAP' ? wrap : outer, branches: [] }] : [];
+  }, undefined, undefined, undefined, 'test', 32, true);
+  const [variant] = expander.expand(tokenizeC(text, loc));
+  assert.deepEqual([...expander.issues], []);
+  assert.deepEqual(variant.tokens.map(token => token.text), ['1']);
+  assert.ok(reads < 32, 'inspected ' + reads + ' nested argument lists');
+});
+
+test('guarded table lookup after a missing include evaluates only requested conditions and preserves the skipped path', async () => {
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const filler = Array.from({length: 128}, (_, i) => `#if FLAG_${i}\n#define D_${i} 1\n#endif\n`).join('');
+  const header = parser.analyze('file:///options.h', '#ifndef OPTIONS_H\n#define OPTIONS_H\n#include <external.h>\n' +
+    filler + '#undef PICK\n#define PICK() selected()\n#endif\n');
+  let reads = 0;
+  for (const event of header.preprocessor!) if (event.kind === 'define' && event.macro.name.startsWith('D_')) {
+    const branches = event.branches;
+    Object.defineProperty(event, 'branches', {get() { reads++; return branches; }});
+  }
+  const main = parser.analyze('file:///app.c', '#define PICK() fallback()\n#if SET\n#define OPTIONS_H\n#endif\n' +
+    '#include "options.h"\nvoid run(void){PICK();}');
+  const [expanded] = parser.expand([main, header]);
+  assert.deepEqual(expanded.references.filter(r => r.callKind === 'expanded').map(r => r.name).sort(), ['fallback', 'selected']);
+  assert.equal(reads, 0);
+});
+
 test('repeated header ranges reach the replay limit without comparing every write to every inclusion', async () => {
   const { environment } = await import('../src/project-analysis');
   const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm', 'node_modules/tree-sitter-c/tree-sitter-c.wasm');

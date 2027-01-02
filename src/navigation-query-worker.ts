@@ -12,7 +12,7 @@ const foreground = new Int32Array(workerData.foreground);
 const indexes = new Map<string, RelationIndex>();
 
 let parser:ReturnType<typeof observationParser> | undefined;
-let evidence: { view: NavigationRequest['view']; search: ReturnType<typeof createEvidenceSearch> } | undefined;
+let evidence: { view: NavigationRequest['view']; directOnly: boolean; search: ReturnType<typeof createEvidenceSearch> } | undefined;
 let release: ReturnType<typeof setTimeout> | undefined;
 function query(request: NavigationRequest, syntax?:Awaited<ReturnType<typeof observationParser>>): NavigationReply {
   const { view, operation } = request;
@@ -28,10 +28,12 @@ function query(request: NavigationRequest, syntax?:Awaited<ReturnType<typeof obs
     if (evidence && (evidence.view.id!==view.id || evidence.view.version!==view.version)) evidence=undefined;
     index.observeNavigation(view.version);
     if (operation.kind==='evidence' && syntax) {
-      evidence ??= {view, search:createEvidenceSearch(index,syntax)};
+      const directOnly=!!operation.directOnly;
+      if (evidence?.directOnly!==directOnly)
+        evidence={view,directOnly,search:createEvidenceSearch(index,syntax,directOnly)};
       clearTimeout(release);
       release=setTimeout(()=>{ evidence=undefined; },90_000);
-      return {value:evidence.search(operation.question,operation.answers)};
+      return {value:evidence.search(operation.question,operation.answers,operation.candidateUris)};
     }
     if (operation.kind==='investigate' && syntax) {
       const value=runNavigation(index,operation);

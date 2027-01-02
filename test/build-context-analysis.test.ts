@@ -3,10 +3,12 @@ import { Parser } from 'web-tree-sitter';
 import { WorkerReferences } from '../src/worker-references';
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { createAnalyzer } from '../src/analyzer';
 import { BuildAnalysis } from '../src/build-analysis';
-import { BuildProfile, normalizeCompileContext } from '../src/build-context';
+import { BuildProfile, fingerprintBuildInput, normalizeCompileContext } from '../src/build-context';
+import { observedProfile } from '../src/observed-compiler';
 import { RelationIndex } from '../src/relations';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
 import { IncrementalAnalysis } from '../src/incremental-analysis';
@@ -297,6 +299,125 @@ test('warm preparation reuses unchanged units and reparses only affected sources
   const b = warm.find(file => file.uri.endsWith('/b.c'))!;
   assert.equal(next.find(file => file.uri.endsWith('/b.c')), b);
   assert.ok(next.some(file => file.symbols.some(s => s.name === 'new_a')));
+});
+
+async function observedFixture() {
+  const { raw, profile } = await fixture();
+  const commands = profile.units.map(({ sourceUri, argv }) => ({
+    source: path.basename(sourceUri), object: path.basename(sourceUri, '.c') + '.o', argv, stamp: '1'
+  }));
+  const current = async () => {
+    const hashes = raw.map(({ uri, text }): [string, string] =>
+      [uri.slice('file:///p/'.length), createHash('sha256').update(text).digest('hex')]);
+    const build = await observedProfile(profile.entry.rootUri, 'app.elf', commands, hashes, profile.entry);
+    assert.ok(build);
+    return build;
+  };
+  return { raw, commands, current };
+}
+
+test('observed option and source edits preprocess one unit and refresh the configuration on reused occurrences', async () => {
+  const { raw, commands, current } = await observedFixture();
+  const build = new BuildAnalysis();
+  const workerBudget = () => new AnalysisWorkBudget(undefined, true);
+  let profile = await current();
+  let previous = await build.prepare(parser, raw, profile, workerBudget());
+  for (const change of ['option', 'source']) {
+    if (change === 'option') commands[0].argv[1] = '-DMODE=2';
+    else raw[0] = parser.analyze(raw[0].uri, raw[0].text + '\nint edited;', true, raw[0].analysisPolicy);
+    const next = await current();
+    assert.notEqual(next.fingerprint, profile.fingerprint);
+    const work = workerBudget(), isolated = workerBudget();
+    const updated = await build.prepare(parser, raw, next, work);
+    await new BuildAnalysis().prepare(parser, raw, { ...next, units: [next.units[0]] }, isolated);
+    assert.equal(work.usage().macros, isolated.usage().macros, change);
+    assert.deepEqual(updated, await new BuildAnalysis().prepare(parser, raw, next, workerBudget()));
+    for (const [i, file] of updated.entries()) {
+      const old = previous[i].context!, context = file.context!;
+      assert.equal(old.configurationFingerprint, fingerprintBuildInput([profile.fingerprint, '', true]));
+      assert.equal(context.configurationFingerprint, fingerprintBuildInput([next.fingerprint, '', true]));
+      assert.equal(context.prepared === old.prepared, context.unitId !== next.units[0].id);
+    }
+    previous = updated;
+    profile = next;
+  }
+});
+
+test('observed header edits, missing candidates and generated artifacts invalidate dependent units', async () => {
+  const { raw, current } = await observedFixture();
+  const build = new BuildAnalysis(), header = raw.findIndex(file => file.uri.endsWith('/ops.h'));
+  let previous = await build.prepare(parser, raw, await current(), new AnalysisWorkBudget());
+  const update = async (expectedHeader?: string, unresolvedArtifacts?: string[]) => {
+    const profile = { ...await current(), unresolvedArtifacts };
+    const next = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+    assert.deepEqual(next.filter(file => file.uri.endsWith('.h')).map(file => file.uri),
+      expectedHeader ? [expectedHeader, expectedHeader] : []);
+    for (const file of next.filter(file => file.uri.endsWith('.c'))) {
+      const before = previous.find(old => old.uri === file.uri)!;
+      assert.equal(file.context!.prepared === before.context!.prepared, file.uri.endsWith('/targets.c'));
+    }
+    previous = next;
+  };
+  raw[header] = parser.analyze(raw[header].uri, 'int changed;');
+  await update(raw[header].uri);
+  const local = parser.analyze('file:///p/ops.h', 'int local;');
+  raw.push(local);
+  await update(local.uri);
+  await update(raw[header].uri, [local.uri]);
+  await update(undefined, [local.uri, raw[header].uri]);
+  await update(local.uri);
+});
+
+test('manual profiles still track original snapshots behind unavailable generated headers', async () => {
+  const { raw, profile } = await fixture(), build = new BuildAnalysis();
+  const header = raw.findIndex(file => file.uri.endsWith('/ops.h'));
+  profile.unresolvedArtifacts = [raw[header].uri];
+  const before = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+  raw[header] = parser.analyze(raw[header].uri, 'int regenerated;');
+  const after = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+  assert.notEqual(after[0], before[0]);
+  assert.ok(!after.some(file => file.uri.endsWith('.h')));
+});
+
+test('observed branch evidence can change independently of the normalized command', async () => {
+  const { raw, current } = await observedFixture();
+  raw[0] = parser.analyze(raw[0].uri, '#if UNKNOWN\nint yes;\n#else\nint no;\n#endif');
+  const profile = await current(), build = new BuildAnalysis();
+  const names = async (evidence: Pick<BuildProfile['units'][number], 'emitted' | 'macroConditions'>) => {
+    const units = [{ ...profile.units[0], ...evidence }];
+    const next = { ...profile, units, fingerprint: fingerprintBuildInput([profile.fingerprint, evidence]) };
+    const files = await build.prepare(parser, raw, next, new AnalysisWorkBudget());
+    return files.flatMap(file => file.symbols.map(symbol => symbol.name));
+  };
+  assert.deepEqual(await names({ macroConditions: [[1, true]] }), ['yes']);
+  assert.deepEqual(await names({ macroConditions: [[1, false]] }), ['no']);
+  assert.deepEqual(await names({ emitted: [2, 2] }), ['yes']);
+  assert.deepEqual(await names({ emitted: [4, 4] }), ['no']);
+  raw[1] = parser.analyze(raw[1].uri, 'int unsaved;');
+  assert.deepEqual(await names({ emitted: [4, 4] }), ['yes', 'no']);
+});
+
+test('observed preparation cannot cross a target, scope or traversal budget change', async () => {
+  const { raw, commands, current } = await observedFixture();
+  const build = new BuildAnalysis();
+  const header = raw.findIndex(file => file.uri.endsWith('/ops.h'));
+  raw[header] = parser.analyze(raw[header].uri, ' '.repeat(63000) + 'int visible;');
+  const profile = await current(), other = { ...profile, observedTarget: 'other.elf', fingerprint: 'other' };
+  const first = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+  const target = await build.prepare(parser, raw, other, new AnalysisWorkBudget());
+  assert.notEqual(target[0].context!.prepared, first[0].context!.prepared);
+  const scoped = await build.prepare(parser, raw, other, new AnalysisWorkBudget(), undefined, () => false, 'excluded');
+  assert.ok(!scoped.some(file => file.uri.endsWith('.h')));
+  const restored = await build.prepare(parser, raw, profile, new AnalysisWorkBudget());
+  assert.ok(restored.some(file => file.uri.endsWith('.h')));
+  for (let i = 3; i < 32; i++) {
+    const source = i + '.c';
+    commands.push({ source, object: i + '.o', stamp: '1', argv: ['gcc', '-c', source] });
+    raw.push(parser.analyze('file:///p/' + source, 'int extra' + i + ';'));
+  }
+  const limited = await build.prepare(parser, raw, await current(), new AnalysisWorkBudget());
+  assert.ok(!limited.some(file => file.uri.endsWith('.h')));
+  assert.ok(limited.some(file => file.issues.some(issue => issue.includes('Automatic header traversal limit'))));
 });
 
 test('incremental derivation does not overwrite same-URI header variants', async () => {
@@ -591,10 +712,14 @@ test('a translation unit may include a second occurrence of its own source with 
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
-test('a speculative include replay limit keeps build-specific pointer results uncertain', async () => {
+function replayFixture() {
   const source = '#define MODE 1\n#include "section.h"\n#undef MODE\n#define MODE 2\n#if UNKNOWN\n#include "section.h"\n#endif\n' +
     'typedef void(*CB)(void);void first(void){}void second(void){}CB cb=TARGET;void run(void){cb();}';
-  const f = buildFixture({ 'a.c': source, 'section.h': '#if MODE==1\n#define TARGET first\n#else\n#define TARGET second\n#endif' });
+  return buildFixture({ 'a.c': source, 'section.h': '#if MODE==1\n#define TARGET first\n#else\n#define TARGET second\n#endif' });
+}
+
+test('a speculative include replay limit keeps build-specific pointer results uncertain', async () => {
+  const f = replayFixture();
   const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
   const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/a.c', cwdUri: 'file:///p',
     argv: ['gcc', '-c', 'a.c'], dialect: 'posix', evidence: [] }, f.fs);
@@ -604,6 +729,66 @@ test('a speculative include replay limit keeps build-specific pointer results un
   const calls = parser.derive(input).flatMap(file => file.references).filter(ref => ref.callKind === 'inferred');
   assert.ok(calls.length);
   assert.ok(calls.every(ref => ref.inference?.incomplete && ref.inference.reasons.some(reason => /include alternative limit/.test(reason))));
+});
+
+test('restoring observed occurrences after a budget change does not retain obsolete replay warnings', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-replay-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const raw = [...replayFixture().texts].map(([uri, text]) => parser.analyze(uri, text));
+  const profile = await observedProfile('file:///p', 'app.elf', [
+    { source: 'a.c', object: 'a.o', stamp: '1', argv: ['gcc', '-c', 'a.c', '-o', 'a.o'] }
+  ]);
+  assert.ok(profile);
+  const build = new BuildAnalysis();
+  await build.setCache(directory, profile.fingerprint);
+  const limited = await build.prepare(parser, raw, profile, new AnalysisWorkBudget({ functionWork: 3, projectWork: 1000 }, true));
+  assert.ok(limited.every(file => file.issues.some(issue => issue.includes('include alternative limit'))));
+  assert.ok((await build.save(limited, parser.derive(limited)))?.saved);
+  const retry = await build.prepare(parser, raw, profile, new AnalysisWorkBudget(undefined, true));
+  const fresh = await new BuildAnalysis().prepare(parser, raw, profile, new AnalysisWorkBudget(undefined, true));
+  assert.deepEqual(fresh.flatMap(file => file.issues), []);
+  assert.deepEqual(retry.map(file => file.issues), fresh.map(file => file.issues));
+});
+
+test('observed derived cache entries are valid only for the same work budget even without preprocessing warnings', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-work-policy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const { raw, current } = await observedFixture(), profile = await current();
+  const build = new BuildAnalysis();
+  await build.setCache(directory, profile.fingerprint);
+  const low = () => new AnalysisWorkBudget({ functionWork: 3, projectWork: 1000 }, true);
+  const prepared = await build.prepare(parser, raw, profile, low());
+  assert.deepEqual(prepared.flatMap(file => file.issues), []);
+  assert.ok((await build.save(prepared, parser.derive(prepared)))?.saved);
+  const restored = new BuildAnalysis();
+  await restored.setCache(directory, profile.fingerprint);
+  const same = await restored.prepare(parser, raw, profile, low());
+  assert.ok(restored.cachedDerived(same));
+  const retry = await restored.prepare(parser, raw, profile, new AnalysisWorkBudget(undefined, true));
+  assert.ok(!restored.cachedDerived(retry));
+});
+
+test('a later unsaved header shrinking below the automatic cap clears old warnings on restored earlier headers', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-header-retry-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const f = buildFixture({ 'a.c': '#include "one.h"\n#include "two.h"', 'one.h': 'int one;', 'two.h': 'int two;' });
+  const raw = [...f.texts].map(([uri, text]) => parser.analyze(uri, text));
+  const hashes = raw.map(({ uri, text }): [string, string] => [path.basename(uri), createHash('sha256').update(text).digest('hex')]);
+  const profile = await observedProfile('file:///p', 'app.elf', [
+    { source: 'a.c', object: 'a.o', stamp: '1', argv: ['gcc', '-c', 'a.c', '-o', 'a.o'] }
+  ], hashes);
+  assert.ok(profile);
+  const build = new BuildAnalysis();
+  await build.setCache(directory, profile.fingerprint);
+  raw[2] = parser.analyze(raw[2].uri, ' '.repeat(65537) + 'int large;');
+  const limited = await build.prepare(parser, raw, profile, new AnalysisWorkBudget(undefined, true));
+  assert.ok(limited.every(file => file.issues.some(issue => issue.includes('Automatic header traversal limit'))));
+  assert.ok((await build.save(limited, parser.derive(limited)))?.saved);
+  raw[2] = parser.analyze(raw[2].uri, 'int fixed;');
+  const retry = await build.prepare(parser, raw, profile, new AnalysisWorkBudget(undefined, true));
+  const fresh = await new BuildAnalysis().prepare(parser, raw, profile, new AnalysisWorkBudget(undefined, true));
+  assert.deepEqual(fresh.flatMap(file => file.issues), []);
+  assert.deepEqual(retry.map(file => file.issues), fresh.map(file => file.issues));
 });
 
 test('a warm build cannot mix an unchanged caller from an older generation with a new callee', async () => {
@@ -698,7 +883,6 @@ test('compiler line evidence masks only the selected source arm and is invalidat
   const source='#include "external.h"\n#if PICK == 1\nint first;\n#elif PICK == 2\nint second;\n#else\nint neither;\n#endif\n#if OMIT\nint dropped;\n#endif\nint tail;\n';
   const f=buildFixture({'a.c':source,'config.h':'#define PICK 2\n'});
   const raw=[...f.texts].map(([uri,text])=>parser.analyze(uri,text));
-  const {createHash}=await import('node:crypto');
   const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',
     dialect:'posix',evidence:[],argv:['gcc','-save-temps=obj','-o','a.o','-c','a.c']},f.fs);
   const conditionInputs=raw.map(({uri,text}):[string,string]=>[uri,createHash('sha256').update(text).digest('hex')]);

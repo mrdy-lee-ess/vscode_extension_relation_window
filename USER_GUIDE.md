@@ -214,12 +214,21 @@ After a 650 ms pause in typing, Dynsight refreshes the edited file's symbols
 and direct references. A save or disk notification shortens that wait to 100 ms.
 Cursor tracking waits for the parsed file. Compare **Source parses** and
 **Relation passes** under **Diagnostics → Rebuild history and source activity**.
-Automatic project macro/callback analysis runs one hour after the last actual
-source change. Further changes reset the wait and accumulate affected files;
-duplicate save/watch notifications do not extend it. Temporary copies that disappear before Dynsight reads them do not count as changes. Deleting an indexed file still schedules an update. Saving reuses the parsed
+You can enter a local question during startup. The newest question runs as soon as source search is available. Selecting another build target cancels the old question.
+With **Direct navigation ready · Details pending**, local questions, direct
+calls and references are available. **Callers** and **Callers & Callees** also
+show where the source stores a named function, as in `.cb = handler`. Enable
+**Include Function Arguments** to see where code passes it, as in
+`send(event, handler)`. These dotted links describe storage or passing.
+Resolving a later indirect call or a macro expansion requires fresh analysis.
+**Diagnostics** shows local search availability, the last source update,
+basic navigation and detailed results separately.
+After the last change, detailed analysis waits **5 seconds** for up to four C files or **60 seconds** for headers and larger batches. Set `dynsight.relationUpdateDelaySeconds` to 1–3600 for a fixed delay in seconds. The default, 0, selects the automatic policy. Use 3600 for one hour.
+Further changes reset the wait and accumulate affected files.
+Duplicate save/watch notifications do not extend it. Temporary copies that disappear before Dynsight reads them do not count as changes. Deleting an indexed file still schedules an update. Saving reuses the parsed
 buffer and keeps the wait. **Relations pending** shows the changed-file count;
 **Update now** or **Dynsight: Resume Local Analysis** skips the wait and reuses the active index while its session files are available. Save all modified C/H files in scope before requesting detail. If the
-hour expires while they are unsaved, analysis waits for save or discard.
+delay expires while they are unsaved, analysis waits for save or discard.
 When the file count jumps, check **Diagnostics → Most pending files by folder**.
 It shows the three busiest folders by distinct pending files. **Review excluded
 folders…** opens the existing scope picker. Include patterns can also match copies
@@ -716,7 +725,7 @@ struct Ops ops = { .run = target };
 void run(void) { ops.run(); }
 ```
 
-Analysis runs in the Worker. Macro expansion is bounded to 32 alternatives per function body and 64 per initializer, with 32 nested steps and 40,000 tokens per expansion. Callback propagation is bounded to 64 value/alias candidates, 1,024 mutation slots and reachable regions per function, 12 project passes and 4 loop passes. There is no project time cutoff; use **Stop local** to interrupt it. **Analysis notices** and unknown targets identify partial results; narrowing Include/Exclude scope can reveal more targets. Ordinary integer values are not propagated across functions, so array candidates may be broader; addresses stored in integer variables and converted back remain unknown. This is not a complete compiler preprocessor or a proof of every build/runtime path. A selected Make build configuration supports contextual header occurrences; computed include paths, unsupported options and compiler defaults can still leave them unresolved. See **Existing Make build configurations** below.
+Analysis runs in the Worker. Macro expansion is bounded to 32 alternatives per function body and 64 per initializer, with 32 nested steps and 40,000 tokens per expansion. Callback propagation is bounded to 64 value/alias candidates, 1,024 mutation slots and reachable regions per function, 12 project passes and 4 initial loop passes. Automatic analysis continues changing loops for up to 12 passes in total. There is no project time cutoff; use **Stop local** to interrupt it. **Analysis notices** and unknown targets identify partial results; narrowing Include/Exclude scope can reveal more targets. Ordinary integer values are not propagated across functions, so array candidates may be broader; addresses stored in integer variables and converted back remain unknown. This is not a complete compiler preprocessor or a proof of every build/runtime path. A selected Make build configuration supports contextual header occurrences; computed include paths, unsupported options and compiler defaults can still leave them unresolved. See **Existing Make build configurations** below.
 
 ## Skip inactive branches
 
@@ -728,12 +737,14 @@ It does not determine build-specific `#ifdef`, `#ifndef`, `defined(...)` or macr
 
 ### Locate callback limits (v0.1.62)
 
-**Analysis notices** shows callback/macro limits before syntax notices. Callback
+**Analysis notices** groups counts for source failures, syntax, macros and callbacks. Several warnings may belong to the same source. The first 100 entries prioritize callback and macro limits. Callback
 details include the observed file, line and function, followed by `stage`,
 `project` elapsed milliseconds, `scope` elapsed milliseconds and
 `evaluations=current scope/project total`. Scope means the current function visit
 or global initializer, not its accumulated cost across all propagation passes.
-Up to 64 distinct limit/location records are retained per inference run.
+Each cause counts distinct source files. A file can appear under more than one cause. The index keeps up to 64 detailed callback examples. **Additional examples omitted** means that files without a detailed example still count. Older records with missing locations retain the **at least** qualifier.
+
+FreeRTOS queue tracing follows a function pointer stored in a message through a matching send, receive and invocation. **Callers** shows the inferred target and its evidence. The unresolved alternative remains because delivery and execution depend on runtime control flow. Unsupported message layouts and ambiguous task contexts can leave a callback unresolved.
 
 The former project-wide 10-second cutoff has been removed. The footer shows the
 current function and elapsed time for that visit, resetting at the next function.
@@ -744,7 +755,7 @@ count is not an overall completion percentage.
 
 **Stop local** interrupts the busy Worker and retains discovered targets as
 incomplete. **Resume local** resumes a paused analysis. Interrupted analysis offers
-**Retry local**. Fixed limits show **Macros limited in N files** or
+**Retry local**. Remaining limits show **Macros limited in N files** or
 **Callbacks limited in N files** with **Re-run local**.
 Re-running uses the same limits. It recomputes relationships using parsed sources; it does
 not continue from the exact interrupted instruction. Both actions are also in the
@@ -752,7 +763,27 @@ command palette as **Dynsight: Stop Local Analysis / Resume Local Analysis**.
 Stopped analysis remains paused across source edits until Retry or Rebuild.
 Old fixed-deadline caches retain parsed sources but recompute relationships once.
 These controls do not enable AI. Memory, work and convergence limits
-remain, including a 100,000-operation cumulative function allowance per phase, shared project work accounting and the 1,024-slot workspace mutation limit. Macro scanning and callback propagation have separate function allowances; neither resets on repeated visits within its phase.
+remain. Macro scanning and callback propagation each start with 100,000 work units per function across all visits. Automatic callback propagation can add up to three batches of 100,000 units to a function that reaches its limit. These extensions share a total of 1,000,000 units across the project. After propagation settles, a separate read-only pass can spend up to 100,000 units checking late supplies for pointer fields read by a limited function. Recovered candidates remain incomplete. **Additional callback analysis** reports how many functions remain within the extended allowance, the batches granted and the extra work used. Explicit work limits remain fixed. The workspace mutation limit is 1,024 slots.
+
+During one analysis, Dynsight tracks which pointer arguments, return values and
+shared fields each function reads. Passing a different pointer to an unused
+parameter or changing a discarded return value does not by itself rerun that
+function. Writes through pointers still affect callers. Several pointers can
+share a destination and still count separately toward the work limit.
+When the automatic ordered pass spends at least 1,000,000 callback work units
+and reaches a function, alias or loop limit, Dynsight follows the candidate
+graph once. It fills gaps at affected calls and keeps targets from the ordered
+pass. Earlier assignments and other callers can contribute candidates, so
+these links remain unverified. A matching queue trace takes precedence.
+
+**Index ready · Callback candidates after ordered analysis limits** means
+the extra pass finished. **Diagnostics → Candidate analysis** shows how many
+calls were checked, how many links were added, and how many calls lacked a
+target before queue tracing. **Analysis notices** retains the original limits.
+Interruptions, memory pressure and other remaining limits stay visible.
+
+Old v41 caches marked with a work limit renew their relations once using saved
+parse data. Unchanged source files do not need to be parsed again.
 
 Mutation slots count distinct storage locations retained in a function summary,
 including effects imported from helpers. Repeated writes to the same exact slot
@@ -902,7 +933,7 @@ the entire source file from ordinary symbol navigation.
 2. Check the status and file count. If **Index ready** shows zero files, use **Settings** to check Include paths, casing and Exclude matches. An empty folder or a folder without C/H files also produces zero files.
 3. **Partial index: source metadata limit reached** means some C/H paths did not fit in the 32 MiB inventory budget. Each unique path reserves 1 KiB plus the UTF-8 size of its URI, including pending reads. Deletion and failed reads release space.
    - When discovery exceeds the limit in a workspace with disk caching, Dynsight stops before parsing and keeps the previous cache. Use **Review exclusions** to exclude duplicate source trees or narrow **Include**. Changing the scope starts a new scan. To exclude only a top-level build folder, add `./build` to the current Exclude list.
-   - Under **Diagnostics → Disk cache**, **Analysis v38 / saved v34** means the saved index still uses v34. A **blocked (source-metadata-limit)** cache cannot be updated by rebuilding the same scope. After a successful save, look for **updated** with matching versions.
+   - Under **Diagnostics → Disk cache**, **Analysis v41 / saved v34** means the saved index still uses v34. A **blocked (source-metadata-limit)** cache cannot be updated by rebuilding the same scope. After a successful save, look for **updated** with matching versions.
    - **Diagnostics → Index without saving** indexes only the files that fit for this session. Relations involving omitted files may be missing.
 4. Expand **Analysis notices**. For files over 2,000,000 UTF-16 code units the worker checks available heap before analysis. The upper bound is 8,000,000 units. The worker never indexes a truncated prefix. If a file fails, Dynsight can cache the successful files and retry missing files at startup. Unsupported C syntax can also produce notices. **Index ready** means indexing finished, not that every file was analyzed without errors.
 5. **Rebuild index** repeats analysis with the current settings. It does not change the scope or limits.
@@ -925,7 +956,7 @@ Open the trusted local workspace before building as usual in a VS Code Task or i
 
 ## Select the local scope
 
-1. Open **Dynsight: Manage Build Index**. **Automatic** uses a verified MAP or observed direct link target and falls back to the workspace scope without one. A manually selected build configuration has priority for that folder. Local library dependencies require a named GNU archive member and one byte-identical local object.
+1. Open **Dynsight: Manage Build Index**. **Automatic** prefers a successful build with a verified MAP or observed direct link target. Without a saved build, it can check a GNU MAP selected under **Build → Browse MAP…** against its output, local objects and dependency files. It uses the workspace scope if no list is available. A manually selected Makefile or compilation database has priority for that folder. Local library dependencies require a named GNU archive member and one byte-identical local object.
 2. **Use inferred inputs** opts in for the displayed output only. Review the list for omissions. **Use workspace Include and Exclude** restores the workspace scope.
 3. In Explorer use **Dynsight: Add Local C File or Folder**. Extra files have separate relations and appear as `[Local]` in symbol search. The selection persists in this workspace. Use **Remove** in **Manage Build Index** to undo it.
 
@@ -935,8 +966,8 @@ Open the trusted local workspace before building as usual in a VS Code Task or i
 2. Select a result in **Dynsight Investigation** to open source and follow it in Relation and Context. Unlock a pinned root to follow selections. **Possible value paths** pairs writes and reads of a shared symbol. Check the instance and execution order separately.
 3. Alternatively, select a variable or function and run **Dynsight: Trace Symbol and Callbacks**. Inspect assignment inputs, arguments, registrations, indirect calls and direct calls. `?` marks uncertainty. Follow **Trace Related Symbol** and use the back arrow to retrace your steps.
 4. Expand **Test the hypothesis** for branch alternatives, watch expressions and candidate statements before and after a write. Check debug information and optimization for actual stoppable addresses. Review device and volatile reads for side effects. Dynsight does not evaluate expressions, set breakpoints or run the target.
-5. Repeat after a source or target change. Check **Analysis notices** when the index is partial. The default search runs locally. Closing the investigation clears its in-memory trail.
-6. Select one of up to three lines starting with `L` at the top of **Dynsight Investigation** to open the source. Expand **More evidence** for additional lines and **#if · Build conditions** for links to the preprocessor directives. Scopes over 20,971,520 UTF-16 units or 300,000 indexed code rows use symbol search only.
+5. Try `start command 시작위치 알려줘` and watch the search progress in **Dynsight Investigation**. Local searches include unsaved edits once parsed and use names while detailed analysis is pending. Unchanged symbol locations remain clickable after edits in other files. Search again to include new candidates and refresh evidence. Check **Analysis notices** when the index is partial. Closing the investigation clears its in-memory trail.
+6. Select one of up to three lines starting with `L` at the top of **Dynsight Investigation** to open the source. Expand **More evidence** for additional lines and **#if · Build conditions** for links to the preprocessor directives. Above 256 files or the full evidence limits (20,971,520 UTF-16 units or 300,000 code rows), **Related files only** searches up to 24 files from the ranked candidates with a combined limit of 2,097,152 UTF-16 units. Other files may contain additional evidence. **Symbol search only** appears when the evidence cannot fit. AI explanations require a saved analysis and confirmation before sending.
 7. Optionally run **Dynsight: Explain Code Evidence with AI**. After confirmation the selected provider receives the question and scoped C and header snippets in up to two requests. Account usage may apply. For code questions, **Default model** in Codex uses GPT-6 Luna first. Dynsight requests GPT-6.3 Astra once only if the first answer lacks support and the search finds new relevant source lines. If you select a specific model, both requests use it. Automatic callback analysis settings stay unchanged. **보완** marks locally added lines. **Partial** indicates incomplete evidence. Verify runtime behavior separately.
 8. For a supported answer, **답변 근거** in Relation shows up to three source locations. Relation follows the first available enclosing function or definition and Context previews the cited line. Select a button to open the source. A locked graph stays in place. If you navigate elsewhere while waiting, the answer leaves your selection in place. Local searches and partial answers do not automatically move the graph.
 
@@ -952,6 +983,8 @@ Open **Build** in the Relation footer to see the current linker MAP and optional
 - Unsaved or newer sources, ambiguous paths and missing evidence keep the file chooser available. Rebuild the project and use **Rescan**. Dynsight rechecks the match when the MAP or either dependency file changes. **Disable MAP** suspends matching and **Use automatic selection** restores it.
 
 **Build** and **Diagnostics** show counts for compiled C files, included headers, linked sources and symbols. **Analysis notices** displays up to 100 rows. Source failures and analysis limits come first, followed by notices for verified inputs. The panel shows the overall total and a separate file notice count for verified inputs. The latter excludes project-wide diagnostics.
+
+The engine retains up to 64 detailed callback diagnostics. **At least** gives a lower bound on the affected file count when additional locations were omitted. **Locations omitted** means no source location for that cause was retained. Check **Diagnostics** for examples with a file, line and function where available.
 
 - **Linked via MAP** identifies a C file whose live code section and current `.d` record agree. Dynsight uses this evidence to resolve duplicate definitions.
 - **Build input via MAP + .d** identifies a C file or header verified against linker inputs and compiler dependencies. Individual functions may have been discarded.
@@ -1003,7 +1036,15 @@ Dynsight reuses a header guard only along paths that already passed it. Each com
 
 Run **Dynsight: Select Build Configuration**, or use **Build → Choose compiler settings…** in Relation, to choose an existing Makefile or shell/batch build entry. Discovery starts from the C/H files selected by Include/Exclude and checks their parent directories up to the workspace root. It finds multiple module `.mk` files and follows actual include and script calls. A nearby `.mk` alone is not treated as proof that its options apply. Use **Choose build entry file…** when a nested entry was not discovered.
 
-The selected configuration is remembered for this workspace. A read-only preview shows each compile command, working directory, source locations and unresolved reasons. Required script arguments can be entered when selecting that script. Existing compiler commands are inspected without executing scripts, Make, or the compiler; no compilation database is required.
+When you select a `.sh`, `.bat` or `.cmd` file, enter only the arguments in **Build script arguments**. For `./build_ebsc.sh --debug`, enter **`--debug`**. Leave it blank for the default invocation. Esc keeps your previous choice. Open **Build → Edit script arguments…** or **Dynsight: Edit Build Script Arguments** to change the saved arguments. Keep secrets out of this field. The workspace stores the selection.
+
+The preview shows the selected command, compiler commands, working directories and unresolved inputs. Selecting a script never runs it. For complex shell logic, run the displayed command from the workspace root in the integrated terminal. In **Manage Build Index → Automatic**, Dynsight can narrow the scope using a successful build with the same working directory, script path and ordered arguments when a MAP or link command and dependencies agree. It applies observed compiler options when available.
+
+For example, to select `./build_ebsc.sh --debug`, enter only `--debug` in the arguments field. Dynsight can reuse the same configuration for `--clean --debug` and `--debug` after observing both builds and matching the output target, source per object, working directory, compiler and ordered options. Other arguments such as `--release` remain distinct. Check which arguments your script supports.
+
+**Build → Show observed inputs** lists the selected command, working directory, verification status and blocked paths. For a confirmed dependency, choose **Build → Manage Build Index… → Allow local header** and confirm the exact path with **Allow locally**. Exclusions and AI permissions still apply. **Remove local header** revokes the exception. If the last successful selection is retained, the next observed build checks the additional header.
+
+**Navigation only** means the file list is available for browsing without applying compiler conditions. This can happen with a selected MAP alone, a blocked header or an unconfirmed command. A failed rebuild keeps the last available file list where possible. **Using workspace files** means that Include/Exclude determines the source scope. Open **Build → Show observed inputs** to check the build record and up to eight example paths blocked by those settings.
 
 **No compiler settings selected · N entries found** means compiler settings are available to select. The MAP selection is independent. Nested Makefiles use their own directory. Bounded computed variable names, outer `eval(call …)` module includes, `MAKEFILE_LIST` and simple final-component wildcard source lists are read statically. Nested eval inside call/foreach scopes and unsupported wildcard forms remain unresolved. Creating/removing a wildcard source invalidates cached build metadata.
 
@@ -1013,7 +1054,7 @@ On large projects, **Callback target limit** means that copying wide sets of pos
 
 **Analysis notices** distinguish header traversal limits, definition candidates per macro name and expanded token counts. Repeated headers with a proven guard can reuse the earlier visit. Conditional guard removal and repeated section mapping headers retain their individual conditions and order.
 
-If the saved analysis cache predates version 37, run **Dynsight: Rebuild Index** once. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
+Version 41 stores FreeRTOS queue callback candidates and file counts by limit. A v39 or v40 cache is rebuilt automatically once. If an older cache requests it, run **Dynsight: Rebuild Index** once. On restart the active file is checked first. Fixed limits remain marked when a verified result is reused. **Re-run local** retries the analysis. When macro alternatives or helper writes reach a limit, dependent callback results retain their known candidates and indicate uncertainty.
 
 **No usable C commands** means the chosen build provides no usable C command in the current scope. Dynsight suggests a compilation database discovered in the same workspace folder and waits for you to select it. Other JSON files do not enter the C/H index. When the only unknown options are GCC `nano.specs` or `nosys.specs`, Dynsight uses the explicit defines and include paths and marks the command as partial because driver defaults are unknown.
 

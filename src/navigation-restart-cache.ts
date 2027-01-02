@@ -23,8 +23,8 @@ export interface NavigationSnapshot {
 // remains independently verifiable and readable by older extension versions.
 const maximum = 64 * 1024 * 1024;
 function filename(directory: string, uri: string) {
-  // v3 page ranges omitted typedef, union and enum names. Repack the saved analysis.
-  return path.join(directory, 'navigation-4-' + createHash('sha256').update(uri).digest('hex'));
+  // v4 pages lack the syntax roles needed during deferred relation updates.
+  return path.join(directory, 'navigation-5-' + createHash('sha256').update(uri).digest('hex'));
 }
 function readBounded(filename: string) {
   const fd = openSync(filename, 'r');

@@ -41,6 +41,9 @@ export interface ReferenceRecord {
   macroIds?: string[];
   macroUncertain?: boolean;
   flowKey?: string;
+  // Syntax on an ordinary identifier, independent of its current binding.
+  written?: { registration: string; uncertainty?: string } |
+    { callee: string; position: number; location: Location; conditional?: boolean };
   inference?: { expression: string; evidence: { location: Location; reason: string }[]; incomplete: boolean; reasons: string[] };
   argument?: { callee: string; position: number; location: Location; inferred?: boolean };
   unresolvedKind?: Kind;
@@ -80,14 +83,25 @@ export type PreprocessorEvent =
   | { kind: 'undef'; location: Location; conditions: string[]; branches?: MacroBranch[]; name: string }
   | { kind: 'include'; location: Location; conditions: string[]; branches?: MacroBranch[]; path: string; system: boolean };
 export interface FunctionBody { id: string; location: Location; body: Location; signature?: import('./signature-macros').Signature }
+export interface CallbackFallback {
+  sites: number;
+  withTargets: number;
+  added: number;
+  unmatched?: number;
+}
+export function orderedCallbackLimit(message: string) {
+  return message.startsWith('Callback function work limit reached') ||
+    message.startsWith('Callback alias work limit reached') || message.startsWith('Callback loop propagation limit:');
+}
 export interface CallbackProgress {
-  stage: 'setup' | 'initializers' | 'propagation' | 'registrations';
+  stage: 'setup' | 'initializers' | 'propagation' | 'candidates' | 'registrations';
   elapsedMs: number; round: number; maxRounds: number;
   functionsDone: number; functionsTotal: number; evaluations: number;
   symbol?: string; scopeElapsedMs: number; scopeEvaluations: number;
   outcome?: 'completed' | 'time' | 'memory' | 'work' | 'cancelled' | 'limited';
   cached?: boolean;
   workBatches?: number;
+  callbackRecovery?: {functions: number; batches: number; work: number};
 }
 export interface CallbackAnalysisOptions {
   archivedFlowWeight?: number;
@@ -99,9 +113,14 @@ export interface CallbackAnalysisOptions {
   onProgress?: (progress: CallbackProgress) => void;
   now?: () => number;
 }
+// Legacy snapshots attached every overflow warning to an arbitrary file.
+export const omittedCallbackLocations = ' (additional locations omitted; 64 diagnostic records retained)';
+// Current snapshots retain one warning per source and cause beyond the sample cap.
+export const omittedCallbackSamples = ' (additional examples omitted)';
+export const omittedProjectCallbackSample = ' (project example omitted)';
 export interface CallbackDiagnostic {
   kind: 'memory' | 'time' | 'work' | 'mutation' | 'loop' | 'array' | 'propagation' | 'cancelled';
-  stage: 'setup' | 'initializers' | 'propagation' | 'registrations';
+  stage: CallbackProgress['stage'];
   message: string; location?: Location; symbol?: string;
   elapsedMs: number; scopeElapsedMs: number;
   evaluations: number; scopeEvaluations: number; slots?: number;
@@ -119,9 +138,11 @@ export interface FileAnalysis {
   context?: { profileId: string; unitId: string; key: string; configurationFingerprint?: string;
     prepared: import('./preprocessor-context').PreparedOccurrence; macroSummary?: BuildMacroSummary };
   analysisPolicy?: FileAnalysisPolicy;
+  writtenRoles?: true;
   uri: string; text: string; symbols: SymbolRecord[]; references: ReferenceRecord[];
   includes: string[]; issues: string[]; systemIncludes?: string[]; includeSites?: { start: number; system: boolean; conditional: boolean }[];
   preprocessor?: PreprocessorEvent[]; functions?: FunctionBody[];
+  macroUndefs?: [name: string, start: number, conditional: boolean][] | null;
   pendingSignatures?: { skipInactive: boolean };
   splitStatements?: {start: number; end: number}[];
   inactive?: { start: number; end: number }[];
@@ -136,6 +157,7 @@ export interface FileAnalysis {
   functionArguments?: ReferenceRecord[];
   callbackRegistrations?: ReferenceRecord[];
   callbackDiagnostics?: CallbackDiagnostic[];
+  callbackFallback?: CallbackFallback;
   statementConditions?: { start: number; conditions: string[] }[];
 }
 // Navigation snapshots carry only the inherited definitions used in AI prompts.

@@ -75,28 +75,31 @@ function includeLookup(files: Map<string, FileAnalysis>) {
   // Different include paths can reach the same large platform headers.
   // Index each header once. Each path only needs its own traversal order.
   const directives = new Map<string, IndexedDirective[]>();
-  const headers = new Map<FileAnalysis, { targets: Set<string>; mayUndef: Map<string, boolean>; missing: IndexedDirective[]; opaque: boolean; afterIncludes: number }>();
+  const headers = new Map<FileAnalysis, { targets: Set<string>; mayUndef: Map<string, boolean>; missing: IndexedDirective[]; opaque: boolean; tableStart: number }>();
   function indexHeader(file: FileAnalysis) {
     const cached = headers.get(file);
     if (cached) return cached;
     const targets = new Set<string>(), mayUndef = new Map<string, boolean>(), missing: IndexedDirective[] = [];
-    let afterIncludes = 0;
+    let tableStart = 0;
     const paged = Object.getOwnPropertyDescriptor(file, 'preprocessor')?.get;
     for (const [position, directive] of (file.preprocessor ?? []).entries()) {
       if (directive.kind === 'include') {
-        afterIncludes = position + 1;
+        tableStart = position + 1;
         const matches = includeMatches(file, directive);
         if (!matches.length) missing.push({ file, position, directive });
         for (const uri of matches) targets.add(uri);
       } else {
         const name = directive.kind === 'define' ? directive.macro.name : directive.name;
-        if (guards.has(name)) mayUndef.set(name, directive.kind === 'undef' || !!mayUndef.get(name));
+        if (guards.has(name)) {
+          tableStart = position + 1;
+          mayUndef.set(name, directive.kind === 'undef' || !!mayUndef.get(name));
+        }
         const entries = directives.get(name) ?? [];
         entries.push(paged ? new HeaderDirective(file, position) : { file, position, directive });
         directives.set(name, entries);
       }
     }
-    const result = { targets, mayUndef, missing, opaque: isOpaque(file), afterIncludes };
+    const result = { targets, mayUndef, missing, opaque: isOpaque(file), tableStart };
     headers.set(file, result);
     return result;
   }
@@ -238,7 +241,18 @@ function timeline(file: FileAnalysis, includes: ReturnType<typeof includeLookup>
     const next = new Set(stack).add(current.uri);
     // Adjacent definitions in a conditional arm share parser arrays. The
     // inherited path and branch identity namespace are local to this visit.
-    let arm: { event: PreprocessorEvent; guard: FileAnalysis['guard']; conditions: string[]; branches?: MacroBranch[] } | undefined;
+    function scope(event: PreprocessorEvent, guard: FileAnalysis['guard'], key: (branch: MacroBranch) => string) {
+      const optional = guard && optionalGuard;
+      const conditions = [...inherited, ...(optional ? [optional.condition] : []),
+        ...event.conditions.filter((condition, i) => i > 0 || condition !== guard?.condition)];
+      const branches = combineBranches(inheritedBranches, [
+        ...(optional ? [{key:`${visitId}:guard`,value:true,condition:optional.condition}] : []),
+        ...(event.branches ?? []).filter((branch, i) => i > 0 || branch.condition !== guard?.condition)
+          .map(branch => ({...branch, key: key(branch)}))]);
+      return { event, guard, conditions, branches };
+    }
+    const branchKey = (branch: MacroBranch) => identity(branch, identities);
+    let arm: ReturnType<typeof scope> | undefined;
     const stream = current.preprocessor ?? [];
     if (!referenceNames && offset !== undefined && stream.length >= 1024 && !guarded &&
         !current.guard && !inheritedBranches.length && stream.every(d => d.kind !== 'include' && !d.branches?.length)) {
@@ -276,19 +290,17 @@ function timeline(file: FileAnalysis, includes: ReturnType<typeof includeLookup>
       if (visits > 40_000) break;
       if (result.length >= maxMacroEvents) { issues.add(eventLimit); break; }
       // In an opaque environment branch identities are local to this visit.
-      // Once the last include has run, a large table with no guard effects
-      // can replay only the requested names. Each inclusion keeps its own
-      // offset and branch namespace, even for unguarded section mappings.
-      if (indexed && opaqueEnvironment && !current.guard && !indexed.mayUndef.size &&
-          position === indexed.afterIncludes && stream.length - position >= 1024 && stream.length <= maxMacroEvents) {
+      // Only defer the tail after all includes and guard writes have run.
+      // Reuse prefix branch identities and apply the guard per directive:
+      // a postlude outside the guard still runs on subsequent inclusions.
+      if (indexed && opaqueEnvironment && position === indexed.tableStart &&
+          stream.length - position >= 64 && stream.length <= maxMacroEvents) {
         const block = { file: current, start: position, end: stream.length };
+        const tableKey = (branch: MacroBranch) => identities.get(branch.key) ?? `${visitId}:table:${branch.key}`;
         result.push({ offset: offset!, value: event, block, lookup: name => (directives.get(name) ?? [])
           .filter(item => item.file === current && item.position >= block.start)
           .flatMap<PreprocessorEvent>(({directive}) => {
-            const conditions = [...inherited, ...directive.conditions];
-            const branches = combineBranches(inheritedBranches, (directive.branches ?? []).map(branch => ({
-              ...branch, key: identities.get(branch.key) ?? `${visitId}:table:${branch.key}`
-            })));
+            const { conditions, branches } = scope(directive, guardAt(current.guard, directive.location.start), tableKey);
             if (!branches) return [];
             return directive.kind === 'define' ? {...directive, conditions, branches,
               macro: {...directive.macro, conditions, branches}} : {...directive, conditions, branches};
@@ -298,15 +310,8 @@ function timeline(file: FileAnalysis, includes: ReturnType<typeof includeLookup>
       const name = event.kind === 'define' ? event.macro.name : event.kind === 'undef' ? event.name : undefined;
       if (referenceNames && name && !referenceNames.has(name) && !guards!.has(name)) continue;
       const eventGuard = guardAt(current.guard, event.location.start);
-      const eventOptionalGuard = eventGuard && optionalGuard;
       if (!arm || arm.guard !== eventGuard || arm.event.conditions !== event.conditions || arm.event.branches !== event.branches) {
-        const conditions = [...inherited, ...(eventOptionalGuard ? [eventOptionalGuard.condition] : []),
-          ...event.conditions.filter((condition, i) => i > 0 || condition !== eventGuard?.condition)];
-        const branches = combineBranches(inheritedBranches, [
-          ...(eventOptionalGuard ? [{key:`${visitId}:guard`,value:true,condition:eventOptionalGuard.condition}] : []),
-          ...(event.branches ?? []).filter((branch, i) => i > 0 || branch.condition !== eventGuard?.condition)
-            .map(branch => ({...branch, key: identity(branch, identities)}))]);
-        arm = { event, guard: eventGuard, conditions, branches };
+        arm = scope(event, eventGuard, branchKey);
       }
       const { conditions, branches } = arm;
       if (!branches) continue;

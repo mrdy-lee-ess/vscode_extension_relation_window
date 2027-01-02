@@ -1,6 +1,7 @@
 import { fingerprintBuildInput, type CompileUnitContext } from './build-context';
 import { navigationPreview, PreviewTrees } from './navigation-preview';
 import { mayHaveCalls, reviseAnalysis } from './worker-references';
+import { appendCallbackDiagnostic } from './callback-diagnostics';
 import { AnalysisWorkBudget } from './analysis-budget';
 import { Parser, Language, Node } from 'web-tree-sitter';
 import { CallbackAnalysisOptions, CallbackProgress } from './model';
@@ -9,10 +10,12 @@ import { contextualizeFacts } from './build-analysis';
 import { aggregateId, declaredType, declarator, initializerMember, isNamespaceBlock, typedExpression } from './type-info';
 import { bindIncludedFunctionTypes, bindMacroReferences, clearMacroCache, deriveMacroCalls, environment, includedSignatures } from './project-analysis';
 import { flowFacts } from './flow-parser';
+import { markWrittenRoles } from './flow-program-index';
 import { callTarget, genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
 import { clearPointerCache, inferPointerCalls } from './pointer-targets';
 import { suggestPartialCallbacks } from './partial-callbacks';
 import { suggestExplicitCallbacks } from './explicit-callbacks';
+import { suggestQueueCallbacks } from './queue-callbacks';
 import { locationIn, maskMacroComments, tokenizeC } from './c-tokens';
 import { hasNonGuardCondition } from './preprocessor-branches';
 import { initializerPreprocessor, InitializerRecovery, recoverListDefinitions, undefName } from './initializer-preprocessor';
@@ -42,7 +45,8 @@ export async function createAnalyzer(runtime: string, grammar: string) {
   const reusable = new WeakMap<FileAnalysis, string>();
   function parseSource(text: string, recovery?: InitializerRecovery, skipInactive = true, uri?: string) {
     let tree = (uri && previews.take(uri, text)) || parser.parse(text);
-    if (!tree?.rootNode.hasError) return tree;
+    // A wrapped primitive field can parse as an anonymous type with no error.
+    if (!tree || (!tree.rootNode.hasError && !text.includes('PACK_STRUCT_F'))) return tree;
     const guarded = normalizeGuardedBraces(text);
     if (guarded !== text) {
       const recovered = parser.parse(guarded);
@@ -60,7 +64,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const attributes: { start: number; end: number }[] = [];
     // A malformed expanded expression often contains none of the spellings
     // that this recovery pass can normalize.
-    const inspect = recovery && skipInactive && text.includes('#') || /__attribute|__I|__O|INLINE|ATTRIBUTE_UNUSED/.test(text);
+    const inspect = recovery && skipInactive && text.includes('#') ||
+      /__attribute|__I|__O|INLINE|ATTRIBUTE_UNUSED|PRIVILEGED_FUNCTION|FREERTOS_SYSTEM_CALL|PACK_STRUCT_F/.test(text);
+    // Keep explicit local redefinitions for normal preprocessor analysis.
+    const redefined = new Set(Array.from(text.matchAll(/^[ \t]*#[ \t]*(?:define|undef)[ \t]+(PRIVILEGED_FUNCTION|FREERTOS_SYSTEM_CALL|PACK_STRUCT_F(?:IELD|LD_[8S]))\b/gm), m => m[1]));
     const pending = inspect ? [tree.rootNode] : [];
     const directives: { start: number; end: number }[] = [];
     while (pending.length) {
@@ -72,6 +79,22 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       // groups it parsed without errors. Malformed groups remain diagnostics.
       if (node.type === 'attribute_specifier' && !node.hasError && /^__attribute__?\s*\(/.test(node.text))
         attributes.push({ start: node.startIndex, end: node.endIndex });
+      else if (node.type === 'identifier' && /^(?:PRIVILEGED_FUNCTION|FREERTOS_SYSTEM_CALL)$/.test(node.text) &&
+          node.parent?.type === 'function_declarator' && node.parent.lastNamedChild?.id === node.id &&
+          node.parent.childForFieldName('parameters') && !redefined.has(node.text)) {
+        // FreeRTOS places the section annotation after the parameter list.
+        attributes.push({ start: node.startIndex, end: node.endIndex });
+      }
+      else if (node.type === 'macro_type_specifier' && node.parent?.type === 'field_declaration') {
+        // lwIP wraps an entire field declaration. Reparse its contents at
+        // the original offsets so array dimensions and member links survive.
+        const name = node.childForFieldName('name'), open = name?.nextSibling, close = node.lastChild;
+        if (name && /^PACK_STRUCT_F(?:IELD|LD_[8S])$/.test(name.text) && !redefined.has(name.text) &&
+            open?.type === '(' && close?.type === ')' && !close.isMissing) {
+          attributes.push({ start: node.startIndex, end: open.endIndex }, { start: close.startIndex, end: close.endIndex });
+        }
+        pending.push(...node.namedChildren);
+      }
       else if (node.type === 'init_declarator' && node.childForFieldName('declarator')?.text === 'ATTRIBUTE_UNUSED') {
         let previous = node.previousNamedSibling;
         while (previous?.type === 'comment') previous = previous.previousNamedSibling;
@@ -611,6 +634,10 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const facts = flowFacts(tree.rootNode, uri, location, conditions, skipInactive, '', node => conditions.get(node.id) ?? [], policy?.propagateCallbacks === false);
     if(policy?.propagateCallbacks === false) { file.registrationPrograms = facts.programs; file.registrationInitializers = facts.initializers; }
     else Object.assign(file, facts);
+    if (!context) {
+      markWrittenRoles(file);
+      file.writtenRoles = true;
+    }
     recovery.definitions?.tree.delete();
     tree.delete();
     // Signature recovery consults the occurrence's macro timeline even when
@@ -699,10 +726,13 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     return expanded;
   }, derive(files: FileAnalysis[], memoryPressure?: () => boolean, phase?: (value: 'macros' | 'callbacks') => void, analyzeCallbacks = true, options: CallbackAnalysisOptions = {}, preparedMacros?: FileAnalysis[]): FileAnalysis[] {
     const now = options.now ?? (() => performance.now()), started = now();
-    let outcome: CallbackProgress['outcome'];
+    let lastProgress: CallbackProgress | undefined;
+    let outcome: CallbackProgress['outcome'], recovery: CallbackProgress['callbackRecovery'];
     const observed = options.onProgress && ((value: CallbackProgress) => {
+      lastProgress = value;
       if (value.stage !== 'registrations' && value.outcome) outcome = value.outcome;
-      options.onProgress!({ ...value, elapsedMs: Math.max(0, Math.round(now() - started)),
+      if (value.callbackRecovery) recovery = value.callbackRecovery;
+      options.onProgress!({ ...value, callbackRecovery: recovery, elapsedMs: Math.max(0, Math.round(now() - started)),
         outcome: value.stage === 'registrations' && value.outcome === 'completed' ? outcome ?? value.outcome : value.outcome });
     });
     const control = { ...options, workBudget: options.workBudget ?? new AnalysisWorkBudget(options.workLimits, options.workLimits === undefined), onProgress: observed };
@@ -711,10 +741,29 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const expanded = control.workBudget.projectExhausted ? macros : bindMacroReferences(macros, analyzer.analyze, options.shouldCancel, memoryPressure);
     phase?.('callbacks');
     const derived = inferPointerCalls(expanded, memoryPressure, analyzer.analyze, analyzeCallbacks, control);
-    const memoryLimited = memoryPressure?.() === true;
+    let memoryLimited = memoryPressure?.() === true;
     const partial = !memoryLimited && analyzeCallbacks && !options.shouldCancel?.() ? suggestPartialCallbacks(expanded, derived, memoryPressure, options.shouldCancel, now) : derived;
     const sources = macros.map((file, i) => registrationSources.get(file) ?? files[i]);
-    return (memoryLimited ? partial : suggestExplicitCallbacks(sources, partial, control, expanded)).map(file => {
+    const registered = memoryLimited ? partial : suggestExplicitCallbacks(sources, partial, control, expanded);
+    // Registration progress precedes the final queue traversal. A late
+    // interruption must prevent a complete, reusable cache publication.
+    let cancelled = false;
+    let callbacks = !memoryLimited && analyzeCallbacks ? suggestQueueCallbacks(expanded, registered,
+      {...control, shouldCancel: () => cancelled ||= options.shouldCancel?.() === true},
+      () => memoryLimited ||= memoryPressure?.() === true) : registered;
+    if (callbacks.length && analyzeCallbacks && (memoryLimited || cancelled)) {
+      const kind = cancelled ? 'cancelled' : 'memory';
+      if (!callbacks.some(file => file.callbackDiagnostics?.some(detail => detail.kind === kind))) {
+        const message = cancelled ? 'Callback queue analysis cancelled. Resume local analysis to retry.' :
+          'Callback analysis memory budget reached before queue analysis finished. Some targets may be missing.';
+        const elapsedMs = Math.max(0, Math.round(now() - started));
+        const evaluations = lastProgress?.evaluations ?? 0;
+        callbacks = appendCallbackDiagnostic(callbacks, callbacks[0], {kind, stage:'registrations', message,
+          elapsedMs, evaluations, scopeElapsedMs:0, scopeEvaluations:0});
+        if (lastProgress) observed?.({...lastProgress, outcome:kind});
+      }
+    }
+    return callbacks.map(file => {
       options.onFileProgress?.();
       const cached = statusCache.get(file); if(cached && !options.shouldCancel?.())return cached;
       // Keep path-rich diagnostics once per file. Repeating every unresolved

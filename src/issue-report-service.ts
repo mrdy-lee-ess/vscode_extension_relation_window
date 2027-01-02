@@ -4,7 +4,7 @@ import type { RelationView } from './view';
 import path from 'node:path';
 import os from 'node:os';
 import { DiagnosticHistory, collectHostLogs } from './diagnostic-history';
-import { createIssueReport, reportFileCounts, statusKind, ISSUE_URL } from './issue-report';
+import { createIssueReport, reportCallbackFallback, reportFileCounts, reportLimitCounts, statusKind, ISSUE_URL } from './issue-report';
 
 export function registerIssueReporting(context: vscode.ExtensionContext, workspace: WorkspaceIndex, view: RelationView) {
   const history = new DiagnosticHistory(context.storageUri?.scheme === 'file' ? path.join(context.storageUri.fsPath, 'diagnostics') : undefined);
@@ -24,6 +24,7 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
         externalMiB: mib(worker.sample.external), firstLimitPhase: worker.firstLimit?.phase } : undefined,
       index: index ? { sessionStartedAt: index.sessionStartedAt, rebuildCount: index.rebuildCount,
         sourceParses: index.sourceParses, relationPasses: index.relationPasses,
+        sourceSearchReady: index.sourceSearchReady, sourceUpdatedAt: index.sourceUpdatedAt, directOnly: index.directOnly,
         basicReady: index.basicReady, detailedCurrent: index.detailedCurrent,
         fileLimitReached: index.fileLimitReached, metadataLimitBytes: index.metadataLimitBytes,
         cache: index.cache && { state: index.cache.state, reason: index.cache.reason,
@@ -31,6 +32,10 @@ export function registerIssueReporting(context: vscode.ExtensionContext, workspa
         rebuildRequired: index.rebuildRequired, pendingFiles: index.deferredUpdate?.files, failedSources: index.failedSources,
         localPauseReason: index.callbackAnalysis?.pauseReason, localOutcome: index.callbackAnalysis?.progress?.outcome,
         macroLimitedFiles: index.callbackAnalysis?.macroFiles, callbackLimitedFiles: index.callbackAnalysis?.callbackFiles,
+        callbackFallback: reportCallbackFallback(index.callbackAnalysis?.fallback),
+        callbackLocationsOmitted: index.callbackAnalysis?.locationsOmitted,
+        callbackSamplesOmitted: index.callbackAnalysis?.samplesOmitted,
+        filesByCause: reportLimitCounts(index.callbackAnalysis?.filesByCause),
         callbackTargetStorageLimit: index.callbackAnalysis?.callbackTargetStorageLimit,
         lastRebuild: rebuild ? { number: rebuild.number, at: rebuild.at, finishedAt: rebuild.finishedAt,
           reason: rebuild.reason, outcome: rebuild.outcome,
