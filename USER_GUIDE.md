@@ -588,6 +588,12 @@ and simple structure copies. Basic analysis runs independently of the deep
 pointer work budget. Ambiguous objects or overwrites can prevent a link.
 The runtime choice still depends on state and execution order.
 
+Level 2 also follows a constant table passed through a local structure with
+`params.ops = &table` and `init(&params)`, then copied into a function pointer
+with `saved = p->ops->done`. Select `handler` in `.done = handler` to see the
+function that calls `saved()` in **Callers**. Select `done` to see where the
+structure member is read or written.
+
 **Level 3** follows assignment order and pointer values. For example,
 `svc_send_event(..., handler)` provides an argument. When Dynsight can
 connect the queue, message layout and field to a receive and indirect call,

@@ -810,20 +810,27 @@ test('old work-limit caches reuse parsed sources and refresh relations once', as
   assert.deepEqual((await next.restore(record.raw.uri,record.raw.text,true,false))?.derived.callbackFallback,callbackFallback);
 }));
 
-test('complete caches from the previous callback pass keep source facts but refresh relations once',async()=>temporary(async directory=>{
+for(const pass of [2,3]) test('callback pass '+pass+' keeps source facts but refreshes relations once',async()=>temporary(async directory=>{
   const cache=await AnalysisCache.open(directory,'levels'), record=entry();
-  assert.ok((await cache.save([record])).saved);
+  const compact=entry('file:///compact.c');
+  compact.raw.analysisPolicy={expandMacros:false,propagateCallbacks:false};
+  compact.raw.registrationPrograms=compact.raw.programs;
+  delete compact.raw.programs;
+  const records=[record,compact], uris=records.map(r=>r.raw.uri);
+  assert.ok((await cache.save(records)).saved);
   const pathName=path.join(directory,'manifest.json');
   const previous=JSON.parse(await readFile(pathName,'utf8'));
-  previous.callbackPass=2;
+  previous.callbackPass=pass;
   await writeFile(pathName,JSON.stringify(previous));
   await writeFile(path.join(directory,'manifest.backup.json'),JSON.stringify(previous));
   const upgrade=await AnalysisCache.open(directory,'levels');
   assert.ok(!upgrade.workLimited);
-  assert.ok(!upgrade.matches([record.raw.uri]));
+  assert.ok(!upgrade.matches(uris));
   assert.deepEqual((await upgrade.restore(record.raw.uri,record.raw.text,true,false))?.raw,record.raw);
-  assert.ok((await upgrade.save([record])).saved);
-  assert.ok((await AnalysisCache.open(directory,'levels')).matches([record.raw.uri]));
+  assert.deepEqual((await upgrade.restore(compact.raw.uri,compact.raw.text,true,false,false))?.raw.registrationPrograms,
+    compact.raw.registrationPrograms);
+  assert.ok((await upgrade.save(records)).saved);
+  assert.ok((await AnalysisCache.open(directory,'levels')).matches(uris));
 }));
 
 test('old compact programs without slot positions or pointer updates need fresh syntax',async()=>temporary(async directory=>{
@@ -846,4 +853,32 @@ test('old compact programs without slot positions or pointer updates need fresh 
   assert.equal(await upgrade.restore(range.raw.uri,range.raw.text,true,false),undefined);
   assert.equal(await upgrade.restore(loop.raw.uri,loop.raw.text,true,false),undefined);
   assert.equal(upgrade.state,'ready');
+}));
+
+test('pass 3 reparses only compact flows that can omit a member increment',async()=>temporary(async directory=>{
+  const {createAnalyzer} = await import('../src/analyzer');
+  const parser = await createAnalyzer('node_modules/web-tree-sitter/web-tree-sitter.wasm','node_modules/tree-sitter-c/tree-sitter-c.wasm');
+  const cache=await AnalysisCache.open(directory,'updates');
+  const records=['compact','unsupported','generic','full'].map(kind=>{
+    const statement=kind==='unsupported'?'(i+0)->ops++;':kind==='generic'?
+      '_Generic(x+1,int: i->ops++,default: i->ops);':'++i->ops;';
+    const raw=parser.analyze('file:///updates-'+kind+'.c',
+      'struct Init{int *ops;};void advance(struct Init *i,int x){'+statement+'}',true,{expandMacros:false,propagateCallbacks:kind==='full'});
+    return {raw,derived:parser.basic([raw])[0],skip:true,expandMacros:false};
+  });
+  const previous=structuredClone(records);
+  for(const {raw} of previous) if(raw.registrationPrograms) raw.registrationPrograms[0].body=[];
+  assert.ok((await cache.save(previous)).saved);
+  const filename=path.join(directory,'manifest.json');
+  const prior=JSON.parse(await readFile(filename,'utf8'));
+  prior.callbackPass=3;
+  for(const name of ['manifest.json','manifest.backup.json'])
+    await writeFile(path.join(directory,name),JSON.stringify(prior));
+  const old=await AnalysisCache.open(directory,'updates');
+  const restore=(cache:AnalysisCache,raw:FileAnalysis)=>cache.restore(raw.uri,raw.text,true,false,raw.analysisPolicy?.propagateCallbacks);
+  assert.ok(await restore(old,records.at(-1)!.raw));
+  for (const {raw} of records.slice(0,-1)) assert.equal(await restore(old,raw),undefined,raw.uri);
+  assert.ok((await old.save(records)).saved);
+  const current=await AnalysisCache.open(directory,'updates');
+  for (const {raw} of records.slice(0,-1)) assert.equal((await restore(current,raw))?.raw.registrationPrograms?.[0].body.length,1);
 }));

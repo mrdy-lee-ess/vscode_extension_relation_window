@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Trace callbacks copied from a constant table through a local initialization structure into separate function pointers during basic analysis. Show the table assignment, argument and stored field in the call evidence.
+
 - Recover missed callback and argument candidates on smaller projects when ordered analysis hits a limit. Preserve known local clears and retain independent queue traces after automatic cutoffs.
 - Show basic registration counts, candidate links, deep analysis and queue work separately in Diagnostics. Keep queue limits visible across incremental edits and cache restores.
 

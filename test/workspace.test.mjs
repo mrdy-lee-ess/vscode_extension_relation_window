@@ -3467,6 +3467,34 @@ test('basic navigation replaces or removes a registration in an unedited caller 
   assert.deepEqual(transfers, [], 'preserve unaffected detailed navigation');
 });
 
+test('basic navigation updates an unedited callback when a nested table is replaced or removed', async t => {
+  const [setup, consumer] = ['setup.c','consumer.c'].map(uri);
+  const types = 'typedef void (*CB)(void);struct Ops{CB done;};struct Init{const struct Ops *ops;};';
+  const install = name => types + 'void install(const struct Init*);void a(void){}void b(void){}' +
+    'static const struct Ops table={.done='+name+'};void init(void){struct Init p;p.ops=&table;install(&p);}';
+  const body = types + 'static CB cb;void install(const struct Init *p){cb=p->ops->done;}void finish(void){cb();}';
+  const sources = new Map([[setup.toString(),install('a')],[consumer.toString(),body]]);
+  const {workspace,changed,deleted} = fixture(t,[setup,consumer],{sources,macro:true});
+  const targets = () => Array.from(workspace.basicIndex.callbackAt(consumer.toString(),body.lastIndexOf('cb();'))?.targets ?? [],s=>s.name);
+  const snapshots = [];
+  workspace.worker.on('message', message => {
+    if (message.type === 'basic-ready') snapshots.push(targets());
+  });
+  await bounded(workspace.ready);
+  assert.deepEqual(targets(),['a']);
+  sources.set(setup.toString(),install('b'));
+  changed.fire(setup);
+  await bounded(workspace.whenIdle());
+  await bounded(workspace.resumeAnalysis());
+  assert.deepEqual(targets(),['b']);
+  sources.delete(setup.toString());
+  deleted.fire(setup);
+  await bounded(workspace.whenIdle());
+  await bounded(workspace.resumeAnalysis());
+  assert.deepEqual(targets(),[]);
+  assert.deepEqual(snapshots,[['a'],['b'],[]]);
+});
+
 for (const nested of [false, true]) test('basic publication withdraws a callback inferred through an edited or deleted macro header · nested ' + nested, async t => {
   const [header, consumer, wrapper] = [nested ? 'impl.h' : 'setup.h', 'consumer.c', 'setup.h'].map(uri);
   const body = '#include "setup.h"\ntypedef void (*CB)(void);void a(void){}void b(void){}void run(void){CB cb;SET(cb);cb();}';

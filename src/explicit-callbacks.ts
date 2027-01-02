@@ -135,7 +135,10 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     }
     return starts.has(location.start);
   }
-  const paths = new RegistrationPaths(index, functionNames, check, macroAt);
+  const paths = new RegistrationPaths(index, functionNames, check, macroAt, location => {
+    const key = locationKey(location);
+    return hasNonGuardCondition(sourceFiles.get(key)?.guard,location.start,conditionsAt(key,location.start));
+  },!!options.workBudget?.projectExhausted);
   function direct(value: Expr): Registration[] {
     check();
     if (value.kind === 'cast' || value.kind === 'address') return direct(value.object);
@@ -161,7 +164,7 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
     literalArguments(callbackValue(value), (name, conditional) => {
       if (conditionalOnly && !conditional) return;
       const [found, other] = direct(name);
-      if (!found || other || !paths.unconditionalDefinition(index.symbol(found.targetId)) || macroAt(name.location)) return;
+      if (!found || other || !paths.unconditionalDefinition(index.symbol(found.targetId)) || paths.nameMacro(name)) return;
       if (conditional) {
         found.conditional = true;
         found.evidence[0].reason = 'Conditional callback expression: ' + name.name;
@@ -194,7 +197,7 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
         // Loading file context precedes recording the first candidate. Check
         // cancellation here without counting each row as a function evaluation.
         if (options.shouldCancel?.()) throw cancelled;
-        if (ref.kind === 'reference' && functionNames.has(ref.name)) conditions.set(ref.location.start, ref.conditions);
+        if (ref.kind === 'reference' && ref.conditions.length) conditions.set(ref.location.start, ref.conditions);
       }
       sourceConditions.set(key, conditions);
     }
@@ -479,7 +482,7 @@ export function suggestExplicitCallbacks(raw: FileAnalysis[], derived: FileAnaly
         return;
       }
       if (value.kind === 'call') {
-        if (value.callee.kind === 'name' && macroAt(value.callee.location)) { clear(); return; }
+        if (value.callee.kind === 'name' && paths.nameMacro(value.callee,true)) { clear(); return; }
         visit(value.callee);
         const object = storage(value.callee);
         const registrations = object ? registeredAt(object) :

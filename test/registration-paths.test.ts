@@ -15,7 +15,7 @@ const diag = 'static CB action;void set_stop(CB cb){if(cb) action=cb;}void end(v
 const start = 'void init(void){install(get_ops());}';
 function sources(...texts: string[]) {
   return texts.map((text,n) => parser.analyze('file:///static/'+n+'.c',
-    'typedef void(*CB)(void);struct Ops {CB start,stop;};' + text, true, {expandMacros:false,propagateCallbacks:false}));
+    'typedef void(*CB)(void);struct Ops {CB start,stop,fetch,check;};' + text, true, {expandMacros:false,propagateCallbacks:false}));
 }
 function query(files: FileAnalysis[]) {
   const index = new RelationIndex();
@@ -53,6 +53,144 @@ test('Level 2 follows a registered structure copy and distinct callback objects'
   const r=query(parser.basic(files));
   assert.deepEqual(r.targets('run'),['first']);
   assert.deepEqual(r.targets('other'),[]);
+});
+
+const initTypes = 'struct Init {int ctx; const struct Ops *ops;};';
+const installTable = initTypes + 'static void one(void){}static void two(void){}static void three(void){}static void four(void){}' +
+  'static const struct Ops ops={.start=one,.stop=two,.fetch=three,.check=four};'+
+  'static const struct Ops other={.start=two,.stop=one};int install(const struct Init*);'+
+  'void init(int ready){struct Init i; if(ready){i.ctx=1; i.ops=&ops; ready=install(&i);}}';
+const storeFields = initTypes + 'static CB tick,done,queue,decide;' +
+  'int install(const struct Init *p){if(p && p->ops){tick=p->ops->start;done=p->ops->stop;'+
+  'queue=p->ops->fetch;decide=p->ops->check;}return 0;}' +
+  'void run(void){if(tick) tick();}void finish(void){if(done) done();}'+
+  'void fetch(void){queue();}void check(void){decide();}';
+
+test('Level 2 witnesses each field copied from a nested table with no deep work',()=>{
+  const budget=new AnalysisWorkBudget({functionWork:1,projectWork:1});
+  const files = sources(installTable,storeFields);
+  const result=query(parser.basic(files,{workBudget:budget}));
+  assert.equal(budget.usage().callbacks,0);
+  for(const [caller,name,field,store] of [['run','one','start','tick'],['finish','two','stop','done'],
+    ['fetch','three','fetch','queue'],['check','four','check','decide']]){
+    assert.deepEqual(result.targets(caller),[name]);
+    const [site]=result.sites(caller);
+    assert.ok(site.inference?.incomplete);
+    assert.equal(result.sites(name,'callers')[0].functionId,result.symbol(caller).id);
+    const steps = site.inference.evidence.map(({location}) =>
+      files.find(f=>f.uri===location.uri)!.text.slice(location.start,location.end));
+    assert.deepEqual(steps,[name,'i.ops=&ops','&i',store+'=p->ops->'+field]);
+  }
+});
+
+test('a direct parameter field can be stored without copying the whole table',()=>{
+  const setup = table+'void init(void){install(&ops);}';
+  const consumer = 'static CB saved;void install(const struct Ops *p){saved=p->stop;}void finish(void){saved();}';
+  assert.deepEqual(query(parser.basic(sources(setup,consumer))).targets('finish'),['two']);
+});
+
+test('nested table paths survive a deep cutoff and yield to complete ordered results',()=>{
+  const files=sources(installTable,storeFields).map(f=>parser.analyze(f.uri,f.text));
+  const budget=new AnalysisWorkBudget({functionWork:1,projectWork:1});
+  const partial=parser.derive(files,undefined,undefined,true,{workBudget:budget});
+  assert.ok(budget.projectExhausted);
+  assert.deepEqual(query(partial).targets('finish'),['two']);
+  const full=parser.derive(files);
+  const calls=full[1].references.filter(r=>r.kind==='call' && r.targetId && r.name==='two');
+  assert.deepEqual(calls.map(r=>r.callKind),['inferred']);
+});
+
+test('an exhausted macro pass cannot turn a rewritten local into a literal registration',()=>{
+  const setup=installTable.replace('struct Init i;', 'struct Init i,j;j.ops=&other;')
+    .replace('ready=install','\n#define i j\nready=install');
+  const files=sources(setup,storeFields).map(f=>parser.analyze(f.uri,f.text,true,{expandMacros:true,propagateCallbacks:true}));
+  const budget=new AnalysisWorkBudget({functionWork:1,projectWork:1});
+  const partial=parser.derive(files,undefined,undefined,true,{workBudget:budget});
+  assert.ok(budget.projectExhausted);
+  assert.deepEqual(query(partial).targets('finish'),[]);
+});
+
+test('local table addresses are specific to one call and cannot cross writes or escapes',()=>{
+  const setup = installTable;
+  const change = (code:string) => setup.replace('ready=install(&i);',code);
+  const targets=(source:string, consumer=storeFields) => query(parser.basic(sources(source,consumer))).targets('finish');
+  assert.deepEqual(targets(change('i.ops=&other;install(&i);')),['one']);
+  for(const effect of ['i.ops=0;', 'clear(&i);', 'struct Init *a=&i; a->ops=0;', 'i=empty;', 'if(ready)i.ops=0;'])
+    assert.deepEqual(targets(change(effect+'install(&i);')),[],effect);
+  for (const write of ['(*a).ops=&other;', 'a[0].ops=&other;'])
+    assert.deepEqual(targets(change(write+'install(&i);').replace('i.ctx=1;', 'struct Init *a=&i;')),[],write);
+  assert.deepEqual(targets(change('install(&i,(i.ops=&other)->start);')),[]);
+  for(const effect of ['p=0;', 'p->ops=0;', 'clear(&p);'])
+    assert.deepEqual(targets(setup,storeFields.replace('tick=p',effect+'tick=p')),[],effect);
+  assert.deepEqual(targets(setup,storeFields.replace('if(done)', 'done=0; if(done)')),[]);
+  assert.deepEqual(targets(setup.replace('static const struct Ops ops','static struct Ops ops')),[]);
+  assert.deepEqual(targets(setup.replace('i.ops=&ops;', 'if(ready)i.ops=&ops;else ')),[]);
+});
+
+test('nested fields support explicit dereferences and reject changed parameters or ambiguous tokens',()=>{
+  const field = (expr:string) => storeFields.replace('p->ops->stop',expr);
+  const before = (effect:string) => storeFields.replace('done=p',effect+'done=p');
+  const variants:[string,string,string[]][]=[
+    [installTable,field('(*p->ops).stop'),['two']],
+    [installTable,field('(*(*p).ops).stop'),['two']],
+    [installTable,before('struct Init *alias=p;alias->ops=0;'),[]],
+    [installTable,before('clear(p);'),[]],
+    [installTable,before('p->ops++;'),[]],
+    [installTable.replace('ready=install','i.ops++;ready=install'),storeFields,[]],
+    [installTable,'\n#define stop start\n'+storeFields,[]],
+    [installTable.replace('static const struct Ops ops', '\n#define stop start\nstatic const struct Ops ops'),storeFields,[]],
+    [installTable,'\n#define stop start\n#undef stop\n'+storeFields,['two']],
+    [installTable,before('\n#define p unknown\n'),[]],
+    [installTable.replace('ready=install','\n#define i other_init\nready=install'),storeFields,[]],
+    [installTable.replace('ready=install','\n#define slot ops\ni.slot=0;\n#undef slot\nready=install'),storeFields,[]],
+    [installTable.replace('ready=install','\n#define slot ops\ni.slot=&other;\n#undef slot\nready=install'),storeFields,[]],
+    [installTable,storeFields.replace('done=p->ops->stop;','\n#if USE_STOP\ndone=p->ops->stop;\n#endif\n'),[]],
+    [installTable.replace('install(&i)','install(&i,&i)'),
+      storeFields.replace('Init *p)', 'Init *p,struct Init *q)').replace('done=p','q->ops=0;done=p'),[]]
+  ];
+  for(const [setup,consumer,want] of variants){
+    const compact=sources(setup,consumer);
+    for(const files of [compact,compact.map(f=>parser.analyze(f.uri,f.text))])
+      assert.deepEqual(query(parser.basic(files)).targets('finish'),want,setup+'\n'+consumer);
+  }
+});
+
+test('a local field with a direct function still fits all 32 setter inputs in the visit bound',()=>{
+  const names=Array.from({length:32},(_,i)=>'fn'+i);
+  const setup=names.map(name=>'void '+name+'(void){}').join('')+'void init(void){struct Ops i;'+
+    names.map(name=>'i.start='+name+';set(&i);').join('')+'}';
+  const setter='static struct Ops active;void set(struct Ops *p){active=*p;}void run(void){active.start();}';
+  assert.deepEqual(query(parser.basic(sources(setup,setter))).targets('run').sort(),names.sort());
+});
+
+test('side-effect-free member arguments and uninvoked function macros leave copies intact',()=>{
+  const setup = 'void first(void){}void init(void){struct Ops i;\n#define start() 123\ni.start=first;set(&i,i.start);\n#undef start\n}';
+  const setter = 'static struct Ops active;void set(struct Ops *p,CB extra){active=*p;}void run(void){active.start();}';
+  assert.deepEqual(query(parser.basic(sources(setup,setter))).targets('run'),['first']);
+  for (const callee of ['active.start','(active.start)','((active.start))','(*active.start)']) {
+    const withMacro='\n#define start() 123\n'+setter.replace('active.start()',callee+'()');
+    assert.deepEqual(query(parser.basic(sources(setup,withMacro))).targets('run'),callee==='active.start'?[]:['first'],callee);
+  }
+  const files=sources('\n#define stop() 123\n'+installTable,'\n#define stop() 123\n'+storeFields);
+  assert.deepEqual(query(parser.basic(files)).targets('finish'),['two']);
+});
+
+test('a write to a separate nested value field preserves a local callback',()=>{
+  const setup = 'void first(void){}void init(void){struct Ops i;i.start=first;i.config.n=42;set(&i);}';
+  const setter = 'static struct Ops active;void set(struct Ops *p){active=*p;}void run(void){active.start();}';
+  const files=sources(setup,setter).map(f=>parser.analyze(f.uri,
+    f.text.replace('struct Ops {','struct Ops {struct {int n;} config;'),true,f.analysisPolicy));
+  assert.deepEqual(query(parser.basic(files)).targets('run'),['first']);
+});
+
+test('union members cannot supply independent table snapshots',()=>{
+  for(const [declaration,type] of [['union Init {const struct Ops *ops,*alternate;};','union Init'],
+    ['struct Init {union {const struct Ops *ops,*alternate;};};','struct Init'],
+    ['typedef union {const struct Ops *ops,*alternate;} Options;','Options']]){
+    const replace=(text:string)=>text.replace(initTypes,'').replaceAll('struct Init',type);
+    const setup=declaration+replace(installTable).replace('i.ctx=1;', '').replace('ready=install','i.alternate=&other;ready=install');
+    assert.deepEqual(query(parser.basic(sources(setup,declaration+replace(storeFields)))).targets('finish'),[]);
+  }
 });
 
 test('Level 2 keeps multiple explicit registrations distinct and excludes unrelated tables',()=>{

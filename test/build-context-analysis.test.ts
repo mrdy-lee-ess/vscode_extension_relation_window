@@ -156,6 +156,44 @@ async function fixture() {
   const profile: BuildProfile = { id: 'A', entry, fingerprint: 'A-config', units, coverage: 'partial', dependencies: [], relevantEnvironment: [], issues: [] };
   return { raw, profile };
 }
+test('nested callback fields respect macro bindings inherited by an included setter', async () => {
+  for (const [define,expected] of [['#define done alt','b'],['#define done alt\n#undef done','a'],['#define done() alt','a']]) {
+    const f = buildFixture({
+      'app.c': 'typedef void(*CB)(void);struct Ops{CB done,alt;};struct Init{const struct Ops *ops;};'+
+        'static void a(void){}static void b(void){}static const struct Ops table={.done=a,.alt=b};\n'+
+        define+'\n#include "setter.h"\nvoid init(void){struct Init i;i.ops=&table;install(&i);}',
+      'setter.h': 'static CB cb;static void install(const struct Init *p){cb=p->ops->done;}void finish(void){cb();}'
+    });
+    const raw=[...f.texts].map(([uri,text])=>parser.analyze(uri,text));
+    const unit=await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/app.c',cwdUri:'file:///p',
+      argv:['gcc','-c','app.c'],dialect:'posix',evidence:[]},f.fs);
+    const profile={...(await fixture()).profile,units:[unit]};
+    const files=await new BuildAnalysis().prepare(parser,raw,profile,new AnalysisWorkBudget());
+    const calls=(result:FileAnalysis[])=>result.find(file=>file.uri.endsWith('/setter.h'))!.references
+      .filter(ref=>ref.kind==='call' && ref.targetId).map(ref=>ref.name);
+    assert.deepEqual(calls(parser.basic(files)),expected==='b'?[]:['a'],define);
+    assert.deepEqual(calls(parser.derive(files)),[expected],define);
+  }
+});
+
+test('a command-line macro can redirect the address of a nested callback table',async()=>{
+  const types='typedef void(*CB)(void);struct Ops{CB done;};struct Init{const struct Ops *ops;};';
+  const f=buildFixture({
+    'table.c':types+'void a(void){}void b(void){}const struct Ops table={.done=a};const struct Ops other={.done=b};',
+    'app.c':types+'extern const struct Ops table;static CB cb;void install(const struct Init *p){cb=p->ops->done;}'+
+      'void init(void){struct Init i;i.ops=&table;install(&i);}void run(void){cb();}'
+  });
+  const raw=[...f.texts].map(([uri,text])=>parser.analyze(uri,text));
+  const units=await Promise.all(['app.c','table.c'].map(name=>normalizeCompileContext({profileId:'A',
+    sourceUri:'file:///p/'+name,cwdUri:'file:///p',dialect:'posix',evidence:[],
+    argv:['gcc',...(name==='app.c'?['-Dtable=other']:[]),'-c',name]},f.fs)));
+  const files=await new BuildAnalysis().prepare(parser,raw,{...(await fixture()).profile,units},new AnalysisWorkBudget());
+  const calls=(result:FileAnalysis[])=>result.find(file=>file.uri.endsWith('/app.c'))!.references
+    .filter(ref=>ref.kind==='call' && ref.targetId && ['a','b'].includes(ref.name)).map(ref=>ref.name);
+  assert.deepEqual(calls(parser.basic(files)),[]);
+  assert.deepEqual(calls(parser.derive(files)),['b']);
+});
+
 test('build analysis checks large header headroom before preprocessing and again before parse or disk restore', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'dynsight-build-large-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

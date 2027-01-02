@@ -215,6 +215,7 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         if (value.type==='update_expression') {
           let target=value.childForFieldName('argument');
           while (target?.type==='parenthesized_expression') target=target.namedChildren[0];
+          if (target?.type==='field_expression') return true;
           // A typedef may hide a pointer. Retain such updates without building
           // expression graphs for ordinary scalar increments.
           if (target?.type==='identifier' && localsByName.get(target.text)?.some(({type})=>
