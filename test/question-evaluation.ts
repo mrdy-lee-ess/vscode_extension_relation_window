@@ -16,14 +16,15 @@ const root = path.join(__dirname, 'fixtures/question-evaluation');
 // Questions, source locations, expected statements and fixture sources locked before the first search.
 const frozen = {
   development: '4443cadbf0fb0ca359a4a644551cab36d339970f57692bc56b4be4208375f62d',
+  independent: 'c005d9f9e3642e9cd51b85e09d750e5e9fd3d9d044044e34b94a46d513621047',
   holdout: 'df3442a68396ccc3e28eaf8d059eda273a58b700afbb48fa360e14ea28c91036'
 };
 type Split = keyof typeof frozen;
 const elapsed = (start: number) => Math.round(performance.now() - start);
 const forward = (name: string) => name.split(path.sep).join('/');
 
-function fixture(split: Split) {
-  const dir = path.join(root, split);
+export function fixture(split: Split) {
+  const dir = split === 'independent' ? path.join(__dirname, 'fixtures/question-semantic-blind') : path.join(root, split);
   const files = new Map<string, string>();
   const digest = createHash('sha256');
   const names = readdirSync(dir, { recursive: true, encoding: 'utf8' }).map(forward)
@@ -60,7 +61,7 @@ function fixture(split: Split) {
 
 // Virtual, unrelated drivers force the same scoped search as a >256-file workspace.
 // No questions or expected answers are derived from these four repeated templates.
-function distractors(split: Split) {
+export function distractors(split: Split) {
   const modules = split === 'development'
     ? 'cabin tram modem lens kettle keyboard rotor nozzle chute axle dock sled tank airlock tripod cranehook'
     : 'radar tramway planter piano turbine faucet gravel carousel locker compass radiator sorter oxbow tray vent hatch';
@@ -183,4 +184,4 @@ async function main() {
   console.log(JSON.stringify({ totalMs: elapsed(started), reports: process.argv.includes('--details')
     ? reports : reports.map(r => r.metrics) }, null, 2));
 }
-void main().catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) void main().catch(error => { console.error(error); process.exitCode = 1; });

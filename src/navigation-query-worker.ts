@@ -5,6 +5,7 @@ import { serialize } from 'node:v8';
 import { runNavigation, type NavigationReply, type NavigationRequest } from './navigation-query';
 import { RelationIndex } from './relations';
 import { SearchStore } from './search-store';
+import { buildInvestigationContext } from './investigation-context';
 import { createEvidenceSearch } from './evidence-search';
 
 const store = new SearchStore(workerData.searchPath, undefined, true);
@@ -27,6 +28,8 @@ function query(request: NavigationRequest, syntax?:Awaited<ReturnType<typeof obs
     }
     if (evidence && (evidence.view.id!==view.id || evidence.view.version!==view.version)) evidence=undefined;
     index.observeNavigation(view.version);
+    if (operation.kind==='investigationContext')
+      return {value:buildInvestigationContext(index,operation.request)};
     if (operation.kind==='evidence' && syntax) {
       const directOnly=!!operation.directOnly;
       if (evidence?.directOnly!==directOnly)

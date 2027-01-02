@@ -1,0 +1,100 @@
+wiper	wiper/rain.c	7	input	와이퍼 보정할 때 마른 유리의 반사광 기준값을 어디서 받아 둬?	dry_reference = glass_reflectance();
+wiper	wiper/rain.c	13	compute	빗물 때문에 줄어든 반사광의 양을 어떻게 구해?	unsigned loss = light < dry_reference ? dry_reference - light : 0;
+wiper	wiper/rain.c	14	guard	비가 거의 안 온다고 판단하는 기준이 어디 있어?	if (loss < 12) {
+wiper	wiper/rain.c	18	write	빗물 감지량에 따라 와이퍼 작동 간격을 두 단계로 정하는 곳은?	wipe_interval_ms = loss > 80 ? 700 : 2400;
+wiper	wiper/rain.c	18	paraphrase	Where does the rain sensor select between fast and slow wiping?	wipe_interval_ms = loss > 80 ? 700 : 2400;
+wiper	wiper/sweep.c	14	call	와이퍼가 제자리로 돌아왔을 때 모터를 끄는 호출을 찾아줘.	wiper_motor(0);
+wiper	wiper/sweep.c	16	identifier	Where is last_park_ms updated after a sweep?	last_park_ms = now_ms;
+wiper	wiper/sweep.c	20	guard	와이퍼가 멈춘 뒤 다음 동작까지 충분히 기다렸는지 검사하는 조건은?	if (wipe_interval_ms && now_ms - last_park_ms >= wipe_interval_ms) {
+wiper	wiper/sweep.c	20	paraphrase	What checks whether the delay between wiper sweeps has elapsed?	if (wipe_interval_ms && now_ms - last_park_ms >= wipe_interval_ms) {
+wiper	wiper/sweep.c	23	call	어느 줄에서 와이퍼 모터에 기동 신호를 보내?	wiper_motor(1);
+wiper	-	0	unsupported	후진 기어를 넣으면 뒷유리 와이퍼를 켜는 코드는?	-
+wiper	-	0	unsupported	Where does the wiper controller check the washer fluid level?	-
+scale	scale/load_cell.c	7	input	저울에서 빈 용기의 무게를 기준값으로 저장하는 코드를 보여줘.	tare_counts = load_cell_counts();
+scale	scale/load_cell.c	7	paraphrase	Where does the scale take a fresh tare reading?	tare_counts = load_cell_counts();
+scale	scale/load_cell.c	12	compute	저울 측정치에서 용기 무게를 빼는 식은?	int relative = load_cell_counts() - tare_counts;
+scale	scale/load_cell.c	14	write	저울에서 용기 무게를 뺀 값이 음수면 0으로 맞추는 줄은?	relative = 0;
+scale	scale/load_cell.c	16	compute	Where is the scale reading rounded to whole grams?	net_grams = (relative + 8) / 16;
+scale	scale/stability.c	9	guard	저울의 무게 변동이 허용 오차를 벗어났는지 판단하는 조건은?	if (drift < -2 || drift > 2) {
+scale	scale/stability.c	10	write	무게가 크게 바뀌면 안정성 비교에 쓸 새 기준 무게를 어디서 저장해?	anchor_grams = net_grams;
+scale	scale/stability.c	11	identifier	steady_samples를 초기화하는 곳 보여줘.	steady_samples = 0;
+scale	scale/stability.c	15	callback	저울 수치가 안정되면 측정값을 전달하는 콜백 호출은?	weight_ready(net_grams);
+scale	scale/stability.c	15	paraphrase	Where does the scale call its callback with the stable weight?	weight_ready(net_grams);
+scale	-	0	unsupported	저울 영점 값을 전원 투입 시 비휘발성 메모리에서 읽는 부분은?	-
+scale	-	0	unsupported	Where is the net weight converted to pounds?	-
+printer	printer/raster.c	8	guard	프린터가 픽셀을 검은색으로 인쇄할지 결정하는 밝기 기준은?	if (pixels[x] < 128) {
+printer	printer/raster.c	9	compute	인쇄할 점의 가로 위치를 바이트 안의 비트로 바꾸는 연산은?	dots |= 0x80u >> (x & 7u);
+printer	printer/raster.c	9	paraphrase	How are the dark pixels packed into bits for the print head?	dots |= 0x80u >> (x & 7u);
+printer	printer/raster.c	12	call	Where does the printer shift a packed byte into the head?	head_shift(dots);
+printer	printer/raster.c	16	call	인쇄할 한 줄을 모두 보낸 다음 헤드에 래치 신호를 주는 곳은?	head_latch();
+printer	printer/paper.c	8	compute	라벨 인쇄 행 수를 용지 이송 모터의 스텝 수로 환산하는 식은?	steps_left = rows * 3;
+printer	printer/paper.c	15	identifier	Where is paper_faults incremented?	++paper_faults;
+printer	printer/paper.c	16	write	용지가 떨어지면 남은 이송량을 취소하는 코드는?	steps_left = 0;
+printer	printer/paper.c	16	paraphrase	라벨 용지가 없을 때 대기 중인 급지 스텝 수를 어디서 지워?	steps_left = 0;
+printer	printer/paper.c	19	call	Which call advances the label by one motor step?	feed_step();
+printer	-	0	unsupported	프린터 헤드 온도에 따라 발열 시간을 줄이는 곳은?	-
+printer	-	0	unsupported	Where does the printer trigger the cutter between labels?	-
+solar	solar/tracker.c	10	input	태양광 패널 전압을 읽어 오는 호출은?	unsigned mv = panel_millivolts();
+solar	solar/tracker.c	11	compute	태양광 패널의 출력 전력을 계산하는 식을 보여줘.	unsigned mw = mv * panel_milliamps() / 1000;
+solar	solar/tracker.c	11	paraphrase	Where are panel voltage and current combined to get milliwatts?	unsigned mw = mv * panel_milliamps() / 1000;
+solar	solar/tracker.c	13	write	전력이 줄면 태양광 변환기의 듀티 조정 방향을 반대로 바꾸는 곳은?	direction = -direction;
+solar	solar/tracker.c	19	call	Which call applies the adjusted duty cycle to the solar converter?	converter_duty((unsigned)duty_percent);
+solar	solar/yield.c	7	identifier	watt_seconds에 매초 발전량을 누적하는 곳은?	watt_seconds += watts;
+solar	solar/yield.c	8	guard	What checks for a new daily peak in solar power?	if (watts > peak_watts) {
+solar	solar/yield.c	15	call	하루 태양광 발전량을 와트시 단위로 저장하는 호출은?	save_daily_yield(watt_seconds / 3600);
+solar	solar/yield.c	15	paraphrase	Which call records the total energy harvested from the panel at the end of the day?	save_daily_yield(watt_seconds / 3600);
+solar	solar/yield.c	17	write	다음 날을 위해 태양광 최대 출력 기록을 지우는 곳은?	peak_watts = 0;
+solar	-	0	unsupported	패널의 온도 계수로 발전 전력을 보정하는 계산은?	-
+solar	-	0	unsupported	Where is the monthly solar yield uploaded over the network?	-
+gamepad	gamepad/stick.c	7	input	게임패드 스틱의 가로축 중립값을 보정할 때 어느 채널을 읽어?	center = axis_adc(2);
+gamepad	gamepad/stick.c	12	compute	조이스틱 입력이 중앙에서 얼마나 벗어났는지 계산하는 줄은?	int offset = sample - center;
+gamepad	gamepad/stick.c	13	guard	스틱을 조금 움직여도 무시하는 데드존 범위가 어디에 있어?	if (offset > -24 && offset < 24) {
+gamepad	gamepad/stick.c	13	paraphrase	Which test filters small joystick movements around the center?	if (offset > -24 && offset < 24) {
+gamepad	gamepad/stick.c	16	return	Where does the joystick filter scale its return value outside the dead zone?	return offset / 8;
+gamepad	gamepad/rumble.c	6	guard	게임패드 진동 세기의 상한을 어디서 제한해?	if (strength > 100) strength = 100;
+gamepad	gamepad/rumble.c	7	identifier	Which expression rounds the duration up to whole ticks for rumble_ticks?	rumble_ticks = (duration_ms + 9) / 10;
+gamepad	gamepad/rumble.c	7	paraphrase	게임패드 진동 시간을 타이머 틱 수로 올림하는 계산은?	rumble_ticks = (duration_ms + 9) / 10;
+gamepad	gamepad/rumble.c	8	call	Which call passes the requested rumble strength to the motor when a gamepad effect starts?	vibration_pwm(rumble_ticks ? strength : 0);
+gamepad	gamepad/rumble.c	14	call	게임패드 진동 시간이 다 되면 모터를 끄는 호출은?	vibration_pwm(0);
+gamepad	-	0	unsupported	조이스틱을 오래 누르고 있을 때 자동 반복 입력을 보내는 처리는?	-
+gamepad	-	0	unsupported	Where are different rumble levels assigned to the left and right motors?	-
+sonar	sonar/burst.c	8	input	초음파를 보내기 직전에 기준 시각을 저장하는 코드는?	sent_us = timer_us();
+sonar	sonar/burst.c	9	call	어느 줄에서 초음파 송신 소자에 펄스를 내보내?	piezo_emit(8);
+sonar	sonar/burst.c	16	guard	송신 직후에 너무 빨리 들어온 초음파 반사를 거르는 조건은?	if (!awaiting_echo || elapsed < 150) {
+sonar	sonar/burst.c	16	paraphrase	What rejects an echo that arrives during the sonar blanking interval?	if (!awaiting_echo || elapsed < 150) {
+sonar	sonar/burst.c	20	return	Where is the round-trip time of a sonar pulse converted to millimeters?	return elapsed * 343u / 2000u;
+sonar	sonar/range.c	7	guard	초음파 거리 평균에서 제외할 측정값을 판별하는 조건은?	if (!distance_mm || distance_mm > 6000) return 0;
+sonar	sonar/range.c	8	identifier	ranges_mm에 새 측정값을 넣는 대입문은?	ranges_mm[cursor] = distance_mm;
+sonar	sonar/range.c	9	write	Where does the sonar sample buffer wrap its write position?	cursor = (cursor + 1) % 4;
+sonar	sonar/range.c	13	return	초음파 거리의 평균을 반환하는 식은?	return sum / count;
+sonar	sonar/range.c	13	paraphrase	초음파 측정 버퍼가 덜 차도 실제 표본 수로 나눠서 평균 거리를 돌려주는 줄은?	return sum / count;
+sonar	-	0	unsupported	기온을 읽어서 초음파의 전파 속도를 바꾸는 곳은?	-
+sonar	-	0	unsupported	Which sonar routine compares the echo amplitudes to select the strongest reflection?	-
+pedometer	pedometer/stride.c	8	write	가속도가 낮아졌을 때 만보계를 다음 걸음 감지 대기 상태로 바꾸는 줄은?	armed = 1;
+pedometer	pedometer/stride.c	10	guard	Where does the step detector reject a weak acceleration peak or an unarmed sensor?	if (!armed || vertical_mg < 1150) return;
+pedometer	pedometer/stride.c	12	guard	만보계가 한 걸음을 두 번 세지 않게 최소 시간 간격을 확인하는 부분은?	if (now_ms - last_step_ms < 250) return;
+pedometer	pedometer/stride.c	12	paraphrase	Which time check prevents the pedometer from counting two steps too close together?	if (now_ms - last_step_ms < 250) return;
+pedometer	pedometer/stride.c	14	identifier	step_count가 실제로 올라가는 위치를 알려줘.	++step_count;
+pedometer	pedometer/goal.c	8	return	보폭과 걸음 수로 걸은 거리를 미터 단위로 구하는 식은?	return step_count * stride_cm / 100;
+pedometer	pedometer/goal.c	8	paraphrase	How does the pedometer convert the user's stride length and steps into meters walked?	return step_count * stride_cm / 100;
+pedometer	pedometer/goal.c	13	guard	만보계 목표를 달성해도 알림은 한 번만 보내도록 하는 조건이 어디야?	if (!notified && step_count >= daily_goal && goal_reached) {
+pedometer	pedometer/goal.c	15	callback	Where is the callback invoked for reaching the daily walking target?	goal_reached();
+pedometer	pedometer/goal.c	21	write	날짜가 바뀔 때 누적 걸음 수를 초기화하는 줄을 찾아줘.	step_count = 0;
+pedometer	-	0	unsupported	만보계에서 체중을 이용해 소모 열량을 구하는 곳은?	-
+pedometer	-	0	unsupported	Where does the pedometer count flights of stairs using the barometer?	-
+feeder	feeder/schedule.c	2	definition	수조 자동 급식기의 하루 먹이 공급 시각은 어디에 정의돼 있어?	static const unsigned meal_minutes[] = { 8 * 60, 18 * 60 };
+feeder	feeder/schedule.c	2	paraphrase	Where are the fish feeding times defined in minutes after midnight?	static const unsigned meal_minutes[] = { 8 * 60, 18 * 60 };
+feeder	feeder/schedule.c	7	write	물고기 급식 기록을 자정마다 초기화하는 줄은?	if (minute_of_day == 0) served_mask = 0;
+feeder	feeder/schedule.c	10	guard	급식 시각이 맞아도 이미 먹이를 준 회차를 건너뛰는 조건은?	if (minute_of_day != meal_minutes[slot] || (served_mask & bit)) continue;
+feeder	feeder/schedule.c	12	call	Which call requests different fish food portions in the morning and evening?	dispense_portions(slot == 0 ? 2 : 1);
+feeder	feeder/drum.c	8	compute	먹이 배급량을 급식기 드럼의 목표 펄스 수로 환산하는 식은?	pulses_left = amount * 6;
+feeder	feeder/drum.c	18	identifier	Where is pulses_left decremented after a drum pulse?	--pulses_left;
+feeder	feeder/drum.c	20	call	급식기 드럼 회전이 감지되지 않을 때 걸림 경보를 내는 호출은?	feeder_jam_alarm();
+feeder	feeder/drum.c	20	paraphrase	Which function call reports a jam after the feeder stops producing pulses?	feeder_jam_alarm();
+feeder	feeder/drum.c	23	call	목표량만큼 먹이를 내보내고 나서 드럼 모터를 끄는 코드는?	if (!pulses_left) drum_enable(0);
+feeder	-	0	unsupported	급식기 먹이통의 잔량을 무게 센서로 확인하는 코드는?	-
+feeder	-	0	unsupported	Where does the fish feeder reverse its drum to clear a jam?	-
+none	-	0	absent	풍속계에서 바람의 세기를 초속으로 환산하는 곳은?	-
+none	-	0	absent	How does the guitar tuner determine which string is being played?	-
+none	-	0	absent	보일러에 불이 붙지 않았을 때 재점화를 시도하는 코드는?	-
+none	-	0	absent	Which routine calculates the salinity of seawater from the conductivity probe?	-

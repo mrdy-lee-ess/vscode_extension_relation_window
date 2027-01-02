@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { runInvestigation, maxInvestigationTurns, type InvestigationResult } from './investigation-agent';
-import { questionScope } from './question-scope';
+import { locateEvidence } from './investigation-locate';
+import { questionScope, inQuestionFolder } from './question-scope';
 import { registerQuestionPanel } from './question-panel';
 import type { EvidenceKind, Investigation } from './code-investigation';
 import { locationKey, type Location } from './model';
@@ -337,7 +338,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
       if (!current()) return true;
       if (!provider) { page.note='사용 가능한 AI 확장과 모델을 선택하세요.'; return true; }
       const choice=await vscode.window.showQuickPick([{label:'AI 조사 · '+provider.label, description:question,
-        detail:'질문과 조사 중 찾은 공유 범위 내 C/H 코드 및 조건을 전송합니다. 최대 '+maxInvestigationTurns+'회, 계정 사용량이 차감될 수 있습니다.'}],
+        detail:'질문과 공유 범위 내 폴더·파일명, 헤더 관계, 빌드 정보, 심볼 및 관련 C/H 코드·조건을 전송합니다. 최대 '+maxInvestigationTurns+'회, 계정 사용량이 차감될 수 있습니다.'}],
         {title:'Dynsight · AI 조사',placeHolder:'Enter로 전송 · Esc로 로컬 결과 유지'});
       if (!choice || !current()) return true;
       page.inquiry=undefined;
@@ -348,8 +349,31 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
         try {
           if (token.isCancellationRequested) request.abort();
           let previousFacts=0, pass=0;
-          const result=await runInvestigation({question,folder,roots:workspaceRoots(),signal:request.signal,current,allowed,
-            leads:page.evidence?.answer?undefined:page.evidence?.items,
+          if (!current()) return;
+          const roots=workspaceRoots();
+          const leads=page.evidence?.answer ? [] : (page.evidence?.items ?? []).filter(i=>allowed(i.location.uri)).slice(0,3);
+          // Build inputs can be broader than the sharing scope. Filter metadata
+          // before the worker spends its sample on inaccessible headers or modules.
+          const matches=inQuestionFolder(folder,roots);
+          const excludedUris:string[]=[];
+          const seen=new Set<string>();
+          for (const {uri} of page.index.files.values()) {
+            if (seen.has(uri) || !matches(uri)) continue;
+            seen.add(uri);
+            if (!allowed(uri)) excludedUris.push(uri);
+            if (seen.size%256===0) {
+              await new Promise<void>(resolve=>setImmediate(resolve));
+              if (!current()) return;
+            }
+          }
+          const overview=await w.navigate(page.index,{kind:'investigationContext',request:{
+            question,roots,excludedUris,candidates:page.candidateUris ?? [],
+            leads:leads.map(({location,relationId})=>({location,relationId}))
+          }},current);
+          if (!overview || !current()) throw new Error('Stale source overview');
+          const result=await runInvestigation({question,folder,roots,signal:request.signal,current,allowed,leads,
+            context:overview.value,linked:uri=>w.isLinkedSource(uri),included:uri=>w.buildMembership(uri)==='included',
+            locate:words=>locateEvidence(words,{folder,roots,current,allowed,navigate:q=>w.navigate(page.index,q,current)}),
             lookup:async request=>(await w.navigate(page.index,{kind:'probe',request},current))?.value,
             complete:(prompt,signal)=>provider.complete(prompt,signal,pass),
             progress:(turn,facts)=>{

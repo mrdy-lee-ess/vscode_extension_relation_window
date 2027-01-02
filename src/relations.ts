@@ -568,6 +568,14 @@ export class RelationIndex {
     this.includeEdges.set(key, edges);
     return edges;
   }
+  navigationPrefix<K extends 'symbols' | 'references' | 'callbackRegistrations'>(file: FileAnalysis, field: K,
+      count: number): NonNullable<FileAnalysis[K]> {
+    return this.pages?.prefix(file, field, count) ?? (file[field]?.slice(0, count) ?? []) as NonNullable<FileAnalysis[K]>;
+  }
+  // Keep the same build occurrence and fallback ambiguity as normal navigation.
+  directIncludes(key: string): readonly { key: string; start: number; conditional?: boolean }[] {
+    return this.includesOf(key);
+  }
   private resolveIncludes(key: string): { key: string; start: number; conditional?: boolean }[] {
     const file = this.files.get(key);
     if (!file) return [];

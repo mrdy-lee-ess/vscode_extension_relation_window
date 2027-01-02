@@ -1,4 +1,5 @@
 import type { AccessFilter, CallbackTargets, CalleeSort, GraphData, GraphLinks, Location, RelationMode, SymbolRecord } from './model';
+import type { ContextRequest, InvestigationContext } from './investigation-context';
 import type { Parser } from 'web-tree-sitter';
 import { probe, type ProbeRequest, type ProbeResult } from './investigation-probe';
 import { contextFlow } from './context-flow';
@@ -12,6 +13,7 @@ export type NavigationQuery = { directOnly?: boolean } & (
   | { kind: 'contextFlow'; location: Location; links?: GraphLinks }
   | { kind: 'evidence'; question: string; roots?:string[]; answers?: string[]; candidateUris?: string[] }
   | { kind: 'question'; question: string; roots?:string[]; symbolsOnly?: boolean }
+  | { kind: 'investigationContext'; request: ContextRequest }
   | { kind: 'probe'; request: ProbeRequest }
   | { kind: 'investigate'; id: string }
   | { kind: 'selection'; uri: string; key: string; offset: number }
@@ -26,6 +28,7 @@ interface NavigationResults {
   contextFlow: ReturnType<typeof contextFlow>;
   evidence: EvidenceResult | undefined;
   question: QuestionResult;
+  investigationContext: InvestigationContext | undefined;
   probe: ProbeResult;
   investigate: Investigation | undefined;
   selection: ReturnType<RelationIndex['selectionAt']> & { callback?: CallbackTargets; callbackText?: string };
@@ -53,6 +56,7 @@ export function runNavigation<Q extends NavigationQuery>(index: RelationIndex, q
 export function runNavigation(index: RelationIndex, query: NavigationQuery, parser?: Parser): NavigationResult<NavigationQuery> {
   switch (query.kind) {
     // Never materialize a second row index on the extension host during fallback.
+    case 'investigationContext':
     case 'evidence': return undefined;
     case 'contextFlow': return contextFlow(index, query.location, query.links, query.directOnly);
     case 'question': return askCode(index, query.question, query.symbolsOnly || query.directOnly, query.roots);

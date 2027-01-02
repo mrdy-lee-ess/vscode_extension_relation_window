@@ -86,6 +86,10 @@ test('the native engine queries the accepted view while the analyzer is waiting 
     assert.deepEqual(await query(snapshot, { kind: 'graph', root: { id: root.id, name: root.name, uri: data }, mode: 'both', depth: 2,
       expanded: {}, filter: 'all', sort: 'name', includeFunctionArguments: true }),
       { value: { symbol: root, graph: source.graph(root.id, 'both', 2, {}, 'all', 'name', true) } });
+    const overview=await query(snapshot,{kind:'investigationContext',request:{question:'initialize bms data',
+      candidates:[data,ctrl],leads:[{relationId:root.id,location:root.location}]}});
+    assert.ok(overview.value.files[0].symbols.some(symbol=>symbol.name===root.name));
+    assert.ok(overview.value.files.every(file=>file.uri!=='file:///unaccepted.c'));
     const probe={kind:'probe',request:{op:'callers',id:root.id,folder:'/engine/',roots:['file:///']}};
     const callers=await query(snapshot,probe);
     assert.deepEqual(callers.value.facts.map(f=>[f.kind,f.scope,f.location.uri,f.location.line]),

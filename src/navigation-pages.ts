@@ -368,6 +368,17 @@ export class NavigationPages {
   get<T extends Row>(id: number): T {
     return this.read(this.pages.get(Math.floor(id / pageSize))!)[id % pageSize] as T;
   }
+  // Sampling via the array getter would inflate every page before slicing.
+  prefix<K extends Field>(file: FileAnalysis, field: K, count: number): NonNullable<FileAnalysis[K]> | undefined {
+    const table = this.tables.get(file)?.tables.find(t => t.field === field);
+    if (!table) return;
+    const rows: Row[] = [];
+    for (const page of table.pages) {
+      if (rows.length >= count) break;
+      rows.push(...this.read(page).slice(0, count - rows.length));
+    }
+    return rows as NonNullable<FileAnalysis[K]>;
+  }
   candidates<K extends 'symbols' | 'references'>(file: FileAnalysis, field: K, offset: number, end = offset + 1): FileAnalysis[K] | undefined {
     const table = this.tables.get(file)?.tables.find(table => table.field === field);
     if (!table) return;

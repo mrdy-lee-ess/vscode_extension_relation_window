@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Give the selected AI a scoped overview of source files, direct includes and symbols on a confirmed investigation. It can refine a search using several terms and check the resulting source lines. Enter stays local.
+
 - Add **AI 조사** to Dynsight Questions. With confirmation, investigate callers, data references and branches across files, inspect cited lines and distinguish verified operations from AI interpretations.
 - Rank local results by the requested operation, label uncertain receive paths and support workspace-relative folder filters. Enter continues to search locally.
 
