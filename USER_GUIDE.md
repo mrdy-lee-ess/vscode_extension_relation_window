@@ -1017,6 +1017,16 @@ Open **Dynsight Questions** in Explorer. Press Enter to search or Shift+Enter fo
 
 After you confirm a Codex code question, Dynsight starts a Codex process in that VS Code window. It reuses the process for later questions and follow-ups. Each request uses a new, empty, temporary thread with tools disabled. Dynsight releases the thread after the answer and closes the process after two minutes of inactivity, a model or sharing scope change, or extension shutdown. If Codex reports that it does not support isolated threads, Dynsight switches to single-use execution before sending the question. It never automatically resends a submitted request after an error.
 
+### Investigate across files with AI
+
+In **Dynsight Questions**, click **AI 조사** for the draft, or clear the draft to use the current question. The Command Palette also offers **Dynsight: Investigate Question with AI**. Enter and the circular arrow run local searches. Prefix a question with `./app/unit 에서` to restrict the search to that directory under the workspace roots.
+
+Save your changes and wait for the index to update. Review the question and selected provider before confirming. Esc keeps the search local. A confirmed investigation can send the question, eligible C and header snippets, filenames, line numbers and conditions in up to five requests. Account usage may apply. The Codex default starts with Luna and uses Astra for follow-ups with new evidence. An explicitly selected model stays selected. Cancel from the progress notification.
+
+The model can request new symbol searches even if local search found nothing. The engine can inspect function bodies, callers, callees, reads, writes, inputs, branches and callbacks. Each turn allows up to four lookups. An investigation retains up to 64 evidence items.
+
+Open the cited lines in **Dynsight Investigation**. **Verified** covers the named static operation. **Conditional** adds source conditions. **Partial** signals a candidate, an interpretation requiring confirmation, a missing link or a search limit. **Unknown** keeps the local results when support is missing. The separate **AI 해석 (미검증)** text is the model's interpretation. Verify execution on the target separately.
+
 ## Existing Make build configurations
 
 Open **Build** in the Relation footer to see the current linker MAP and optional compiler settings. Dynsight reads existing files without running a build.

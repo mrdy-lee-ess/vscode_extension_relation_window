@@ -388,4 +388,4 @@ function create(e, rel, base = baseline(e)) {
   }
   return { rank, expand };
 }
-module.exports = { create, role, previewFor };
+module.exports = { create, role, previewFor, plain };

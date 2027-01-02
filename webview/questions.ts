@@ -40,27 +40,32 @@ input.setAttribute('aria-label','코드 질문');
 input.title='Enter로 검색 · Shift+Enter로 줄바꿈';
 input.value=api.getState()?.draft ?? '';
 const submit=action('search','로컬 검색',()=>search(input.value));
+let latest='';
+const investigate=el('button','investigate','AI 조사');
+investigate.title='입력한 질문 또는 현재 질문을 AI로 조사 · 전송 전 확인';
+investigate.onclick=()=>search(input.value.trim() || latest,'investigate');
 const current=el('section','current');
 const recent=el('section','recent');
 const label=el('div','label');
 const list=el('div','history');
 const feedback=el('div','feedback');
 feedback.setAttribute('role','status');
-composer.append(input,submit);
+composer.append(input,submit,investigate);
 recent.append(label,list);
 document.body.append(composer,current,recent,feedback);
 let busy=false;
 function changed() {
   api.setState({ draft:input.value });
   submit.disabled=busy || !input.value.trim();
+  investigate.disabled=busy || !(input.value.trim() || latest);
   if (!busy) feedback.textContent='';
 }
-function search(value:string) {
+function search(value:string,type:'search'|'investigate'='search') {
   const text=value.trim();
   if (!text || busy) return;
-  busy=true; submit.disabled=true;
-  feedback.textContent='코드에서 찾는 중…';
-  api.postMessage({type:'search',text});
+  busy=true; changed();
+  feedback.textContent=type==='investigate'?'AI 조사 준비 및 진행 중…':'코드에서 찾는 중…';
+  api.postMessage({type,text});
 }
 function edit(question:string) {
   input.value=question; changed(); input.focus(); input.select();
@@ -91,6 +96,8 @@ window.addEventListener('message',event=>{
   }
   if (m.type!=='questions') return;
   const [question,...older]:string[]=m.questions;
+  latest=question || '';
+  investigate.disabled=busy || !(input.value.trim() || latest);
   const heading=el('div','label', '현재 질문');
   if (question) heading.append(el('span',m.active?'active':'saved',m.active?'결과 표시 중':'저장됨'));
   current.replaceChildren(heading,question?row(question,true):el('div','empty','아직 검색한 질문이 없습니다.'));

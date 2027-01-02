@@ -33,14 +33,14 @@ function query(request: NavigationRequest, syntax?:Awaited<ReturnType<typeof obs
         evidence={view,directOnly,search:createEvidenceSearch(index,syntax,directOnly)};
       clearTimeout(release);
       release=setTimeout(()=>{ evidence=undefined; },90_000);
-      return {value:evidence.search(operation.question,operation.answers,operation.candidateUris)};
+      return {value:evidence.search(operation.question,operation.answers,operation.candidateUris,operation.roots)};
     }
     if (operation.kind==='investigate' && syntax) {
       const value=runNavigation(index,operation);
       if (value) value.observations=observations(syntax,index,value);
       return {value};
     }
-    return { value: runNavigation(index, operation) };
+    return { value: runNavigation(index, operation, syntax) };
   } finally { store.db.exec('ROLLBACK'); }
 }
 
@@ -49,7 +49,8 @@ parentPort!.on('message', async (request: NavigationRequest) => {
   try {
     // Load the C grammar only for an explicit investigation, before opening
     // the database snapshot. Ordinary navigation pays no parsing cost.
-    const syntax=request.operation.kind==='investigate' || request.operation.kind==='evidence' ?
+    const syntax=request.operation.kind==='investigate' || request.operation.kind==='evidence' ||
+      (request.operation.kind==='probe' && request.operation.request.op!=='search') ?
       await (parser ??= observationParser(path.join(__dirname,'web-tree-sitter.wasm'),path.join(__dirname,'tree-sitter-c.wasm'))) : undefined;
     reply = { id: request.id, result: query(request,syntax) };
   }

@@ -1,0 +1,100 @@
+pump	pump/pressure.c	7	input	펌프 압력용 ADC를 몇 번 채널에서 읽어?	unsigned raw = adc_read(3);
+pump	pump/pressure.c	7	paraphrase	Which ADC input feeds the pump sensor?	unsigned raw = adc_read(3);
+pump	pump/pressure.c	9	identifier	pressure_errors가 올라가는 줄 보여줘.	++pressure_errors;
+pump	pump/pressure.c	12	write	Where is raw pressure scaled to engineering units?	line_pressure = raw * 5 / 8;
+pump	pump/cycle.c	7	guard	Which condition forces the pump off even while running?	if (inhibit || line_pressure >= 900) {
+pump	pump/cycle.c	9	call	압력이 너무 높을 때 펌프에 정지를 지시하는 호출은?	drive_pump(0);
+pump	pump/cycle.c	10	guard	펌프 재기동에 필요한 저압 조건은 어디야?	} else if (!pumping && line_pressure < 520) {
+pump	pump/cycle.c	10	paraphrase	Where is low pressure combined with the idle state to start pumping?	} else if (!pumping && line_pressure < 520) {
+pump	pump/cycle.c	11	write	모터를 켜기 전에 운전 중 표시를 세우는 곳 찾아줘.	pumping = 1;
+pump	pump/cycle.c	12	call	Which call actually turns on the pump drive?	drive_pump(1);
+pump	-	0	unsupported	펌프가 멈추면 압력 오류를 자동으로 초기화하는 코드 있어?	-
+pump	-	0	unsupported	Where does pump_sample transmit pressure over Bluetooth?	-
+spool	spool/enqueue.c	6	compute	How is the next spool write position wrapped?	unsigned next = (tail + 1) & 15;
+spool	spool/enqueue.c	7	guard	요청 대기열이 가득 찼다고 판단하는 조건은?	if (next == head) {
+spool	spool/enqueue.c	9	return	What does spool_offer return for a full queue?	return -1;
+spool	spool/enqueue.c	11	write	티켓 큐에 실제 데이터 쓰는 위치가 어디지?	spool[tail] = ticket;
+spool	spool/enqueue.c	11	paraphrase	Where does the spool store an accepted ticket?	spool[tail] = ticket;
+spool	spool/drain.c	6	guard	Where does draining stop for an empty spool?	if (head == tail)
+spool	spool/drain.c	8	input	출력 대기 중인 첫 번째 티켓 읽는 줄 알려줘.	unsigned id = spool[head];
+spool	spool/drain.c	9	identifier	print_ticket 호출 결과를 받는 지점은?	int result = print_ticket(id);
+spool	spool/drain.c	11	write	Which line consumes the ticket after successful printing?	head = (head + 1) & 15;
+spool	spool/drain.c	11	paraphrase	인쇄가 성공한 다음 큐에서 읽기 인덱스를 전진시키는 부분 찾아줘.	head = (head + 1) & 15;
+spool	-	0	unsupported	Which call retries a failed print three times before discarding it?	-
+spool	-	0	unsupported	spool 포화 시 가장 오래된 티켓을 덮어쓰는 코드 보여줘.	-
+tone	tone/capture.c	7	write	톤 변화를 받아볼 함수를 어디에 저장하지?	listener = handler;
+tone	tone/capture.c	12	compute	What subtracts the previous tick to measure the tone pulse?	unsigned width = tick - last_tick;
+tone	tone/capture.c	13	identifier	last_tick을 현재 인터럽트 시간으로 갱신하는 줄은?	last_tick = tick;
+tone	tone/capture.c	15	callback	펄스 폭을 구독자에게 넘기는 간접 호출 위치 알려줘.	listener(width);
+tone	tone/capture.c	15	paraphrase	Where does the tone IRQ invoke its subscriber with the width?	listener(width);
+tone	tone/decode.c	7	guard	톤 디코더가 유효 범위 밖으로 처리하는 펄스 길이는?	if (width < 20 || width > 5000) {
+tone	tone/decode.c	8	write	Where is a bad tone marked invalid?	tone_valid = 0;
+tone	tone/decode.c	11	compute	톤 주파수는 어느 식으로 계산하나?	tone_hz = 1000000 / width;
+tone	tone/decode.c	17	callback	Which line registers the tone decoder?	tone_subscribe(decode_tone);
+tone	tone/decode.c	17	paraphrase	초기화하면서 톤 콜백을 연결하는 곳은?	tone_subscribe(decode_tone);
+tone	-	0	unsupported	listener를 명시적으로 NULL로 해제하는 함수가 있어?	-
+tone	-	0	unsupported	Where are the last five tone widths averaged?	-
+beacon	beacon/receive.c	7	input	비콘 패킷 수신 길이를 가져오는 지점은?	int count = radio_receive(frame, sizeof frame);
+beacon	beacon/receive.c	7	paraphrase	Which read fills the beacon frame buffer?	int count = radio_receive(frame, sizeof frame);
+beacon	beacon/receive.c	8	guard	Where are beacon size and marker checked together?	if (count != 12 || frame[0] != 0x42)
+beacon	beacon/receive.c	10	write	프레임의 두 바이트로 비콘 순번을 조립하는 식 찾아줘.	beacon_seq = (unsigned)frame[2] << 8 | frame[3];
+beacon	beacon/receive.c	11	identifier	정상 프레임 수신 후 beacon_age가 초기화되는 위치는?	beacon_age = 0;
+beacon	beacon/monitor.c	7	guard	비콘 끊김을 감지하는 타임아웃 비교는?	if (++beacon_age > 30) {
+beacon	beacon/monitor.c	7	paraphrase	What age threshold triggers recovery after lost beacons?	if (++beacon_age > 30) {
+beacon	beacon/monitor.c	8	call	Which call resets the radio when a beacon expires?	radio_reset();
+beacon	beacon/monitor.c	9	write	Where is age restarted after a radio reset?	beacon_age = 1;
+beacon	beacon/monitor.c	11	call	새 비콘이 도착한 뒤 순번을 응답으로 전송하는 호출은?	beacon_ack(beacon_seq);
+beacon	-	0	unsupported	비콘 프레임의 CRC를 검증하는 곳 알려줘.	-
+beacon	-	0	unsupported	Where does a beacon timeout erase the sequence number?	-
+kiln	kiln/thermal.c	1	definition	Which macro sets the kiln temperature limit?	#define KILN_LIMIT 850
+kiln	kiln/thermal.c	8	input	가마 온도 센서를 읽어서 어디에 기록하는지 알려줘.	kiln_temperature = thermocouple_read();
+kiln	kiln/thermal.c	8	paraphrase	Where is the kiln temperature refreshed from the thermocouple?	kiln_temperature = thermocouple_read();
+kiln	kiln/thermal.c	9	guard	가마 과열로 판정하는 비교 연산이 궁금해.	if (kiln_temperature > KILN_LIMIT)
+kiln	kiln/thermal.c	10	identifier	Which statement sets kiln_trip to one?	kiln_trip = 1;
+kiln	kiln/alarm.c	9	return	What denial code is returned when acknowledging a hot kiln?	return -2;
+kiln	kiln/alarm.c	10	write	온도가 떨어진 뒤 가마의 과열 래치 해제하는 위치 어디야?	kiln_trip = 0;
+kiln	kiln/alarm.c	18	call	Which call cuts power to the kiln heater?	heater_disable();
+kiln	kiln/alarm.c	18	paraphrase	고온 트립 시 히터 출력을 끄는 호출을 찾아줘.	heater_disable();
+kiln	kiln/alarm.c	19	call	Where is the warning lamp switched on?	warning_lamp(1);
+kiln	-	0	unsupported	가마 온도 이력을 플래시에 저장하는 함수는?	-
+kiln	-	0	unsupported	Which timer automatically acknowledges kiln_trip after five minutes?	-
+ledger	ledger/restore.c	7	input	Where is the saved ledger total loaded from flash?	int status = flash_read(7, &saved);
+ledger	ledger/restore.c	7	paraphrase	장부 복구할 때 NV를 읽는 페이지 번호 알려줘.	int status = flash_read(7, &saved);
+ledger	ledger/restore.c	8	guard	What invalidates the restored balance even if the read succeeds?	if (status || saved > 99999) {
+ledger	ledger/restore.c	9	write	장부 복원 실패 시 잔액을 0으로 돌리는 곳은?	ledger_total = 0;
+ledger	ledger/restore.c	12	identifier	Where does ledger_total receive the saved balance?	ledger_total = saved;
+ledger	ledger/debit.c	6	guard	출금액이 남은 잔액을 초과하는지 판단하는 조건은?	if (fee > ledger_total)
+ledger	ledger/debit.c	8	compute	Which subtraction computes the pending ledger balance?	unsigned next = ledger_total - fee;
+ledger	ledger/debit.c	9	call	차감한 잔액을 플래시에 기록하는 줄 보여줘.	if (flash_write(7, next) != 0)
+ledger	ledger/debit.c	9	paraphrase	Which call persists a debit before updating RAM?	if (flash_write(7, next) != 0)
+ledger	ledger/debit.c	10	return	장부 쓰기 오류가 나면 어떤 에러 코드로 돌아가?	return -3;
+ledger	-	0	unsupported	Which function writes ledger totals to a backup page?	-
+ledger	-	0	unsupported	장부에 입금액을 더하는 연산은 어디 있지?	-
+crane	crane/arm.c	10	identifier	Which assignment sets crane_direction for lifting?	crane_direction = 1;
+crane	crane/arm.c	11	call	크레인 상승 지령이 실제 권상 동작을 호출하는 지점은?	hoist_up();
+crane	crane/arm.c	13	guard	Which crane opcode selects lowering?	case 9:
+crane	crane/arm.c	13	paraphrase	하강할 때 크레인이 들어가는 case 번호 알려줘.	case 9:
+crane	crane/arm.c	19	call	알 수 없는 크레인 명령을 받으면 정지시키는 호출은?	hoist_stop();
+crane	crane/limits.c	8	input	Where are the crane limit switches sampled?	unsigned ends = limit_switches();
+crane	crane/limits.c	9	guard	어느 조건에서 이동 방향과 끝단 센서가 일치하면 차단해?	if ((ends & crane_direction) != 0) {
+crane	crane/limits.c	9	paraphrase	Which bitwise test trips the direction interlock?	if ((ends & crane_direction) != 0) {
+crane	crane/limits.c	11	write	크레인 차단 이력을 비트로 누적하는 줄은?	crane_blocked |= ends;
+crane	crane/limits.c	14	return	What does the interlock return when motion is unobstructed?	return 0;
+crane	-	0	unsupported	crane_blocked를 수동으로 지우는 리셋 코드는?	-
+crane	-	0	unsupported	Where does the crane command adjust hoist speed?	-
+scanner	scanner/optics.c	6	input	Which read captures the dark reference for the scanner?	scanner_dark = read_light();
+scanner	scanner/optics.c	6	paraphrase	스캐너 보정 시 암전 상태 센서값을 어디에 저장해?	scanner_dark = read_light();
+scanner	scanner/optics.c	7	guard	스캐너에서 흰색 기준을 거부하는 조건 보여줘.	if (white <= scanner_dark)
+scanner	scanner/optics.c	8	return	What error is returned on a bad white reference?	return -4;
+scanner	scanner/optics.c	9	identifier	scanner_span을 계산하는 식은?	scanner_span = white - scanner_dark;
+scanner	scanner/normalize.c	6	guard	보정 폭이 0일 때 0으로 나누지 않도록 막는 부분 찾아줘.	if (!scanner_span)
+scanner	scanner/normalize.c	8	compute	Where is the dark offset subtracted without underflow?	unsigned value = level > scanner_dark ? level - scanner_dark : 0;
+scanner	scanner/normalize.c	10	write	너무 밝은 픽셀을 최대값으로 잘라내는 곳 어디야?	value = scanner_span;
+scanner	scanner/normalize.c	11	call	Where is scanner brightness mapped to eight bits and emitted?	pixel_emit(value * 255 / scanner_span);
+scanner	scanner/normalize.c	11	paraphrase	정규화한 픽셀을 출력으로 넘길 때 255를 곱하는 줄 보여줘.	pixel_emit(value * 255 / scanner_span);
+scanner	-	0	unsupported	스캐너 노출시간을 자동으로 조절하는 제어 루프는?	-
+scanner	-	0	unsupported	Where is scanner calibration saved across reboots?	-
+none	-	0	absent	중력파 관측소의 거울 정렬 알고리즘이 어디 있어?	-
+none	-	0	absent	Where does the xylophone sustain pedal attach?	-
+none	-	0	absent	수족관의 염도 보정은 누가 담당하지?	-
+none	-	0	absent	Which geofence handles the zeppelin waypoint?	-

@@ -11,7 +11,9 @@ textarea { flex:1; resize:none; outline:none; min-height:21px; field-sizing:cont
 textarea::placeholder { color:var(--vscode-input-placeholderForeground,#9ba2ad) }
 .search { color:var(--vscode-button-foreground,white); background:var(--vscode-button-background,#0078d4) }
 .search:hover { background:var(--vscode-button-hoverBackground,#1387e4) }
-.search:disabled { opacity:.55; cursor:default }
+.investigate { width:auto; padding-inline:5px; font-size:12px; white-space:nowrap; background:var(--vscode-button-secondaryBackground,#414854); color:var(--vscode-button-secondaryForeground,#fff) }
+.investigate:hover { background:var(--vscode-button-secondaryHoverBackground,#515964) }
+.composer button:disabled { opacity:.55; cursor:default }
 .label { display:flex; align-items:center; gap:5px; font-size:11px; font-weight:600; color:var(--vscode-descriptionForeground,#adb4c0); min-height:16px }
 .label span { font-weight:400; font-size:11px }
 .label .active,.label .saved { margin-left:auto }

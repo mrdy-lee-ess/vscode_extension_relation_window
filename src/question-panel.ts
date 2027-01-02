@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 const key = 'investigation.questions';
 const limit = 30;
 
-export function registerQuestionPanel(context: vscode.ExtensionContext, ask: (text: string) => Promise<boolean | void>) {
+export function registerQuestionPanel(context: vscode.ExtensionContext, ask: (text: string) => Promise<boolean | void>, investigate: typeof ask) {
   // The build and source revision may change between visits. Never persist evidence or answers.
   const storage = vscode.workspace.workspaceFolders?.length ? context.workspaceState : undefined;
   const saved = storage?.get<unknown>(key);
@@ -48,9 +48,9 @@ export function registerQuestionPanel(context: vscode.ExtensionContext, ask: (te
           questions = questions.filter(q => q !== text);
           save();
           publish();
-        } else if (message.type === 'search') {
+        } else if (message.type === 'search' || message.type === 'investigate') {
           let ok = false;
-          try { ok = !!await ask(text); }
+          try { ok = !!await (message.type === 'search' ? ask : investigate)(text); }
           finally { if (view === panel) void web.postMessage({ type:'finished', ok, text }); }
         }
       });

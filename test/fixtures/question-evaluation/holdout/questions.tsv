@@ -1,0 +1,100 @@
+tide	tide/gauge.c	7	input	수위 판정용 초음파 측정값을 받아오는 곳 알려줘.	int depth = sonar_depth();
+tide	tide/gauge.c	9	write	When a low tide sample arrives, where is the consecutive count cleared?	high_streak = 0;
+tide	tide/gauge.c	9	paraphrase	수위가 다시 낮아졌을 때 연속 감지 횟수를 리셋하는 줄은?	high_streak = 0;
+tide	tide/gauge.c	12	guard	Where does the tide filter require three high readings?	if (++high_streak == 3)
+tide	tide/gauge.c	13	identifier	flood_request를 활성화하는 대입문은?	flood_request = 1;
+tide	tide/gate.c	8	guard	What prevents the sluice from opening on a pending flood request?	if (!flood_request || gate_locked())
+tide	tide/gate.c	10	call	수문을 열기 직전 경고음을 몇 초간 내보내?	siren_pulse(4);
+tide	tide/gate.c	11	call	Which call opens the floodgate after the siren?	sluice_open();
+tide	tide/gate.c	12	write	실제 개방 지시가 끝난 다음 수문 요청 플래그를 내리는 위치는?	flood_request = 0;
+tide	tide/gate.c	12	paraphrase	Where is a consumed flood request acknowledged by clearing its flag?	flood_request = 0;
+tide	-	0	unsupported	수문이 열린 뒤 자동으로 닫히는 타이머를 찾아줘.	-
+tide	-	0	unsupported	Which function logs the sonar depth to an SD card?	-
+loom	loom/pattern.c	5	callback	직기의 단계별 동작 함수들이 등록된 배열은?	static stitch stages[] = { raise_warp, insert_weft, lower_warp };
+loom	loom/pattern.c	5	paraphrase	Which table associates weaving stages with handlers?	static stitch stages[] = { raise_warp, insert_weft, lower_warp };
+loom	loom/pattern.c	10	callback	Where does the loom invoke the selected stitch indirectly?	stages[phase]();
+loom	loom/pattern.c	11	guard	직기 한 주기가 끝났다고 판단하는 조건은?	if (++phase == 3)
+loom	loom/pattern.c	12	write	Which assignment returns weaving to the first stage?	phase = 0;
+loom	loom/drive.c	10	guard	실이 끊겼는지 직기에서 검사하는 줄이 어디야?	if (!thread_intact()) {
+loom	loom/drive.c	11	call	Which call disengages the clutch on a thread break?	clutch_release();
+loom	loom/drive.c	11	paraphrase	단선이 발생하면 직기 동력을 분리하는 호출 찾아줘.	clutch_release();
+loom	loom/drive.c	12	identifier	Where is broken_threads incremented?	++broken_threads;
+loom	loom/drive.c	15	call	상승 에지가 들어와서 직조 단계를 진행시키는 호출 위치는?	loom_step();
+loom	-	0	unsupported	Which handler automatically rejoins a broken thread?	-
+loom	-	0	unsupported	직기 단계 배열을 런타임에 다시 정렬하는 함수 있어?	-
+azimuth	azimuth/aim.c	6	input	천체망원경의 현재 각도는 어느 함수에서 읽어와?	int actual = encoder_degrees();
+azimuth	azimuth/aim.c	7	identifier	Where is telescope_goal compared by subtraction to the actual angle?	int diff = telescope_goal - actual;
+azimuth	azimuth/aim.c	9	compute	Which correction wraps a large positive azimuth error?	diff -= 360;
+azimuth	azimuth/aim.c	9	paraphrase	각도 오차가 양의 180도를 넘었을 때 한 바퀴 빼는 코드 보여줘.	diff -= 360;
+azimuth	azimuth/aim.c	11	compute	반대쪽 음수 범위 초과를 360도 더해서 보정하는 줄은?	diff += 360;
+azimuth	azimuth/slew.c	8	guard	What dead band stops the telescope from moving?	if (error >= -1 && error <= 1) {
+azimuth	azimuth/slew.c	8	paraphrase	망원경의 허용 오차를 좌우 1도로 두는 조건을 찾아줘.	if (error >= -1 && error <= 1) {
+azimuth	azimuth/slew.c	9	call	Where is the mount brake applied after alignment?	mount_brake();
+azimuth	azimuth/slew.c	12	compute	오차 부호에 따라 모터 스텝 방향을 정하는 수식은?	int steps = error < 0 ? -8 : 8;
+azimuth	azimuth/slew.c	13	call	Which call sends the step request to the azimuth axis?	azimuth_move(steps);
+azimuth	-	0	unsupported	망원경 고도축의 속도 제어는 어디서 하지?	-
+azimuth	-	0	unsupported	Where does the telescope store the alignment target to EEPROM?	-
+freezer	freezer/defrost.c	1	definition	냉동기 제상 시간을 분 단위로 정한 상수 위치 알려줘.	#define THAW_MINUTES 12
+freezer	freezer/defrost.c	8	write	Where is the remaining defrost duration counted down?	--thaw_remaining;
+freezer	freezer/defrost.c	11	guard	압축기 누적 운전 시간으로 제상을 시작하는 조건은?	if (compressor_on && ++runtime_minutes >= 480) {
+freezer	freezer/defrost.c	11	paraphrase	Which test starts a thaw after eight hours of compressor use?	if (compressor_on && ++runtime_minutes >= 480) {
+freezer	freezer/defrost.c	12	identifier	thaw_remaining을 전체 제상 시간으로 다시 채우는 문장은?	thaw_remaining = THAW_MINUTES;
+freezer	freezer/cooling.c	9	call	Which call switches off the compressor while thawing?	compressor_set(0);
+freezer	freezer/cooling.c	10	call	제상 히터를 켜는 명령을 찾아줘.	thaw_coil(1);
+freezer	freezer/cooling.c	13	call	Where is the defrost coil deactivated for normal cooling?	thaw_coil(0);
+freezer	freezer/cooling.c	14	call	냉각 수요를 읽어 바로 압축기 제어에 전달하는 곳은?	compressor_set(freezer_demand());
+freezer	freezer/cooling.c	14	paraphrase	Where does the compressor receive the current freezer demand?	compressor_set(freezer_demand());
+freezer	-	0	unsupported	제상 중 문 열림을 감지하면 타이머를 정지하는 조건은?	-
+freezer	-	0	unsupported	Where is freezer compressor speed adjusted by PWM?	-
+rail	rail/reserve.c	5	guard	Where does reservation reject out of range tracks?	if (track >= 16)
+rail	rail/reserve.c	7	compute	선로 번호에서 예약 비트 마스크를 만드는 줄은?	unsigned bit = 1u << track;
+rail	rail/reserve.c	9	return	Which error signals an already occupied track?	return -2;
+rail	rail/reserve.c	10	identifier	occupied_tracks에 예약을 추가하는 대입 위치 보여줘.	occupied_tracks |= bit;
+rail	rail/reserve.c	10	paraphrase	What sets the occupancy bit after a successful rail reservation?	occupied_tracks |= bit;
+rail	rail/depart.c	6	guard	출발할 수 없는 승강장 번호나 미승인 상태를 가리는 조건은?	if (platform >= 16 || !clear)
+rail	rail/depart.c	9	guard	Which departure check rejects an unreserved platform?	if (!(occupied_tracks & mask))
+rail	rail/depart.c	11	call	실제 출발 시 초록 신호등을 켜는 줄은?	signal_green(platform);
+rail	rail/depart.c	12	write	열차가 출발하고 해당 선로 예약만 지우는 부분 알려줘.	occupied_tracks &= ~mask;
+rail	rail/depart.c	12	paraphrase	Where does the rail service release a single occupied track?	occupied_tracks &= ~mask;
+rail	-	0	unsupported	Where does rail_reserve select another free track on conflict?	-
+rail	-	0	unsupported	출발한 열차의 차량 수를 누적하는 카운터 어디 있어?	-
+bakery	bakery/recipe.c	6	write	Where is the supplied flour weight copied into the recipe?	batch.flour = grams;
+bakery	bakery/recipe.c	7	compute	밀가루 양으로 반죽에 넣을 물의 무게를 계산하는 식은?	batch.water = grams * 3 / 5;
+bakery	bakery/recipe.c	7	paraphrase	How is the bakery water portion calculated?	batch.water = grams * 3 / 5;
+bakery	bakery/recipe.c	8	compute	Which expression rounds the salt quantity up?	batch.salt = (grams + 49) / 50;
+bakery	bakery/recipe.c	13	return	반죽 재료 세 가지 무게를 합쳐서 반환하는 곳 보여줘.	return batch.flour + batch.water + batch.salt;
+bakery	bakery/mixer.c	8	guard	What stops the dough mixer from starting with the lid open?	if (!lid_closed())
+bakery	bakery/mixer.c	10	input	혼합기가 반죽 총중량을 가져오는 줄은?	unsigned load = batch_weight();
+bakery	bakery/mixer.c	11	identifier	Which formula sets knead_seconds from the load?	knead_seconds = load / 10 + 30;
+bakery	bakery/mixer.c	12	call	반죽 무게에 따라 날개 회전수를 바꾸는 호출이 어디야?	paddle_spin(load > 2000 ? 40 : 80);
+bakery	bakery/mixer.c	12	paraphrase	Where does the mixer choose slow or fast paddle speed?	paddle_spin(load > 2000 ? 40 : 80);
+bakery	-	0	unsupported	뚜껑을 열면 돌고 있던 믹서가 정지하는 코드는?	-
+bakery	-	0	unsupported	Where does the recipe calculate the amount of yeast?	-
+scoreboard	scoreboard/tally.c	6	identifier	away_score 증가시키는 문장은?	++away_score;
+scoreboard	scoreboard/tally.c	8	write	Where is a goal awarded to the home team?	++home_score;
+scoreboard	scoreboard/tally.c	13	guard	결승전이 동점일 때 연장전으로 가는 판단은?	if (finals && home_score == away_score)
+scoreboard	scoreboard/tally.c	13	paraphrase	Which condition allows extra time in a tied final?	if (finals && home_score == away_score)
+scoreboard	scoreboard/tally.c	14	write	Where is the duration of overtime assigned?	extra_time = 15;
+scoreboard	scoreboard/display.c	7	write	점수판 송신 프레임의 시작 바이트를 어디서 써?	packet[0] = 0xA5;
+scoreboard	scoreboard/display.c	8	compute	Where are home and away goals packed into one byte?	packet[1] = (unsigned char)(home_score << 4 | (away_score & 15));
+scoreboard	scoreboard/display.c	8	paraphrase	두 팀의 점수를 상하위 니블로 조합하는 곳 찾아줘.	packet[1] = (unsigned char)(home_score << 4 | (away_score & 15));
+scoreboard	scoreboard/display.c	10	compute	전광판 전송 전에 체크섬을 계산하는 식은?	packet[3] = packet[0] ^ packet[1] ^ packet[2];
+scoreboard	scoreboard/display.c	11	call	Which call transmits the completed scoreboard packet?	panel_send(packet, sizeof packet);
+scoreboard	-	0	unsupported	Where are penalty shootout scores recorded separately?	-
+scoreboard	-	0	unsupported	전광판이 응답을 안 할 때 점수 패킷을 재전송하는 코드는?	-
+wheel	wheel/quadrature.c	6	definition	휠의 이동 방향을 나타내는 조회 테이블은?	static const int delta[4] = { 0, 1, -1, 0 };
+wheel	wheel/quadrature.c	7	compute	Where are the old and new wheel pin states combined?	unsigned index = ((previous & 1) << 1) | ((pins >> 1) & 1);
+wheel	wheel/quadrature.c	7	paraphrase	회전 입력의 이전 비트와 현재 비트로 인덱스를 만드는 줄 보여줘.	unsigned index = ((previous & 1) << 1) | ((pins >> 1) & 1);
+wheel	wheel/quadrature.c	8	identifier	Which expression accumulates wheel_position?	wheel_position += delta[index];
+wheel	wheel/quadrature.c	9	write	다음 휠 인터럽트를 위해 현재 핀 값을 기억하는 대입은?	previous = pins;
+wheel	wheel/selector.c	7	compute	Where are four wheel counts converted into one selection step?	int steps = wheel_position / 4;
+wheel	wheel/selector.c	8	compute	선택 인덱스를 여덟 칸 범위로 순환시키는 연산은?	unsigned next = (unsigned)steps & 7u;
+wheel	wheel/selector.c	9	guard	What prevents duplicate wheel notifications?	if (selected != next) {
+wheel	wheel/selector.c	9	paraphrase	선택 항목이 바뀐 경우만 알리도록 비교하는 조건은?	if (selected != next) {
+wheel	wheel/selector.c	11	call	어느 줄에서 갱신된 항목을 선택 변경 알림으로 넘겨?	selection_changed(selected);
+wheel	-	0	unsupported	Where is wheel rotation corrected for acceleration?	-
+wheel	-	0	unsupported	휠 위치를 전원 켤 때 플래시에서 복원하는 호출 보여줘.	-
+none	-	0	absent	로켓 연료의 질량 추정기는 어디 있지?	-
+none	-	0	absent	Which routine triangulates a comet trajectory?	-
+none	-	0	absent	빙하 면적을 측정하는 알고리즘을 보여줘.	-
+none	-	0	absent	Where can I find the nematode chromosome counter?	-

@@ -36,6 +36,16 @@ try {
   await page.getByRole('button',{name:'다시 검색',exact:true}).first().click();
   assert.deepEqual((await sent()).at(-1),{type:'search',text:edit});
   await post({type:'finished',text:edit,ok:false});
+  const investigate=page.getByRole('button',{name:'AI 조사'});
+  await input.fill('');
+  await investigate.click();
+  assert.deepEqual((await sent()).at(-1),{type:'investigate',text:edit});
+  assert.equal(await investigate.isDisabled(),true);
+  await post({type:'finished',text:edit,ok:true});
+  await input.fill('새 질문');
+  await investigate.click();
+  assert.deepEqual((await sent()).at(-1),{type:'investigate',text:'새 질문'});
+  await post({type:'finished',text:'새 질문',ok:true});
   await post({type:'focus'});
   assert.equal(await input.evaluate(el=>el===document.activeElement),true);
   await input.fill('다음 질문');

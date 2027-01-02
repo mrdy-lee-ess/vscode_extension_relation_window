@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add **AI 조사** to Dynsight Questions. With confirmation, investigate callers, data references and branches across files, inspect cited lines and distinguish verified operations from AI interpretations.
+- Rank local results by the requested operation, label uncertain receive paths and support workspace-relative folder filters. Enter continues to search locally.
+
 - Trace callbacks copied from a constant table through a local initialization structure into separate function pointers during basic analysis. Show the table assignment, argument and stored field in the call evidence.
 
 - Recover missed callback and argument candidates on smaller projects when ordered analysis hits a limit. Preserve known local clears and retain independent queue traces after automatic cutoffs.

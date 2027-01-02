@@ -86,6 +86,12 @@ test('the native engine queries the accepted view while the analyzer is waiting 
     assert.deepEqual(await query(snapshot, { kind: 'graph', root: { id: root.id, name: root.name, uri: data }, mode: 'both', depth: 2,
       expanded: {}, filter: 'all', sort: 'name', includeFunctionArguments: true }),
       { value: { symbol: root, graph: source.graph(root.id, 'both', 2, {}, 'all', 'name', true) } });
+    const probe={kind:'probe',request:{op:'callers',id:root.id,folder:'/engine/',roots:['file:///']}};
+    const callers=await query(snapshot,probe);
+    assert.deepEqual(callers.value.facts.map(f=>[f.kind,f.scope,f.location.uri,f.location.line]),
+      [['caller','priv_ctrl_done_init_bms_data',ctrl,4],['caller','priv_try_finalize_stop',cmd,4]]);
+    const body=await query(snapshot,{kind:'probe',request:{op:'body',id:callers.value.facts[0].relatedId}});
+    assert.ok(body.value.facts.some(f=>f.source==='reset();' && f.candidate));
     const salgu = await query(snapshot, { kind: 'salgu', id: root.id, mode: 'callers', filter: 'all', sort: 'name' });
     assert.equal(salgu.value.truncated, false);
     assert.deepEqual(salgu.value.items.map(item => [item.name, item.location.uri, item.location.line]),
@@ -103,6 +109,7 @@ test('the native engine queries the accepted view while the analyzer is waiting 
     const offset = sources.get(ctrl).indexOf('reset();');
     assert.deepEqual(await query(snapshot, { kind: 'selection', uri: ctrl, key: ctrl, offset }), { value: { candidates: source.resolveAt(ctrl, offset) } });
     source.remove(ctrl);
+    assert.deepEqual(await query(snapshot,probe),{stale:true});
     assert.deepEqual(await query(snapshot, { kind: 'selection', uri: ctrl, key: ctrl, offset }), { stale: true });
     assert.deepEqual(await query(source.navigationView, { kind: 'selection', uri: ctrl, key: ctrl, offset }), { value: { candidates: [] } });
   });

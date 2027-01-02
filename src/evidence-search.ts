@@ -2,7 +2,8 @@ import type { Parser } from 'web-tree-sitter';
 import type { RelationIndex } from './relations';
 import { fileKey, locationKey, type FileAnalysis, type Location, type SymbolRecord } from './model';
 import { locationIn } from './c-tokens';
-import { askCode } from './code-question';
+import { askCode, operationQuery } from './code-question';
+import { questionScope, inQuestionFolder } from './question-scope';
 
 // Only the navigation worker builds the row index. The extension receives
 // short source ranges and, on an explicit AI request, a bounded prompt.
@@ -73,7 +74,7 @@ function parseAnswer(text: string) {
   };
 }
 
-type Search = (question: string, answers?: string[], candidateUris?: string[]) => EvidenceResult;
+type Search = (question: string, answers?: string[], candidateUris?: string[], roots?:string[]) => EvidenceResult;
 const limited: Search = () => ({ status: 'limited', items: [] });
 // Keep source offsets and line numbers stable while omitting known inactive code.
 function activeText(text: string, ranges: FileAnalysis['inactive']) {
@@ -99,12 +100,17 @@ function activeText(text: string, ranges: FileAnalysis['inactive']) {
 }
 
 const scopedFileLimit = 24;
-function selectedFiles(index: RelationIndex, question: string, candidateUris?: string[]) {
-  const candidates = candidateUris ?? askCode(index, question, true).hits.map(hit => locationKey(hit.location));
+function selectedFiles(index: RelationIndex, question: string, candidateUris?: string[], folder?: string, roots?:string[]) {
+  const allowed=inQuestionFolder(folder,roots);
+  const candidates = candidateUris ?? askCode(index, question, true, roots).hits.map(hit => locationKey(hit.location));
   const selected = new Set<string>();
   for (const key of new Set(candidates)) {
-    if (index.files.has(key)) selected.add(key);
+    const source = index.files.get(key);
+    if (source) {
+      if (allowed(source.uri)) selected.add(key);
+    }
     else for (const file of index.contextsAt(key)) {
+      if (!allowed(file.uri)) continue;
       selected.add(fileKey(file));
       if (selected.size === scopedFileLimit) break;
     }
@@ -117,25 +123,25 @@ export function createEvidenceSearch(index: RelationIndex, parser: Parser, direc
   const version = index.version;
   // Reading even text.length inflates an entire paged source. Bound the
   // number of pages inspected before falling back to ranked symbols.
-  if (index.files.size <= 256) {
-    const full = prepare(index, parser, [...index.files.keys()].sort(), false, directOnly);
-    if (full) return full;
-  }
+  const full = index.files.size <= 256
+    ? prepare(index, parser, [...index.files.keys()].sort(), false, directOnly) : undefined;
 
   // The preview, send and reply share the same source selection and row IDs.
   // Retain just one question in the worker's revision-bound cache.
   let current: { question: string; keys: string[]; search: Search } | undefined;
-  return (question, answers, candidateUris) => {
+  return (question, answers, candidateUris, roots) => {
     if (!question.trim() || question.length > 512 || version !== index.version)
       return { status: 'partial', items: [] };
-    const keys = current?.question === question && !candidateUris
-      ? current.keys : selectedFiles(index, question, candidateUris);
+    const {text,folder} = questionScope(question.trim());
+    if (full && !folder) return full(question, answers);
+    const keys = current?.question === question && !candidateUris && !folder
+      ? current.keys : selectedFiles(index, question, candidateUris, folder, roots);
     if (current?.question !== question || current.keys.length !== keys.length ||
         current.keys.some((key, i) => key !== keys[i])) {
       if (answers?.length && current) return { status: 'unknown', items: [], scoped: true };
       current = { question, keys, search: prepare(index, parser, keys, true, directOnly) ?? limited };
     }
-    return { ...current.search(question, answers), scoped: true };
+    return { ...current.search(text, answers), scoped: true };
   };
 }
 
@@ -163,7 +169,10 @@ function prepare(index: RelationIndex, parser: Parser, selected: string[], scope
     const doc = {
       uri: key,
       text,
-      symbols: f.symbols.filter((s) => s.kind === 'function' && s.definition),
+      // A signature macro may manufacture names from an excluded header.
+      // Only publish scopes spelled at the recorded location in this source.
+      symbols: f.symbols.filter((s) => s.kind === 'function' && s.definition &&
+        text.slice(s.location.start,s.location.end) === s.name),
       get references() {
         return directOnly ? f.references.flatMap(ref => index.directReference(ref) ?? []) : f.references;
       }
@@ -235,7 +244,7 @@ function prepare(index: RelationIndex, parser: Parser, selected: string[], scope
   }
   // Reuse just the last submitted set of bounded rows in this worker.
   // No database transaction, model session or reply survives between calls.
-  let pending: { question: string; preview: Row[]; packet: ReturnType<typeof service.request> } | undefined;
+  let pending: { question: string; preview: Row[]; partial?: boolean; packet: ReturnType<typeof service.request> } | undefined;
   return (question, answers) => {
     if (!question.trim() || question.length > 512 || version !== index.version || !documents.size)
       return { status: 'partial', items: [] };
@@ -243,8 +252,8 @@ function prepare(index: RelationIndex, parser: Parser, selected: string[], scope
     pending = undefined;
     const first = reuse ?? service.initial(question);
     const local = locations(first.preview);
-    if (!answers || rows.incomplete || !local.items.length)
-      return { status: rows.incomplete ? 'partial' : 'local', ...local };
+    const status = rows.incomplete || first.partial ? 'partial' : 'local';
+    if (!answers || rows.incomplete || !local.items.length) return { status, ...local };
     let previous: unknown,
       last: EvidenceResult = { ...local, status: 'unknown' };
     for (let i = 0; i < 2; i++) {
@@ -256,15 +265,22 @@ function prepare(index: RelationIndex, parser: Parser, selected: string[], scope
           : '';
         const prompt = promptStart + origins + JSON.stringify(packet.data);
         if (Buffer.byteLength(prompt) > 64 * 1024 || restricted.test(prompt)) return { ...local, status: 'limited' };
-        pending = i === 0 ? { question, preview: first.preview, packet } : reuse;
+        pending = i === 0 ? { question, preview: first.preview, partial: first.partial, packet } : reuse;
         const sources = Array.from(new Set<string>(packet.rows.map((r: Row) => index.files.get(keys.get(r.file)!)!.uri)));
-        return { ...local, status: 'local', prompt, sources };
+        return { ...local, status, prompt, sources };
       }
       const reply = parseAnswer(answers[i]);
+      // Nearby statements help explain control flow, but are not evidence
+      // of the requested operation unless the reply cites a matching site.
+      const operation=operationQuery(question);
+      if ((operation?.target || operation?.scope) && reply.status==='supported' &&
+          !packet.rows.some((r:Row & {id:string})=>reply.ids.includes(r.id) &&
+            first.preview.some((p:Row)=>p.file===r.file && p.line===r.line && p.scope===r.scope)))
+        return { ...local, status: 'partial' };
       const check = service.check(packet, reply, first.preview);
       if (!check.errors.length && check.shown.length && reply.answer && reply.status !== 'unknown') {
         last = {
-          status: check.proof.missing || reply.status !== 'supported' ? 'partial' : 'supported',
+          status: first.partial || check.proof.missing || reply.status !== 'supported' ? 'partial' : 'supported',
           answer: reply.answer,
           ...locations(present(check.shown), check.proof.extra)
         };

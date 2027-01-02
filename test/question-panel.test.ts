@@ -14,8 +14,12 @@ async function session(saved = new Map<string,unknown>()) {
   const commands = new Map<string,Function>();
   const messages:any[] = [], searches:string[] = [], tree:any = {};
   let provider:any, receive:Function, invalidate:Function;
+  const ai={consent:false, passes:[] as number[],sent:()=>{}, prompts:[] as string[], choices:[] as string[],share:true, cancel:false};
   const api = {
+    ProgressLocation:{Notification:1},
     window: {
+      showQuickPick:async (items:any[])=>{ai.choices.push(JSON.stringify(items));return ai.consent?items[0]:undefined;},
+      withProgress:async (_:unknown,task:Function)=>task({report(){}},{onCancellationRequested(fn:Function){ if(ai.cancel) fn(); return {dispose(){}}; }}),
       createTreeView:()=>tree,
       registerWebviewViewProvider:(id:string,p:unknown)=>{ if (id==='dynsight.questions') provider=p; },
       showInformationMessage:()=>{}
@@ -24,30 +28,41 @@ async function session(saved = new Map<string,unknown>()) {
       registerCommand:(id:string,fn:Function)=>commands.set(id,fn),
       executeCommand:async(id:string)=>{calls.push(id);return commands.get(id)?.();}
     },
-    workspace:{ onDidChangeConfiguration:()=>{}, workspaceFolders:[{}] },
+    workspace:{ isTrusted:true,asRelativePath:(uri:any)=>uri.path,onDidChangeConfiguration:()=>{}, workspaceFolders:[{}] },
     EventEmitter: class { fire(){} },
     TreeItem: class {},
     TreeItemCollapsibleState:{None:0,Collapsed:1},
-    Uri:{joinPath:(...parts:string[])=>parts.join('/')}, env:{language:'ko'}
+    Uri:{parse:(path:string)=>({path}),joinPath:(...parts:string[])=>parts.join('/')}, env:{language:'ko'}
   };
   const context = {extensionUri:'ext',subscriptions:[],workspaceState:{
     get:(key:string)=>saved.get(key), update:async(key:string,value:unknown)=>{saved.set(key,value);}
   }};
   const w = {index:{version:1},ready:Promise.resolve(),sourceSearchReady:true,savedBasicReady:true,
+    diagnostics:{index:{fileLimitReached:false,failedSources:0}},copilotSnapshotReady:true,hasDirtySources:false,
+    eligible:()=>true,shareable:()=>ai.share,
     foreground:true,sourceChanged:{event:(fn:Function)=>invalidate=fn},
-    changed:{event:()=>({dispose(){}})},navigate:async (_:any,q:any)=>{
+    changed:{event:()=>({dispose(){}})},navigate:async (_:any,q:any):Promise<{value:unknown}>=>{
       if(q.kind==='question') {searches.push(q.question);return {value:{hits:[],links:[]}};}
+      if(q.kind==='probe') return {value:{facts:[{kind:'definition',name:'sensor_read',scope:'sensor_read',
+        symbolId:'private-id',conditions:[],candidate:false,location:{uri:'file:///work/source.c',line:5,start:60},
+        source:'int sensor_read(void) {'}],truncated:false}};
       return {value:{items:[],answer:'result text'}};
     }};
   const m={exports:{} as any};
-  runInNewContext(bundle,{module:m,require:(id:string)=>id==='vscode'?api:load(id)});
-  m.exports.registerInvestigation(context,w,{setEvidence:()=>{}},()=>{});
+  runInNewContext(bundle,{AbortController, Buffer,module:m,require:(id:string)=>id==='vscode'?api:load(id)});
+  const service=m.exports.registerInvestigation(context,w,{setEvidence:()=>{},state:{},evidenceFollower:()=>()=>{}},async()=>({label:'Fake provider',
+    complete:async(prompt:string,_:unknown,pass:number)=>{
+      ai.passes.push(pass); ai.sent();
+      ai.prompts.push(prompt);
+      return JSON.stringify(ai.prompts.length===1 ? {lookups:[{op:'search',text:'sensor_read'}]} :
+        {claims:[{kind:'definition',id:'E1'}],gap:'none',explanation:'선택한 함수 선언부'});
+    }}));
   assert.ok(provider,'the question panel must be registered before a search');
   provider.resolveWebviewView({webview:{asWebviewUri:String,onDidReceiveMessage:(fn:Function)=>{receive=fn;},
     postMessage:(msg:unknown)=>{messages.push(structuredClone(msg));}},onDidDispose:()=>{}});
   const send=(type:string,text?:string)=>receive({type,text});
   await send('ready');
-  return {calls,send,saved,commands,searches,tree,w,invalidate:()=>invalidate(),
+  return {calls,ai,service,send,saved,commands,searches,tree,w,invalidate:()=>invalidate(),
     finished:()=>messages.filter(x=>x.type==='finished').at(-1),
     state:()=>messages.filter(x=>x.type==='questions').at(-1)};
 }
@@ -126,4 +141,77 @@ test('open questions once per workspace with Dynsight, then respect collapsed Ex
   assert.equal(s.calls.filter(c=>c==='dynsight.questions.focus').length,1);
   const again=await session(s.saved);
   assert.ok(!again.calls.includes('dynsight.questions.focus'));
+});
+
+test('AI investigation asks for consent on every run and can search beyond a local miss',async()=>{
+  const s=await session(), text='sensor_read 정의';
+  await s.send('search',text);
+  assert.equal(s.ai.choices.length,0);
+  assert.equal(s.ai.prompts.length,0);
+  await s.send('investigate',text);
+  assert.match(s.ai.choices[0],/Fake provider/);
+  assert.match(s.ai.choices[0],/sensor_read/);
+  assert.equal(s.ai.prompts.length,0);
+  s.ai.consent=true;
+  await s.commands.get('dynsight.investigateQuestion')!();
+  assert.equal(s.ai.choices.length,2);
+  assert.equal(s.ai.prompts.length,2);
+  assert.match(s.tree.message,/Verified/);
+  assert.match(s.tree.message,/AI 해석/);
+  assert.ok(s.service.rows()[0].command);
+  assert.doesNotMatch(JSON.stringify([...s.saved.values()]),/선택한 함수/);
+  s.invalidate();
+  assert.doesNotMatch(s.tree.message,/Verified/);
+});
+test('dirty snapshots, missing files, cancellation and unshareable facts prevent sending evidence',async()=>{
+  for (const blocked of ['dirty','missing','cancel','unshareable']) {
+    const s=await session();
+    s.ai.consent=true;
+    s.w.hasDirtySources=blocked==='dirty';
+    s.w.diagnostics.index.failedSources=blocked==='missing'?1:0;
+    s.ai.cancel=blocked==='cancel';
+    s.ai.share=blocked!=='unshareable';
+    await s.send('investigate','sensor_read 정의');
+    assert.equal(s.ai.prompts.length,blocked==='unshareable'?1:0,blocked);
+    assert.ok(!s.ai.prompts.join('').includes('int sensor_read'));
+    assert.doesNotMatch(s.tree.message,/Verified/);
+    assert.equal(s.finished().ok,true);
+  }
+});
+
+test('a file limit reached while planning ends the investigation before source is transmitted',async()=>{
+  const s=await session();
+  s.ai.consent=true;
+  s.ai.sent=()=>{s.w.diagnostics.index.fileLimitReached=true;};
+  await s.send('investigate','sensor_read 정의');
+  assert.equal(s.ai.prompts.length,1);
+  assert.doesNotMatch(s.tree.message,/Verified/);
+});
+
+test('an empty lookup keeps the initial model and unknown retains local evidence and Explain',async()=>{
+  const s=await session();
+  const original=s.w.navigate;
+  s.w.navigate=async (index,q)=>{
+    if (q.kind==='probe') return {value:{facts:[],truncated:false}};
+    if (q.kind==='evidence') return {value:{items:[{location:{uri:'file:///a.c',line:3},code:'local()',conditions:[]}],answer:'local answer'}};
+    return original(index,q);
+  };
+  s.ai.consent=true;
+  await s.send('investigate','sensor_read 정의');
+  assert.deepEqual(s.ai.passes,[0,0]);
+  assert.match(s.tree.message,/Unknown/);
+  assert.match(s.tree.message,/local answer/);
+  assert.match(s.service.rows()[0].entry.label,/local\(\)/);
+  s.ai.consent=false;
+  await s.commands.get('dynsight.explainEvidence')!();
+  assert.equal(s.ai.choices.length,2);
+});
+
+test('a folder with an ambiguous delimiter never prompts or submits a question',async()=>{
+  const s=await session();
+  s.ai.consent=true;
+  await s.send('investigate','./app/M7에서수신에서emit 호출부');
+  assert.equal(s.ai.choices.length,0);
+  assert.equal(s.ai.prompts.length,0);
+  assert.equal(s.finished().ok,false);
 });

@@ -85,6 +85,39 @@ test('combined names stay discoverable beyond the per-word candidate budget',()=
   }
 });
 
+test('a Korean start question keeps its subject even when generic starts and fields fill the budget',()=>{
+  const noise=Array.from({length:175},(_,n)=>`void driver_start_${n}(void){} int diag_flag_${n};`).join('\n');
+  const index=project(noise, 'void run_diag(void){} void runStageDiagnostics(void){}',
+    'void run_diag(void); void periodic(void){ run_diag(); }');
+  for (const symbolsOnly of [true,false]) {
+    const result=runNavigation(index,{kind:'question',question:'진단 시작하는 코드 찾아줄래?',symbolsOnly});
+    assert.deepEqual(result.terms,['diag','start']);
+    assert.deepEqual(result.hits.slice(0,2).map(h=>h.name).sort(),['runStageDiagnostics','run_diag']);
+    assert.ok(!result.hits.some(h=>h.name.startsWith('driver_start')));
+    if (!symbolsOnly) assert.ok(result.hits.some(h=>h.name==='periodic'));
+  }
+  assert.equal(runNavigation(index,{kind:'question',question:'driver_start_1'}).hits[0].name,'driver_start_1');
+});
+
+test('diagnostic subject is required and explicit folder scope excludes similar paths',()=>{
+  const index=project('void network_start(void){} void boot(void){}');
+  const ask=(question:string)=>runNavigation(index,{kind:'question',question});
+  assert.deepEqual(ask('진단 시작하는 코드 찾아줄래?').hits,[]);
+  index.update(analyzer.analyze('file:///app/unit/task.c','void run_diagnostic(void){}'));
+  index.update(analyzer.analyze('file:///app/unit2/task.c','void diag_start(void){}'));
+  assert.equal(ask('진단을 시작하는 코드').hits[0].name,'diag_start');
+  assert.deepEqual(ask('app/unit 에서 진단 시작하는 코드 찾아줄래?').hits.map(h=>h.name),['run_diagnostic']);
+  assert.deepEqual(ask('app/missing 에서 진단 시작하는 코드').hits,[]);
+});
+
+test('generic command symbols cannot replace a missing receiver subject',()=>{
+  const index=project('void decode_command(int key){ switch(key){ case CMD_SLEEP: idle(); break; } }');
+  const ask=(question:string)=>runNavigation(index,{kind:'question',question});
+  assert.deepEqual(ask('ZXQ73 명령 수신부 코드를 알려줘').hits,[]);
+  assert.deepEqual(ask('command ZXQ73 수신부').hits,[]);
+  assert.equal(ask('SLEEP 명령 수신부').hits[0]?.name,'decode_command');
+});
+
 test('a macro definition is a source candidate when looking for a command',()=>{
   const index=project('#define START_COMMAND 123\n');
   assert.equal(runNavigation(index,{kind:'question',question:'start command',symbolsOnly:true}).hits[0]?.name,'START_COMMAND');
@@ -351,4 +384,17 @@ test('context diagram retains uncertain direct edges and marks them without inve
   assert.deepEqual(flow.parents.flat().map(n=>[n.name,n.candidate]),[['run',true],['pass',true]]);
   assert.equal(flow.parents[1][0].site?.line,1);
   assert.equal(flow.parents[1][0].location.line,1);
+});
+
+test('a Korean folder containing 에서 is not silently shortened to a different directory',()=>{
+  const index=project('');
+  for (const dir of ['M7','M7에서수신']) {
+    index.update(analyzer.analyze('file:///work/app/'+encodeURIComponent(dir)+'/task.c','void emit(void){}'));
+  }
+  assert.deepEqual(runNavigation(index,{kind:'question',question:'./app/M7에서수신에서emit 호출부',roots:['file:///work']}).hits,[]);
+  for (const sep of [' 에서 ','에서 ']) {
+    const query='./app/M7에서수신'+sep+'emit 호출부';
+    const r=runNavigation(index,{kind:'question',question:query,roots:['file:///work']});
+    assert.deepEqual(r.hits.map(hit=>decodeURI(hit.location.uri)),['file:///work/app/M7에서수신/task.c']);
+  }
 });

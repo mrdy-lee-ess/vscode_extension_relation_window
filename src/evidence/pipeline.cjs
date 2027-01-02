@@ -1,6 +1,7 @@
 const spelling = require('./header.cjs');
 const { verify } = require('./verify.cjs');
 const { create, role, previewFor } = require('./focus.cjs');
+const { operationPreview, guardedCalls } = require('./operation.cjs');
 const { create: createGuard, match, concepts, entities, restricted } = require('./guard.cjs');
 const { create: createFlow, rank } = require('./flow.cjs');
 function reason(reply, p) {
@@ -64,6 +65,15 @@ function make(a, e) {
   }
   function initial(text) {
     const seed = engine.rank(text);
+    const operation = operationPreview(text, e, a.parser);
+    if (operation && !operation.fallback) {
+      const {preview, partial} = operation;
+      // Discard purely lexical alternatives when the operation pass
+      // retained only partial evidence, e.g. a dispatch without an input.
+      const choices = partial ? seed.choices.filter(({r}) =>
+        preview.some(p => p.file === r.file && p.scope === r.scope)) : seed.choices;
+      return {preview, partial, seed: {...seed, choices, preview, fallback: [], visible: preview}};
+    }
     for (const r of seed.preview) if (r.kind === 'include') checkInclude(a, r);
     // Reranking can surface a function absent from the lexical search.
     const hints = concepts(text, {
@@ -88,9 +98,10 @@ function make(a, e) {
     });
     const anchors = [...rank(text, e, funcs.values(), seed.preview), ...match(text, funcs.values(), hints)];
     const fallback = candidates(text);
-    const preview = previewFor(text, seed, anchors.length || seed.preview.length ? anchors : fallback, e.files);
+    const ranked = previewFor(text, seed, anchors.length || seed.preview.length ? anchors : fallback, e.files);
+    const preview = guardedCalls(operation?.fallback, ranked, e, a);
     if (!seed.preview.length) seed.preview = preview;
-    return { preview, seed: { ...seed, fallback, visible: preview.slice(0, 3) } };
+    return { preview, partial: !!operation?.fallback, seed: { ...seed, fallback, visible: preview.slice(0, 3) } };
   }
   // Append to the guarded packet. Re-ranking the original rows could evict
   // a previously verified branch or change its citation ID.

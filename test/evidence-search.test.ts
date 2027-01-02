@@ -6,6 +6,7 @@ import { contextualizeFacts } from '../src/build-analysis';
 import { RelationIndex } from '../src/relations';
 import { observationParser } from '../src/source-observations';
 import { createEvidenceSearch } from '../src/evidence-search';
+import { askCode } from '../src/code-question';
 
 let analyzer: Awaited<ReturnType<typeof createAnalyzer>>;
 let parser: Awaited<ReturnType<typeof observationParser>>;
@@ -39,6 +40,418 @@ function project() {
 const question = 'update_count 에서 count 증가 조건';
 const response = (id: number) => JSON.stringify({ s: 'ok', a: 'enabled 조건에서 증가합니다.', q: '', e: [id] });
 const startQuestion = 'start command 시작위치 알려줘';
+test('receive questions separate frame extraction from opcode dispatch and from command execution', () => {
+  const index = new RelationIndex();
+  const update = (name: string, code: string) => index.update(analyzer.analyze('file:///app/'+name+'.c',code));
+  update('wire', [
+    'void handle_command_write(unsigned *frame, int offset){',
+    '  unsigned opcode = frame[offset];',
+    '  stage(opcode);',
+    '}'
+  ].join('\n'));
+  update('switch', [
+    'void dispatch_command(int opcode){',
+    '  switch(opcode){',
+    '    case CMD_START:',
+    '      handle_start_command(); break;',
+    '    case CMD_STOP:',
+    '      handle_stop_command(); break;',
+    '  }',
+    '}'
+  ].join('\n'));
+  update('unrelated', [
+    'void rx_start(void){}', 'void handle_start_command(void){',
+    '  command_start_tick = ticks();', '  log("command start receive");', '}',
+    'void show(int opcode){ switch(opcode){case CMD_START: name="START"; break;} }'
+  ].join('\n'));
+  const padding = analyzer.analyze('file:///app/padding.c','');
+  for (let i=0; i<256; i++) index.update({...padding,uri:'file:///app/pad'+i+'.c'});
+  const lookup = createEvidenceSearch(index,parser);
+  for (const [query,code] of [['command start 수신부 코드를 알려줘','START'],['STOP 명령 수신부','STOP']]) {
+    const hits = askCode(index,query).hits;
+    const result = lookup(query,[],hits.map(h=>h.location.uri));
+    assert.equal(result.items[0]?.code,'unsigned opcode = frame[offset];');
+    assert.ok(result.items.some(r=>r.code==='case CMD_'+code+':'));
+    assert.ok(result.items.every(r=>!r.location.uri.endsWith('unrelated.c')));
+    assert.match(result.prompt!,/frame\[offset\]/);
+    assert.ok(result.prompt!.includes('case CMD_'+code+':'));
+  }
+});
+
+test('a matching local variable in an unrelated getter is not the command input', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'int get_command_error(int *frame){',
+    '  int opcode = frame[5];',
+    '  return opcode;',
+    '}',
+    'void dispatch_command(int opcode){',
+    '  switch(opcode){',
+    '    case CMD_STOP: halt(); break;',
+    '  }',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  const q = 'STOP 명령 수신부';
+  const packet = lookup(q, []);
+  assert.deepEqual(packet.items.map(row=>row.scope), ['dispatch_command']);
+  assert.equal(packet.status, 'partial');
+  assert.ok(!packet.prompt?.includes('frame[5]'));
+});
+
+test('an input and a dispatch with the same selector do not establish a receive path', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void decode_command(int *frame){',
+    '  int opcode = frame[5];',
+    '  stage(opcode);',
+    '}',
+    'void dispatch_command(int opcode){',
+    '  switch(opcode){ case CMD_STOP: halt(); break; }',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  const q = 'STOP 명령 수신부';
+  const packet = lookup(q, []);
+  const {groups} = JSON.parse(packet.prompt!.slice(packet.prompt!.indexOf('{"question"')));
+  const rows = groups.flatMap((g:any[])=>g[2]);
+  const input = rows.find((r:any[])=>r[1].includes('frame[5]'))[0];
+  const branch = rows.find((r:any[])=>r[1].includes('case CMD_STOP'))[0];
+  for (const e of [[input], [input, branch]]) {
+    const reply = JSON.stringify({s:'ok',e,a:'STOP 입력과 분기가 연결됩니다.',q:''});
+    assert.equal(lookup(q,[reply]).status, 'partial');
+  }
+  assert.equal(packet.status, 'partial');
+});
+
+test('an increase requires an increment or a simple positive add to the same destination', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'int packets, retries, count, delta, limit;',
+    'void update(void){',
+    '  packets += -1;',
+    '  retries += 0;',
+    '  count = count - 5 + 1;',
+    '  delta += limit;',
+    '  limit = count + 1;',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  for (const name of ['packets','retries','count','delta','limit'])
+    assert.deepEqual(lookup(name+' 증가 위치').items, [], name);
+  index.update(analyzer.analyze(uri, [
+    'int packets, retries, count, delta, limit;',
+    'void update(void){',
+    '  packets += 2U;',
+    '  ++retries;',
+    '  count = count + 1;',
+    '  delta++;',
+    '  limit = 3 + limit;',
+    '}'
+  ].join('\n')));
+  const positive = createEvidenceSearch(index, parser);
+  for (const [i,name] of ['packets','retries','count','delta','limit'].entries())
+    assert.equal(positive(name+' 증가 위치').items[0]?.location.line,i+2,name);
+});
+
+test('an explicit callee outranks surrounding English question words', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void run(void){',
+    '  start_motor();',
+    '  start_motor_test();',
+    '  startMotor();',
+    '  release();',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  for (const q of ['who calls start_motor?', 'Where do we call start_motor?', 'Which module calls start_motor()?'])
+    assert.deepEqual(lookup(q).items.map(row=>row.code),['start_motor();'],q);
+  assert.deepEqual(lookup('Who calls startMotor?').items.map(row=>row.code),['startMotor();']);
+  assert.deepEqual(lookup('Where do we call release()?').items.map(row=>row.code),['release();']);
+});
+
+test('an explicit data target excludes an extended name and cannot support a reply about it', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'int pwm_count, pwm_count_backup, pwmCount, pwmCountBackup;',
+    'void update(void){',
+    '  pwm_count_backup++;',
+    '  display(pwm_count_backup);',
+    '  get_pwm_count();',
+    '  pwmCountBackup++;',
+    '  display(pwmCountBackup);',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  for (const name of ['pwm_count','pwmCount']) for (const action of ['증가','쓰는 곳','읽는 곳']) {
+    const q = name+' '+action;
+    const result = lookup(q, []);
+    assert.deepEqual(result.items, [], q);
+    assert.equal(result.prompt, undefined, q);
+    assert.notEqual(lookup(q,[response(1)]).status,'supported',q);
+  }
+});
+
+test('a named scope and a data target have independent exact matches', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'int pwm_count, pwm_count_backup;',
+    'void update_pwm(void){',
+    '  pwm_count_backup++;',
+    '  pwm_count++;',
+    '  display(pwm_count);',
+    '}',
+    'void refresh(void){',
+    '  pwm_count += 2;',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  for (const action of ['증가','쓰는 곳','읽는 곳']) {
+    const q = 'update_pwm 에서 pwm_count '+action;
+    assert.deepEqual(lookup(q).items.map(row=>row.code),[action==='읽는 곳'?'display(pwm_count);':'pwm_count++;'],q);
+  }
+  assert.deepEqual(lookup('refresh()에서 pwm_count 증가').items.map(row=>row.code),['pwm_count += 2;']);
+});
+
+test('a caller named before the requested callee constrains the call site', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void poll(void){ start_motor(); }',
+    'void init(void){',
+    '  if (ready) start_motor();',
+    '}',
+    'void main(void){ init(); }'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  for (const q of ['init()에서 start_motor() 호출 조건','init 에서 start_motor 호출 조건','init() calls start_motor()']) {
+    assert.deepEqual(lookup(q).items.map(row=>[row.scope,row.code]),[['init','if (ready) start_motor();']],q);
+  }
+  assert.deepEqual(lookup('main()에서 start_motor() 호출 조건').items,[]);
+});
+
+test('a shared decoder needs the requested discriminator, independent of qualifier order', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void decode_command(unsigned *packet){',
+    '  int key = packet[1];',
+    '  switch(key){',
+    '    case CMD_PAUSE: suspend(); break;',
+    '  }',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index,parser);
+  for (const q of ['ZXQ73 명령 수신부 코드를 알려줘','command ZXQ73 수신부', 'STOP 명령 수신부']) {
+    const result = lookup(q,[]);
+    assert.deepEqual(result.items,[], q);
+    assert.equal(result.prompt,undefined);
+  }
+  for (const q of ['명령 PAUSE 수신부', 'PAUSE command receive', 'PAUSE 명령을 받는 곳']) {
+    const result = lookup(q);
+    assert.deepEqual(result.items.map(row=>row.location.line),[1,3],q);
+    assert.deepEqual(result.items.map(row=>row.role),['수신 후보','분기']);
+  }
+});
+
+test('a dispatch arm may establish its own discriminator without borrowing one from the function', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void dispatch_pause_command(int opcode){',
+    '  switch(opcode){',
+    '    case RESUME: resume(); break;',
+    '  }',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  assert.deepEqual(lookup('PAUSE 명령 수신부').items, []);
+  assert.deepEqual(lookup('RESUME 명령 수신부').items.map(row=>row.role),['분기']);
+});
+
+test('an unrelated increment on the same line is not an increase of the requested variable', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'int packets, retries;',
+    'void update(void){',
+    '  packets = 0; retries++;',
+    '  packets += 2;',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  assert.deepEqual(lookup('packets 증가하는 위치').items.map(i=>i.location.line),[3]);
+});
+
+test('the same identifier leads to different evidence for calls, reads and changes', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri,[
+    'int heartbeat;',
+    'void update_heartbeat(void){',
+    '  heartbeat = (heartbeat > 100) ? 0 : (heartbeat + 1);',
+    '}',
+    'void scheduler(void){',
+    '  update_heartbeat();',
+    '  sample = heartbeat;',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index,parser);
+  assert.equal(lookup('heartbeat 증가하는 코드').items[0].location.line,2);
+  assert.equal(lookup('update_heartbeat 호출부 찾아줘').items[0].location.line,5);
+  assert.equal(lookup('heartbeat 읽는 코드').items[0].location.line,6);
+});
+
+test('a receive question does not inherit the subject from another arm or an unrelated buffer', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void decode_command(unsigned *packet){',
+    '  unsigned checksum = packet[7];',
+    '  switch(opcode){',
+    '    case CMD_PAUSE: handle_pause(); break;',
+    '    case CMD_RESUME: resume_command(packet[1]); break;',
+    '  }',
+    '}'
+  ].join('\n')));
+  const result = createEvidenceSearch(index, parser)('PAUSE 명령 수신부');
+  assert.deepEqual(result.items.map(r=>r.location.line),[3]);
+  assert.equal(result.status,'partial');
+});
+
+test('receive matches an equality dispatch only on the true arm, ignoring comparisons to other values', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void decode_message(unsigned *wire){',
+    '  unsigned type = wire[2];',
+    '  if (MSG_READY == type) {',
+    '    deliver();',
+    '  } else if (type != MSG_ABORT) {',
+    '    retry();',
+    '  }',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  assert.deepEqual(lookup('READY 메시지 수신부').items.map(i=>i.location.line),[1,2,3]);
+  assert.deepEqual(lookup('ABORT 메시지 수신부').items,[]);
+});
+
+test('a caller query about processing prefers handler calls over similarly named getters', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void report(void){',
+    '  read_sample();',
+    '  get_sample();',
+    '  sample_count();',
+    '  process_sample_result();',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  assert.equal(lookup('sample 결과 처리 함수 호출부').items[0]?.code,'process_sample_result();');
+  assert.equal(lookup('get_sample 호출부').items[0]?.code,'get_sample();');
+});
+
+test('an indexed assignment to its own destination is not a read of a value', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'struct Meter { int total; };',
+    'void update(struct Meter *m){',
+    '  m->total = 7;',
+    '  if (m->total > 3) notify();',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index, parser);
+  assert.deepEqual(lookup('total 읽는 곳').items.map(i=>i.location.line),[3]);
+});
+
+test('incidental comparisons do not consume the entire extraction budget', () => {
+  const index = new RelationIndex();
+  const noise = Array.from({length:60},(_,i)=>'void handle_command_'+i+'(int n){ if (n == 1) check(); }');
+  index.update(analyzer.analyze(uri, [
+    ...noise,
+    'void handle_command_write(unsigned *wire){',
+    '  unsigned opcode = wire[0];',
+    '}',
+    'void dispatch_command(unsigned opcode){',
+    '  switch(opcode){ case CMD_READY: notify(); break; }',
+    '}'
+  ].join('\n')));
+  const lookup = createEvidenceSearch(index,parser);
+  assert.equal(lookup('READY 명령 수신부').items[0]?.code,'unsigned opcode = wire[0];');
+});
+
+test('input extraction excludes pointer guards, write destinations and unrelated switch arms', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri, [
+    'void handle_selected_channel_write(unsigned *frame, int pos, struct Config *cfg){',
+    '  if (cfg && cfg->channel_ptr != 0) {',
+    '    frame[pos] = 0;',
+    '    save_channel_selection(pos, frame[pos + 1]);',
+    '  }',
+    '}',
+    'void start_command(unsigned opcode){',
+    '  switch(opcode){',
+    '    case CMD_STOP: stop(); break;',
+    '  }',
+    '}'
+  ].join('\n')));
+  const lookup=createEvidenceSearch(index,parser);
+  assert.equal(lookup('channel 선택 수신부').items[0].location.line,3);
+  assert.deepEqual(lookup('command start 수신부').items,[]);
+});
+
+test('input candidates stay separate from a dispatch handler when only one side is indexed',()=>{
+  const index=new RelationIndex();
+  index.update(analyzer.analyze(uri,[
+    'void dispatch_command(int command){',
+    '  switch(command){',
+    '    case CMD_STOP: halt(); break;',
+    '  }',
+    '}'
+  ].join('\n')));
+  const lookup=createEvidenceSearch(index,parser);
+  const q='stop command 수신부 찾아줘';
+  const result=lookup(q);
+  assert.deepEqual(result.items.map(x=>x.role),['분기']);
+  assert.equal(result.status,'partial');
+  const request=lookup(q,[]);
+  assert.equal(request.status,'partial');
+  const {groups}=JSON.parse(request.prompt!.slice(request.prompt!.indexOf('{"question"')));
+  const id=groups.flatMap((g:any[])=>g[2]).find((row:any[])=>row[1].includes('case CMD_STOP'))[0];
+  assert.equal(lookup(q,[JSON.stringify({s:'ok',e:[id],a:'STOP 입력',q:''})]).status,'partial');
+});
+
+test('diagnostic entry search shows real callers before setup, counters and unrelated driver starts', () => {
+  const q = '진단 시작하는 코드 찾아줄래?';
+  const index = new RelationIndex();
+  const update = (name: string, code: string) => index.update(analyzer.analyze('file:///app/'+name+'.c',code));
+  update('driver', '#define DRIVER_START 1\nvoid driver_start(void){}\nvoid begin(void){driver_start();}');
+  update('unit/diag', [
+    'void diag_init(void){}', 'void run_diag(void){}', 'void run_stage_diagnostic(void){}',
+    'void process(void){', '  diag_init();', '  log("diag_start()");', '  run_diag();', '}',
+    'void stage(void){', '  run_stage_diagnostic();', '}'
+  ].join('\n'));
+  update('other/service', 'void diag_start(void){}\nvoid service(void){\n  diag_start();\n}');
+  const scoped = 'app/unit 에서 '+q;
+  const small = createEvidenceSearch(index,parser);
+  assert.equal(small(q).items[0].scope,'service');
+  assert.deepEqual(small(scoped).items.slice(0,2).map(i=>i.code).sort(),['run_diag();','run_stage_diagnostic();']);
+  assert.deepEqual(small('app/missing 에서 '+q).items,[]);
+  const padding = analyzer.analyze('file:///app/padding.c','');
+  for (let i=0; i<256; i++) index.update({...padding,uri:'file:///app/pad'+i+'.c'});
+  const large = createEvidenceSearch(index,parser);
+  const uris = askCode(index,scoped).hits.map(h=>h.location.uri);
+  const result = large(scoped, [], uris);
+  assert.equal(result.scoped,true);
+  assert.deepEqual(result.items.slice(0,2).map(i=>i.scope).sort(),['process','stage']);
+  assert.ok(result.items.every(i=>i.location.uri.endsWith('/unit/diag.c')));
+  assert.deepEqual(result.sources,['file:///app/unit/diag.c']);
+  assert.match(result.prompt!,/run_diag\(\);/);
+});
+
+test('a generic startup alone cannot answer a question about diagnostics in a small project', () => {
+  const index = new RelationIndex();
+  index.update(analyzer.analyze(uri,'void dhcp_start(void){}\nvoid boot(void){\n  dhcp_start();\n}'));
+  const result = createEvidenceSearch(index,parser)('진단 시작하는 코드 찾아줄래?',[]);
+  assert.deepEqual(result.items,[]);
+  assert.equal(result.prompt,undefined);
+});
+
 test('evidence opens the moved header macro instead of its argument while details are pending', () => {
   const index = new RelationIndex(), header = 'file:///private/demo/h.h';
   const macro = '#define START_COMMAND(x) bar(x)\n';
@@ -560,4 +973,115 @@ test('a verified macro uses its own indexed definition and an include creates no
     const macro = index.symbols().find(x=>x.name==='SAMPLE_LIMIT' && x.kind==='macro' && x.definition)!;
     assert.equal(row.relationId, code==='#define' ? macro.id : undefined);
   }
+});
+
+test('explicit question folders start at workspace roots for symbol lookup and the AI packet',()=>{
+  const index=new RelationIndex();
+  const roots=['file:///work'];
+  const paths=['app/unit', 'other/app/unit', 'other/app',encodeURI('정비/내부')];
+  paths.forEach((p,i)=>index.update(analyzer.analyze('file:///work/'+p+'/unit.c',
+    'void run_diag_'+i+'(void){}\nvoid do_diag_'+i+'(void){\n  run_diag_'+i+'();\n}')));
+  const search=createEvidenceSearch(index,parser);
+  const keys=[...index.files.keys()];
+  for (const [query,target] of [['./app/unit',0],['./app',0],['정비/내부',3]] as const) {
+    const q=query+' 에서 진단 시작하는 코드 찾아줄래?';
+    const uri='file:///work/'+paths[target]+'/unit.c';
+    const hits=askCode(index,q,false,roots).hits;
+    assert.ok(hits.length && hits.every(hit=>hit.location.uri===uri),query);
+    const reply=search(q,[],keys,roots);
+    assert.ok(reply.sources?.length && reply.sources.every(file=>file===uri),query);
+  }
+  assert.deepEqual(search('../app/unit 에서 진단 시작하는 코드',[],keys,roots).items,[]);
+});
+
+test('a scoped question with adjacent words or punctuation stays scoped',()=>{
+  const index=new RelationIndex();
+  index.update(analyzer.analyze('file:///work/other/unit.c',
+    'void start_motor(void){}\nvoid drive(void){\n  start_motor();\n}'));
+  const roots=['file:///work'];
+  const search=createEvidenceSearch(index,parser);
+  for (const query of ['./app/unit에서start_motor 호출부','./app/unit 에서:start_motor 호출부']) {
+    assert.deepEqual(askCode(index,query,false,roots).hits,[]);
+    assert.equal(search(query,[],undefined,roots).prompt,undefined);
+  }
+});
+
+test('scoped evidence cannot publish a generated function name from a nonshared macro',()=>{
+  const index=new RelationIndex();
+  const files=[analyzer.analyze('file:///app/other/test.h','#define TASK(arg) static void PRIVATE_##arg(void)'),
+    analyzer.analyze('file:///app/unit/test.c','#include "../other/test.h"\nint out;\nvoid step(void){}\nTASK(tick){\n out=1;\n step();\n}')];
+  for (const f of analyzer.derive(files)) index.update(f);
+  assert.ok(index.symbolsNamed('PRIVATE_tick').length);
+  const search=createEvidenceSearch(index,parser);
+  const result=search('./unit 에서 step() 호출부',[],[...index.files.keys()],['file:///app']);
+  assert.ok(!result.items.some(r=>r.scope.includes('PRIVATE_tick')));
+  assert.doesNotMatch(result.prompt ?? '',/PRIVATE_tick/);
+});
+
+test('quick AI must cite the requested operation instead of nearby lines with overlapping names',()=>{
+  const index=new RelationIndex();
+  index.update(analyzer.analyze(uri,[
+    'int pwm_count, pwm_count_backup;',
+    'void update(void){',
+    '  pwm_count_backup++;',
+    '  pwm_count++;',
+    '}',
+    'void start_motor(void){}',
+    'void init(void){',
+    '  start_motor();',
+    '}',
+    'void main(void){',
+    '  init();',
+    '}'
+  ].join('\n')));
+  const search=createEvidenceSearch(index,parser);
+  for (const [q,wrong] of [['pwm_count 증가','pwm_count_backup++;'],['init()에서 start_motor() 호출 조건','init();']]) {
+    const packet=search(q,[]);
+    const {groups}=JSON.parse(packet.prompt!.slice(packet.prompt!.indexOf('{"question"')));
+    const rows=groups.flatMap((g:any[])=>g[2]);
+    const id=rows.find((r:any[])=>r[1].includes(wrong))?.[0];
+    assert.ok(id,wrong);
+    const result=search(q,[JSON.stringify({s:'ok',a:'엉뚱한 결과',e:[id],q:''})]);
+    assert.notEqual(result.status,'supported',q);
+    assert.notEqual(result.answer,'엉뚱한 결과');
+  }
+});
+
+test('descriptive wording is not an exact identifier and may need the broader source search',()=>{
+  const index=new RelationIndex();
+  const update=(name:string,source:string)=>index.update(analyzer.analyze('file:///work/'+name+'.c',source));
+  update('motion', [
+    'extern void disable_axis(int);',
+    'int axis_timeout, axis_age;',
+    'void axis_monitor(void){',
+    '  if (axis_timeout)',
+    '    disable_axis(1);',
+    '}',
+    'void process_frame(void){',
+    '  axis_age = 0;',
+    '}'
+  ].join('\n'));
+  const search=createEvidenceSearch(index,parser);
+  const q='Which call shuts down the axis when the timeout fires?';
+  const result=search(q);
+  assert.ok(result.items.some(x=>x.code.includes('disable_axis(1)')));
+  assert.equal(result.status,'partial');
+  const sequence='정상 메시지 수신 후 axis_age가 초기화되는 위치는?';
+  const packet=search(sequence,[]);
+  assert.ok(packet.items.some(x=>x.code.includes('axis_age = 0;')));
+  const {groups}=JSON.parse(packet.prompt!.slice(packet.prompt!.indexOf('{"question"')));
+  const id=groups.flatMap((g:any[])=>g[2]).find((row:any[])=>row[1].includes('axis_age = 0;'))[0];
+  assert.equal(search(sequence,[JSON.stringify({s:'ok',a:'정상 메시지 수신 후에 초기화합니다.',e:[id],q:''})]).status,'partial');
+});
+
+test('an external declaration matching the subject outranks common driver operations',()=>{
+  const index=new RelationIndex();
+  const insert=(uri:string,source:string)=>index.update(analyzer.analyze('file:///work/'+uri+'.c',source));
+  for (let i=0;i<64;++i) insert('sensor'+i,'int sensor_read_'+i+'(void){ return 0; }');
+  insert('target','extern int counter_read(int channel);\nvoid sample(void){\n  int raw=counter_read(5);\n}');
+  const q='COUNTER 어떤 채널에서 읽는 거야?';
+  const hits=askCode(index,q).hits;
+  assert.ok(hits.some(hit=>hit.location.uri.endsWith('/target.c')));
+  const result=createEvidenceSearch(index,parser)(q);
+  assert.ok(result.items.some(item=>item.code.includes('counter_read(5)')));
 });

@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import { runInvestigation, maxInvestigationTurns, type InvestigationResult } from './investigation-agent';
+import { questionScope } from './question-scope';
 import { registerQuestionPanel } from './question-panel';
 import type { EvidenceKind, Investigation } from './code-investigation';
 import { locationKey, type Location } from './model';
@@ -15,10 +17,14 @@ const titles: Record<EvidenceKind,string> = {
 };
 type Focus = { write:Location; read:Location };
 type Entry = { detail?:string; evidence?:boolean; empty?:boolean; focus?:Focus; label:string; description?:string; source?:string; location?:Location; next?:string; select?:boolean; children?:Entry[] };
-type Page = { question?:string; evidence?:EvidenceResult; note?:string; title:string; entries:Entry[]; index:RelationIndex; version:number;
+type Page = { question?:string; inquiry?:InvestigationResult; evidence?:EvidenceResult; note?:string; title:string; entries:Entry[]; index:RelationIndex; version:number;
   sources?:Map<string,number>; candidateUris?:string[] };
 type Row = vscode.TreeItem & { entry:Entry; children?:Row[] };
 const pathAt=(p:Location)=>vscode.workspace.asRelativePath(vscode.Uri.parse(p.uri))+' · '+(p.line+1);
+
+function workspaceRoots() {
+  return vscode.workspace.workspaceFolders?.map(folder=>folder.uri?.toString()).filter(Boolean) ?? [];
+}
 
 function checks(report:Investigation,focus?:Focus):Entry {
   const obs=report.observations, children:Entry[]=[];
@@ -64,7 +70,7 @@ function evidenceEntries(report:Investigation,focus?:Focus) {
 export function registerInvestigation(context:vscode.ExtensionContext,w:WorkspaceIndex,view:RelationView,questionProvider:ReturnType<typeof registerCopilotCallbacks>['questionProvider']) {
   const changed=new vscode.EventEmitter<void>();
   const stack:Page[]=[];
-  const panel=registerQuestionPanel(context,ask);
+  const panel=registerQuestionPanel(context,ask,investigate);
   let rows:Row[]=[], generation=0, serial=0;
   let active:AbortController|undefined, searching=false;
   let endWait:(()=>void)|undefined;
@@ -102,21 +108,27 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     const question=current && latestQuestion();
     panel.show(question?.question);
     const result=current?.evidence;
-    const evidence=result?.items.map(evidenceRow) ?? [];
+    const inquiry=current?.inquiry?.items.length ? current.inquiry : undefined;
+    const unknown=current?.inquiry?.state==='Unknown' ? current.inquiry : undefined;
+    const evidence=(inquiry?.items ?? result?.items ?? []).map(evidenceRow);
     const first=evidence.slice(0,3);
     if (evidence.length>3) first.push({label:'More evidence',description:String(evidence.length-3),children:evidence.slice(3)});
-    const guards=result?.directives?.map(evidenceRow);
+    const guards=!inquiry ? result?.directives?.map(evidenceRow) : undefined;
     if (guards?.length) first.push({label:'#if · Build conditions',description:String(guards.length),children:guards});
-    tree.description=current?.question ? [current.note,result?.scoped && 'Related files only'].filter(Boolean).join(' · ') : undefined;
-    tree.message=message ?? (current?.question ? result?.answer || (panel.visible ? undefined : current.question) :
+    if (inquiry && result?.items.length) first.push({label:'로컬 검색 후보',children:result.items.map(evidenceRow)});
+    const report=unknown ? ['Unknown · '+unknown.summary,result?.items.length && '로컬 검색 후보',result?.answer].filter(Boolean).join('\n')
+      : inquiry && [inquiry.state+' · 정적 근거 · '+inquiry.summary,
+      inquiry.interpretation && 'AI 해석 (미검증) · '+inquiry.interpretation].filter(Boolean).join('\n');
+    tree.description=current?.question ? [current.note,!inquiry && result?.scoped && 'Related files only'].filter(Boolean).join(' · ') : undefined;
+    tree.message=message ?? (current?.question ? report || result?.answer || (panel.visible ? undefined : current.question) :
       current && [question?.title,current.title,w.status].filter(Boolean).join('\n'));
     rows=[...first,...(current?.entries ?? []).filter(entry=>!entry.empty || !evidence.length)].map(row);
-    const verified=result?.status==='supported' ? result.items.slice(0,3) : [];
+    const verified=!inquiry && result?.status==='supported' ? result.items.slice(0,3) : [];
     view.setEvidence(verified.map(({location,role,relationId},i)=>({
       key:rows[i].command!.arguments![0], location, role, symbol:relationId,
       file:vscode.Uri.parse(location.uri).path.split('/').at(-1) ?? ''
     })));
-    void command('setContext','dynsight.canExplainEvidence',!!current?.question && !!evidence.length && !active);
+    void command('setContext','dynsight.canExplainEvidence',!!current?.question && !inquiry && !!result?.items.length && !active);
     void command('setContext','dynsight.canGoBack',stack.length>1);
     changed.fire();
   }
@@ -145,7 +157,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     if (!entries.length) return invalidate();
     cancel();
     stack.length=0;
-    stack.push({...page,entries,version:page.index.version,evidence:undefined,candidateUris:undefined,
+    stack.push({...page,entries,version:page.index.version,inquiry:undefined,evidence:undefined,candidateUris:undefined,
       note:'Unchanged symbols · Run the search again to include edits'});
     render();
   }
@@ -208,6 +220,11 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     if (typeof text!=='string') return panel.focus();
     const question=text.trim();
     if (!question || question.length>512) return;
+    if (questionScope(question).invalid) {
+      const message='검색할 폴더를 확인하세요. 예시처럼 경로와 질문을 띄어 쓰세요. ./app/unit 에서 함수 호출부';
+      void vscode.window.showInformationMessage(message);
+      return false;
+    }
     cancel();
     const ticket=generation;
     searching=true;
@@ -251,7 +268,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     if (!w.foreground || !w.sourceSearchReady) return invalidate('Local search unavailable. '+w.status);
     const index=w.index,version=index.version;
     const symbolsOnly=!w.savedBasicReady;
-    const result=(await w.navigate(index,{kind:'question',question,symbolsOnly},()=>ticket===generation && w.foreground).catch(()=>undefined))?.value;
+    const result=(await w.navigate(index,{kind:'question',question,symbolsOnly,roots:workspaceRoots()},()=>ticket===generation && w.foreground).catch(()=>undefined))?.value;
     if (ticket!==generation) return;
     if (retry && (w.index!==index || version!==index.version || (!symbolsOnly && !w.savedBasicReady)))
       return search(question,ticket,false);
@@ -284,21 +301,85 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     await present(page,false);
     if (ticket!==generation || stack.at(-1)!==page) return;
     if (updating) return true;
-    const evidence=await w.navigate(index,{kind:'evidence',question,candidateUris}).catch(()=>undefined);
+    const evidence=await w.navigate(index,{kind:'evidence',question,roots:workspaceRoots(),candidateUris}).catch(()=>undefined);
     if (ticket!==generation || stack.at(-1)!==page || !valid(page)) return;
     page.evidence=evidence?.value;
     page.note=[!page.evidence || (page.evidence.status==='limited' && !page.evidence.items.length) ? 'Symbol search only' :
-      page.evidence.status==='partial' ? 'Partial local results' : 'Local',symbolsOnly && 'Detailed relations pending'].filter(Boolean).join(' · ');
+      page.evidence.status==='partial' ? '로컬 후보 · 연결 미확인' : '로컬 검색 후보',symbolsOnly && 'Detailed relations pending'].filter(Boolean).join(' · ');
     render();
     return true;
   }
+  function readyToShare() {
+    if (!vscode.workspace.isTrusted || !w.copilotSnapshotReady || w.hasDirtySources || w.updatingSources) return false;
+    const snapshot=w.diagnostics.index;
+    return snapshot?.fileLimitReached===false && snapshot.failedSources===0;
+  }
+  async function investigate(text?:string):Promise<boolean|void> {
+    const question=typeof text==='string' ? text.trim() : latestQuestion()?.question;
+    if (!question || question.length>512) return panel.focus();
+    if (active || searching) return;
+    if (stack.at(-1)?.question!==question && !await ask(question)) return;
+    const page=stack.at(-1);
+    if (active || searching || !page || page.question!==question || !valid(page)) return;
+    const request=active=new AbortController();
+    const current=()=>!request.signal.aborted && stack.at(-1)===page && valid(page) &&
+      readyToShare();
+    const allowed=(source:string)=>{
+      const uri=vscode.Uri.parse(source);
+      return w.eligible(uri) && w.shareable(uri);
+    };
+    try {
+      if (!current()) {
+        page.note='AI 조사에는 신뢰된 작업 영역과 누락 없이 저장된 인덱스가 필요합니다.';
+        return true;
+      }
+      const provider=await questionProvider();
+      if (!current()) return true;
+      if (!provider) { page.note='사용 가능한 AI 확장과 모델을 선택하세요.'; return true; }
+      const choice=await vscode.window.showQuickPick([{label:'AI 조사 · '+provider.label, description:question,
+        detail:'질문과 조사 중 찾은 공유 범위 내 C/H 코드 및 조건을 전송합니다. 최대 '+maxInvestigationTurns+'회, 계정 사용량이 차감될 수 있습니다.'}],
+        {title:'Dynsight · AI 조사',placeHolder:'Enter로 전송 · Esc로 로컬 결과 유지'});
+      if (!choice || !current()) return true;
+      page.inquiry=undefined;
+      const {folder}=questionScope(question);
+      await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,
+        title:'Dynsight · AI 조사',cancellable:true},async(progress,token)=>{
+        const listener=token.onCancellationRequested(()=>request.abort());
+        try {
+          if (token.isCancellationRequested) request.abort();
+          let previousFacts=0, pass=0;
+          const result=await runInvestigation({question,folder,roots:workspaceRoots(),signal:request.signal,current,allowed,
+            leads:page.evidence?.answer?undefined:page.evidence?.items,
+            lookup:async request=>(await w.navigate(page.index,{kind:'probe',request},current))?.value,
+            complete:(prompt,signal)=>provider.complete(prompt,signal,pass),
+            progress:(turn,facts)=>{
+              pass=turn>1 && facts>previousFacts?1:0;
+              previousFacts=facts;
+              page.note='AI 조사 '+turn+'/'+maxInvestigationTurns+' · 근거 '+facts+'개';
+              progress.report({message:page.note});
+              render();
+            }
+          });
+          if (!current()) throw new Error('Source changed');
+          page.inquiry=result;
+          page.note=[result.state,provider.label+' × '+result.requests].join(' · ');
+        } finally { listener.dispose(); }
+      });
+      return true;
+    } catch {
+      page.note=request.signal.aborted?'AI 조사 취소됨':'AI 조사 중단 · 소스 상태와 AI 연결을 확인하세요.';
+      return true;
+    } finally {
+      if (active===request) { active=undefined; render(); }
+    }
+  }
   async function explain() {
     const page=stack.at(-1);
-    if (active || !page?.question || !page.evidence?.items.length || !valid(page)) return;
+    if (active || !page?.question || page.inquiry?.items.length || !page.evidence?.items.length || !valid(page)) return;
     const {question,index}=page;
     const request=active=new AbortController();
     const current=()=>!request.signal.aborted && stack.at(-1)===page && valid(page) &&
-      vscode.workspace.isTrusted && w.copilotSnapshotReady && w.diagnostics.index?.fileLimitReached===false;
+      readyToShare();
     const answers:string[]=[];
     const follow=view.evidenceFollower();
     let answered=false;
@@ -310,12 +391,13 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
         detail:'Includes indexed C/H snippets from Include and Exclude scope. Up to two requests. Account usage applies.'}],
         {title:'Dynsight · Explain code evidence',placeHolder:'Enter to send · Escape to keep the search local'});
       if (!choice || !current()) return;
+      page.inquiry=undefined;
       await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,
         title:'Dynsight · '+provider.label,cancellable:true},async(progress,token)=>{
         const listener=token.onCancellationRequested(()=>request.abort());
         try {
           while (current()) {
-            const result=(await w.navigate(index,{kind:'evidence',question,answers,candidateUris:page.candidateUris},current))?.value;
+            const result=(await w.navigate(index,{kind:'evidence',question,roots:workspaceRoots(),answers,candidateUris:page.candidateUris},current))?.value;
             if (!result || !current()) break;
             if (!result.prompt) {
               if (result.answer) {
@@ -375,6 +457,7 @@ export function registerInvestigation(context:vscode.ExtensionContext,w:Workspac
     vscode.commands.registerCommand('dynsight.explainEvidence',explain),
     w.changed.event(()=>{ if (!searching && stack.some(p=>!valid(p))) retainSymbols(); }),
     vscode.commands.registerCommand('dynsight.askCode',ask),
+    vscode.commands.registerCommand('dynsight.investigateQuestion',investigate),
     vscode.commands.registerCommand('dynsight.traceSymbol',selected),
     vscode.commands.registerCommand('dynsight.openEvidence',open),
     vscode.commands.registerCommand('dynsight.followEvidence',(item:Row)=>{
