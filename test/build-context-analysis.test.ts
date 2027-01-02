@@ -1062,7 +1062,8 @@ async function movingDispatch(notice?: string) {
     'c.c': '#include "hooks.h"\n' + targets + 'void other(void){SEND();void (*cb)(void)=HOOK;cb();}\n',
     'observer.c': '#include "hooks.h"\n#include "api.h"\nvoid observe(void){exported();}\n',
     'api.h': '#pragma once\nvoid exported(void);\n',
-    'hooks.h': '#define SEND() one()\n#define HOOK one\n#define UNUSED one\n#define THRESHOLD 10\n'
+    'hooks.h': '#pragma once\n#define SEND() one()\n#define HOOK one\n#define UNUSED one\n#define THRESHOLD 10\n' +
+      'typedef unsigned Channel;\nvoid notify(Channel channel);\n'
   });
   const raw = [...f.texts].map(([uri,text]) => parser.analyze(uri,text));
   const units = await Promise.all(['a.c','b.c','c.c','observer.c'].map(name => normalizeCompileContext({

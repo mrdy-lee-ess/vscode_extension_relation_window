@@ -86,10 +86,10 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
     updates.set(i, owners);
   }
   if (files[0]?.context && !relocation.onlyPositions && ![...updates.values()].some(owners => owners.size)) {
-    // An edit confined to macro definitions can leave all expanded callers intact.
+    // An edited macro can share a header with unchanged types and prototypes.
     if (!updates.size || [...updates.keys()].some(i => previous[i].text === expanded[i].text ||
         !expanded[i].preprocessor?.some(event => event.kind === 'define') ||
-        expanded[i].symbols.some(symbol => symbol.kind !== 'macro'))) return;
+        expanded[i].functions?.length || expanded[i].initializers?.length)) return;
   }
   const fresh = derive([...updates.keys()].map(i => files[i]));
   let n = 0;
