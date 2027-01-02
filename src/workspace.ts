@@ -258,6 +258,7 @@ export class WorkspaceIndex implements vscode.Disposable {
   private requests = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   private rawVersions = new Map<string, number>();
   private rawOptions = new Map<string, string>();
+  private readonly parsingEditors = new Map<string, { version: number; text: string; options: string }>();
   private deleted = new Set<string>();
   private cacheBlocked: boolean | 'source-limit' | 'saved-index' = false;
   private temporaryIndex = false;
@@ -1191,9 +1192,22 @@ export class WorkspaceIndex implements vscode.Disposable {
     // Reservations include files sent to the engine whose reply is still pending.
     return this.reservedFiles.has(key) || this.sourceIndex.files.has(key) || this.failures.has(key);
   }
+  private sameInput(key: string, text: string | undefined, options: ReturnType<WorkspaceIndex['options']>) {
+    return this.rawVersions.has(key) && this.sourceIndex.files.get(key)?.text === text && this.rawOptions.get(key) === JSON.stringify(options);
+  }
   private schedule(uri: vscode.Uri, kind: SourceEvent) {
     if (this.disposed || !this.eligible(uri)) return;
     const at = Date.now(), key = uri.toString(), typing = kind === 'editor-change';
+    // Don't supersede a pending parse or discard a running relation pass
+    // for a watcher echo of the same saved editor snapshot.
+    if (kind === 'file-change' && (this.activeAnalysis || this.parsingEditors.has(key))) {
+      const doc = vscode.workspace.textDocuments.find(d => !d.isClosed && !d.isDirty && d.uri.toString() === key);
+      if (doc) {
+        const text = doc.getText(), options = this.options(uri), pending = this.parsingEditors.get(key);
+        if (pending && pending.version === this.versions.get(key) && pending.text === text && pending.options === JSON.stringify(options)) return;
+        if (this.activeAnalysis && this.sameInput(key, text, options)) return;
+      }
+    }
     this.indexDiagnostics.lastSourceEvent = { at, kind };
     // Invalidate AI and link-map results at the first keystroke. A burst has
     // no intervening source snapshot to invalidate again.
@@ -1321,7 +1335,7 @@ export class WorkspaceIndex implements vscode.Disposable {
       if (this.workerError) throw this.workerError;
       // Closing an unchanged editor or receiving a duplicate watcher event must
       // preserve the existing raw input and its derived callback results.
-      if (this.rawVersions.has(key) && this.sourceIndex.files.get(key)?.text === text && this.rawOptions.get(key) === JSON.stringify(options)) {
+      if (this.sameInput(key, text, options)) {
         if (this.pendingEdits.delete(key)) this.changed.fire();
         return;
       }
@@ -1334,6 +1348,8 @@ export class WorkspaceIndex implements vscode.Disposable {
       // superseded. Do not reuse the old host text until a new result is accepted.
       this.rawVersions.delete(key);
       if (!readByEngine) this.indexDiagnostics.sourceParses++;
+      if (changedAt !== undefined && doc && text !== undefined)
+        this.parsingEditors.set(key, { version, text, options: JSON.stringify(options) });
       const request = this.request<FileAnalysis>({ uri: key, sourceEpoch: epoch, deferred: this.relationsWaiting, ...options,
         ...(readByEngine ? { type: 'analyze-disk' } : { text, reuseSourceText: true }) });
       const result = await request.promise;
@@ -1355,6 +1371,8 @@ export class WorkspaceIndex implements vscode.Disposable {
       this.reservedFiles.delete(key);
       this.worker.postMessage({ type: 'remove', sourceEpoch: epoch, deferred: this.relationsWaiting, uri: key });
       this.failures.set(key, String(error)); this.pendingEdits.delete(key); this.changed.fire();
+    } finally {
+      if (this.parsingEditors.get(key)?.version === version) this.parsingEditors.delete(key);
     }
   }
   private request<T>(message: object) {

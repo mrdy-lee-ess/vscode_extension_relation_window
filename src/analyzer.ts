@@ -681,9 +681,12 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const value: FlowExpression = facts.initializers[0]?.value ?? { kind: 'unknown', location: original(0, text.length) };
     const issues = tree.rootNode.hasError ? ['Expanded initializer has incomplete or unsupported syntax'] : [];
     tree.delete(); return { value, issues };
-  }, basic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean) {
+  }, bindBasic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean): FileAnalysis[] {
     files = bindIncludedFunctionTypes(resolveSignatures(files, options.shouldCancel, memoryPressure));
-    files = bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
+    return bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
+  }, basic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean) {
+    return analyzer.basicBound(analyzer.bindBasic(files, options, memoryPressure), options);
+  }, basicBound(files: FileAnalysis[], options: CallbackAnalysisOptions = {}) {
     const index = new RelationIndex('bindings'); files.forEach(file=>index.update(file));
     const argumentsFound = new FunctionArguments(files,index);
     const facts = files.map(file => {

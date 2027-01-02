@@ -1047,3 +1047,131 @@ test('a newly visible quoted header cannot borrow compiler lines from the old in
   raw.pop();
   assert.deepEqual(await functions(build),['on']);
 });
+
+async function movingDispatch(notice?: string) {
+  const targets = 'static void one(void){static volatile unsigned hits; ++hits;}\n' +
+    'static void longer(void){static volatile unsigned hits; ++hits;}\n';
+  const f = buildFixture({
+    'a.c': '#include "hooks.h"\n#define LOCAL() one()\n' + targets +
+      'void fire(void){LOCAL(); void (*cb)(void)=one; cb();}\nvoid send(void){SEND();}\n' +
+      'void receive(void (*fn)(void)){fn();}\nvoid exported(void){}\n' +
+      'void pass(void (*fn)(void)); void start(void){pass(exported);}\n' +
+      '#define REG(cb) pass(cb)\nvoid remote(void); void reg(void){REG(remote); REG(exported);}',
+    'b.c': 'void receive(void (*fn)(void)); void remote(void){} void call(void){receive(remote);}\n' +
+      'void pass(void (*fn)(void)){fn();}\n',
+    'c.c': '#include "hooks.h"\n' + targets + 'void other(void){SEND();void (*cb)(void)=HOOK;cb();}\n',
+    'hooks.h': '#define SEND() one()\n#define HOOK one\n'
+  });
+  const raw = [...f.texts].map(([uri,text]) => parser.analyze(uri,text));
+  const units = await Promise.all(['a.c','b.c','c.c'].map(name => normalizeCompileContext({
+    profileId:'A',sourceUri:'file:///p/'+name,cwdUri:'file:///p',dialect:'posix',evidence:[],argv:['gcc','-c',name]
+  },f.fs)));
+  const profile = { ...(await fixture()).profile, units }, build = new BuildAnalysis(), cache = new IncrementalAnalysis();
+  function withNotice(results: FileAnalysis[]) {
+    if (!notice) return results;
+    return results.map(file => file.uri.endsWith('b.c') ? { ...file, issues: [...file.issues, notice] } : file);
+  }
+  async function run(name?: string, change?: (source: string) => string) {
+    if (name && change) {
+      const i = raw.findIndex(file => file.uri.endsWith('/' + name));
+      raw[i] = parser.analyze(raw[i].uri, change(raw[i].text));
+    }
+    const inputs = await build.prepare(parser, raw, profile, new AnalysisWorkBudget()), expanded = parser.expand(inputs);
+    const visited = new Set<string>();
+    const output = cache.derive(inputs, dirty => {
+      dirty.forEach(file => visited.add(file.uri.split('/').pop()!));
+      return withNotice(parser.derive(dirty, undefined, undefined, true, {}, dirty.map(file => expanded[inputs.indexOf(file)])));
+    }, true, expanded);
+    const fresh = await new BuildAnalysis().prepare(parser, raw, profile, new AnalysisWorkBudget());
+    assert.deepEqual(output, withNotice(parser.derive(fresh)));
+    assert.ok(output.some(f => f.uri.endsWith('b.c') && f.references.some(r => r.name === 'exported' && r.callKind === 'inferred')));
+    return visited;
+  }
+  await run();
+  return run;
+}
+
+test('a longer local callee moves later definitions and their external evidence without tracing other units', async () => {
+  const run = await movingDispatch();
+  const edited = await run('a.c', s => s.replace('LOCAL() one()', 'LOCAL() longer()').replace('=one;', '=longer;'));
+  assert.ok(!edited.has('b.c') && !edited.has('c.c'));
+  assert.ok(!(await run('a.c', s => s.replace('void exported', '// moved\nvoid exported'))).has('b.c'));
+  assert.ok(!(await run('a.c', s => s.replace('LOCAL() longer()', 'LOCAL() one()').replace('=longer;', '=one;'))).has('b.c'));
+});
+
+test('a shifted shared macro revisits its consumers but preserves unrelated parameter flow', async () => {
+  const run = await movingDispatch();
+  const edited = await run('hooks.h', s => s.replaceAll('one', 'longer'));
+  assert.ok(edited.has('a.c') && edited.has('c.c') && !edited.has('b.c'));
+  assert.ok(!(await run('hooks.h', s => s.replaceAll('longer', 'one'))).has('b.c'));
+});
+
+test('a moved call that starts exporting another callback requires propagation', async () => {
+  const run = await movingDispatch();
+  const touched = await run('a.c', s => s.replace('pass(exported);','pass(longer); pass(exported);'));
+  assert.ok(touched.has('b.c'));
+});
+
+test('relocation keeps the basic index in sync without processing unrelated sources again', async () => {
+  const caller = '#include "api.h"\nstatic void one(void){} static void longer(void){}\n' +
+    'void fire(void){void (*cb)(void)=one;cb();}\nvoid pass(void (*fn)(void));\nvoid exported(void){}\n' +
+    'void start(void){send();pass(exported);}';
+  const api = '#define send() one()\n#define next one\n';
+  const raw = [parser.analyze('file:///api.h',api),parser.analyze('file:///caller.c',caller),
+    parser.analyze('file:///other.c','void pass(void (*fn)(void)){fn();} void exported(void);void remote(void){pass(exported);}')];
+  const cache = new IncrementalAnalysis();
+  function run() {
+    const bound = parser.bindBasic(raw);
+    const visited: string[] = [];
+    const output = cache.derive(raw, dirty => {
+      visited.push(...dirty.map(file=>file.uri));
+      return parser.basicBound(dirty.map(file=>bound[raw.indexOf(file)]));
+    },'basic',bound);
+    assert.deepEqual(output,parser.basic(raw));
+    return visited;
+  }
+  run();
+  raw[1] = parser.analyze(raw[1].uri,caller.replace('=one;', '=longer;'));
+  assert.ok(!run().includes('file:///other.c'));
+  raw[0] = parser.analyze(raw[0].uri,api.replaceAll('one','longer'));
+  assert.ok(!run().includes('file:///other.c'));
+});
+
+test('relocation does not evict basic macro bindings when deriving the build index', async () => {
+  const raw = parser.analyze('file:///p/entry.c','#define ROUTE f\nvoid run(void){ ROUTE(); }');
+  const bound = parser.bindBasic([raw])[0];
+  const project = await fixture();
+  parser.derive(await new BuildAnalysis().prepare(parser,project.raw,project.profile,new AnalysisWorkBudget()));
+  assert.equal(parser.bindBasic([raw])[0] === bound, true);
+});
+
+test('relocation preserves the exact registration expression after a whitespace edit', async () => {
+  const s = 'struct Ops {void (*call)(void);};\nvoid one(void){} void install(struct Ops *p){p->call=one;}';
+  const cache = new IncrementalAnalysis();
+  for (const text of [s,s.replace('p->call','p -> call')]) {
+    const raw = [parser.analyze('file:///p/test.c',text)], bound = parser.bindBasic(raw);
+    assert.deepEqual(cache.derive(raw, dirty => parser.basicBound(dirty.map(f => bound[raw.indexOf(f)])),'basic',bound), parser.basic(raw));
+  }
+});
+
+test('relocation preserves macro-relative argument keys for both local and external targets', async () => {
+  const run = await movingDispatch();
+  const edited = await run('a.c', s => '// heading\n' + s);
+  assert.ok(!edited.has('b.c'));
+  await run('a.c', s => s.slice('// heading\n'.length));
+});
+
+test('relocation detects changed line numbers even when every byte offset stays the same', async () => {
+  const run = await movingDispatch();
+  await run('a.c', s => s.replace('void exported', '  void exported'));
+  const moved = await run('a.c', s => s.replace('  void exported', '\n void exported'));
+  assert.ok(!moved.has('b.c'));
+});
+
+test('relocation preserves unrelated per-function limits but retries project-wide limits', async () => {
+  for (const scope of ['function', 'project']) {
+    const run = await movingDispatch('Callback ' + scope + ' work limit reached (additional locations omitted; 64 diagnostic records retained)');
+    const visited = await run('a.c', s => s.replace('=one;', '=longer;'));
+    assert.equal(visited.has('b.c'), scope === 'project');
+  }
+});

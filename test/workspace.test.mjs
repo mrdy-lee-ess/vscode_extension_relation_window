@@ -1272,6 +1272,38 @@ test('automatic relation update ignores duplicate save watcher and close notific
   assert.equal(workspace.diagnostics.index.deferredUpdate.at, deadline);
   assert.equal(workspace.diagnostics.index.deferredUpdate.files, 1);
 });
+for (const phase of ['parse', 'derive']) for (const duplicate of [true, false])
+test(`only a changed editor snapshot restarts a running save during ${phase}, duplicate=${duplicate}`, async t => {
+  const clock = idleClock(), file = uri('live.c'), sources = new Map([[file.toString(), latest]]);
+  const { workspace, adapter, saved, changed } = fixture(t, [file], { sources, clock });
+  await workspace.ready; await bounded(workspace.whenIdle());
+  const before = workspace.diagnostics.index, request = workspace.request;
+  const doc = { uri: file, getText: () => sources.get(file.toString()), isDirty: false, isClosed: false };
+  adapter.textDocuments.push(doc);
+  let injected = false;
+  workspace.request = function(message) {
+    const result = request.call(this, message);
+    if (!injected && (phase === 'derive' ? message.type === 'derive' : message.uri === file.toString())) {
+      injected = true;
+      queueMicrotask(() => {
+        if (!duplicate) sources.set(file.toString(), latest.replaceAll('new_target', 'final_target'));
+        changed.fire(file);
+      });
+    }
+    return result;
+  };
+  sources.set(file.toString(), latest.replaceAll('new_target', 'next_target'));
+  saved.fire(doc);
+  await bounded(workspace.whenIdle());
+  clock.advance(240); await bounded(workspace.whenIdle());
+  clock.advance(240); await bounded(workspace.whenIdle());
+  const after = workspace.diagnostics.index;
+  assert.ok(injected && after.detailedCurrent);
+  assert.equal(workspace.parsingEditors.size, 0);
+  assert.equal(after.sourceParses, before.sourceParses + (duplicate ? 1 : 2));
+  assert.equal(after.relationPasses, before.relationPasses + (!duplicate && phase === 'derive' ? 2 : 1));
+  assert.ok(workspace.index.files.get(file.toString()).references.some(r => r.callKind === 'inferred' && r.name === (duplicate ? 'next_target' : 'final_target')));
+});
 test('automatic relation update manual resume skips the wait without reparsing', async t => {
   const clock = idleClock(), file = uri('idle-manual.c'), sources = new Map([[file.toString(), latest]]);
   const { workspace, changed } = fixture(t, [file], { sources, clock });

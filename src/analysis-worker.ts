@@ -641,7 +641,13 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         // With no detailed work configured, the final pass already computes the basic facts.
         const basicOnly = files.length > 0 && request.analyzeCallbacks === false && !request.buildProfile && !request.buildPending &&
           files.every(file => file.expandMacros === false);
-        const basic = basicOnly || privateResult ? undefined : basicIncremental.derive(files, dirty => parser.basic(dirty, control, memoryPressure), false);
+        // Bind against the complete input before isolating any edited calls.
+        const bound = !privateResult && request.buildProfile && keepIncremental() ? parser.bindBasic(files, control, memoryPressure) : undefined;
+        const basic = basicOnly || privateResult ? undefined : basicIncremental.derive(files, dirty => {
+          if (!bound) return parser.basic(dirty, control, memoryPressure);
+          const selected = new Set(dirty);
+          return parser.basicBound(bound.filter((_, i) => selected.has(files[i])), control);
+        }, bound ? 'basic' : false, bound);
         const derive = (inputs: FileAnalysis[], cache: IncrementalAnalysis, budget = new AnalysisWorkBudget(undefined, true)) => {
           phase('macros');
           const expanded = parser.expand(inputs, memoryPressure, request.analyzeCallbacks, { ...control, workBudget: budget });

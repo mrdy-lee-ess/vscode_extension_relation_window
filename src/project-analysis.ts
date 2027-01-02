@@ -27,7 +27,10 @@ interface IncludeSummary {
 interface Cached { raw: FileAnalysis; paths: string; dependencies: Set<FileAnalysis>; result: FileAnalysis; analyzeCallbacks: boolean }
 const caches = new WeakMap<Analyze, Map<string, Cached>>();
 const bindingCaches = new WeakMap<Analyze, Map<string, { raw: FileAnalysis; names: string; paths: string; dependencies: Set<FileAnalysis>; fallbacks?: Map<string, string[]>; result: FileAnalysis }>>();
-export function clearMacroCache(analyze: Analyze) { caches.delete(analyze); bindingCaches.delete(analyze); }
+// A build pass over a few contextualized files must not evict the basic
+// index of the same workspace. Release both with the analyzer's other caches.
+const buildBindings: typeof bindingCaches = new WeakMap();
+export function clearMacroCache(analyze: Analyze) { caches.delete(analyze); bindingCaches.delete(analyze); buildBindings.delete(analyze); }
 const includeLimit = 'Macro include traversal limit reached; call relationships may be incomplete';
 const eventLimit = 'Macro include/event limit reached';
 const candidateLimit = 'Macro definition candidate limit reached (40,000 events per name)';
@@ -729,7 +732,8 @@ export function bindMacroReferences(raw: FileAnalysis[], owner: Analyze, shouldC
   const names = new Set(definitions.keys());
   const nameKey = [...names].sort().join('\n'), paths = raw.map(file => fileKey(file)).join('\n');
   let includes: ReturnType<typeof includeLookup> | undefined;
-  let cache = bindingCaches.get(owner); if (!cache) bindingCaches.set(owner, cache = new Map());
+  const bindings = raw[0]?.context ? buildBindings : bindingCaches;
+  let cache = bindings.get(owner); if (!cache) bindings.set(owner, cache = new Map());
   for (const uri of cache.keys()) if (!files.has(uri)) cache.delete(uri);
   return raw.map(file => {
     const previous = cache!.get(fileKey(file));
