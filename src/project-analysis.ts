@@ -976,6 +976,9 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
       }
       return sourceConditions.get(start) ?? [];
     }
+    // An expanded assignment can change an inferred call without producing
+    // a generated call reference of its own. Keep only its source URIs.
+    const macroOrigins = new Set<string>();
     let initializers = (analyzeCallbacks ? file.initializers ?? [] : []).map(init => {
       if (issues.has(candidateLimit)) return init;
       if (shouldCancel?.()) { issues.add(macroCancelled); return init; }
@@ -1000,7 +1003,11 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
         if (shouldCancel?.()) { issues.add(macroCancelled); return init.value; }
         if (memoryPressure?.()) { issues.add(macroMemoryLimit); return init.value; }
         const offsets: number[] = []; let length = 0;
-        for (const token of variant.tokens) { offsets.push(length); length += token.text.length + 1; }
+        for (const token of variant.tokens) {
+          offsets.push(length); length += token.text.length + 1;
+          if (token.chain) for (const frame of token.chain)
+            if (frame.location.uri !== file.uri) macroOrigins.add(frame.location.uri);
+        }
         const original = (start: number, end: number): Location => {
           const pick = (position: number) => { let low = 0, high = offsets.length; while (low + 1 < high) { const mid = (low + high) >>> 1; if (offsets[mid] <= position) low = mid; else high = mid; } return variant.tokens[low]?.location ?? init.location; };
           const a = pick(start), b = pick(Math.max(start, end - 1));
@@ -1054,7 +1061,11 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
         if (shouldCancel?.()) return partial(macroCancelled);
         if (memoryPressure?.()) return partial(macroMemoryLimit);
         const offsets: number[] = []; let length = prefix.length;
-        for (const token of variant.tokens) { offsets.push(length); length += token.text.length + 1; }
+        for (const token of variant.tokens) {
+          offsets.push(length); length += token.text.length + 1;
+          if (token.chain) for (const frame of token.chain)
+            if (frame.location.uri !== file.uri) macroOrigins.add(frame.location.uri);
+        }
         const previews = new Map<number, string>();
         const expansions = new Map<string, NonNullable<ReferenceRecord['expansion']>>();
         for (const token of variant.tokens) if (token.invocation) {
@@ -1144,7 +1155,8 @@ export function deriveMacroCalls(raw: FileAnalysis[], analyze: Analyze, parseCal
         references.push(call);
       }
     }
-    const result = reviseAnalysis(file, { programs, initializers, projectScoped: true, references: references.filter((ref): ref is ReferenceRecord => !!ref), issues: [...file.issues, ...issues] });
+    const result = reviseAnalysis(file, { programs, initializers, projectScoped: true,
+      ...(macroOrigins.size && { macroOrigins: [...macroOrigins] }), references: references.filter((ref): ref is ReferenceRecord => !!ref), issues: [...file.issues, ...issues] });
     cache!.set(fileKey(file), { raw: file, paths, dependencies, result, analyzeCallbacks }); return result;
   });
 }

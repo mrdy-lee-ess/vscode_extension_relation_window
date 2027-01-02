@@ -1532,7 +1532,10 @@ export class WorkspaceIndex implements vscode.Disposable {
   }
   async navigate<Q extends NavigationQuery>(index: RelationIndex, operation: Q, allowed = () => this.foreground): Promise<{ value: NavigationResult<Q> } | undefined> {
     if (this.disposed || !allowed()) return;
-    if ((this.pendingRelations.size || this.indexing || this.buildPending) && index === this.sourceIndex) operation = { ...operation, directOnly: true };
+    // Edits remain pending until detail finishes. Basic publication already
+    // replaced stale registrations for the current source revision.
+    if (index === this.sourceIndex && (this.indexing || this.buildPending ||
+        (this.pendingRelations.size || this.restoringCache) && !this.savedBasicReady)) operation = { ...operation, directOnly: true };
     // Measure the wait seen by the caller, including time behind another graph.
     // Retain only kind and time, never the operation's source or symbol payload.
     const sample = { kind: operation.kind, start: Date.now() };

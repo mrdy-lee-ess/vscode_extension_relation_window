@@ -214,6 +214,188 @@ test('simple local/global pointers and local struct members resolve with full an
   }
 });
 
+const arrayPrelude = 'typedef void (*CB)(void);void first(void){}void second(void){}';
+
+test('fixed array slots use their object, numeric index and field at the invocation', () => {
+  const text = arrayPrelude + 'static CB slots[4]={[2]=first,[3]=second};' +
+    'struct Entry{CB cb;};static struct Entry rows[4]={[2].cb=second};' +
+    'void run(int i){slots[2u]();slots[0]();slots[i]();rows[0x2].cb();' +
+    'static CB local[3]={[2]=second};local[02]();CB other[3];other[2]=first;other[2]();}';
+  const { refs } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => [r.inference?.expression, r.name]),
+    [['slots[2u]', 'first'], ['rows[0x2].cb', 'second'], ['local[02]', 'second'], ['other[2]', 'first']]);
+  assert.ok(refs.every(r => r.inference?.incomplete && r.inference.reasons.some(reason => /not proof/i.test(reason))));
+});
+
+test('positional callbacks retain their true array indices in compact and ordinary syntax', () => {
+  const text = arrayPrelude + 'static CB slots[]={0,first,0,second};' +
+    'void run(void){CB local[]={0,second,first};slots[0]();slots[1]();slots[2]();slots[3]();local[0]();local[1]();local[2]();}';
+  for (const propagateCallbacks of [false, true]) {
+    const raw = analyzer.analyze('file:///positions.c', text, true, {expandMacros:false, propagateCallbacks});
+    const [file] = analyzer.basic([raw]);
+    assert.deepEqual(file.references.filter(r => r.callKind === 'registered').map(r => [r.inference?.expression, r.name]),
+      [['slots[1]', 'first'], ['slots[3]', 'second'], ['local[1]', 'second'], ['local[2]', 'first']]);
+  }
+});
+
+test('sparse callback tables stay compact and old filtered entries without positions are never renumbered', () => {
+  const text = arrayPrelude + 'static CB slots[]={' + '0,'.repeat(2000) + 'first};void run(void){slots[0]();slots[2000]();}';
+  const raw = analyzer.analyze('file:///sparse.c', text, true, {expandMacros:false, propagateCallbacks:false});
+  const init = raw.registrationInitializers![0].value;
+  assert.equal(init.kind, 'initializer');
+  assert.equal(init.entries.length, 1);
+  const calls = () => analyzer.basic([raw])[0].references.filter(r => r.callKind === 'registered').map(r => r.inference?.expression);
+  assert.deepEqual(calls(), ['slots[2000]']);
+  delete init.entries[0].position;
+  assert.deepEqual(calls(), []);
+});
+
+test('sparse numeric designators do not retain thousands of unrelated zero entries', () => {
+  const zeros = Array.from({length:2000}, (_, n) => '[' + (n + 1) + ']=0');
+  const text = arrayPrelude + 'static CB slots[]={[0]=first,' + zeros.join(',') + '};void run(void){slots[0]();}';
+  const raw = analyzer.analyze('file:///sparse-designators.c', text, true, {expandMacros:false, propagateCallbacks:false});
+  const init = raw.registrationInitializers![0].value;
+  assert.equal(init.kind, 'initializer');
+  assert.equal(init.entries.length, 1);
+  assert.deepEqual(analyzer.basic([raw])[0].references.filter(r => r.callKind === 'registered').map(r => r.name), ['first']);
+});
+
+test('pointer updates invalidate the alias and subsequent writes invalidate the affected array', () => {
+  for (const update of ['p++', '(p)++', '++(p)', 'p+=1']) {
+    const text = arrayPrelude + 'void run(void){CB slots[]={first,second};CB *p=slots;' + update +
+      ';p[0]();slots[0]();*p=first;slots[1]();}';
+    for (const propagateCallbacks of [false, true]) {
+      const raw = analyzer.analyze('file:///pointer-update.c', text, true, {expandMacros:false, propagateCallbacks});
+      const refs = analyzer.basic([raw])[0].references.filter(r => r.callKind === 'registered');
+      assert.deepEqual(refs.map(r => [r.inference?.expression,r.name]), [['slots[0]', 'first']], update);
+    }
+  }
+});
+
+test('array decay applies to dereferencing, member arrays and subarrays', () => {
+  for (const body of [
+    'CB slots[]={first};*slots=second;slots[0]();',
+    'CB slots[]={first};slots[0]=second;(*slots)();',
+    'struct X{CB t[2];};struct X x={.t[0]=first};CB *p=x.t;p[0]=second;x.t[0]();',
+    'struct X{CB a;};struct X rows[2]={[0].a=first};rows->a=second;rows[0].a();',
+    'CB slots[]={first};CB *p,*q;q=p=slots;q[0]=second;slots[0]();',
+    'CB slots[]={first};CB *p=slots,*q;*(q=p)=second;slots[0]();',
+    'CB slots[2][2]={[0][0]=first};CB *p=slots[0];p[0]=second;slots[0][0]();'
+  ]) {
+    const text = arrayPrelude + 'void run(void){' + body + '}';
+    assert.deepEqual(project({'main.c':text}).refs.map(r => r.name), ['second'], body);
+  }
+});
+
+test('pointer typedef updates and compound pointer arguments cannot retain stale array callbacks', () => {
+  for (const action of ['p++;p[0]();', 'mutate(p++);slots[0]();', '(p++)[0]=second;slots[0]();',
+    'mutate((i,p));slots[0]();', 'CB *s=p++;s[0]=second;slots[0]();', '*p++=second;slots[0]();',
+    '*++p=first;slots[1]();', 'CB *q;mutate(q=p);slots[0]();']) {
+    const text = arrayPrelude + 'typedef CB *CBP;void run(int i){CB slots[]={first,second};CBP p=slots;' + action + '}';
+    for (const propagateCallbacks of [false, true]) {
+      const raw = analyzer.analyze('file:///alias-argument.c', text, true, {expandMacros:false, propagateCallbacks});
+      const refs = analyzer.basic([raw])[0].references.filter(r => r.callKind === 'registered');
+      assert.deepEqual(refs.map(r => r.name), [], action);
+    }
+  }
+});
+
+test('a callback copied out of a fixed slot keeps the earlier value after the table changes', () => {
+  const text = arrayPrelude + 'void run(int i){CB slots[]={first,second};CB *p=slots;CB saved=p[1];' +
+    'slots[1]=first;saved();slots[1]();saved=slots[i];saved();}';
+  const { refs } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => [r.inference?.expression,r.name]), [['saved', 'second'], ['slots[1]', 'first']]);
+  assert.ok(refs[0].inference!.evidence.some(e => text.slice(e.location.start,e.location.end).includes('p[1]')));
+});
+
+test('a later whole element initializer replaces earlier explicit fields in that row', () => {
+  const text = arrayPrelude + 'struct Row{CB a,b;};struct Row rows[3]={[2].a=first,[2]={.b=second}};' +
+    'void run(void){rows[2].a();rows[2].b();}';
+  const { refs } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => [r.inference?.expression,r.name]), [['rows[2].b', 'second']]);
+});
+
+test('fixed writes through local array aliases replace only the selected callback', () => {
+  const text = arrayPrelude + 'void run(void){CB slots[]={first,second};CB *p=slots;CB *q=&slots[1];' +
+    'p[0]();(*q)();p[1]=first;slots[1]();*q=second;p[1]();slots[0]=0;p[0]();}';
+  const { refs } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => [r.inference?.expression, r.name]),
+    [['p[0]', 'first'], ['(*q)', 'second'], ['slots[1]', 'first'], ['p[1]', 'second']]);
+  assert.ok(refs.filter(r => r.inference?.expression.startsWith('p')).every(r => r.inference!.evidence.length > 1));
+});
+
+test('unknown writes and address escapes invalidate overlapping array registrations only', () => {
+  for (const change of ['slots[i]=second;', 'mutate(&slots[i]);', 'mutate(&slots[1]);', 'mutate(slots);',
+    'CB *p=slots;p[i]=second;', 'CB *p=slots;mutate(p);', 'CB *p=&slots[1];mutate(p);', 'escaped=&slots[1];',
+    'CB *p=slots;p++;p[0]=0;', 'CB *p=slots;mutate(&p);']) {
+    const text = arrayPrelude + 'static CB slots[2]={first,first}, *escaped;' +
+      'void run(int i){CB independent=second;' + change + 'slots[1]();independent();slots[1]=first;slots[1]();}';
+    const { refs } = project({'main.c':text});
+    assert.deepEqual(refs.map(r => [r.inference?.expression, r.name]), [['independent', 'second'], ['slots[1]', 'first']], change);
+  }
+});
+
+test('variable writes to an array of structures discard the affected field and preserve its sibling', () => {
+  const text = arrayPrelude + 'struct Row{CB keep,change;};struct Row rows[3]={[2].keep=first,[2].change=second};' +
+    'void run(int i){rows[i].change=0;rows[2].change();rows[2].keep();}';
+  const { refs } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => [r.inference?.expression, r.name]), [['rows[2].keep', 'first']]);
+});
+
+test('overlapping, computed and mixed array designators cannot resurrect overwritten entries', () => {
+  for (const elements of ['[1]=first,[1]=0', '[1]=first,[IDX]=0', '[1]=first,[0]=second,0', '[1]=first,[IDX]=second']) {
+    const text = arrayPrelude + 'static CB slots[3]={' + elements + '};void run(void){slots[1]();}';
+    for (const propagateCallbacks of [false, true]) {
+      const raw = analyzer.analyze('file:///overlap.c', text, true, {expandMacros:false, propagateCallbacks});
+      const [file] = analyzer.basic([raw]);
+      assert.deepEqual(file.references.filter(r => r.callKind === 'registered').map(r => r.name), [], elements);
+      assert.ok(file.callbackRegistrations?.some(r => r.name === 'first'));
+    }
+  }
+});
+
+test('an identifier matching a C integer suffix is not an index of zero', () => {
+  const text = arrayPrelude + 'enum { U=1 };static CB slots[2]={[U]=first};void run(void){slots[0]();}';
+  assert.deepEqual(project({'main.c':text}).refs.map(r => r.name), []);
+});
+
+test('ternary callback values give distinct conditional candidates until the next assignment', () => {
+  const text = arrayPrelude + 'void run(int mode){CB cb=(CB)(mode ? &first : second);cb();' +
+    'cb=mode ? second : 0;cb();cb=mode ? first : first;cb();cb=0;cb();}';
+  const { refs, files } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => r.name), ['first','second','second','first']);
+  assert.ok(refs.every(r => r.inference?.incomplete && r.inference.reasons.some(reason => /conditional/i.test(reason))));
+  assert.equal(refs[0].location.start, refs[1].location.start);
+  assert.equal(files[0].callbackRegistrations?.length, 5);
+  assert.ok(files[0].callbackRegistrations?.every(r => r.kind === 'reference'));
+  const call = arrayPrelude + 'CB select(CB arg);void run(int mode){CB cb=(select)(mode ? first : second);cb();}';
+  assert.deepEqual(project({'main.c':call}).refs, []);
+});
+
+test('ternary writes keep the selected alias, unrelated slots and nested callback alternatives', () => {
+  const text = arrayPrelude + 'void run(int mode,int alt){CB slots[]={first,second};CB *p=&slots[1];' +
+    '*p=mode == 1 ? first : (alt ? second : 0);slots[0]();slots[1]();}';
+  const { refs } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => [r.inference?.expression, r.name]),
+    [['slots[0]', 'first'], ['slots[1]', 'first'], ['slots[1]', 'second']]);
+});
+
+test('chained assignments retain conditional results at both array destinations', () => {
+  const text = arrayPrelude + 'void run(int mode){CB slots[2];CB *p=slots,*q=slots;p[0]=q[1]=mode?first:second;' +
+    'slots[0]();slots[1]();p[0]=q[1]=0;slots[0]();slots[1]();}';
+  const { refs } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => [r.inference?.expression,r.name]),
+    [['slots[0]', 'first'], ['slots[0]', 'second'], ['slots[1]', 'first'], ['slots[1]', 'second']]);
+});
+
+test('a ternary call expression is a candidate at that site without introducing a registration elsewhere', () => {
+  const text = arrayPrelude + 'void run(int mode){(mode ? first : &second)();}';
+  const { refs, files } = project({'main.c':text});
+  assert.deepEqual(refs.map(r => r.name), ['first', 'second']);
+  assert.ok(refs.every(r => r.inference?.incomplete && r.inference.evidence.length));
+  assert.deepEqual(files[0].callbackRegistrations ?? [], []);
+});
+
 test('written registrations survive branches and loops without asserting later call targets', () => {
   const source = prelude + 'void run(int flag){void (*fp)(void);if(flag)fp=example_preprocess;while(flag){fp=&example_process;break;}fp();}';
   const { files, refs } = project({ 'main.c': source });
@@ -432,4 +614,22 @@ test('macro registration remains distinct from a real local callback invocation'
   const call=result.references.find(ref=>ref.name==='target'&&ref.kind==='call'&&ref.callKind==='inferred');
   assert.ok(call);
   assert.equal(source.slice(call.location.start,call.location.end),'ops.fn');
+});
+
+test('typedef arrays decay and a dereference replaces offset zero of a pointer parameter',()=>{
+  for (const code of [
+    'typedef CB Slots[2];void run(void){Slots slots={[0]=first};CB *q=slots;q[0]=second;slots[0]();}',
+    'typedef CB Slots[2];void run(void){Slots slots={second,first};CB *q=slots;q[0]();}',
+    'void run(CB *p){p[0]=first;*p=second;p[0]();}'
+  ]) for (const propagateCallbacks of [true,false]){
+    const raw=analyzer.analyze('file:///offset.c',arrayPrelude+code,true,{expandMacros:false,propagateCallbacks});
+    assert.deepEqual(analyzer.basic([raw])[0].references.filter(r=>r.callKind==='registered').map(r=>r.name),['second'],code);
+  }
+});
+
+test('guarded header fields retain array identity across alias writes',()=>{
+  const header=analyzer.analyze('file:///a.h','#ifndef A_H\n#define A_H\ntypedef void(*CB)(void);typedef struct Row{CB field[2];}Row;\n#endif');
+  const source=analyzer.analyze('file:///b.c','#include "a.h"\nvoid first(void){}void second(void){}'+
+    'void run(void){Row x={.field[0]=first};CB *q=x.field;q[0]=second;x.field[0]();}');
+  assert.deepEqual(analyzer.basic([header,source])[1].references.filter(r=>r.callKind==='registered').map(r=>r.name),['second']);
 });

@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- Show registered callback candidates for fixed slots, conditional assignments, table getters, forwarded fields and simple structure copies during basic analysis. Refresh older v41 relations once and reparse only inputs that need the newer syntax facts.
+
 - Keep explicit callback registrations and optional function arguments visible while detailed analysis is pending. Recheck names after edits and flag conditional or unknown storage locations.
 
-- Recover missing callback candidates after ordered analysis reaches its limits in large projects. Diagnostics shows checked calls, new links and remaining unknowns. Preserve queue evidence, known overwrites and explicit work limits. Refresh previous v41 work-limited relationships once using the saved parse data.
+- Recover missing callback candidates after ordered analysis reaches its limits in large projects. Diagnostics shows checked calls, new links and remaining unknowns. Preserve queue evidence, known overwrites and explicit work limits.
 
 - Reuse unchanged pointer paths during callback analysis. Skip reevaluation when only an unused pointer argument or discarded return value changes.
 - Trace callback candidates through supported FreeRTOS queue messages. Keep unresolved alternatives visible in the call graph.

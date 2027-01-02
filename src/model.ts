@@ -62,13 +62,13 @@ export type FlowExpression = { location: Location } & (
   | { kind: 'choice' | 'sequence'; values: FlowExpression[] }
   | { kind: 'assign'; left: FlowExpression; right: FlowExpression; operator: string }
   | { kind: 'call'; callee: FlowExpression; args: FlowExpression[]; key: string }
-  | { kind: 'initializer'; entries: { path: (string | number)[]; value: FlowExpression }[] }
+  | { kind: 'initializer'; entries: { path: (string | number)[]; value: FlowExpression; position?: number }[] }
   | { kind: 'unknown'; children?: FlowExpression[]; reason?: string });
 export type FlowStatement =
   | { kind: 'expression' | 'return'; value: FlowExpression }
   | { kind: 'branch'; condition: FlowExpression; then: FlowStatement[]; otherwise: FlowStatement[]; optionalGuard?: true;
       indexGuard?: { local: string; values: FlowExpression[]; exclude?: true } }
-  | { kind: 'loop'; condition: FlowExpression; body: FlowStatement[]; copyRange?: { local: string; limit: FlowExpression } };
+  | { kind: 'loop'; condition: FlowExpression; body: FlowStatement[]; zeroIterations?: true; copyRange?: { local: string; limit: FlowExpression } };
 export interface FlowLocal { id: string; name: string; type?: CType; location: Location; scope: { start: number; end: number }; parameter?: number; conditions?: string[]; persistent?: boolean }
 export interface FlowProgram { id: string; locals: FlowLocal[]; params: string[]; body: FlowStatement[]; incomplete?: string[] }
 export interface GlobalInitializer { id: string; value: FlowExpression; location: Location }
@@ -149,6 +149,7 @@ export interface FileAnalysis {
   directives?: { start: number; end: number; separator?: true }[];
   guard?: { name: string; condition: string; end?: number };
   projectScoped?: boolean;
+  macroOrigins?: string[];
   expandMacros?: boolean;
   programs?: FlowProgram[]; initializers?: GlobalInitializer[];
   packedRegistrations?: { programCount: number; registrationPrograms?: Uint8Array; registrationInitializers?: Uint8Array; statementConditions?: Uint8Array };

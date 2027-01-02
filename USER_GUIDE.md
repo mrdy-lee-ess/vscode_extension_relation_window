@@ -577,6 +577,17 @@ JSON setting: `"dynsight.includeFunctionArguments": true`.
 
 ### Callback analysis
 
+**Level 1** shows registrations and argument positions written in the source.
+For example, `.cb_preprocess = prepare` stores a function in a table.
+
+**Level 2** connects a registration to an indirect call. If the same table is
+returned and installed, `saved->cb_preprocess()` can show `prepare` as a
+**Registered candidate**. Use **Evidence** to inspect the path. This also
+covers fixed array slots, explicit alternatives in a conditional expression
+and simple structure copies. Basic analysis runs independently of the deep
+pointer work budget. Ambiguous objects or overwrites can prevent a link.
+The runtime choice still depends on state and execution order.
+
 Use **Smart Analysis: Macro** to control macro expansion and full callback
 propagation for indexed files. **Include Function Arguments** remains a
 separate display preference. Explicit registrations and simple local
@@ -787,8 +798,10 @@ calls were checked, how many links were added, and how many calls lacked a
 target before queue tracing. **Analysis notices** retains the original limits.
 Interruptions, memory pressure and other remaining limits stay visible.
 
-Old v41 caches marked with a work limit renew their relations once using saved
-parse data. Unchanged source files do not need to be parsed again.
+A v41 cache saved under earlier callback rules refreshes relations once.
+Dynsight reuses saved syntax where possible. It reparses files with older
+compact flows that omitted positions or writes, certain array designators,
+and loops with a literal zero condition.
 
 Mutation slots count distinct storage locations retained in a function summary,
 including effects imported from helpers. Repeated writes to the same exact slot

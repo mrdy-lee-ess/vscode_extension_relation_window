@@ -1,4 +1,4 @@
-import { FileAnalysis, Location, MacroBranch, SymbolRecord, fileKey } from './model';
+import { FileAnalysis, FlowStatement, Location, MacroBranch, SymbolRecord, fileKey } from './model';
 import { unpackRegistrations } from './registration-storage';
 import { markWrittenRoles } from './flow-program-index';
 import { isUtf8 } from 'node:buffer';
@@ -28,6 +28,15 @@ type StoredRecord = CachedAnalysis & {
 // Version 40 retains conditional macro definitions across repeated includes.
 // Version 41 scopes callback omissions and includes queue handoffs.
 export const ANALYSIS_CACHE_VERSION = 41;
+const callbackPass = 2;
+
+// Older flows don't distinguish a skipped while(0) from a do-while(0).
+// Reparse just the files with ambiguous loops during a callback pass upgrade.
+function ambiguousZeroLoop(statement: FlowStatement): boolean {
+  if (statement.kind === 'branch') return statement.then.some(ambiguousZeroLoop) || statement.otherwise.some(ambiguousZeroLoop);
+  return statement.kind === 'loop' && (statement.condition.kind === 'number' && /^0[uUlL]*$/.test(statement.condition.value) ||
+    statement.body.some(ambiguousZeroLoop));
+}
 export type CacheIncompatibility = 'analysis-version' | 'workspace-settings' | 'legacy-format';
 interface Manifest { legacyRoots?: string[]; legacyAnalysis?: boolean; schema: number; analysisVersion: number; key: string; generation: string; previous?: string; entries: Entry[]; callbackPolicy?: string; callbackPass?: number; retryable?: boolean }
 export const workerFields = new Set(['packedRegistrations', 'text', 'enumValues', 'programs', 'initializers', 'argumentPrograms', 'registrationPrograms', 'registrationInitializers', 'statementConditions']);
@@ -745,6 +754,13 @@ export class AnalysisCache {
     try {
       const record = await this.verifiedRecord(entry);
       if (!record) return;
+      // Earlier compact flows dropped array positions, numeric overwrites and
+      // pointer updates. Previous full flows also mistook GNU ranges and
+      // identifiers made up of integer suffix letters for single indices.
+      if (this.manifest.callbackPass !== callbackPass &&
+          (record.raw.registrationPrograms?.length || record.raw.registrationInitializers?.length ||
+           record.raw.programs?.some(program => program.body.some(ambiguousZeroLoop)) ||
+           /\[\s*(?:[uUlL]+\b|[0-9]\w*\s*(?:\.\.\.|\/[*/]))/.test(text))) return;
       if (record.contextDigest !== undefined) {
         if (!context || context.key !== uri || context.prepared.text !== text || contextDigest(context) !== record.contextDigest) return;
         record.raw.context = context;
@@ -779,9 +795,9 @@ export class AnalysisCache {
       (this.manifest.callbackPolicy === 'manual-stop' || this.workLimited);
   }
   get canValidateRelations() {
-    // A pre-continuation work-limit snapshot still has valid parsed sources.
-    // Refresh only its derived relations, once. Unaffected caches stay valid.
-    return this.hasPublishedInputs && (!this.workLimited || this.manifest?.callbackPass === 1);
+    // Reuse parsed inputs across callback algorithm changes. The derived
+    // snapshot, including previously complete results, needs one refresh.
+    return this.hasPublishedInputs && this.manifest?.callbackPass === callbackPass;
   }
   matches(uris: string[]) {
     return this.canValidateRelations && uris.length === this.entries.size &&
@@ -800,7 +816,7 @@ export class AnalysisCache {
       await mkdir(directory);
       const entries: Entry[] = [], seen = new Set<string>(), compressedDigests = new Map<Entry, string>();
       const base = { legacyRoots: this.legacyRoots, schema: 2, analysisVersion: this.analysisVersion,
-        key: this.key, generation, entries, callbackPolicy: 'manual-stop', callbackPass: 1 };
+        key: this.key, generation, entries, callbackPolicy: 'manual-stop', callbackPass };
       // Reserve space for a previous generation ID and the longer boolean spelling.
       let manifestBytes = Buffer.byteLength(JSON.stringify({ ...base, previous: generation, retryable: false }));
       let bytes = 0, retryable = false, skipped = 0;
@@ -849,7 +865,7 @@ export class AnalysisCache {
           const cached = this.entries.get(uri);
           let size: number | undefined;
           // The Worker proves that the compressed record's input and derived snapshot are unchanged.
-          if (reuseUris.has(uri) && previous && cached?.name.endsWith('.gz') && cached.source === source &&
+          if (this.canValidateRelations && reuseUris.has(uri) && previous && cached?.name.endsWith('.gz') && cached.source === source &&
               cached.skip === record.skip && cached.expandMacros === record.expandMacros) {
             const copied = await copyVerified(path.join(this.directory, previous, cached.name), filename, cached, checkpoint);
             if (copied) {

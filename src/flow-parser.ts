@@ -2,7 +2,7 @@ import { Node } from 'web-tree-sitter';
 import { FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement as Statement, GlobalInitializer, Location, locationKey } from './model';
 import { literalCondition, splitStatement, SplitStatement } from './split-statements';
 import { declaredType, declarator, isNamespaceBlock } from './type-info';
-import { builtinTypeKeyword } from './c-tokens';
+import { builtinTypeKeyword, identifier } from './c-tokens';
 import { genericSelection, parameterBounds, sizeofBounds } from './evaluated-expressions';
 
 type Locate = (node: Node) => Location;
@@ -85,17 +85,39 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
     if (nodeType === 'call_expression') return {kind:'call',callee:field('function'),args:node.childForFieldName('arguments')!.namedChildren.filter(n=>n.type!=='comment').map(expr),key:`${fn}${namespace}:call:${node.startIndex}:${node.endIndex}`,location};
     if (nodeType === 'initializer_list') {
       const hasName = (n: Node): boolean => n.type === 'identifier' || n.namedChildren.some(hasName);
-      const children=node.namedChildren.filter(n=>n.type!=='comment'&&present(n) && (!basic || hasName(n.childForFieldName('value') ?? n)));
+      const pathOf = (child: Node) => child.type === 'initializer_pair' ? child.childrenForFieldName('designator').flatMap<string | number>(designator=> {
+        if (designator.type === 'field_designator' || designator.type === 'field_identifier') return [designator.type==='field_identifier'?designator.text:designator.namedChildren[0].text];
+        const index=designator.namedChildren[0];
+        if (designator.type!=='subscript_designator' || index?.type!=='number_literal') return ['*'];
+        const value=index.text.replace(/[uUlL]+$/,'');
+        const number=/^0[0-7]+$/.test(value)?parseInt(value,8):Number(value);
+        return Number.isSafeInteger(number)&&number>=0?[number]:['*'];
+      }) : [];
+      const elements=node.namedChildren.filter(n=>n.type!=='comment'&&present(n));
       const enclosing=context?.(node)??[];
+      // Compact registration syntax omits numeric values. Preserve the original
+      // ordinal only in flat, unconditional lists without a designator cursor.
+      const positions:number[]=[];
+      const named=basic ? elements.filter((child,i)=>{
+        if (!hasName(child.childForFieldName('value') ?? child)) return false;
+        positions.push(i); return true;
+      }) : elements;
+      // A later zero can overwrite a registration. Keep possible conflicts,
+      // including mixed positional entries, but omit unrelated numeric slots.
+      const affected=basic && named.length!==elements.length && named.some(child=>child.type==='initializer_pair')
+        ? new Set(named.map(child=>pathOf(child)[0])) : undefined;
+      const children=affected ? elements.filter(child=>{
+        const first=pathOf(child)[0];
+        return first===undefined || first==='*' || affected.has(first);
+      }) : named;
+      const flat=basic && children.length>0 && elements.every(child=>child.type!=='initializer_pair' && child.type!=='initializer_list' &&
+        !(context?.(child)??[]).some(label=>!enclosing.includes(label)));
       const guards=children.map(child=>(context?.(child)??[]).filter(condition=>!enclosing.includes(condition)));
       const labels=[...new Set(guards.flat().map(label=>label.replace(/^else of /,'')))];
-      const entries=children.map(child=>({
-      path: child.type === 'initializer_pair' ? child.childrenForFieldName('designator').flatMap<string | number>(designator=> {
-        if (designator.type === 'field_designator' || designator.type === 'field_identifier') return [designator.type==='field_identifier'?designator.text:designator.namedChildren[0].text];
-        const value=designator.namedChildren[0]?.text.replace(/[uUlL]+$/,'');
-        const number=value&&/^0[0-7]+$/.test(value)?parseInt(value,8):Number(value);
-        return Number.isSafeInteger(number)&&number>=0?[number]:['*'];
-      }) : [], value:expr(child.type === 'initializer_pair'?child.childForFieldName('value'):child) }));
+      const entries=children.map((child,i)=>({
+        ...(flat ? {position:positions[i]} : {}),
+        path:pathOf(child), value:expr(child.type === 'initializer_pair'?child.childForFieldName('value'):child)
+      }));
       if(!labels.length)return{kind:'initializer',entries,location};
       if(labels.length>5)return unknown();
       // Branch on whole lists: treating both .cb writes as sequential would
@@ -188,7 +210,19 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
         else localsByName.set(local.name, [local]);
       }
       const expr=(value:Node|null|undefined)=>expression(value,localsByName,ranges,id);
-      const hasRegistrationEffect=(value:Node):boolean=>['call_expression','assignment_expression'].includes(value.type)||value.namedChildren.some(hasRegistrationEffect);
+      const hasRegistrationEffect=(value:Node):boolean=>{
+        if (value.type==='call_expression'||value.type==='assignment_expression') return true;
+        if (value.type==='update_expression') {
+          let target=value.childForFieldName('argument');
+          while (target?.type==='parenthesized_expression') target=target.namedChildren[0];
+          // A typedef may hide a pointer. Retain such updates without building
+          // expression graphs for ordinary scalar increments.
+          if (target?.type==='identifier' && localsByName.get(target.text)?.some(({type})=>
+            type?.layers[0]==='pointer' || type && !type.layers.length && !type.tag && identifier.test(type.name) &&
+              !builtinTypeKeyword.test(type.name) && !/^(?:u?int\d+_t|size_t|ptrdiff_t|bool)$/.test(type.name))) return true;
+        }
+        return value.namedChildren.some(hasRegistrationEffect);
+      };
       let structuralConditions=new Set<string>();
       const guarded=(anchor:Node|undefined,result:Statement[]):Statement[]=>{
         if(!namespace||!anchor||!(context?.(anchor)??[]).some(condition=>!functionConditions.includes(condition)&&!structuralConditions.has(condition)))return result;
@@ -251,7 +285,8 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
             const stop=nodes.findIndex(node=>node.type==='break_statement');
             return {body:statementList(stop<0?nodes:nodes.slice(0,stop)),stops:stop>=0};
           });
-          if(basic)return[{kind:'branch',condition:{kind:'unknown',location:locate(current)},then:arms.flatMap(arm=>arm.body),otherwise:[]}];
+          // Preserve case boundaries without expanding fall-through paths.
+          if(basic)return arms.map(arm=>({kind:'branch',condition:{kind:'unknown',location:locate(current)},then:arm.body,otherwise:[]}));
           let otherwise:Statement[]=[],path:Statement[]=[];
           for(const arm of arms.reverse()){
             path=arm.stops?arm.body:arm.body.concat(path);
@@ -266,6 +301,7 @@ export function flowFacts(root: Node, uri: string, locate: Locate, active?: Pick
           const before=init?(init.type==='declaration'?statements(init):[{kind:'expression' as const,value:expr(init)}]):[];
           const condition = current.childForFieldName('condition'), body = statements(current.childForFieldName('body'));
           const loop: Extract<Statement,{kind:'loop'}> = {kind:'loop',condition:expr(condition),body};
+          if (statementType !== 'do_statement' && condition && literalCondition(condition) === false) loop.zeroIterations = true;
           // Keep the source and destination indices correlated in simple table copies.
           const start = before.length === 1 && before[0].kind === 'expression' && before[0].value;
           if (!basic && start && start.kind === 'assign' && start.operator === '=' && start.left.kind === 'name' && start.left.localId &&

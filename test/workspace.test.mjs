@@ -1783,6 +1783,32 @@ test('startup migrates fixed-deadline derived cache without reparsing unchanged 
   assert.equal(workspace.status, 'Index ready');
 });
 
+test('a previous callback pass restores full source facts without publishing stale targets', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-registration-upgrade-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const file = uri('callback.c'), key = file.toString();
+  const code = 'void target(void){}void run(void){void(*cb)(void)=target;cb();}';
+  const sources = new Map([[key, code]]);
+  const open = () => fixture(t, [file], { storage, sources, macro: true }).workspace;
+  const targets = w => Array.from(w.basicIndex.callbackAt(key, code.indexOf('cb();'))?.targets ?? [], target => target.name);
+  const original = open();
+  await bounded(original.ready);
+  assert.deepEqual(targets(original), ['target']);
+  await original.dispose();
+  const directory = path.join(storage, 'analysis-cache');
+  const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  manifest.callbackPass = 1;
+  for (const name of ['manifest.json', 'manifest.backup.json']) await writeFile(path.join(directory, name), JSON.stringify(manifest));
+  const next = open(), seen = [];
+  next.worker.on('message', message => {
+    if (message.result?.valid === false || message.type === 'basic-ready') seen.push(targets(next));
+  });
+  await bounded(next.ready);
+  assert.equal(next.diagnostics.index.sourceParses, 0);
+  assert.deepEqual(seen, [[], ['target']]);
+  assert.deepEqual(targets(next), ['target']);
+});
+
 for(const stage of ['basic','postprocessing'])test(`Stop reaches ${stage} registrations and Retry preserves all published facts`, async t => {
   const file = uri('stop-registrations.c'), count = 5000;
   const source = 'typedef void(*CB)(void);void target(void){}static CB cb;void setup(void){' + 'cb=target;'.repeat(count) + '}void run(void){cb();}';
@@ -3383,6 +3409,114 @@ test('registered targets and literal arguments are published before detailed mac
   assert.equal(workspace.index.files.get(file.toString()).text,source,'the host reuses its source and symbol snapshot');
   assert.ok(workspace.index.files.get(file.toString()).callbackRegistrations?.length>0,'Stop keeps published basic registrations');
   assert.ok(workspace.index.callbackAt(file.toString(),source.lastIndexOf('cb();')+1)?.targets.some(target=>target.name==='target'));
+});
+
+test('basic navigation replaces or removes a registration in an unedited caller before detail', async t => {
+  const [consumer, setup, unrelated] = ['consumer.c', 'setup.c', 'unrelated.c'].map(uri);
+  const body = 'typedef void(*CB)(void);static CB selected;void set_cb(CB cb){selected=cb;}void run(void){selected();}';
+  const registration = name => 'typedef void(*CB)(void);void set_cb(CB);void a(void){}void b(void){}' +
+    'CB get_a(void){return a;}CB get_b(void){return b;}void init(void){' +
+    (name ? 'set_cb(' + name + ');' : '') + '}';
+  const sources = new Map([[consumer.toString(), body], [setup.toString(), registration('a')],
+    [unrelated.toString(), 'void keep(void){}void stable(void){void(*p)(void)=keep;p();}']]);
+  const { workspace, changed } = fixture(t, [consumer, setup, unrelated], { sources, macro: true });
+  const targets = () => Array.from(workspace.basicIndex.callbackAt(consumer.toString(), body.lastIndexOf('selected();'))?.targets ?? [], s => s.name);
+  await bounded(workspace.ready);
+  assert.deepEqual(targets(), ['a']);
+  const seen = [], transfers = [], ready = deferred();
+  const engine = workspace.worker, send = engine.postMessage.bind(engine);
+  let waitForQuery;
+  engine.prependListener('message', message => {
+    if (message.type === 'basic-ready' && waitForQuery === undefined) waitForQuery = message.requestId;
+  });
+  engine.postMessage = message => {
+    if (message.type === 'transfer-ack' && message.id === waitForQuery) {
+      waitForQuery = -1;
+      ready.resolve(() => send(message));
+    } else send(message);
+  };
+  const selection = async () => {
+    const key = consumer.toString();
+    const result = await workspace.navigate(workspace.basicIndex, { kind: 'selection', uri: key, key, offset: body.lastIndexOf('selected();') });
+    return Array.from(result.value.callback?.targets ?? [], s => s.name);
+  };
+  workspace.worker.on('message', message => {
+    if (message.type === 'basic-ready') seen.push(targets());
+    if (message.file?.uri === unrelated.toString()) transfers.push(message.type);
+  });
+  for (const [name, basic, detailed] of [['b', ['b'], ['b']], ['', [], []], ['get_a()', [], ['a']], ['get_b()', [], ['b']]]) {
+    sources.set(setup.toString(), registration(name));
+    changed.fire(setup);
+    await bounded(workspace.whenIdle());
+    assert.deepEqual(await bounded(selection()), [], 'old callbacks are hidden during the edit delay');
+    const done = workspace.resumeAnalysis();
+    if (name === 'b') {
+      const release = await bounded(ready.promise);
+      try { assert.deepEqual(await bounded(selection()), [name], 'selection after basic and before detail'); }
+      finally { release(); }
+    }
+    await bounded(done);
+    assert.deepEqual(seen.at(-1), basic, 'basic publication for ' + name);
+    assert.deepEqual(targets(), detailed, 'detailed publication for ' + name);
+  }
+  assert.equal(seen.length, 4);
+  assert.deepEqual(transfers, [], 'preserve unaffected detailed navigation');
+});
+
+for (const nested of [false, true]) test('basic publication withdraws a callback inferred through an edited or deleted macro header · nested ' + nested, async t => {
+  const [header, consumer, wrapper] = [nested ? 'impl.h' : 'setup.h', 'consumer.c', 'setup.h'].map(uri);
+  const body = '#include "setup.h"\ntypedef void (*CB)(void);void a(void){}void b(void){}void run(void){CB cb;SET(cb);cb();}';
+  const define = target => '#define ' + (nested ? 'IMPL' : 'SET') + '(dest) dest=' + target + '\n';
+  const sources = new Map([[header.toString(), define('a')], [consumer.toString(), body]]);
+  if (nested) sources.set(wrapper.toString(), '#include "impl.h"\n#define SET(dest) IMPL(dest)\n');
+  const { workspace, changed, deleted } = fixture(t, nested ? [header, wrapper, consumer] : [header, consumer], { sources, macro: true });
+  const targets = () => Array.from(workspace.basicIndex.callbackAt(consumer.toString(), body.lastIndexOf('cb();'))?.targets ?? [], s => s.name);
+  const snapshots = [];
+  workspace.worker.on('message', message => {
+    if (message.type === 'basic-ready') snapshots.push(targets());
+  });
+  await bounded(workspace.ready);
+  assert.deepEqual(targets(), ['a']);
+  sources.set(header.toString(), define('b'));
+  changed.fire(header);
+  await bounded(workspace.whenIdle());
+  await bounded(workspace.resumeAnalysis());
+  assert.deepEqual(targets(), ['b']);
+  sources.delete(header.toString());
+  deleted.fire(header);
+  await bounded(workspace.whenIdle());
+  await bounded(workspace.resumeAnalysis());
+  assert.deepEqual(targets(), []);
+  assert.deepEqual(snapshots, [[], [], []]);
+});
+
+test('a partial cache hit refreshes a paged caller and keeps unrelated detail through basic publication', async t => {
+  const storage = await mkdtemp(path.join(os.tmpdir(), 'dynsight-paged-callbacks-'));
+  t.after(() => rm(storage, { recursive: true, force: true }));
+  const [consumer, setup, unrelated] = ['consumer.c', 'setup.c', 'unrelated.c'].map(uri);
+  const body = 'typedef void(*CB)(void);static CB selected;void set_cb(CB cb){selected=cb;}void run(void){selected();}' +
+    Array.from({ length: 150 }, (_, n) => 'int padding' + n + ';').join('');
+  const registration = name => 'typedef void(*CB)(void);void set_cb(CB);void a(void){}void b(void){}void init(void){set_cb(' + name + ');}';
+  const sources = new Map([[consumer.toString(), body], [setup.toString(), registration('a')],
+    [unrelated.toString(), 'void keep(void){}void stable(void){void(*p)(void)=keep;p();}']]);
+  const open = () => fixture(t, [consumer, setup, unrelated], { storage, sources, macro: true }).workspace;
+  const first = open();
+  await bounded(first.ready);
+  await first.dispose();
+  sources.set(setup.toString(), registration('b'));
+  const next = open(), transfers = [], snapshots = [];
+  next.worker.on('message', message => {
+    if (message.type === 'basic-ready') {
+      const site = next.basicIndex.callbackAt(consumer.toString(), body.lastIndexOf('selected();'));
+      snapshots.push(Array.from(site?.targets ?? [], s => s.name));
+      snapshots.push(Array.from(next.basicIndex.files.get(unrelated.toString()).references)
+        .filter(ref => ref.callKind === 'inferred').map(ref => ref.name));
+    } else if (!snapshots.length && message.file?.uri === unrelated.toString()) transfers.push(message.type);
+  });
+  await bounded(next.ready);
+  assert.equal(next.diagnostics.index.cache.restored, 2);
+  assert.deepEqual(snapshots, [['b'], ['keep']]);
+  assert.deepEqual(transfers, [], 'detail with the same target has different evidence from basic');
 });
 
 test('basic relation messages cannot replace a newer source or policy generation',async t=>{

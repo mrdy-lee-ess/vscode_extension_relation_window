@@ -805,3 +805,41 @@ test('old work-limit caches reuse parsed sources and refresh relations once', as
   assert.ok(next.canValidateRelations);
   assert.deepEqual((await next.restore(record.raw.uri,record.raw.text,true,false))?.derived.callbackFallback,callbackFallback);
 }));
+
+test('complete caches from the previous callback pass keep source facts but refresh relations once',async()=>temporary(async directory=>{
+  const cache=await AnalysisCache.open(directory,'levels'), record=entry();
+  assert.ok((await cache.save([record])).saved);
+  const pathName=path.join(directory,'manifest.json');
+  const previous=JSON.parse(await readFile(pathName,'utf8'));
+  previous.callbackPass=1;
+  await writeFile(pathName,JSON.stringify(previous));
+  await writeFile(path.join(directory,'manifest.backup.json'),JSON.stringify(previous));
+  const upgrade=await AnalysisCache.open(directory,'levels');
+  assert.ok(!upgrade.workLimited);
+  assert.ok(!upgrade.matches([record.raw.uri]));
+  assert.deepEqual((await upgrade.restore(record.raw.uri,record.raw.text,true,false))?.raw,record.raw);
+  assert.ok((await upgrade.save([record])).saved);
+  assert.ok((await AnalysisCache.open(directory,'levels')).matches([record.raw.uri]));
+}));
+
+test('old compact programs without slot positions or pointer updates need fresh syntax',async()=>temporary(async directory=>{
+  const cache=await AnalysisCache.open(directory,'compact'), record=entry();
+  record.raw.analysisPolicy={expandMacros:false, propagateCallbacks:false};
+  record.raw.registrationPrograms=record.raw.programs;
+  delete record.raw.programs;
+  const range=entry('file:///range.c','static CB list[]={[1 /* index */ ... 4]=target};');
+  const loop=entry('file:///loop.c','void init(void){while(0)set_cb(a);}');
+  const at={uri:loop.raw.uri,start:22,end:23,line:0,column:22,endLine:0,endColumn:23};
+  loop.raw.programs![0].body=[{kind:'loop',condition:{kind:'number',value:'0',location:at},body:[]}];
+  assert.ok((await cache.save([record,range,loop])).saved);
+  const filename=path.join(directory,'manifest.json');
+  const previous=JSON.parse(await readFile(filename,'utf8'));
+  previous.callbackPass=1;
+  await writeFile(filename,JSON.stringify(previous));
+  await writeFile(path.join(directory,'manifest.backup.json'),JSON.stringify(previous));
+  const upgrade=await AnalysisCache.open(directory,'compact');
+  assert.equal(await upgrade.restore(record.raw.uri,record.raw.text,true,false,false),undefined);
+  assert.equal(await upgrade.restore(range.raw.uri,range.raw.text,true,false),undefined);
+  assert.equal(await upgrade.restore(loop.raw.uri,loop.raw.text,true,false),undefined);
+  assert.equal(upgrade.state,'ready');
+}));

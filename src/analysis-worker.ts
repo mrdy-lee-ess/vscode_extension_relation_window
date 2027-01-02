@@ -3,7 +3,7 @@ import { derivePrivateEdit } from './private-function-edit';
 import { capturePublishedNavigation, restorePublishedNavigation, readNavigationSnapshot, writeNavigationSnapshot, copyNavigationSnapshot } from './navigation-restart-cache';
 import { ResidentAnalysis, fileCounts, FileCounts, flowWeight } from './resident-analysis';
 import { snapshotDependencies } from './snapshot-dependencies';
-import { reviseAnalysis, WorkerReferences } from './worker-references';
+import { mayHaveCalls, reviseAnalysis, WorkerReferences } from './worker-references';
 import { callbackSampleLimit, trimCallbackDiagnostics } from './callback-diagnostics';
 import { parentPort, resourceLimits, threadId, workerData } from 'node:worker_threads';
 import path from 'node:path';
@@ -140,6 +140,51 @@ function storeRaw(file: FileAnalysis) {
 const stamps = new WeakMap<FileAnalysis, number>(); let serial = 0;
 // Header edits can change a source's declarations without changing its raw version.
 const publishedSymbols = new WeakMap<FileAnalysis, object>();
+// An unedited caller can acquire or lose a registration when another source
+// changes. Keep only a digest, so paging out a result releases its references.
+const publishedCalls = new WeakMap<FileAnalysis, string>();
+const callDigests = new WeakMap<FileAnalysis, string>();
+const editedInputs = new WeakSet<FileAnalysis>();
+const detailSources = new WeakMap<FileAnalysis, string[]>();
+type SourceRecord = CachedAnalysis & { basicCallbackDigest?: string };
+function callbackDigest(file: FileAnalysis) {
+  const known = callDigests.get(file);
+  if (known !== undefined) return known;
+  let hash: ReturnType<typeof createHash> | undefined;
+  if (mayHaveCalls(file, 'boundCalls')) for (const ref of file.references) {
+    if (ref.kind !== 'call' || (ref.callKind !== 'registered' && ref.callKind !== 'inferred')) continue;
+    hash ??= createHash('sha256');
+    hash.update(JSON.stringify([ref.location.start, ref.location.end, ref.targetId, ref.name, ref.inference?.evidence]));
+  }
+  const digest = hash?.digest('hex') ?? '';
+  callDigests.set(file, digest);
+  return digest;
+}
+function rememberDetailSources(original: FileAnalysis, file: FileAnalysis) {
+  // If only detailed analysis found a target, two empty basic results can
+  // straddle an edit to its registration. Retain the source IDs of that proof.
+  detailSources.delete(original);
+  if (original === file || !mayHaveCalls(file)) return;
+  const sources = new Set<string>(), references = file.references;
+  let inferred = false;
+  for (const ref of references) {
+    if (ref.kind !== 'call') continue;
+    inferred ||= ref.callKind === 'inferred';
+    for (const { location } of ref.inference?.evidence ?? ref.expansion?.chain ?? []) {
+      if (location.uri !== file.uri) sources.add(location.uri);
+    }
+  }
+  if (inferred) for (const uri of file.macroOrigins ?? []) sources.add(uri);
+  if (sources.size) detailSources.set(original, [...sources]);
+}
+function restoreCallbackDigest(original: FileAnalysis, record: SourceRecord) {
+  // The detailed pass may replace a registration with stronger evidence or
+  // additional targets. Compare successive basic results, including on restart.
+  const digest = record.basicCallbackDigest ?? callbackDigest(record.derived);
+  publishedCalls.set(original, digest);
+  callDigests.set(record.derived, digest);
+  rememberDetailSources(original, record.derived);
+}
 function sourceStamp(file: FileAnalysis, original: FileAnalysis, version: number) {
   if (file === original) return -version;
   let stamp = stamps.get(file);
@@ -149,7 +194,7 @@ function sourceStamp(file: FileAnalysis, original: FileAnalysis, version: number
 function navigationFacts(file: FileAnalysis): FileAnalysis {
   const descriptors = Object.getOwnPropertyDescriptors(file);
   for (const key of ['programs', 'initializers', 'argumentPrograms', 'packedRegistrations', 'registrationPrograms', 'registrationInitializers',
-    'statementConditions', 'preprocessor', 'functions', 'directives', 'splitStatements'] as const) delete descriptors[key];
+    'statementConditions', 'preprocessor', 'functions', 'directives', 'splitStatements', 'macroOrigins'] as const) delete descriptors[key];
   const facts = Object.defineProperties({}, descriptors) as FileAnalysis;
   facts.macroUndefs = navigationUndefs(file);
   return facts;
@@ -289,6 +334,7 @@ async function activate(affected?: ReadonlySet<string>, cancelled?: () => boolea
     const original = storeRaw(record.raw);
     raw.set(uri, { id: file.id, file: original, counts: file.counts, skip: record.skip, expandMacros: record.expandMacros });
     publishedSymbols.set(original, sameSymbols ? symbolRevision(original) : {});
+    restoreCallbackDigest(original, record);
     archive.files.delete(uri);
   }
   // A full activation owns all raw inputs again. The old dependency graph
@@ -442,12 +488,17 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const sameSymbols = record.raw.symbols === record.derived.symbols;
         const original = storeRaw(record.raw);
         raw.set(request.uri, { id: request.id, file: original, counts, skip: record.skip, expandMacros: record.expandMacros });
-        publishedSymbols.set(original, sameSymbols ? symbolRevision(original) : {});
-        const stamp = ++serial; stamps.set(record.derived, stamp);
-        if (cache?.canValidateRelations) {
-          referenceStore?.retain(record.derived);
-          restored.set(request.uri, { id: request.id, stamp, file: record.derived });
+        if (!cache?.canValidateRelations) {
+          // The parsed source is current, but its saved calls must stay hidden
+          // until this pass publishes fresh registrations.
+          send({ id: request.id, result: { hit: true, file: forIndex(original), stamp: -request.id } });
+          report(true); return;
         }
+        publishedSymbols.set(original, sameSymbols ? symbolRevision(original) : {});
+        restoreCallbackDigest(original, record);
+        const stamp = ++serial; stamps.set(record.derived, stamp);
+        referenceStore?.retain(record.derived);
+        restored.set(request.uri, { id: request.id, stamp, file: record.derived });
         send({ id: request.id, result: { hit: true, file: forIndex(record.derived), stamp } }); report(true); return;
       }
       if (request.type === 'cache-validate') {
@@ -478,7 +529,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           const next = new ResidentAnalysis();
           const canRelease = referenceStore && !buildActive;
           const weights = new Map<string, number>();
-          function* records(): Iterable<CachedAnalysis | { reuse: PinnedRecord }> {
+          function* records(): Iterable<SourceRecord | { reuse: PinnedRecord }> {
             for (const [uri] of versions) {
               const held = archive.files.get(uri);
               if (held) {
@@ -493,7 +544,8 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
                 weights.set(uri, weight);
                 next.dependencies.set(uri, snapshotDependencies(input.file, derived));
               }
-              yield { raw: input.file, derived, skip: input.skip, expandMacros: input.expandMacros, flowWeight: weight };
+              yield { raw: input.file, derived, skip: input.skip, expandMacros: input.expandMacros, flowWeight: weight,
+                basicCallbackDigest: publishedCalls.get(input.file) ?? '' };
             }
           }
           const reusable = new Set(versions.filter(([uri, id, stamp]) => savedVersions.get(uri)?.id === id && savedVersions.get(uri)?.stamp === stamp).map(([uri]) => uri));
@@ -687,16 +739,24 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         const basicFiles: BasicRelationFile[] = [];
         for (const [i, file] of (basic ?? []).entries()) {
           const [, version, stamp] = versionsInUse[i];
-          if (workerData.isolated && symbolRevision(file) !== (publishedSymbols.get(files[i]) ?? symbolRevision(files[i]))) {
-            // A reference patch cannot replace definitions. Send the complete
-            // snapshot and compare the detailed result against its accepted stamp.
+          const original = files[i], previous = publishedCalls.get(original) ?? '';
+          const calls = file === original ? '' : callbackDigest(file);
+          const replaceCalls = (stamp >= 0 || !!previous) && (calls !== previous || detailSources.get(original)?.some(uri => {
+            const source = raw.get(uri);
+            return !active.has(uri) || source && editedInputs.has(source.file);
+          }));
+          if (workerData.isolated && (replaceCalls || symbolRevision(file) !== (publishedSymbols.get(original) ?? symbolRevision(original)))) {
+            // An additive patch cannot withdraw old inferred or registered calls,
+            // or replace definitions. Compare detail against the accepted snapshot.
             const next = sourceStamp(file, files[i], version);
             if (!await transfer({ ...transferScope, type: 'derived-file', file: forIndex(file), stamp: next })) { discard(); return; }
             publishedSymbols.set(files[i], symbolRevision(file));
+            publishedCalls.set(original, calls);
+            detailSources.delete(original);
             versionsInUse[i][2] = next;
             continue;
           }
-          if (file === files[i] || stamp >= 0) continue;
+          if (!replaceCalls && (file === original || stamp >= 0)) continue;
           waitForForeground();
           const patch = workerData.isolated && shouldPage(file) ? forIndex(file) : { uri: file.uri, projectScoped: file.projectScoped,
             references: file.references.filter(ref => ref.callKind === 'registered' || ref.macroIds !== undefined), functionArguments: file.functionArguments,
@@ -704,6 +764,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           if (workerData.isolated) {
             if (!await transfer({ ...transferScope, type: 'basic-file', file: patch, version })) { discard(); return; }
           } else basicFiles.push(patch);
+          publishedCalls.set(original, calls);
         }
         if (basic) {
           if (workerData.isolated) {
@@ -800,6 +861,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             if (!await transfer({ ...transferScope, type: 'derived-file', file: forIndex(file), stamp })) { discard(); return; }
             publishedSymbols.set(files[i], symbolRevision(file));
           } else { changed.push(forIndex(file)); versions.push([file.uri, stamp]); }
+          rememberDetailSources(files[i], file);
         }
         const buildVersions = buildFiles?.map<[string, number]>(file => {
           let stamp = stamps.get(file); if (stamp === undefined) { stamp = ++serial; stamps.set(file, stamp); }
@@ -812,6 +874,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             if (!await transfer({ ...transferScope, type: 'build-file', file: forIndex(buildFiles[i]), stamp })) { discard(); return; }
           }
         }
+        if (!cancelled) for (const file of files) editedInputs.delete(file);
         restored.clear(); derivedSnapshot = snapshot;
         const result: RelationResult = { stale: false, ...(buildCacheFailed && { buildCacheFailed }), ...(cancelled && { cancelled }), buildVersions, buildEpoch: request.buildEpoch };
         send({ id: request.id, result: workerData.isolated ? result : { ...result, files: changed, versions, buildFiles: buildFiles?.map(forIndex) } });
@@ -830,7 +893,9 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
         result.expandMacros = request.expandMacros;
         const counts = fileCounts(result);
         remove(request.uri); count(counts, 1);
-        raw.set(request.uri, { id: request.id, file: storeRaw(result), counts, skip: request.skip, expandMacros: request.expandMacros !== false });
+        const original = storeRaw(result);
+        editedInputs.add(original);
+        raw.set(request.uri, { id: request.id, file: original, counts, skip: request.skip, expandMacros: request.expandMacros !== false });
         const navigation = forIndex(result);
         if (request.type !== 'analyze-disk' && request.reuseSourceText) navigation.text = '';
         if (request.deferred) phase('idle');
