@@ -11,6 +11,7 @@ import { BuildProfile, fingerprintBuildInput, normalizeCompileContext } from '..
 import { observedProfile } from '../src/observed-compiler';
 import { RelationIndex } from '../src/relations';
 import { AnalysisWorkBudget } from '../src/analysis-budget';
+import { localDispatch } from '../src/local-dispatch';
 import { IncrementalAnalysis } from '../src/incremental-analysis';
 import { FileAnalysis } from '../src/model';
 import { readdirSync } from 'node:fs';
@@ -1404,6 +1405,81 @@ test('relocation preserves unrelated per-function limits but retries project-wid
     const visited = await run('a.c', s => s.replace('=one;', '=longer;'));
     assert.equal(visited.has('b.c'), scope === 'project');
   }
+});
+
+test('an independent local edit preserves alias and bounded queue warnings but retries shared limits', async () => {
+  for (const [notice, shared] of [
+    ['Callback alias work limit reached; targets may be incomplete (additional examples omitted)', false],
+    ['Callback queue work limit reached (path, project=0, path=1, evidence=0, depth=0)', false],
+    ['Callback queue work limit reached (evidence, project=0, path=0, evidence=4, depth=0)', false],
+    ['Callback queue work limit reached (depth, project=0, path=0, evidence=0, depth=1)', false],
+    ['Callback queue work limit reached (project, project=1, path=0, evidence=0, depth=0)', true],
+    ['Callback queue work limit reached (path, project=1, path=1, evidence=0, depth=0)', true],
+    ['Callback analysis cancelled', true]
+  ] as const) {
+    const run = await movingDispatch(notice);
+    const visited = await run('a.c', s => s.replace('=one;', '=longer;'));
+    assert.equal(visited.has('b.c'), shared, notice);
+  }
+});
+
+test('a local callback edit retains the project propagation warning and the unresolved alternative', () => {
+  const message = 'Callback propagation limit: 12 project passes; targets may be incomplete';
+  const code = 'static void a(void){} static void b(void){} void call(void){void (*cb)(void)=a; cb();}';
+  const before = parser.analyze('file:///p/main.c',code);
+  const after = parser.analyze(before.uri,code.replace('=a;', '=b;'));
+  const [old] = parser.derive([before]);
+  const warning = { kind:'propagation' as const, stage:'propagation' as const, message,
+    elapsedMs:1, scopeElapsedMs:1, evaluations:1, scopeEvaluations:1 };
+  const limited = { ...old, issues:[message], callbackDiagnostics:[warning] };
+  const updated = localDispatch([before], [after], [limited], [after], (files, preservePropagationLimit) =>
+    parser.derive(files, undefined, undefined, true, {preservePropagationLimit}));
+  assert.ok(updated);
+  const [file] = updated;
+  assert.deepEqual(file.callbackDiagnostics, [warning]);
+  assert.ok(file.issues.includes(message));
+  const targets = file.references.filter(r => r.callKind === 'inferred');
+  assert.deepEqual(targets.map(r => r.name), ['b']);
+  assert.ok(targets[0].inference?.incomplete && targets[0].inference.reasons.includes(message));
+  assert.ok(file.references.some(r => r.callKind === 'indirect' && r.inference?.reasons.includes(message)));
+  assert.ok(!parser.derive([after])[0].references.find(r => r.callKind === 'inferred')?.inference?.incomplete);
+});
+
+test('a local edit retains the recovery count of another callback in the same file', () => {
+  const code = 'static void a(void){} static void b(void){} void call(void){void (*cb)(void)=a; cb();} void other(void (*p)(void)){p();}';
+  const before = parser.analyze('file:///p/main.c',code);
+  const after = parser.analyze(before.uri,code.replace('=a;', '=b;'));
+  const [original] = parser.derive([before]);
+  const callbackFallback = {sites:1,withTargets:1,added:1};
+  const updated = localDispatch([before], [after], [{...original,callbackFallback}], [after], files => parser.derive(files));
+  assert.deepEqual(updated?.[0].callbackFallback, callbackFallback);
+});
+
+test('a second move skips unrelated reference pages but still relocates a later target and its evidence', () => {
+  const unit = (name: string, prefix = '') => parser.analyze('file:///p/' + name + '.c', prefix + 'void ' + name + '(void){}');
+  const a = unit('first'), b = unit('other'), c = unit('reader');
+  const target = b.symbols.find(s => s.definition)!;
+  const rows = [{ id:c.uri+'@0', name:target.name, kind:'call' as const, location:c.symbols[0].location,
+    conditions:[], targetId:target.id, inference:{expression:'cb', evidence:[{location:target.location,reason:'assignment'}],
+      incomplete:false, reasons:[]} }];
+  let reads = 0;
+  const paged = { ...c, get references() { reads++; return rows; } };
+  const move = (before: FileAnalysis[], after: FileAnalysis[], results: FileAnalysis[]) => {
+    const next = localDispatch(before, after, results, after, () => assert.fail('position-only edit'));
+    assert.ok(next);
+    return next;
+  };
+  const first = [a,b,c], second = [unit('first', '// a\n'),b,c];
+  const scanned = move(first, second, [a,b,paged]);
+  assert.ok(reads > 0);
+  reads = 0;
+  const restored = move(second, first, scanned);
+  assert.equal(reads, 0);
+  const changed = unit('other', '// b\n'), expected = changed.symbols.find(s => s.definition)!;
+  const updated = move(first, [a,changed,c], restored)[2].references[0];
+  assert.equal(updated.targetId, expected.id);
+  assert.deepEqual(updated.inference?.evidence[0].location, expected.location);
+  assert.equal(rows[0].targetId, target.id);
 });
 
 test('relocation of a single function preserves cross-unit evidence without deriving callbacks', async () => {

@@ -743,7 +743,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
           phase('macros');
           const expanded = parser.expand(inputs, memoryPressure, request.analyzeCallbacks, { ...control, workBudget: budget });
           const byKey = new Map(expanded.map(file => [fileKey(file), file]));
-          return cache.derive(inputs, dirty => {
+          return cache.derive(inputs, (dirty, preservePropagationLimit) => {
             if (cache === buildIncremental && diagnostics.buildPass) diagnostics.buildPass.derivedContexts += dirty.length;
             // Use the raw count so checking for large inputs does not decode paged source text.
             const compact = referenceStore && dirty.some(file =>
@@ -759,7 +759,7 @@ parentPort!.on('message', (request: Request | { type: 'transfer-ack'; id: number
             };
             try {
               return parser.derive(dirty, memoryPressure, enterPhase, request.analyzeCallbacks,
-                { ...control, archivedFlowWeight, workBudget: budget }, dirty.map(file => byKey.get(fileKey(file))!));
+                { ...control, archivedFlowWeight, workBudget: budget, preservePropagationLimit }, dirty.map(file => byKey.get(fileKey(file))!));
             } finally {
               if (compact) referenceStore.compactCallbackScratch = false;
             }

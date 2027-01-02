@@ -180,7 +180,9 @@ export class BuildAnalysis {
       return unavailable.has(key) ? undefined : sources.get(key);
     };
     // Manual profiles already bind artifact availability in the profile fingerprint.
-    const getDependency = profile.observed ? availableHeader : getSource;
+    // Keep canonical keys in each unit, including missing include candidates. Reused units
+    // can check identities directly without parsing the same header URI for every inclusion.
+    const getDependency = (key: string) => profile.observed && unavailable.has(key) ? undefined : sources.get(key);
     const fs: BuildFileSystem = { readText: async uri => availableHeader(uri)?.text, list: async () => [] };
     this.reusedUnits = 0;
     for (const unit of profile.units) {
@@ -267,7 +269,12 @@ export class BuildAnalysis {
         }
         output.push(retained);
       }
-      const entry = { unit: signature, source, dependencies: new Map(prepared.dependencies.map(d => [d.uri, getDependency(d.uri)])), files: output };
+      const dependencies = new Map<string, FileAnalysis | undefined>();
+      for (const dependency of prepared.dependencies) {
+        const key = canonicalBuildUri(dependency.uri);
+        dependencies.set(key, getDependency(key));
+      }
+      const entry = { unit: signature, source, dependencies, files: output };
       // The automatic cap is fixed for this profile. Even the first over-budget
       // header is a tracked dependency. Transient work limits still require a retry.
       const transient = prepared.issues.some(i => i.code !== 'automatic-header-limit' && /limit|cancelled/.test(i.code));

@@ -108,7 +108,9 @@ export interface QueueAnalysisSummary {
   limits?: Partial<Record<'depth' | 'path' | 'evidence' | 'project', number>>;
   outcome: 'completed' | 'skipped' | 'work' | 'memory' | 'cancelled';
 }
+export const callbackPropagationLimit = 'Callback propagation limit: 12 project passes; targets may be incomplete';
 export interface CallbackAnalysisOptions {
+  preservePropagationLimit?: boolean;
   onQueueStart?: () => void;
   onQueue?: (summary: QueueAnalysisSummary) => void;
   // The worker creates a new identity for each request, never across edits.

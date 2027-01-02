@@ -224,7 +224,7 @@ Resolving a later indirect call or a macro expansion requires fresh analysis.
 **Diagnostics** shows local search availability, the last source update,
 basic navigation and detailed results separately.
 Dynsight reuses independent results when dependencies are known. Missing dependency data or project-wide limits can require wider analysis.
-After the last change, detailed analysis waits **5 seconds** for up to four C files or **60 seconds** for headers and larger batches. Set `dynsight.relationUpdateDelaySeconds` to 1–3600 for a fixed delay in seconds. The default, 0, selects the automatic policy. Use 3600 for one hour.
+In automatic mode, a single changed C file or header with one to four indexed contexts in an observed build schedules detailed analysis **180 ms** after the last change. This only changes the delay. The engine still checks dependencies. Other changes wait **5 seconds** for up to four C files or **60 seconds** for headers and larger batches. Set `dynsight.relationUpdateDelaySeconds` to 1–3600 for a fixed delay in seconds. The default, 0, selects the automatic policy. Use 3600 for one hour.
 Further changes reset the wait and accumulate affected files.
 Duplicate save/watch notifications do not extend it. Temporary copies that disappear before Dynsight reads them do not count as changes. Deleting an indexed file still schedules an update. Saving reuses the parsed
 buffer and keeps the wait. **Relations pending** shows the changed-file count;

@@ -4181,6 +4181,42 @@ for (const version of [39,40]) test(`startup upgrades a v${version} snapshot onc
   assert.equal(last.diagnostics.index.sourceParses,0);
 });
 
+test('automatic delay shortens only a single edit with few indexed build contexts', async t => {
+  const files = Array.from({ length: 5 }, (_, i) => uri('part' + i + '.c'));
+  const narrow = uri('local.h'), broad = uri('shared.h'), clock = idleClock();
+  const sources = new Map(files.map((f, i) => [f.toString(), '#include "shared.h"\n' +
+    (i < 2 ? '#include "local.h"\n' : '') + 'int value' + i + ' = VALUE;']));
+  sources.set(narrow.toString(), '#define LOCAL 1\n');
+  sources.set(broad.toString(), '#define VALUE 2\n');
+  const options = { clock, sources, delaySeconds: 0 };
+  const {workspace: w} = fixture(t, [...files, narrow, broad], options);
+  await bounded(w.ready);
+  const units = files.map((file, i) => ({ id: 'u'+i, fingerprint: 'unit'+i, profileId: 'p',
+    sourceUri: file.toString(), cwdUri: 'file:///review', argv: ['gcc','-c',file.path],
+    dialect: 'posix', compiler: 'gcc', status: 'resolved', membership: 'included', builtins: 'unknown',
+    macroActions: [], includeSearch: [], forcedInputs: [], dependencies: [], evidence: [], issues: [] }));
+  await bounded(w.setBuildProfile({id:'p', fingerprint:'build', observed:true, units, coverage:'complete',
+    entry:{rootUri:'file:///review'}, dependencies:[], relevantEnvironment:[], issues:[]}));
+  await bounded(w.whenIdle());
+  assert.equal(w.index.contextsAt(narrow.toString()).length, 2);
+  assert.equal(w.index.contextsAt(broad.toString()).length, 5);
+  const delay = (...batch) => {
+    w.clearPendingRelations();
+    for (const file of batch) w.deferRelations(file.toString());
+    return w.diagnostics.index.deferredUpdate.at - clock.now;
+  };
+  assert.equal(delay(broad), 60_000);
+  assert.equal(delay(uri('unknown.h')), 60_000);
+  assert.equal(delay(files[0], files[1]), 5_000);
+  assert.equal(delay(narrow, files[1]), 60_000);
+  options.delaySeconds = 12;
+  assert.equal(delay(narrow), 12_000);
+  options.delaySeconds = 0;
+  assert.equal(delay(files[0]), 180);
+  assert.equal(delay(narrow), 180);
+  w.clearPendingRelations();
+});
+
 test('changing the idle preference moves the current batch without a new analysis pass', async t=>{
   const clock=idleClock(), file=uri('delay.c'), sources=new Map([[file.toString(),latest]]);
   const options={sources,clock,delaySeconds:3600};

@@ -28,6 +28,7 @@ import { BuildEpoch, BuildProfile, BuildSourceScope, canUseCompileOptions, canon
 import { BuildStatus, CopilotWaitReason, Diagnostics, IndexDiagnostics, RebuildReason, RebuildRecord, SourceEvent, WorkerDiagnostics } from './diagnostics';
 
 const sourcePattern = '**/*.{c,h,C,H}';
+const indexedEditDelayMs = 180;
 const editDelayMs = 5_000;
 const broadEditDelayMs = 60_000;
 const typingDelay = 650;
@@ -340,6 +341,12 @@ export class WorkspaceIndex implements vscode.Disposable {
   private get relationDelayMs() {
     const seconds = vscode.workspace.getConfiguration('dynsight').get<number>('relationUpdateDelaySeconds', 0);
     if (Number.isInteger(seconds) && seconds > 0 && seconds <= 3600) return seconds * 1000;
+    // The previous build is a scheduling hint only. Never narrow the worker's dependency checks.
+    if (this.pendingRelations.size === 1 && this.buildProjection?.observed && this.buildIndex) {
+      const [uri] = this.pendingRelations;
+      const contexts = this.buildIndex.contextsAt(uri).length;
+      if (contexts > 0 && contexts <= 4) return indexedEditDelayMs;
+    }
     return this.pendingHeader || this.pendingRelations.size > 4 ? broadEditDelayMs : editDelayMs;
   }
   private relationTimer?: ReturnType<typeof setTimeout>;

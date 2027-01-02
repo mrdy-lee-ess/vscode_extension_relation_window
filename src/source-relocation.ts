@@ -72,9 +72,14 @@ export function sourceRelocation(previous: FileAnalysis[], current: FileAnalysis
     for (const ref of old.references) if (ref.flowKey?.includes(':variant:'))
       expandedCalls.add(ref.flowKey.replace(/:variant:\d+:/, ':'));
   }
+  // Collect the same keys used for relocation, including nested evidence and diagnostic paths.
+  function lookup(key: string, keys?: Set<string>) {
+    keys?.add(key);
+    return maps.get(key);
+  }
   // Expanded flow uses parser-relative offsets under :variant:. Persistent
   // locals, source references and the owning function still use source offsets.
-  function identity(id: string, local?: Alignment) {
+  function identity(id: string, local?: Alignment, keys?: Set<string>) {
     const argument = id.indexOf(':argument:');
     if (local && !id.includes(':variant:') && !(argument >= 0 && expandedCalls.has(id.slice(0, argument)))) {
       id = id.replace(/:call:(\d+):(\d+)/, (_, a, b) => ':call:' + local.offset(+a) + ':' + local.end(+b))
@@ -82,34 +87,34 @@ export function sourceRelocation(previous: FileAnalysis[], current: FileAnalysis
     }
     if (local) id = id.replace(/:static:(\d+):/, (_, a) => ':static:' + local.offset(+a) + ':');
     return id.replace(/([a-f0-9]{64}|[a-z][a-z0-9+-]*:\/\/.*?)([#@])(\d+)/g, (all, key, marker, n) => {
-      const map = maps.get(key);
+      const map = lookup(key, keys);
       return map ? key + marker + map.offset(+n) : all;
     });
   }
-  function move<T>(value: T, local?: Alignment, field = ''): T {
+  function move<T>(value: T, local?: Alignment, field = '', keys?: Set<string>): T {
     if (typeof value === 'string') {
-      if (identityFields.has(field)) return identity(value, local) as T;
+      if (identityFields.has(field)) return identity(value, local, keys) as T;
       if (local && value.startsWith('Line '))
         return value.replace(/^Line (\d+): /, (_, line) => 'Line ' + (local.lines.get(+line) ?? line) + ': ') as T;
       // The preprocessor copies include notices into the whole translation
       // unit and, for a single notice, into individual call reasons.
       if (value.startsWith('Build preprocessing: Header not resolved at '))
         return value.replace(/^(Build preprocessing: Header not resolved at )(.+?):(\d+): /,
-          (_, prefix, uri, line) => prefix + uri + ':' + (maps.get(uri)?.lines.get(+line) ?? line) + ': ') as T;
+          (_, prefix, uri, line) => prefix + uri + ':' + (lookup(uri, keys)?.lines.get(+line) ?? line) + ': ') as T;
       return value;
     }
     if (!value || typeof value !== 'object') return value;
     if (Array.isArray(value)) {
       let copy;
       for (let i = 0; i < value.length; i++) {
-        const moved = move(value[i], local, field);
+        const moved = move(value[i], local, field, keys);
         if (moved !== value[i]) (copy ??= value.slice())[i] = moved;
       }
       return (copy ?? value) as T;
     }
     const entry = value as Record<string, unknown>;
     if (typeof entry.start === 'number' && typeof entry.uri === 'string' && typeof entry.end === 'number') {
-      const loc = value as unknown as Location, map = maps.get(locationKey(loc));
+      const loc = value as unknown as Location, map = lookup(locationKey(loc), keys);
       if (!map) return value;
       const start = map.offset(loc.start), end = loc.end === loc.start ? start : map.end(loc.end);
       return { ...value, ...map.locate(start, end) };
@@ -117,11 +122,18 @@ export function sourceRelocation(previous: FileAnalysis[], current: FileAnalysis
     let copy: Record<string, unknown> | undefined;
     for (const [name, child] of Object.entries(entry)) {
       const moved = local && (name === 'start' || name === 'end') && typeof child === 'number'
-        ? (name === 'end' ? local.end(child) : local.offset(child)) : move(child, local, name);
+        ? (name === 'end' ? local.end(child) : local.offset(child)) : move(child, local, name, keys);
       if (moved !== child) (copy ??= { ...entry })[name] = moved;
     }
     return (copy ?? value) as T;
   }
   return { moved: !!maps.size, onlyPositions: maps.size > 0 && !renamed,
-    forFile: (file: FileAnalysis) => <T>(value: T) => maps.size ? move(value, maps.get(fileKey(file))) : value };
+    touches: (keys: ReadonlySet<string>) => {
+      for (const key of keys) if (maps.has(key)) return true;
+      return false;
+    },
+    forFile: (file: FileAnalysis, keys?: Set<string>) => {
+      const local = lookup(fileKey(file), keys);
+      return <T>(value: T) => maps.size ? move(value, local, '', keys) : value;
+    } };
 }

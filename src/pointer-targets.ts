@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { callbackGraph, callbackCandidate, callbackTargetLimit } from './callback-graph';
 import { CallbackCoverage, callbackSampleLimit } from './callback-diagnostics';
 import { localNames, persistentLocals, mayHaveCalls, reviseAnalysis, releaseFlowPages } from './worker-references';
-import { CallbackAnalysisOptions, orderedCallbackLimit, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey, omittedCallbackSamples, omittedProjectCallbackSample } from './model';
+import { CallbackAnalysisOptions, callbackPropagationLimit, orderedCallbackLimit, CallbackProgress, CallbackDiagnostic, FileAnalysis, FlowExpression as Expr, FlowLocal, FlowProgram, FlowStatement, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey, omittedCallbackSamples, omittedProjectCallbackSample } from './model';
 import { RelationIndex } from './relations';
 import { FunctionArguments } from './function-arguments';
 
@@ -239,7 +239,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   const storageLimit = options.storageLimit ?? 256;
   const now = options.now ?? (() => performance.now());
   // An explicit work limit must apply even when a previous pass finished.
-  const cacheable = !options.workBudget || options.workBudget.selective;
+  const cacheable = !options.preservePropagationLimit && (!options.workBudget || options.workBudget.selective);
   const cached = cacheable ? projectCache.get(owner) : undefined;
   if (cached && (cached.analyzeCallbacks !== analyzeCallbacks || cached.storageLimit !== storageLimit)) clearPointerCache(owner);
   if (cached && !['work','limited','cancelled'].includes(cached.progress?.outcome ?? '') && cached.analyzeCallbacks === analyzeCallbacks && cached.storageLimit === storageLimit && !options.shouldCancel?.() && cached.inputs.length === files.length && files.every((file, n) => file === cached.inputs[n]) &&
@@ -2409,7 +2409,7 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
   }
   activeSymbol = undefined; currentLocation = undefined;
   if (timedOut) retainEarlier(lastObservations, lastArguments);
-  if (!converged && !timedOut) notice('Callback propagation limit: 12 project passes; targets may be incomplete');
+  if (!converged && !timedOut) notice(callbackPropagationLimit);
   }
   // Suppliers may have settled after a consumer exhausted its allowance.
   // Read only the observed parameter and field. Never match on a field name
@@ -2492,6 +2492,11 @@ export function inferPointerCalls(files: FileAnalysis[], memoryPressure?: () => 
         if (!timedOut) fallback = { calls, args };
       }
     }
+  }
+  // An isolated dispatch cannot establish convergence of the original project.
+  if (options.preservePropagationLimit) {
+    projectIncomplete = true;
+    projectNotices.add(callbackPropagationLimit);
   }
   // Attach once, after all measured runs (including a stopped run) have finished.
   // These are cumulative propagation costs, not the location of the first limit.

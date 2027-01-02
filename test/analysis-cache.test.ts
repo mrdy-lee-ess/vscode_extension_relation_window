@@ -515,15 +515,19 @@ test('a cancellation immediately before publication preserves both previous mani
   assert.deepEqual(await readdir(directory), published);
 }));
 
-test('reused records recover from truncation or removal and survive loss of the primary manifest', async () => temporary(async directory => {
+test('reused records recover from corruption, truncation or removal and survive loss of the primary manifest', async () => temporary(async directory => {
   const cache = await AnalysisCache.open(directory, 'settings'), record = entry();
   const manifest = path.join(directory, 'manifest.json');
   await cache.save([record]);
-  for (const damage of ['truncate', 'remove']) {
+  for (const damage of ['truncate', 'corrupt', 'remove']) {
     const before = JSON.parse(await readFile(manifest, 'utf8'));
     const filename = path.join(directory, before.generation, before.entries[0].name);
     if (damage === 'truncate') await writeFile(filename, 'truncated');
-    else await rm(filename);
+    else if (damage === 'corrupt') {
+      const data = await readFile(filename);
+      data[0] ^= 1;
+      await writeFile(filename, data);
+    } else await rm(filename);
     assert.equal((await cache.save([record], new Set([record.raw.uri]))).saved, true);
     const next = await AnalysisCache.open(directory, 'settings');
     assert.ok(await next.restore(record.raw.uri, record.raw.text, true, false));

@@ -2,8 +2,11 @@ import { registrationField } from './registration-storage';
 import { sourceRelocation } from './source-relocation';
 import { builtinTypeKeyword } from './c-tokens';
 import { onlyScalarEffects } from './private-function-edit';
-import { FileAnalysis, FlowProgram, ReferenceRecord, fileKey } from './model';
+import { FileAnalysis, FlowProgram, ReferenceRecord, callbackPropagationLimit, fileKey } from './model';
 import { reviseAnalysis } from './worker-references';
+
+// Index immutable results on the first relocation. A new snapshot must establish its own keys.
+const relocationKeys = new WeakMap<FileAnalysis, ReadonlySet<string>>();
 
 // Worker pages omit optional properties whose value is undefined.
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
@@ -62,7 +65,7 @@ function changedOwners(before: FileAnalysis, after: FileAnalysis, move: <T>(valu
 // Reuse the complete project facts outside proven local owners. Isolated
 // analysis alone cannot reproduce arguments or targets supplied by other TUs.
 export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[], results: FileAnalysis[],
-  files: FileAnalysis[], derive: (subset: FileAnalysis[]) => FileAnalysis[]): FileAnalysis[] | undefined {
+  files: FileAnalysis[], derive: (subset: FileAnalysis[], preservePropagationLimit?: boolean) => FileAnalysis[]): FileAnalysis[] | undefined {
   if (previous.length !== expanded.length) return;
   const relocation = sourceRelocation(previous, expanded);
   if (!relocation) return;
@@ -94,7 +97,10 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
   // The new parse supplies current declarations and context. The old project
   // evidence is complete, including targets only discoverable in other units.
   const reuse = relocation.onlyPositions && [...updates.values()].every(owners => !owners.size);
-  const fresh = reuse ? undefined : derive([...updates.keys()].map(i => files[i]));
+  // The warning is attached to one file, but applies to inferred calls in every unit.
+  const preservePropagationLimit = !reuse && results.some(file =>
+    file.issues.some(issue => issue.startsWith(callbackPropagationLimit)));
+  const fresh = reuse ? undefined : derive([...updates.keys()].map(i => files[i]), preservePropagationLimit);
   let n = 0;
   for (const [i, owners] of updates) {
     const old = results[i], next = fresh ? fresh[n++] : expanded[i];
@@ -104,8 +110,10 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
     // Project-wide diagnostics stay with the original snapshot. Never accept
     // incomplete new work or obscure a warning attached to an edited owner.
     for (const file of [old, next]) {
-      if (file.callbackDiagnostics?.some(d => !d.symbol || affected.has(d.symbol) ||
-          ['memory', 'cancelled', 'time'].includes(d.kind))) return;
+      if (file.callbackDiagnostics?.some(d => {
+        if (file === old && d.kind === 'propagation' && d.message === callbackPropagationLimit) return false;
+        return !d.symbol || affected.has(d.symbol) || ['memory', 'cancelled', 'time'].includes(d.kind);
+      })) return;
       if (file.issues.some(issue => /memory budget|cancelled|shared storage/i.test(issue))) return;
     }
     if (reuse) {
@@ -134,6 +142,7 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
     };
     const patch: Partial<FileAnalysis> = { references: merge(old.references, next.references), issues: move(old.issues) };
     if (old.callbackDiagnostics || next.callbackDiagnostics) patch.callbackDiagnostics = move(old.callbackDiagnostics);
+    if (old.callbackFallback || next.callbackFallback) patch.callbackFallback = old.callbackFallback;
     for (const key of ['callbackRegistrations', 'functionArguments'] as const) {
       if (old[key] || next[key]) patch[key] = merge(old[key] ?? [], next[key] ?? []);
     }
@@ -141,7 +150,10 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
   }
   if (relocation.moved) for (const [i, file] of output.entries()) {
     if (updates.has(i)) continue;
-    const move = relocation.forFile(file), patch: Partial<FileAnalysis> = {};
+    const known = relocationKeys.get(file);
+    if (known && !relocation.touches(known)) continue;
+    const keys = known ? undefined : new Set<string>();
+    const move = relocation.forFile(file, keys), patch: Partial<FileAnalysis> = {};
     for (const key of ['references', 'callbackRegistrations', 'functionArguments'] as const) {
       const rows = file[key];
       if (!rows) continue;
@@ -162,6 +174,7 @@ export function localDispatch(previous: FileAnalysis[], expanded: FileAnalysis[]
       if (updated !== diagnostics) patch.callbackDiagnostics = updated;
     }
     if (Object.keys(patch).length) output[i] = reviseAnalysis(file, patch);
+    else if (keys && keys.size <= 64) relocationKeys.set(file, keys);
   }
   return output;
 }

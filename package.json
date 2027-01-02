@@ -362,7 +362,7 @@
           "minimum": 0,
           "maximum": 3600,
           "scope": "window",
-          "description": "Idle seconds before updating detailed relations after a change. Automatic (0) waits 5 seconds for small C edits and 60 seconds for headers or larger batches. Set 3600 for one hour. Unsaved changes always wait for save or discard."
+          "description": "Idle seconds before updating detailed relations after a change. Automatic (0) waits 180 ms for one file with 1–4 indexed contexts in an observed build. Other changes wait 5 seconds for up to four C files or 60 seconds for headers and larger batches. Set 3600 for one hour. Unsaved changes always wait for save or discard."
         },
         "dynsight.include": {
           "order": 20,

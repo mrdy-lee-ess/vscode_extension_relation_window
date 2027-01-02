@@ -1,10 +1,10 @@
 import { localDispatch } from './local-dispatch';
 import { registrationField } from './registration-storage';
 import { includeSuffix } from './include-path';
-import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey } from './model';
+import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey, orderedCallbackLimit } from './model';
 import { RelationIndex } from './relations';
 import { cIdentifierNames, identifier, tokenizeC } from './c-tokens';
-import { hasSharedCallbackLimit } from './callback-graph';
+import { callbackQueueLimit, hasSharedCallbackLimit } from './callback-graph';
 import { callbackSampleLimit, trimCallbackDiagnostics } from './callback-diagnostics';
 
 interface MacroUse { name: string; uses: string[]; paste: boolean }
@@ -20,7 +20,7 @@ export class IncrementalAnalysis {
   private cold?: { files: FileAnalysis[]; dependencies?: FileAnalysis[]; results: FileAnalysis[]; callbacks: boolean };
   constructor(private checkpoint?: () => void) {}
 
-  derive(files: FileAnalysis[], derive: (files: FileAnalysis[]) => FileAnalysis[], mode: boolean | 'basic' = true, dependencyFiles = files): FileAnalysis[] {
+  derive(files: FileAnalysis[], derive: (files: FileAnalysis[], preservePropagationLimit?: boolean) => FileAnalysis[], mode: boolean | 'basic' = true, dependencyFiles = files): FileAnalysis[] {
     const cold = this.cold;
     const analyzeCallbacks = mode === true, boundBasic = mode === 'basic';
     if (cold && cold.callbacks === analyzeCallbacks) {
@@ -132,11 +132,12 @@ export class IncrementalAnalysis {
   clear(): void { this.cold = undefined; this.cached.clear(); this.facts = new WeakMap(); }
 
   private limited(files: FileAnalysis[], projectOnly = false): boolean {
-    // Reaching a function limit does not imply the project budget ran out.
-    // Local dispatch checks the edited owners and keeps all other warnings.
-    const relevant = (message: string) => !projectOnly || !message.startsWith('Callback function work limit reached');
+    // Only the proven local dispatch path can retain unrelated function and queue warnings.
+    // An exhausted project allowance can change results even outside the edited component.
+    const relevant = (message: string) => !projectOnly || !(orderedCallbackLimit(message) ||
+      message.startsWith(callbackQueueLimit) && /^ \((path|evidence|depth), project=0,/.test(message.slice(callbackQueueLimit.length)));
     return files.some(file => file.callbackDiagnostics?.some(diagnostic =>
-      ['memory', 'time', 'work', 'cancelled'].includes(diagnostic.kind) && relevant(diagnostic.message)) ||
+      ['memory', 'time', 'cancelled'].includes(diagnostic.kind) || diagnostic.kind === 'work' && relevant(diagnostic.message)) ||
       file.issues.some(issue => /memory budget|analysis (?:time )?budget|work limit|analysis cancelled/i.test(issue) && relevant(issue)));
   }
 

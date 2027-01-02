@@ -589,7 +589,21 @@ function verifyCompressed(filename: string, entry: Entry, checkpoint?: () => voi
 
 async function copyVerified(source: string, destination: string, entry: Entry, checkpoint?: () => void) {
   try {
-    if ((await stat(source)).size > maxRecordBytes) return;
+    const length = statSync(source).size;
+    if (length > maxRecordBytes) return;
+    // In the analysis worker, verify and publish small unchanged pages from the same bytes.
+    // Never link generations together. Larger records keep the streaming/clone path.
+    if (entry.compressedDigest && length < verificationChunk.length) {
+      const fd = openSync(source, 'r');
+      let bytes: number;
+      try { bytes = readSync(fd, verificationChunk); } finally { closeSync(fd); }
+      const chunk = verificationChunk.subarray(0, bytes);
+      if (bytes === length && createHash('sha256').update(chunk).update(entry.digest).digest('hex') === entry.compressedDigest) {
+        writeFileSync(destination, chunk, { flag: 'wx', mode: 0o600 });
+        checkpoint?.();
+        return { size: bytes, compressedDigest: entry.compressedDigest };
+      }
+    }
     // A clone can share disk blocks while isolating future writes to either generation.
     await copyFile(source, destination, constants.COPYFILE_FICLONE);
     if (entry.compressedDigest) {
@@ -821,7 +835,10 @@ export class AnalysisCache {
       // Reserve space for a previous generation ID and the longer boolean spelling.
       let manifestBytes = Buffer.byteLength(JSON.stringify({ ...base, previous: generation, retryable: false }));
       let bytes = 0, retryable = false, skipped = 0;
+      let batch = 0;
       for (const record of records) {
+        // Yield to incoming worker messages even when every reuse hits the small-page path.
+        if (++batch % 32 === 0) await new Promise<void>(resolve => setImmediate(resolve));
         checkpoint?.();
         if ('reuse' in record) {
           if (record.reuse.workLimited) base.callbackPolicy = 'work-limit';
