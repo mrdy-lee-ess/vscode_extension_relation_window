@@ -103,6 +103,7 @@ export function integerCondition(expression: string, env: ConditionMacros, close
 export async function preparePreprocessorContext(unit: CompileUnitContext, fs: BuildFileSystem, text: string,
   control: { shouldCancel?: () => boolean; workBudget: AnalysisWorkBudget; eligibleHeader: (uri: string) => boolean;
     headerCharacters?: number;
+    recordedHeaderLength?: (uri: string) => number | undefined;
     matchesRecordedInput?: (uri: string) => boolean;
     emitted?: number[];
     macroConditions?: [number,boolean][];
@@ -113,6 +114,10 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
   const result: PreparedContext = { occurrences: [], dependencies: [], missingCandidates: [], issues: [], fingerprint: '' };
   const environment: Environment = new Map(), texts = new Map<string, string | undefined>([[unit.sourceUri, text]]), stack = new Set<string>();
   let headerCharacters = 0;
+  // Only a known build snapshot can anchor the cost of small edits. Bound
+  // their total size difference per unit, preserving the 64 KiB ceiling.
+  const limit = control.headerCharacters ?? 0;
+  let tolerance = Math.min(Math.floor(limit / 100), 65536 - limit);
   let serial = 0, stopped = false, definitionVersion = 0, opaqueVersion = 0;
   const versions = new Map<string, number>(), identities = new Map<string, string>();
   const once = new Map<string, MacroBranch[][]>();
@@ -172,7 +177,10 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     const covered = (path: MacroBranch[]) => path.every(b => pathConditions.some(other => b.key === other.key && b.value === other.value));
     const visits = knownGuard ? guarded.get(knownGuard)?.filter(v => v.uri === uri) : undefined;
     const skipped = once.get(uri)?.some(covered) || visits?.some(v => covered(v.path));
-    const headerCost = !skipped && uri !== unit.sourceUri ? source.length : 0;
+    let headerCost = !skipped && uri !== unit.sourceUri ? source.length : 0;
+    const priorSize = headerCost && tolerance > 0 ? control.recordedHeaderLength?.(uri) : undefined;
+    const difference = priorSize === undefined ? 0 : Math.abs(priorSize - headerCost);
+    if (priorSize !== undefined && difference <= tolerance) headerCost = priorSize;
     if (control.headerCharacters !== undefined && headerCost > control.headerCharacters - headerCharacters) {
       addIssue('automatic-header-limit','Automatic header traversal limit. Later conditions may be unresolved.');
       opaque(env);
@@ -235,6 +243,7 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     // Only admitted expansions spend the allowance. A large SDK header or a
     // rejected conditional replay must leave room for later includes.
     headerCharacters += headerCost;
+    if (headerCost === priorSize) tolerance -= difference;
     expandedUris.add(uri);
     let guardBranch: MacroBranch | undefined;
     const guardOpaqueVersion = opaqueVersion;

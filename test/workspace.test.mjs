@@ -4322,3 +4322,84 @@ for (const edit of ['module.c', 'route.h']) test('saving ' + edit + ' refreshes 
   assert.deepEqual(calls('dispatch'), ['second']);
   assert.equal(workspace.stable, true);
 });
+
+for (const phase of ['idle', 'replace', 'save', 'parse', 'derive']) test(`a generated header can change on disk before its clean editor reloads during ${phase}`, async t => {
+  const file = uri('sender.c'), header = uri('route.h'), clock = idleClock();
+  const route = name => '#define SEND() ' + name + '()\n#define HOOK ' + name + '\n';
+  const source = '#include "route.h"\nvoid one(void){} void two(void){} void three(void){}\n' +
+    'void send(void){SEND();} void run(void){void (*cb)(void)=HOOK;cb();}';
+  const sources = new Map([[file.toString(),source], [header.toString(),route('one')]]);
+  const { workspace, adapter, edited, saved, changed, deleted, created } = fixture(t, [file,header], { sources, clock });
+  await workspace.ready; await bounded(workspace.whenIdle());
+  const doc = {uri: header, isClosed: false, isDirty: false, getText: () => route(phase === 'idle' || phase === 'replace' ? 'one' : 'two')};
+  adapter.textDocuments.push(doc);
+  const check = target => {
+    for (const fn of ['send','run']) {
+      const owner = workspace.index.symbolsNamed(fn).find(s => s.definition);
+      const names = Array.from(workspace.index.relations(owner.id, 'callees'), r => r.name);
+      assert.deepEqual(names.filter(name => ['one','two','three'].includes(name)), [target]);
+    }
+  };
+  check('one');
+  function generate() {
+    sources.set(header.toString(), route('three'));
+    changed.fire(header);
+  }
+  if (phase === 'replace') {
+    deleted.fire(header);
+    sources.set(header.toString(), route('three'));
+    created.fire(header);
+  } else if (phase === 'save') {
+    edited.fire({document: doc, contentChanges: [{}]});
+    saved.fire(doc);
+    generate();
+  } else if (phase === 'idle') generate();
+  else {
+    const request = workspace.request;
+    let injected = false;
+    workspace.request = function(message) {
+      const result = request.call(this, message);
+      if (!injected && (phase === 'parse' ? message.uri === header.toString() : message.type === 'derive')) {
+        injected = true;
+        queueMicrotask(generate);
+      }
+      return result;
+    };
+    sources.set(header.toString(), doc.getText());
+    saved.fire(doc);
+  }
+  await bounded(workspace.whenIdle());
+  // A header waits for the broad edit delay. During derive the generator
+  // can replace the first edit, creating a second independent batch.
+  for (let n=0; n<2; n++) { clock.advance(60_000); await bounded(workspace.whenIdle()); }
+  check('three');
+  assert.equal(workspace.stable,true);
+});
+
+test('a late watcher read cannot replace a newer unsaved callback edit', async t => {
+  const file = uri('dispatch.c'), clock = idleClock(), sources = new Map([[file.toString(), latest]]);
+  const { workspace, adapter, saved, edited, changed } = fixture(t, [file], {sources, clock});
+  await workspace.ready; await bounded(workspace.whenIdle());
+  let text = latest.replaceAll('new_target', 'saved_target');
+  const doc = {uri:file, isDirty:false, isClosed:false, getText: () => text};
+  adapter.textDocuments.push(doc);
+  sources.set(file.toString(),text);
+  const reading = deferred(), release = deferred();
+  const original = workspace.request;
+  workspace.request = function(message) {
+    const job = original.call(this, message);
+    if (message.uri === file.toString() && !doc.isDirty) queueMicrotask(() => changed.fire(file));
+    return job;
+  };
+  adapter.fs.readFile = async () => { reading.resolve(); await release.promise; return Buffer.from(latest); };
+  saved.fire(doc);
+  await bounded(reading.promise);
+  text = latest.replaceAll('new_target', 'unsaved_target');
+  doc.isDirty = true;
+  edited.fire({document:doc, contentChanges:[{}]});
+  release.resolve();
+  changed.fire(file);
+  await bounded(workspace.whenIdle());
+  assert.equal(workspace.sourceIndex.files.get(file.toString()).text, text);
+  assert.equal(workspace.diskChecks.size, 0);
+});

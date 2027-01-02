@@ -78,6 +78,8 @@ export class BuildAnalysis {
   constructor(private store?: WorkerReferences) {}
   private cache = new Map<string, PreparedUnit>();
   private preparationScope?: string;
+  private lengthProfile?: string;
+  private recordedLengths = new Map<string, number>();
   reusedUnits = 0;
   private hashes = new WeakMap<FileAnalysis, string>();
   private disk?: AnalysisCache;
@@ -131,19 +133,6 @@ export class BuildAnalysis {
     // Compiler line evidence belongs to a translation unit. Without the
     // exact dependency snapshot, conservatively invalidate all of it.
     const recorded = profile.observed && profile.conditionInputs?.length ? profile.conditionInputs : undefined;
-    const changed = new Set<string>(), matching = new Set<string>();
-    for (const [uri, hash] of recorded ?? []) {
-      const key = canonicalBuildUri(uri), file = sources.get(key);
-      if (!file) { changed.add(key); continue; }
-      let digest = this.hashes.get(file);
-      if (!digest) {
-        digest = createHash('sha256').update(file.text).digest('hex');
-        this.hashes.set(file, digest);
-      }
-      if (digest !== hash) changed.add(key);
-      else matching.add(key);
-    }
-    const unaffected = changed.size ? independentUnits?.(changed) : undefined;
     // Preserve the worker's published identity for its normal progressive budget.
     // Other budgets must not restore its derived records, even with identical syntax.
     const limits = budget.maximum;
@@ -162,6 +151,28 @@ export class BuildAnalysis {
       this.clear();
       this.preparationScope = preparationScope;
     }
+    // Header lengths belong to one recorded build. A new recording may
+    // still share units whose own commands and dependencies have not changed.
+    if (this.lengthProfile !== configurationFingerprint) {
+      this.recordedLengths.clear();
+      this.lengthProfile = configurationFingerprint;
+    }
+    const changed = new Set<string>(), matching = new Set<string>();
+    for (const [uri, hash] of recorded ?? []) {
+      const key = canonicalBuildUri(uri), file = sources.get(key);
+      if (!file) { changed.add(key); continue; }
+      let digest = this.hashes.get(file);
+      if (!digest) {
+        digest = createHash('sha256').update(file.text).digest('hex');
+        this.hashes.set(file, digest);
+      }
+      if (digest !== hash) changed.add(key);
+      else {
+        matching.add(key);
+        if (!this.recordedLengths.has(key)) this.recordedLengths.set(key, file.text.length);
+      }
+    }
+    const unaffected = changed.size ? independentUnits?.(changed) : undefined;
     const getSource = (uri: string) => sources.get(canonicalBuildUri(uri));
     const unavailable = new Set(profile.unresolvedArtifacts?.map(uri => canonicalBuildUri(uri)));
     const availableHeader = (uri: string) => {
@@ -200,6 +211,7 @@ export class BuildAnalysis {
       const effective = useOptions ? unit : { ...unit, macroActions: [], includeSearch: [], forcedInputs: [] };
       const prepared = await preparePreprocessorContext(effective, fs, source.text, {
         headerCharacters, macroConditions, emitted,
+        recordedHeaderLength: recorded && changed.size ? uri => this.recordedLengths.get(canonicalBuildUri(uri)) : undefined,
         matchesRecordedInput: verified ? uri => matching.has(canonicalBuildUri(uri)) : undefined,
         workBudget: budget, shouldCancel, eligibleHeader, checkMemory, onOccurrence: retainOccurrence
       });
@@ -266,5 +278,5 @@ export class BuildAnalysis {
     const active=new Set(result.map(fileKey));for(const key of this.restored.keys())if(!active.has(key))this.restored.delete(key);
     return [...new Map(result.map(file => [fileKey(file), file])).values()];
   }
-  clear() { this.cache.clear(); this.restored.clear(); }
+  clear() { this.cache.clear(); this.restored.clear(); this.recordedLengths.clear(); }
 }
