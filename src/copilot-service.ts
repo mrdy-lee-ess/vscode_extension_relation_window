@@ -372,9 +372,9 @@ export function registerCopilotCallbacks(context: vscode.ExtensionContext, works
       const existing = action.overrideKey ? overrides.records().find(value => value.key === action.overrideKey) : undefined;
       const original = existing ? resolvedOverrides().find(value => value.record.key === existing.key)?.original?.id : action.targetId;
       if (!original) throw new Error('Choose an AI candidate to replace.');
-      const dependencies = [...(existing?.dependencies.map(value=>value.uri)??[]),
-        ...(hints.get(action.siteKey)?.candidates.flatMap(value => value.evidence.map(at => at.uri)) ?? []),
-        ...(suggestions.get(action.siteKey)?.result.candidates.filter(value=>value.targetId===targetId).flatMap(value=>value.evidence.map(at=>at.uri))??[])];
+      const dependencies = [...(existing?.dependencies.map(value=>value.context??value.uri)??[]),
+        ...(hints.get(action.siteKey)?.candidates.flatMap(value => value.evidence.map(locationKey)) ?? []),
+        ...(suggestions.get(action.siteKey)?.result.candidates.filter(value=>value.targetId===targetId).flatMap(value=>value.evidence.map(locationKey))??[])];
       const record = makeCallbackOverride(index, site.call.location, original, targetId, dependencies), generation = workspace.generation;
       await persist(next => { if (generation !== workspace.generation || !canAnalyze()) throw new Error('The source changed. Choose the target again.'); if (existing) next.remove(existing.key); next.set(record); });
     },

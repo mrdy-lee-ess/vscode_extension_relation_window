@@ -103,8 +103,11 @@ export function integerCondition(expression: string, env: ConditionMacros, close
 export async function preparePreprocessorContext(unit: CompileUnitContext, fs: BuildFileSystem, text: string,
   control: { shouldCancel?: () => boolean; workBudget: AnalysisWorkBudget; eligibleHeader: (uri: string) => boolean;
     headerCharacters?: number;
+    matchesRecordedInput?: (uri: string) => boolean;
     emitted?: number[];
     macroConditions?: [number,boolean][];
+    headerDefinitions?: ReadonlySet<number>;
+    headerBranches?: ReadonlyMap<number,boolean|undefined>;
     onOccurrence?: (occurrence: PreparedOccurrence) => void;
     checkMemory?: (chars: number) => void }): Promise<PreparedContext> {
   const result: PreparedContext = { occurrences: [], dependencies: [], missingCandidates: [], issues: [], fingerprint: '' };
@@ -148,11 +151,15 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     const previous = identities.get(signature); if (previous) return previous;
     identities.set(signature, fallback); return fallback;
   }
+  let compilerEvidenceValid = true;
   async function read(uri: string) {
     if (texts.has(uri)) return texts.get(uri);
     const value = await fs.readText(uri); texts.set(uri, value);
     result.dependencies.push({ uri, digest: fingerprintBuildInput(value ?? null) });
     if (value === undefined) result.missingCandidates.push(uri);
+    // A newly added file can shadow a recorded header earlier in the
+    // include search even when every original input still matches.
+    else if (control.matchesRecordedInput && !control.matchesRecordedInput(uri)) compilerEvidenceValid = false;
     return value;
   }
   const origin = { ...locationIn(text, unit.sourceUri)(0, 0), context: 'command:' + unit.id };
@@ -165,15 +172,17 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     const covered = (path: MacroBranch[]) => path.every(b => pathConditions.some(other => b.key === other.key && b.value === other.value));
     const visits = knownGuard ? guarded.get(knownGuard)?.filter(v => v.uri === uri) : undefined;
     const skipped = once.get(uri)?.some(covered) || visits?.some(v => covered(v.path));
-    if (!skipped && uri!==unit.sourceUri && control.headerCharacters!==undefined &&
-        (headerCharacters+=source.length)>control.headerCharacters) {
+    const headerCost = !skipped && uri !== unit.sourceUri ? source.length : 0;
+    if (control.headerCharacters !== undefined && headerCost > control.headerCharacters - headerCharacters) {
       addIssue('automatic-header-limit','Automatic header traversal limit. Later conditions may be unresolved.');
       opaque(env);
       return null;
     }
     control.checkMemory?.(source.length);
     const entryEnvironmentFingerprint = envFingerprint(env);
-    const key = fingerprintBuildInput([unit.id, uri, entryEnvironmentFingerprint, ++serial]);
+    // Keep include-site identities stable across edits. The environment is
+    // a revision input (including the disk context digest), not a site ID.
+    const key = fingerprintBuildInput([unit.id, unit.fingerprint, uri, ++serial]);
     if (control.shouldCancel?.() || depth > 32 || serial > 40_000) {
       addIssue(control.shouldCancel?.() ? 'cancelled' : 'preprocessor-limit', `Preprocessor traversal stopped at ${uri}`); opaque(env); return;
     }
@@ -223,6 +232,9 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     if (stack.has(uri + ':' + entryEnvironmentFingerprint)) {
       addIssue('preprocessor-limit', `Preprocessor traversal stopped at ${uri}`); opaque(env); return;
     }
+    // Only admitted expansions spend the allowance. A large SDK header or a
+    // rejected conditional replay must leave room for later includes.
+    headerCharacters += headerCost;
     expandedUris.add(uri);
     let guardBranch: MacroBranch | undefined;
     const guardOpaqueVersion = opaqueVersion;
@@ -322,7 +334,8 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       }
       n = last - 1;
       const test = (kind: string): Truth => {
-        const observed = choices?.get(location.start) ?? recorded?.get(location.line+1);
+        if(control.headerBranches?.has(location.line+1))return control.headerBranches.get(location.line+1);
+        const observed = compilerEvidenceValid ? choices?.get(location.start) ?? recorded?.get(location.line+1) : undefined;
         if (observed !== undefined) return observed;
         if (kind === 'ifdef' || kind === 'ifndef' || kind === 'elifdef' || kind === 'elifndef') {
           const name = tail[0]?.text, known = env.has(name) ? env.get(name) === undefined ? undefined : env.get(name) !== null : unit.builtins === 'known' ? false : undefined;
@@ -372,7 +385,7 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
           state.outcomes.push(skipped);
         }
         merge(state.outcomes); active = state.parent;
-      } else if (active === false) occurrence.inactive.push({ start: location.start, end });
+      } else if (active === false || directive==='define' && control.headerDefinitions && !control.headerDefinitions.has(location.line+1)) occurrence.inactive.push({ start: location.start, end });
       else if (directive === 'define') {
         const definition = /^#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?\s*([\s\S]*)$/.exec(raw);
         if (!definition) { addIssue('invalid-define', `Unresolved macro definition in ${uri}`); opaque(env); continue; }

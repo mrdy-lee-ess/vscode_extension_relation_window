@@ -9,6 +9,7 @@ import path from 'node:path';
 import { RelationIndex } from '../src/relations';
 import { runNavigation, type NavigationQuery } from '../src/navigation-query';
 import { createAnalyzer } from '../src/analyzer';
+import type { CallbackOverride } from '../src/callback-overrides';
 import { callbackContexts } from '../src/copilot-context';
 import { analysisScope } from '../src/analysis-policy';
 const require = createRequire(path.resolve('package.json'));
@@ -814,4 +815,22 @@ test('Codex question transport is lazy, shared after consent and discarded on sc
   await (await api.questionProvider()).complete('three',signal,0);
   assert.equal(h.sessions.length,2);
   assert.deepEqual(h.prompts,['one','two','three']);
+});
+
+test('replacing a manual target keeps the exact header instance as evidence',async t=>{
+  const {contextualizeFacts}=await import('../src/build-analysis');
+  const h=await harness();t.after(h.dispose);
+  const uri='file:///shared.h',text='static void one(void){}static void two(void){}static void run(void (*cb)(void)){cb();}';
+  h.addFile(uri,text);
+  const raw=h.workspace.index.files.get(uri)!;
+  const index=h.workspace.index=new RelationIndex();
+  for(const key of ['a','b'])index.update(contextualizeFacts(raw,{profileId:'A',unitId:key,key,configurationFingerprint:'config',
+    prepared:{key,uri,text,maskedText:text,entryEnvironmentFingerprint:key,inactive:[],timeline:[],resolvedIncludes:[]}}));
+  const api=await h.startPaused(),file=index.files.get('b')!;
+  const siteKey=callbackContexts([file])[0].key;
+  const id=(name:string)=>file.symbols.find(s=>s.name===name)!.id;
+  await api.actions.setTarget({siteKey,targetId:id('one')},id('two'));
+  const saved=()=>(h.state.get('callbackOverrides-v1') as CallbackOverride[])[0];
+  await api.actions.setTarget({siteKey,overrideKey:saved().key},id('one'));
+  assert.deepEqual(Array.from(saved().dependencies,d=>d.context),['b']);
 });

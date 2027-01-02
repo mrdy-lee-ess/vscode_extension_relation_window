@@ -24,7 +24,7 @@ function* flowNodes(roots: unknown[]): Generator<FlowExpression | FlowStatement>
   }
 }
 
-function onlyScalarEffects(body: FlowStatement[], calls?: Set<string>) {
+export function onlyScalarEffects(body: FlowStatement[], calls?: Set<string>) {
   for (const node of flowNodes(body)) {
     if (node.kind === 'address' || node.kind === 'dereference' || node.kind === 'index' || node.kind === 'member' || node.kind === 'cast') return false;
     if (node.kind === 'assign' && (node.left.kind !== 'name' || !node.left.localId)) return false;

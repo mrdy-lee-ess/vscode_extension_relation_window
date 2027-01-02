@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { RelationIndex } from './relations';
-import { Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
+import { FileAnalysis, Location, ReferenceRecord, SymbolRecord, fileKey, locationKey } from './model';
 import { locationIn, tokenizeC } from './c-tokens';
 
 interface TargetAnchor { context?: string; uri: string; name: string; digest: string }
@@ -14,6 +14,11 @@ export interface ResolvedOverride {
   target?: SymbolRecord; original?: SymbolRecord;
 }
 const digest = (text: string) => createHash('sha256').update(tokenizeC(text, locationIn(text, '')).map(token=>token.text).join('\0')).digest('hex');
+function dependencyDigest(file: FileAnalysis) {
+  const revision = file.context?.preprocessingFingerprint ?? file.context?.prepared.entryEnvironmentFingerprint;
+  const source = digest(file.text);
+  return revision ? createHash('sha256').update(JSON.stringify([source, revision])).digest('hex') : source;
+}
 function anchor(index: RelationIndex, symbol: SymbolRecord): TargetAnchor {
   const file=index.fileAt(symbol.location.uri,symbol.location.context)!;
   return {...(symbol.location.context?{context:symbol.location.context}:{}),uri:file.uri,name:symbol.name,digest:digest(file.text.slice(symbol.extent.start,symbol.extent.end))};
@@ -31,7 +36,7 @@ function calls(index: RelationIndex, owner: SymbolRecord, expression: string) {
     seen.add(key);return true;
   });
 }
-export function makeCallbackOverride(index: RelationIndex, location: Location, originalId: string, targetId: string, dependencyUris: string[] = []): CallbackOverride {
+export function makeCallbackOverride(index: RelationIndex, location: Location, originalId: string, targetId: string, dependencyKeys: string[] = []): CallbackOverride {
   const file=index.fileAt(location.uri,location.context),target=index.symbol(targetId),original=index.symbol(originalId);
   const site=file?.references.find(ref=>ref.kind==='call'&&ref.access&&ref.location.start===location.start&&ref.location.end===location.end&&ref.functionId);
   const owner=site?.functionId&&index.symbol(site.functionId);
@@ -42,7 +47,7 @@ export function makeCallbackOverride(index: RelationIndex, location: Location, o
   const ownerAnchor=anchor(index,owner),originalAnchor=anchor(index,original);
   const key=createHash('sha256').update(JSON.stringify([file.uri,ownerAnchor,expression,ordinal,originalAnchor])).digest('hex');
   return {buildFingerprint:file.context?.configurationFingerprint,version:1,key,uri:file.uri,owner:ownerAnchor,expression,ordinal,count:siblings.length,original:originalAnchor,target:anchor(index,target),
-    dependencies:[...new Set([fileKey(file),locationKey(target.location),locationKey(original.location),...dependencyUris])].flatMap(uri=>{const dependency=index.fileAt(uri);return dependency?[{uri:dependency.uri,context:dependency.context?.key,digest:digest(dependency.text)}]:[]})};
+    dependencies:[...new Set([fileKey(file),locationKey(target.location),locationKey(original.location),...dependencyKeys])].flatMap(key=>{const dependency=index.fileAt(key);return dependency?[{uri:dependency.uri,context:dependency.context?.key,digest:dependencyDigest(dependency)}]:[]})};
 }
 export class CallbackOverrideStore {
   private values=new Map<string,CallbackOverride>();
@@ -67,7 +72,7 @@ export class CallbackOverrideStore {
       const build=[...index.files.values()].find(file=>file.context)?.context?.configurationFingerprint;
       if(record.buildFingerprint!==build&&(record.buildFingerprint||build))return{record,status:'needs-review'};
       if(record.dependencies.some(item=>!index.fileAt(item.uri,item.context)))return{record,status:'inactive'};
-      if(record.dependencies.some(item=>digest(index.fileAt(item.uri,item.context)!.text)!==item.digest))return{record,status:'needs-review'};
+      if(record.dependencies.some(item=>dependencyDigest(index.fileAt(item.uri,item.context)!)!==item.digest))return{record,status:'needs-review'};
       const owners=find(index,record.owner),targets=find(index,record.target),originals=find(index,record.original);
       if(owners.length!==1||targets.length!==1||originals.length!==1)return{record,status:'needs-review'};
       const sites=calls(index,owners[0],record.expression);

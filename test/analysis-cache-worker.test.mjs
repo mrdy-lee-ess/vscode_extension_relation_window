@@ -52,6 +52,20 @@ async function temporary(run) {
   try { await run(directory, spawn); } finally { await Promise.all(clients.map(connection => connection.worker.terminate())); await rm(directory, { recursive: true, force: true }); }
 }
 
+test('workers with a scratch directory page large declarations and macro events across edits', async () => temporary(async (directory, spawn) => {
+  const pages = await mkdtemp(path.join(directory, 'pages-')), worker = spawn(pages);
+  const uri = 'file:///defs.h';
+  const flags = Array.from({ length: 256 }, (_, i) => '#define FLAG_' + i + ' ' + i + '\n').join('');
+  for (const name of ['first', 'replacement']) {
+    const text = flags + 'void ' + name + '(void){}';
+    const file = await worker.request({ uri, text, skip: true }).promise;
+    assert.deepEqual(file.symbols.filter(s => s.kind === 'function').map(s => s.name), [name]);
+    const names = await readdir(pages);
+    for (const table of ['symbols', 'preprocessor', 'directives'])
+      assert.ok(names.some(entry => entry.startsWith(table + '-')), table + ' was not paged');
+  }
+}));
+
 test('large disk sources preserve declarations and an inferred callback after cache restart', async () => temporary(async (directory, spawn) => {
   const filename = path.join(directory, 'large.h'), uri = pathToFileURL(filename).href;
   const text = 'int first(void) { return 1; }\n/*' + '한'.repeat(2_100_000) +

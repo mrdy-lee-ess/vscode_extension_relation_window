@@ -97,3 +97,14 @@ for (const paged of [false, true]) test('build navigation retains bounded AI inp
     assert.equal(accepted.context!.prepared.entryEnvironmentFingerprint, prepared.entryEnvironmentFingerprint);
     assert.deepEqual(callbackContexts([accepted])[0], before);
   });
+
+test('a cached callback reply cannot survive a change hidden by the macro summary', async () => {
+  const [file] = await facts();
+  file.context!.preprocessingFingerprint = 'before';
+  const before = callbackContexts([file])[0];
+  file.context!.preprocessingFingerprint = 'after';
+  const after = callbackContexts([file])[0];
+  assert.equal(after.key, before.key);
+  assert.deepEqual(after.build!.macros, before.build!.macros);
+  assert.notEqual(after.fingerprint, before.fingerprint);
+});

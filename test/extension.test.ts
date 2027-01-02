@@ -27,8 +27,8 @@ export async function run() {
   };
   await ext.activate();
   const api = await vscode.commands.executeCommand<any>('dynsight.test.getInternals');
-  const waitFor = async (condition: () => boolean, message: string) => {
-    const deadline = Date.now() + 5000;
+  const waitFor = async (condition: () => boolean, message: string, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
     while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
     assert.ok(condition(), `${message} (window focused=${vscode.window.state.focused}, panel visible=${api.view.webview?.visible})`);
   };
@@ -304,6 +304,7 @@ export async function run() {
   assert.equal(api.workspace.diagnostics.index.deferredUpdate.files, 1);
   await api.view.handleMessage({ type: 'localResume' }); await api.workspace.whenIdle();
   assert.equal(api.workspace.diagnostics.index.relationPasses, beforeTyping.relationPasses + 1, 'Update now derives relations once without reparsing');
+  assert.equal(api.workspace.diagnostics.index.deferredUpdate, undefined);
   const tempUri = vscode.Uri.joinPath(root, 'delete-me.c');
   await vscode.workspace.fs.writeFile(tempUri, Buffer.from('void extra(void){check_fault(1);}'));
   await new Promise(resolve => setTimeout(resolve, 500));
@@ -1210,9 +1211,9 @@ export async function run() {
   savedWorker.on('message', collectSavedProgress);
   try {
     await savedDocument.save(); await new Promise(resolve => setTimeout(resolve, 300)); await api.workspace.whenIdle();
-    assert.equal(api.workspace.diagnostics.index.relationPasses, savedBefore.relationPasses, 'native save waits for idle time');
-    assert.ok(api.workspace.diagnostics.index.deferredUpdate);
-    await api.view.handleMessage({ type: 'localResume' }); await api.workspace.whenIdle();
+    await waitFor(() => api.workspace.diagnostics.index.detailedCurrent, 'native save updates relations automatically after idle', 10_000);
+    await api.workspace.whenIdle();
+    assert.equal(api.workspace.diagnostics.index.deferredUpdate, undefined);
   }
   finally { saveEvents.dispose(); savedWorker.off('message', collectSavedProgress); }
   const savedAfter = api.workspace.diagnostics.index;

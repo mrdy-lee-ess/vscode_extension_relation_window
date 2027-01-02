@@ -33,7 +33,7 @@ function withHeaders(record:BuildObservation,headers:string[]):BuildObservation 
   const blockedExamples=[...removed,...record.blockedExamples??[]].filter(name=>!added.includes(name)).slice(0,8);
   return {...record,files,libraryFiles,blockedExamples,blocked:record.blocked+removed.length-added.length,
     decision:'candidate',navigationOnly:record.navigationOnly==='selected-map'?'selected-map':'filtered-headers',
-    compilation:undefined,commandAudit:undefined,reason:'Local header selection changed. Compiler options unverified.'};
+    compilation:undefined,commandAudit:undefined,headerIndex:undefined,reason:'Local header selection changed. Compiler options unverified.'};
 }
 
 export function registerBuildIndex(context:vscode.ExtensionContext, workspace:WorkspaceIndex) {
@@ -118,7 +118,7 @@ export function registerBuildIndex(context:vscode.ExtensionContext, workspace:Wo
       ? await observedProfile(key,data.target,data.compilation,data.conditionInputs,script) : undefined;
     if (revision!==generation) return;
     previous=accepted;
-    await workspace.applyInputs(targets,extra,profile,notes);
+    await workspace.applyInputs(targets,extra,profile,notes,data?.headerIndex);
   }
   let restoreInputs:((folder:vscode.WorkspaceFolder)=>Promise<void>|undefined)|undefined;
   async function save(folder:vscode.WorkspaceFolder,next:IndexChoice) {

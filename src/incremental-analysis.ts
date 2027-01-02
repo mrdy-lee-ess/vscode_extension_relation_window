@@ -1,3 +1,4 @@
+import { localDispatch } from './local-dispatch';
 import { registrationField } from './registration-storage';
 import { includeSuffix } from './include-path';
 import { FileAnalysis, FlowExpression, ReferenceRecord, fileKey, locationKey } from './model';
@@ -19,8 +20,9 @@ export class IncrementalAnalysis {
   private cold?: { files: FileAnalysis[]; dependencies?: FileAnalysis[]; results: FileAnalysis[]; callbacks: boolean };
   constructor(private checkpoint?: () => void) {}
 
-  derive(files: FileAnalysis[], derive: (files: FileAnalysis[]) => FileAnalysis[], analyzeCallbacks = true, dependencyFiles = files): FileAnalysis[] {
+  derive(files: FileAnalysis[], derive: (files: FileAnalysis[]) => FileAnalysis[], mode: boolean | 'basic' = true, dependencyFiles = files): FileAnalysis[] {
     const cold = this.cold;
+    const analyzeCallbacks = mode === true, boundBasic = mode === 'basic';
     if (cold && cold.callbacks === analyzeCallbacks) {
       // The allowance is spent in project order. Even an independent edit
       // can free targets for a later file that carries no warning of its own.
@@ -32,7 +34,19 @@ export class IncrementalAnalysis {
       const previous = cold.dependencies ?? cold.results;
       if (sameInputs && (cold.files === previous) === (files === dependencyFiles) &&
           files.every((_, i) => dependencyFiles[i] === previous[i]) && !this.limited(cold.results)) return cold.results.slice();
-      if (!sharedLimit) this.seedComponents(cold.files, cold.results, previous, cold.callbacks);
+      if (!sameInputs && (analyzeCallbacks || boundBasic) && !sharedLimit && !this.limited(cold.results, true) &&
+          cold.dependencies && cold.dependencies !== cold.files &&
+          dependencyFiles !== files && files.length === cold.files.length &&
+          files.every((file, i) => (boundBasic || file.context) && fileKey(file) === fileKey(cold.files[i]))) {
+        const updated = localDispatch(previous, dependencyFiles, cold.results, files, derive);
+        if (updated) {
+          this.cached.clear();
+          this.cold = { files: files.slice(), dependencies: dependencyFiles.slice(), results: updated, callbacks: analyzeCallbacks };
+          return updated.slice();
+        }
+      }
+      if (sharedLimit) this.cached.clear();
+      else if (!this.cached.size) this.seedComponents(cold.files, cold.results, previous, cold.callbacks);
     }
     this.cold = undefined;
     const remember = (results: FileAnalysis[]) => {
@@ -91,7 +105,12 @@ export class IncrementalAnalysis {
       }
     }
     this.cached = next;
-    return files.map(file => results.get(fileKey(file))!);
+    const output = files.map(file => results.get(fileKey(file))!);
+    // A wider edit can still be followed by a function-local edit. Keep
+    // references to the last prepared inputs alongside the partition.
+    if (boundBasic || analyzeCallbacks && files[0]?.context && dependencyFiles !== files)
+      this.cold = { files: files.slice(), dependencies: dependencyFiles.slice(), results: output.slice(), callbacks: analyzeCallbacks };
+    return output;
   }
 
   // Only call after the disk cache has validated the complete source/settings
@@ -112,9 +131,13 @@ export class IncrementalAnalysis {
 
   clear(): void { this.cold = undefined; this.cached.clear(); this.facts = new WeakMap(); }
 
-  private limited(files: FileAnalysis[]): boolean {
-    return files.some(file => file.callbackDiagnostics?.some(diagnostic => ['memory', 'time', 'work', 'cancelled'].includes(diagnostic.kind)) ||
-      file.issues.some(issue => /memory budget|analysis (?:time )?budget|work limit|analysis cancelled/i.test(issue)));
+  private limited(files: FileAnalysis[], projectOnly = false): boolean {
+    // Reaching a function limit does not imply the project budget ran out.
+    // Local dispatch checks the edited owners and keeps all other warnings.
+    const relevant = (message: string) => !projectOnly || !message.startsWith('Callback function work limit reached');
+    return files.some(file => file.callbackDiagnostics?.some(diagnostic =>
+      ['memory', 'time', 'work', 'cancelled'].includes(diagnostic.kind) && relevant(diagnostic.message)) ||
+      file.issues.some(issue => /memory budget|analysis (?:time )?budget|work limit|analysis cancelled/i.test(issue) && relevant(issue)));
   }
 
   private dependencies(file: FileAnalysis, references: ReferenceRecord[]): Facts {

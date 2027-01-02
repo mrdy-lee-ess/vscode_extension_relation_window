@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { createHash, randomBytes } from 'node:crypto';
 import { openContextGit, type ContextCommit, type ContextLine } from './context-git';
+import type { FlowNode } from './context-flow';
 import type { WorkspaceIndex } from './workspace';
 import { FileAnalysis, GraphData, GraphNode, Location, SymbolRecord, fileKey, locationKey, symbolNameRank } from './model';
 import { ViewState, nodePreviewId, canExpandNode, canPreviewSite, type JourneyStep, type SalguItem, type SymbolSearchResult } from './view-state';
@@ -75,10 +76,14 @@ export class RelationView implements vscode.Disposable {
   private refreshStarted = 0;
   private openingSource?: object;
   private lastEditor?: vscode.TextEditor;
+  private lastSource?: string;
+  private pendingHeader?: Promise<void>;
+  private inactiveHeader?: vscode.TextEditorDecorationType;
   private pendingTrack?: 'selection' | 'dependencies';
   private pendingPin?: number;
   private syntaxCache?: { text: string; tokens: SyntaxToken[][] };
   private gitId = 0;
+  private flowRequest?: { id:number; current:()=>boolean; nodes:FlowNode[] };
   private contextGit?: { controller: AbortController; source: ReturnType<typeof openContextGit>; hashes: Set<string> };
   private panelLayout = Promise.resolve();
   private graphSnapshot?: {
@@ -137,6 +142,9 @@ export class RelationView implements vscode.Disposable {
       }
     });
     this.listener = workspace.changed.event(() => {
+      if(this.inactiveHeader && !workspace.headerContext) {
+        this.inactiveHeader.dispose(); this.inactiveHeader=undefined;
+      }
       this.publishSymbolSearchIndex();
       const mapChanged = this.linkMaps?.status !== this.state.linkMaps;
       const matchedIndexChanged = this.state.buildMatch && this.graphSnapshot &&
@@ -332,6 +340,8 @@ export class RelationView implements vscode.Disposable {
   private get searchIndex() { return this.workspace.navigationPreview ?? this.workspace.index; }
   private get basicSearchIndex() { return this.workspace.navigationPreview ?? this.workspace.basicIndex; }
   private navigationFor(uri: string) {
+    const focused=this.workspace.headerContext;
+    if(focused?.uri===uri)return focused.index;
     const preview = this.workspace.navigationPreview;
     return preview?.files.has(uri) ? preview : this.workspace.indexFor(uri);
   }
@@ -356,6 +366,12 @@ export class RelationView implements vscode.Disposable {
     let status = this.workspace.navigationPreview ? 'Preview · Definitions and direct calls · Detailed analysis…' : this.workspace.status;
     const activeUri = this.lastEditor?.document.uri.toString();
     if (activeUri) {
+      const header=this.workspace.headerContext;
+      if(header?.uri===activeUri) {
+        const count=header.index.contextsAt(activeUri)[0]?.context?.headerVisits??1;
+        return status+' · Header context · '+vscode.workspace.asRelativePath(vscode.Uri.parse(header.source))+
+          (count>1?' · Active in any of '+count+' inclusions':'');
+      }
       if (this.workspace.isAdditional?.(activeUri)) return status+' · Local addition (separate relations)';
       const linked = this.workspace.isLinkedSource?.(activeUri);
       const membership = this.workspace.buildProfile && this.workspace.buildMembership(activeUri);
@@ -374,6 +390,19 @@ export class RelationView implements vscode.Disposable {
     // An older request must not clear the retry timer for a newer selection.
     if (!await tracking && owner === this.selectionRequest && !this.refreshTimer) await this.refresh();
   }
+  private async followHeader(editor:vscode.TextEditor,source:string) {
+    const uri=editor.document.uri.toString(),version=editor.document.version;
+    const index=await this.workspace.focusHeader(source,uri);
+    if(!index || this.disposed || editor!==this.lastEditor || editor.document.version!==version ||
+       this.workspace.headerContext?.index!==index)return;
+    const file=index.contextsAt(uri)[0];
+    this.contextChoices.set(uri,fileKey(file));
+    this.inactiveHeader=vscode.window.createTextEditorDecorationType({opacity:'0.48'});
+    editor.setDecorations(this.inactiveHeader,(file.inactive??[]).map(({start,end})=>
+      new vscode.Range(editor.document.positionAt(start),editor.document.positionAt(end))));
+    this.state.status=this.editorStatus();
+    this.publish();
+  }
   async track(editor: vscode.TextEditor | undefined, explicit = false) {
     const tracking = !this.state.locked && (!this.openingSource || explicit);
     const request = tracking ? ++this.selectionRequest : this.selectionRequest;
@@ -382,12 +411,23 @@ export class RelationView implements vscode.Disposable {
     this.lastEditor = editor;
     // A blank line, a pinned root or an unchanged selection can bypass refresh.
     if (switched) {
+      this.inactiveHeader?.dispose(); this.inactiveHeader=undefined;
+      this.workspace.clearActiveHeader?.();
+      this.pendingHeader=undefined;
+      if(editor.document.uri.scheme!=='file')this.lastSource=undefined;
+      else if(/\.c$/i.test(editor.document.uri.path))this.lastSource=editor.document.uri.toString();
+      else if(this.lastSource && this.workspace.buildProfile?.observed)
+        this.pendingHeader=this.followHeader(editor,this.lastSource);
       const previous = this.state.status;
       this.state.status = this.editorStatus();
       if (this.state.diagnostics) this.state.diagnostics = { ...this.state.diagnostics, status: this.state.status };
       if (previous !== this.state.status) this.publish();
     }
     if (!tracking) return false;
+    if(this.pendingHeader) {
+      await this.pendingHeader;
+      if(editor!==this.lastEditor || request!==this.selectionRequest || this.disposed)return false;
+    }
     if (this.workspace.isTyping(editor.document.uri)) {
       // Selection events also fire on each keystroke. The parsed revision
       // triggers the normal pending selection refresh.
@@ -638,6 +678,7 @@ export class RelationView implements vscode.Disposable {
     this.state.journeyIndex = this.state.journey.length - 1;
   }
   private clearContext() {
+    this.flowRequest = undefined;
     this.contextGit?.controller.abort();
     this.contextGit = undefined;
     this.state.context = undefined;
@@ -652,7 +693,7 @@ export class RelationView implements vscode.Disposable {
         previous.context !== selected.location.context || previous.start !== selected.location.start)) this.clearContext();
     if (this.syntaxCache?.text !== file.text) this.syntaxCache = { text: file.text, tokens: highlightC(file.text) };
     this.selection = id;
-    this.state.context = { ...selected, gitId: this.state.context?.gitId ?? ++this.gitId, text: lines.slice(firstLine, selected.location.line + 121).join('\n'), firstLine,
+    this.state.context = { ...selected, revision:this.state.sourceRevision, gitId: this.state.context?.gitId ?? ++this.gitId, text: lines.slice(firstLine, selected.location.line + 121).join('\n'), firstLine,
       tokens: this.syntaxCache.tokens.slice(firstLine, selected.location.line + 121),
       path: vscode.workspace.asRelativePath(vscode.Uri.parse(selected.location.uri)) };
   }
@@ -750,9 +791,9 @@ export class RelationView implements vscode.Disposable {
     return { kind: 'graph', root: { id: root.id, name: root.name, uri: root.uri }, mode: options.mode, depth: options.depth, expanded,
       filter: options.accessFilter, sort: options.calleeSort, includeFunctionArguments: options.includeFunctionArguments };
   }
-  private async queryWithMap<Q extends GraphQuery | Extract<NavigationQuery, { kind: 'salgu' }>>(index: WorkspaceIndex['index'], operation: Q) {
+  private async queryWithMap<Q extends GraphQuery | Extract<NavigationQuery, { kind: 'salgu' | 'contextFlow' }>>(index: WorkspaceIndex['index'], operation: Q) {
     const maps = this.linkMaps?.status;
-    if (!maps?.active || operation.mode === 'references') return this.query(index, operation);
+    if (!maps?.active || ('mode' in operation && operation.mode === 'references')) return this.query(index, operation);
     const links = await this.linkMaps?.graphLinks?.();
     if (maps !== this.linkMaps?.status || this.disposed) return;
     return this.query(index, { ...operation, links });
@@ -947,6 +988,33 @@ export class RelationView implements vscode.Disposable {
       return true;
     } finally { setTimeout(() => { if (this.openingSource === opening) this.openingSource = undefined; }, 150); }
   }
+  private async contextFlowMessage(m: Record<string,unknown>) {
+    const {gitId,requestId}=m, preview=this.state.context;
+    const pane=this.state.contextLayout==='separate' ? this.contextView : this.webview;
+    if (!pane?.visible || this.disposed || !preview || typeof gitId!=='number' || gitId!==preview.gitId ||
+        typeof requestId!=='number') return;
+    if (m.type==='openContextFlow') {
+      const flow=this.flowRequest;
+      if (!flow || flow.id!==requestId || !flow.current() || typeof m.item!=='number') return;
+      const node=flow.nodes[m.item];
+      const target=m.site ? node?.site : node?.location;
+      if (!target) return;
+      const file=this.index.fileAt(target.uri,target.context);
+      const doc=await vscode.workspace.openTextDocument(vscode.Uri.parse(target.uri));
+      if (!flow.current() || !file || this.workspace.isTyping(doc.uri) || doc.getText()!==file.text) return;
+      if (await this.openSource(target)) await this.track(this.lastEditor,true);
+      return;
+    }
+    const index=this.index, version=index.version, maps=this.linkMaps?.status;
+    const request=this.flowRequest={id:requestId,nodes:[] as FlowNode[],current:():boolean=>
+      !this.disposed && this.flowRequest===request && index===this.index && version===index.version &&
+      this.state.context?.gitId===gitId && maps===this.linkMaps?.status &&
+      pane===(this.state.contextLayout==='separate' ? this.contextView : this.webview)};
+    const flow=(await this.queryWithMap(index,{kind:'contextFlow',location:preview.location}))?.value;
+    if (!request.current()) return;
+    if (flow) request.nodes=[...flow.parents.flat(),flow.current,...flow.children];
+    await pane.webview.postMessage({type:'contextFlowResult',gitId,requestId,flow});
+  }
   private async contextGitMessage(m: Record<string, unknown>) {
     const preview = this.state.context, { gitId, action, offset, hash } = m;
     const pane = this.state.contextLayout === 'separate' ? this.contextView : this.webview;
@@ -1006,6 +1074,7 @@ export class RelationView implements vscode.Disposable {
   async handleMessage(message: unknown) {
     if (!message || typeof message !== 'object') return;
     const m = message as Record<string, unknown>;
+    if (m.type === 'contextFlow' || m.type === 'openContextFlow') return this.contextFlowMessage(m);
     if (m.type === 'contextGit') return this.contextGitMessage(m);
     if (typeof m.type === 'string' && ['saveSlot', 'recallSlot', 'lockSlot', 'clearSlot'].includes(m.type)) return this.slotAction(m);
     if (m.type === 'selectBuildConfiguration') { await vscode.commands.executeCommand('dynsight.selectBuildConfiguration'); return; }
@@ -1287,5 +1356,5 @@ export class RelationView implements vscode.Disposable {
       }
     }
   }
-  dispose() { this.disposed = true; this.contextGit?.controller.abort(); this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
+  dispose() { this.disposed = true; this.inactiveHeader?.dispose(); this.contextGit?.controller.abort(); this.activity.dispose(); clearTimeout(this.refreshTimer); this.listener.dispose(); this.preferences.dispose(); this.diagnosticsListener.dispose(); }
 }

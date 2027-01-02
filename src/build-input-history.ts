@@ -1,27 +1,32 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { explicitLink, matchCompilers, readCompilerLines, sameCompilerOptions, type Compilation } from './observed-compiler';
+import { explicitLink, matchCompilers, readCompilerLines, sameCompilerOptions, usesDefaultMake, type Compilation } from './observed-compiler';
 import { preprocessBuild, type PreprocessJob } from './automatic-preprocessing';
 import { estimateCommands, estimated } from './command-recovery';
 import { linkedObjects } from './build-archive';
 import { scanBuildInputs, type InputWindow, type ObservedInputs } from './build-input-discovery';
 
 export type BuildRequest = InputWindow & {
-  selectedMap?:string; variant?:string; legacyCache?:string;
+  selectedMap?:string; variant?:string; legacyCache?:string; defaultMake?:boolean;
   event: 'success' | 'restore' | 'files'; command?: string; cache?: string; commands?:string[]; ninjaCommands?:string[]; preprocessorPath?:string;
 };
 type Summary = Omit<ObservedInputs,'units'|'matched'> & {libraryFiles?:string[]; compilation?:Compilation[]};
 type CommandEvidence = {invocation?:string; variant?:string; equivalentInvocations?:string[]};
 type Snapshot = Summary & CommandEvidence & {
+  // Parallel to compilation. Each ID addresses files followed by libraryFiles.
+  // An empty array is evidence of no local headers. Null means no evidence.
+  headerIds?:(number[]|null)[];
   target: string; basis:'map'|'inferred'|'link'; fingerprint:string; objects:string[]; hashes?:string[]; saved:number;
 };
 type History = { active:string; records:Snapshot[]; commands:Record<string,string> };
 type Target = { file:string; objects:Set<string>; basis:Snapshot['basis']; missing?:boolean; libraries?:Set<string> };
+export type HeaderIndexRef = {cache:string; target:string; key:string; unavailable?:number[]};
 export type BuildObservation = Summary & CommandEvidence & {
   navigationOnly?:'selected-map'|'filtered-headers'|'previous';
   pendingHeaderEvidence?:boolean;
+  headerIndex?:HeaderIndexRef;
   commandAudit?:ReturnType<typeof auditCommands>;
   conditionInputs?:[string,string][];
   decision:'captured'|'retained'|'reused'|'restored'|'candidate'; target?:string;
@@ -35,9 +40,21 @@ function load(cache?:string):History {
   if (cache) try {
     if (statSync(cache).size > maxBytes) throw Error('Large build cache');
     const data = JSON.parse(readFileSync(cache,'utf8'));
-    if (data.version === 1 && data.digest === digest(JSON.stringify(data.history))) return data.history;
+    if ((data.version === 1 || data.version === 2) && data.digest === digest(JSON.stringify(data.history))) {
+      const history:History=data.history;
+      // v1 could accept a shadowed header or an unrelated Make flag. Keep
+      // observed commands and input revisions, but never reuse old guesses.
+      if(data.version===1) for(const record of history.records) {
+        for(const row of record.compilation??[]) if(estimated(row)) clearEstimate(row);
+      }
+      return history;
+    }
   } catch { /* A missing or damaged snapshot never establishes membership. */ }
   return {active:'', records:[], commands:{}};
+}
+function clearEstimate(row:Compilation) {
+  delete row.argv; delete row.origin; delete row.cwd;
+  delete row.emitted; delete row.lineOrigin; delete row.macroConditions;
 }
 function save(cache:string|undefined,history:History) {
   if (!cache) return;
@@ -45,10 +62,11 @@ function save(cache:string|undefined,history:History) {
   // not disable incremental builds for all other targets.
   let body:string;
   for (;;) {
-    body=JSON.stringify({version:1,history,digest:digest(JSON.stringify(history))});
+    body=JSON.stringify({version:2,history,digest:digest(JSON.stringify(history))});
     if (Buffer.byteLength(body)<=maxBytes) break;
     const discard=history.records.length-1-(history.records.at(-1)?.target===history.active?1:0);
     if (discard<0) {
+      if (history.records[0]?.headerIds) { delete history.records[0].headerIds; continue; }
       if (!history.records[0]?.compilation) throw Error('Build cache limit');
       delete history.records[0].compilation;
       delete history.records[0].equivalentInvocations;
@@ -97,7 +115,7 @@ function mappedTarget(root:string, map:string, artifacts:Map<string,number>):Tar
 }
 function view(record:Snapshot|undefined, decision:BuildObservation['decision'],reason:string):BuildObservation {
   if (!record) return {...empty,decision:'candidate',reason};
-  const {objects,fingerprint,hashes,...summary} = record;
+  const {objects,fingerprint,hashes,headerIds,...summary} = record;
   return {...summary,decision,reason};
 }
 
@@ -127,6 +145,74 @@ function pruneBindings(history:History) {
   }
 }
 
+function headerData(record:Snapshot, unavailable?:number[]) {
+  if (!record.headerIds || record.headerIds.length!==record.compilation?.length) return;
+  const ids=record.headerIds, missing=new Set(unavailable);
+  const files=[...record.files,...record.libraryFiles??[]];
+  const units=record.compilation.flatMap(({source,object},i)=>{
+    const headers=ids[i];
+    return headers && !missing.has(i) ? [{source,object,headers}] : [];
+  });
+  if (units.length) return {target:record.target,files,units};
+}
+
+// The extension carries a handle only. The engine reads the same atomic
+// history as the observer and rejects a newer snapshot under the same path.
+function headerRef(cache:string|undefined, record:Snapshot, rows=record.compilation):HeaderIndexRef|undefined {
+  if (!cache || !record.headerIds || !rows) return;
+  const unavailable=rows.flatMap((row,i)=>row.stamp ? [] : [i]);
+  const data=headerData(record,unavailable);
+  if (data) return {cache,target:record.target,key:digest(JSON.stringify(data)),unavailable};
+}
+
+export function readBuildHeaders(ref:HeaderIndexRef) {
+  const record=load(ref.cache).records.find(item=>item.target===ref.target);
+  const data=record && headerData(record,ref.unavailable);
+  return data && digest(JSON.stringify(data))===ref.key ? data : undefined;
+}
+
+// Revalidate just this compilation. A prior clean build cannot vouch for
+// a later edit to the including C, an earlier header or a replaced object.
+export function readHeaderUnit(root:string, ref:HeaderIndexRef, source:string, object:string, header:string) {
+  const record=load(ref.cache).records.find(item=>item.target===ref.target);
+  const data=record && headerData(record,ref.unavailable);
+  if (!data || !record?.hashes || digest(JSON.stringify(data))!==ref.key) return;
+  const unit=data.units.find(item=>item.source===source && item.object===object);
+  const row=record.compilation?.find(item=>item.source===source && item.object===object);
+  if (!unit || !row?.stamp || row.inputOverrides?.length) return;
+  const headers=unit.headers.map(id=>data.files[id]);
+  if (!headers.includes(header)) return;
+  try {
+    const base=realpathSync(root), hashes=record.hashes;
+    const local=(name:string)=>{
+      const file=path.resolve(base,name);
+      if (!file.startsWith(base+path.sep) || realpathSync(file)!==file) throw Error('Build input moved');
+      return file;
+    };
+    const file=local(object);
+    if (objectStamp(file)!==row.stamp) return;
+    for (const id of [data.files.indexOf(source),...unit.headers]) {
+      const input=local(data.files[id]);
+      if (statSync(input).size>maxBytes || digest(readFileSync(input))!==hashes[id]) return;
+    }
+    return {row,headers};
+  } catch { return; }
+}
+
+// Older snapshots have the union only. On the first successful no-op build
+// accept original depfiles only if every source and object still matches.
+function restoreHeaderIds(request:BuildRequest, record:Snapshot, inputs:string[]) {
+  if (!record.compilation?.length) return;
+  const objects=new Set(record.compilation.map(row=>path.resolve(request.root,row.object)));
+  const scan=scanBuildInputs({...request,until:record.saved},()=>objects);
+  const ids=new Map(inputs.map((name,id)=>[name,id]));
+  if (scan.unresolved || scan.blocked || scan.units.length!==objects.size ||
+      scan.files.length!==ids.size || scan.files.some(name=>!ids.has(name))) return;
+  const units=new Map(scan.units.map(unit=>[unit.object,unit]));
+  if (record.compilation.some(row=>units.get(row.object)?.source!==row.source)) return;
+  record.headerIds=record.compilation.map(row=>[...new Set(units.get(row.object)!.headers)].map(name=>ids.get(name)!));
+}
+
 // These hashes describe disk contents at observation time. They cannot prove
 // which bytes the compiler saw or whether a change affected the final program.
 function fingerprints(root:string, names:string[], local:ReadonlySet<string>, textHashes:[string,string][]) {
@@ -150,8 +236,8 @@ function fingerprints(root:string, names:string[], local:ReadonlySet<string>, te
 }
 
 // Never carry flags across an object replacement, even at the same path and mtime.
-function objectStamp(name:string,artifacts:Map<string,number>) {
-  if (!artifacts.has(name)) return '';
+function objectStamp(name:string,artifacts?:Map<string,number>) {
+  if (artifacts && !artifacts.has(name)) return '';
   const stat=statSync(name);
   return stat.size<=maxBytes ? stat.mtimeMs+'-'+digest(readFileSync(name)) : '';
 }
@@ -180,11 +266,12 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   const history = load(request.legacyCache??request.cache);
   pruneBindings(history);
   if (!request.preprocessorPath) for (const record of history.records) {
-    for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.macroConditions || estimated(row)) {
+    for (const row of record.compilation??[]) if (row.lineOrigin==='local' || row.headerInputDigest || row.macroConditions || estimated(row)) {
       if (estimated(row)) { delete row.argv; delete row.origin; delete row.cwd; }
       delete row.macroConditions;
       delete row.emitted;
       delete row.lineOrigin;
+      delete row.headerInputDigest;
     }
   }
   const find = (name:string) => history.records.find(r=>r.target===name);
@@ -281,15 +368,11 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   if (request.event==='files') return {...summary, decision:'candidate',reason:'Exit status unknown'};
   const textHashes:[string,string][]=[];
   const verifiedInputs=(rows:Compilation[]|undefined,clean:boolean) =>
-    clean && rows?.some(row=>row.emitted || row.macroConditions) ? textHashes : undefined;
+    clean && rows?.some(row=>row.emitted || row.macroConditions || row.headerInputDigest) ? textHashes : undefined;
   if (reuse) {
     const inputs=[...reuse.files,...reuse.libraryFiles ?? []];
     if (inputs.some(name=>!local.has(path.join(root,name)))) return retain('Saved input missing or no longer local');
     const restore = request.event==='restore';
-    if (!restore || request.legacyCache) {
-      history.active=reuse.target;
-      save(request.cache,history);
-    }
     const hashes = fingerprints(root,inputs,local,textHashes);
     const mixed = new Set(reuse.compilation?.flatMap(row=>row.inputOverrides?.map(([name])=>name)??[]));
     const changedSince = hashes && reuse.hashes
@@ -304,11 +387,17 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
       unverified.push(row.source);
       return {source:row.source,object:row.object,stamp:''};
     });
+    if (!restore || request.legacyCache) {
+      if (!restore && !reuse.headerIds && changedSince?.length===0 && !unverified.length) restoreHeaderIds(request,reuse,inputs);
+      history.active=reuse.target;
+      save(request.cache,history);
+    }
     const conditionInputs=verifiedInputs(compilation,changedSince?.length===0 && !unverified.length);
     // The saved table includes a row even for an unmatched dependency pair.
     const commandAudit=reuse.basis!=='inferred' && reuse.compilation && compilation ? auditCommands(reuse.compilation,compilation) : undefined;
     if (unverified.length || !commandAudit || commandAudit.matched!==commandAudit.expected) delete info.equivalentInvocations;
-    return {...info,compilation,changedSince,unverified,rebuilt:[],conditionInputs,commandAudit};
+    return {...info,compilation,changedSince,unverified,rebuilt:[],conditionInputs,commandAudit,
+      headerIndex:headerRef(request.cache,reuse,compilation)};
   }
   if (!selected) {
     if (!last) return {...summary,decision:'candidate',reason};
@@ -352,11 +441,15 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     return {...summary,decision:'candidate',reason:'Incomplete dependency evidence'};
   }
   const inputs=[...summary.files,...summary.libraryFiles??[]];
+  const fileIds=new Map(inputs.map((name,id)=>[name,id]));
+  const headerIds:NonNullable<Snapshot['headerIds']>=[];
   const hashes=fingerprints(root,inputs,local,textHashes);
   const lines=readCompilerLines(inventory,request.since);
   const jobs:PreprocessJob[]=[];
   const current=new Map(inputs.map((n,i)=>[n,hashes?.[i]]));
-  const prior=new Map([...previous?.files??[],...previous?.libraryFiles??[]].map((n,i)=>[n,previous?.hashes?.[i]]));
+  const priorInputs=[...previous?.files??[],...previous?.libraryFiles??[]];
+  const prior=new Map(priorInputs.map((n,i)=>[n,previous?.hashes?.[i]]));
+  const priorHeaders=new Map(previous?.compilation?.map((row,i)=>[row.object,previous?.headerIds?.[i]]));
   const byObject=new Map(previous?.compilation?.map(c=>[c.object,c]));
   const matches=matchCompilers(root,units,inventory,request.commands??[],request.ninjaCommands);
   const commands=matches?.found;
@@ -371,8 +464,14 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
   summary.compilation=units.map(u=>{
     const file=path.join(root,u.object), stamp=objectStamp(file,inventory);
     const old=byObject.get(u.object),command=commands?.get(u.object);
-    const deps=[u.source,...u.headers], built=fresh(inventory.get(file)!);
+    const headers=new Set(u.headers), deps=[u.source,...headers], built=fresh(inventory.get(file)!);
     const reuseObject=!built && stamp && old?.stamp===stamp && old.source===u.source;
+    // File IDs can shift after an incremental link. Compare the actual names
+    // before accepting a changed depfile for an unchanged object.
+    const priorIds=priorHeaders.get(u.object);
+    const sameHeaders=priorIds===undefined ? !u.dep :
+      priorIds && priorIds.length===headers.size && priorIds.every(id=>headers.has(priorInputs[id]));
+    headerIds.push(stamp && (built || (reuseObject && sameHeaders)) ? Array.from(headers,name=>fileIds.get(name)!) : null);
     const row:Compilation=reuseObject ? {...old} : {source:u.source,object:u.object,stamp};
     const exceptions=new Map(old?.inputOverrides);
     delete row.inputOverrides;
@@ -410,7 +509,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     return row;
   });
   if (hashes) inputs.forEach((name,i)=>{hashes[i]=versions.get(name)??hashes[i];});
-  const record:Snapshot = {...summary,target,invocation:request.command,variant:request.variant,objects:matched,hashes,basis:selected.basis,fingerprint,saved:request.until};
+  const record:Snapshot = {...summary,target,invocation:request.command,variant:request.variant,objects:matched,hashes,headerIds,basis:selected.basis,fingerprint,saved:request.until};
   history.active=target;
   history.records=[record,...history.records.filter(r=>r.target!==target)].slice(0,32);
   if (request.command) history.commands[request.command]=target;
@@ -434,6 +533,7 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
     const commandAudit=record.basis==='inferred' || !record.compilation ? undefined :
       auditCommands(units,record.compilation,object=>fresh(inventory.get(path.join(root,object))!));
     return {...view(record,'captured',reason),rebuilt,builtInputs,optionsChanged,unverified,conditionInputs,commandAudit,
+      headerIndex:headerRef(request.cache,record),
       changedSince:hashes?[...pending]:undefined};
   };
   if (request.preprocessorPath && selected.basis!=='inferred' && hashes && !pending.size && !unverified.length) {
@@ -443,10 +543,15 @@ export function observeBuild(request:BuildRequest):BuildObservation|Promise<Buil
       const candidates=estimateCommands(root,units,summary.compilation,matches.known,inventory,fresh,byObject,!!repeat);
       jobs.push(...candidates);
     }
-    if (jobs.length) return preprocessBuild(root,request.preprocessorPath,jobs).then(()=>{
+    const defaultMake=request.defaultMake??usesDefaultMake(request.command??'');
+    if (jobs.length) return preprocessBuild(root,request.preprocessorPath,jobs,defaultMake).then(()=>{
       for (const {row} of jobs) {
-        if (estimated(row) && !row.emitted && !row.macroConditions) {
-          delete row.argv; delete row.origin; delete row.cwd;
+        if (!estimated(row)) continue;
+        // Compare the complete proposal, including any per-file flag recovered by CPP.
+        const prior=byObject.get(row.object)?.argv;
+        if ((!row.emitted && !row.macroConditions) || prior && (prior.length!==row.argv?.length ||
+            prior.some((arg,i)=>arg!==row.argv![i]))) {
+          clearEstimate(row);
         }
       }
       return publish();

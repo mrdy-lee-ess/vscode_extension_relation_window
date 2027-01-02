@@ -9,7 +9,7 @@ export const copilotWaitMessages = {
   'indexing': 'Waiting for local indexing to finish.',
   'source-update': 'Waiting for source changes to finish indexing.',
   'relations': 'Waiting for local relation analysis to finish.',
-  'analysis-deferred': 'Detailed relations are waiting for edits to settle. Save modified files, or use Update now to skip the wait.',
+  'analysis-deferred': 'Detailed relations update automatically after edits settle. Use Update now to skip the wait.',
   'cache-rebuild-required': 'Saved index is unavailable. Run Rebuild index.',
   'source-limit': 'Narrow Include or Exclude to fit the source metadata limit before rebuilding.',
   'worker-unavailable': 'Analysis Worker stopped. Run Rebuild index.',
@@ -59,6 +59,7 @@ export interface IndexDiagnostics {
     reason?: CacheIncompatibility | 'size-limit' | 'source-failed' | 'write-failed' | 'source-metadata-limit'; version?: number; savedVersion?: number; restored: number; saved: number };
 }
 export interface WorkerDiagnostics {
+  buildPass?: { reusedUnits: number; contexts: number; derivedContexts: number };
   residentFiles?: number; analysisThread?: number;
   run: string;
   phase: AnalysisPhase | 'idle';

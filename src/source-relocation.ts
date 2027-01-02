@@ -1,0 +1,101 @@
+import { identifier, locationIn, tokenizeC } from './c-tokens';
+import { FileAnalysis, Location, fileKey, locationKey } from './model';
+
+// Align the spelling, not just the file size. Token boundaries must agree
+// in order; the caller separately verifies binding, flow and all changed calls.
+function align(before: string, after: string, uri: string) {
+  const locate = locationIn(after, uri);
+  const left = tokenizeC(before, locationIn(before, uri), true), right = tokenizeC(after, locate, true);
+  if (left.length !== right.length) return;
+  const shifts: { at: number; delta: number }[] = [];
+  const mark = (from: number, to: number) => {
+    if (to - from !== (shifts.at(-1)?.delta ?? 0)) shifts.push({ at: from, delta: to - from });
+  };
+  let renamed = false, newLines = false;
+  for (const [i, a] of left.entries()) {
+    const b = right[i];
+    if (a.directive !== b.directive) return;
+    if (a.text !== b.text) {
+      if (!identifier.test(a.text) || !identifier.test(b.text)) return;
+      renamed = true;
+    }
+    newLines ||= a.location.line !== b.location.line || a.location.column !== b.location.column;
+    mark(a.location.start, b.location.start);
+    mark(a.location.end, b.location.end);
+  }
+  function offset(pos: number) {
+    let lo = 0, hi = shifts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (shifts[mid].at <= pos) lo = mid + 1; else hi = mid;
+    }
+    return pos + (lo ? shifts[lo - 1].delta : 0);
+  }
+  return { offset, locate, renamed, moved: shifts.length > 0 || newLines };
+}
+
+type Alignment = NonNullable<ReturnType<typeof align>>;
+const identityFields = new Set(['id','ownerId','targetId','functionId','localId','memberOf','anonymousMemberOf',
+  'key','flowKey','macroIds','alternatives','params','local']);
+
+// Only project-derived facts have to move. New parsing provides the actual
+// source, declarations and macro timelines. Never edit a shared worker page.
+export function sourceRelocation(previous: FileAnalysis[], current: FileAnalysis[]) {
+  const maps = new Map<string, Alignment>(), expandedCalls = new Set<string>();
+  let renamed = false;
+  for (const [i, file] of current.entries()) {
+    const old = previous[i];
+    if (old === file || old.text === file.text) continue;
+    const map = maps.get(file.uri) ?? align(old.text, file.text, file.uri);
+    if (!map) return;
+    renamed ||= map.renamed;
+    if (!map.moved) continue;
+    maps.set(file.uri, map);
+    maps.set(fileKey(file), map);
+    // FunctionArguments collapses variant numbers in its site IDs.
+    for (const ref of old.references) if (ref.flowKey?.includes(':variant:'))
+      expandedCalls.add(ref.flowKey.replace(/:variant:\d+:/, ':'));
+  }
+  // Expanded flow uses parser-relative offsets under :variant:. Persistent
+  // locals, source references and the owning function still use source offsets.
+  function identity(id: string, local?: Alignment) {
+    const argument = id.indexOf(':argument:');
+    if (local && !id.includes(':variant:') && !(argument >= 0 && expandedCalls.has(id.slice(0, argument)))) {
+      id = id.replace(/:call:(\d+):(\d+)/, (_, a, b) => ':call:' + local.offset(+a) + ':' + local.offset(+b))
+        .replace(/:local:(\d+):/, (_, a) => ':local:' + local.offset(+a) + ':');
+    }
+    if (local) id = id.replace(/:static:(\d+):/, (_, a) => ':static:' + local.offset(+a) + ':');
+    return id.replace(/([a-f0-9]{64}|[a-z][a-z0-9+-]*:\/\/.*?)([#@])(\d+)/g, (all, key, marker, n) => {
+      const map = maps.get(key);
+      return map ? key + marker + map.offset(+n) : all;
+    });
+  }
+  function move<T>(value: T, local?: Alignment, field = ''): T {
+    if (typeof value === 'string' && identityFields.has(field)) return identity(value, local) as T;
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+      let copy;
+      for (let i = 0; i < value.length; i++) {
+        const moved = move(value[i], local, field);
+        if (moved !== value[i]) (copy ??= value.slice())[i] = moved;
+      }
+      return (copy ?? value) as T;
+    }
+    const entry = value as Record<string, unknown>;
+    if (typeof entry.start === 'number' && typeof entry.uri === 'string' && typeof entry.end === 'number') {
+      const loc = value as unknown as Location, map = maps.get(locationKey(loc));
+      if (!map) return value;
+      const start = map.offset(loc.start), end = map.offset(loc.end);
+      return { ...value, ...map.locate(start, end) };
+    }
+    let copy: Record<string, unknown> | undefined;
+    for (const [name, child] of Object.entries(entry)) {
+      const moved = local && (name === 'start' || name === 'end') && typeof child === 'number'
+        ? local.offset(child) : move(child, local, name);
+      if (moved !== child) (copy ??= { ...entry })[name] = moved;
+    }
+    return (copy ?? value) as T;
+  }
+  return { moved: !!maps.size, onlyPositions: maps.size > 0 && !renamed,
+    forFile: (file: FileAnalysis) => <T>(value: T) => maps.size ? move(value, maps.get(fileKey(file))) : value };
+}

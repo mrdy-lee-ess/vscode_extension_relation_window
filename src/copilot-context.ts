@@ -159,16 +159,21 @@ export class CallbackContextBuilder {
         }
       }
     }
-    const sources = [...dependencies].sort().map(uri => {
-      let digest = this.digests.get(uri);
-      if (!digest) { digest = callbackDigest(this.fileByUri.get(uri)!.text); this.digests.set(uri, digest); }
-      return [uri, digest];
-    });
+    const sources = this.sources(dependencies);
     // A local shortlist is intentionally incomplete, even if no size cap was hit.
     const fingerprint = callbackDigest(JSON.stringify({build:this.buildContext(site.file),selection: 'local-candidates', callsite: site.call.location,
       expression: site.expression, targets, snippets: snippets.map(item => item.id), sources}));
     return {build:this.buildContext(site.file),key: site.key, callsite: site.call.location, expression: site.expression, fingerprint,
       selection: 'local-candidates', targets, snippets, truncated: true};
+  }
+  private sources(dependencies: Set<string>) {
+    return [...dependencies].sort().map(key => {
+      const file = this.fileByUri.get(key)!;
+      let digest = this.digests.get(key);
+      if (!digest) { digest = callbackDigest(file.text); this.digests.set(key, digest); }
+      const revision = file.context?.preprocessingFingerprint ?? file.context?.prepared.entryEnvironmentFingerprint;
+      return revision ? [key, digest, revision] : [key, digest];
+    });
   }
   private buildContext(file:FileAnalysis):CallbackContext['build'] {
     const context = file.context;
@@ -243,9 +248,7 @@ export class CallbackContextBuilder {
       }
     }
     const fingerprint=callbackDigest(JSON.stringify({build:this.buildContext(file),preferredTargetId,expression,callsite:call.location,keywords:[...visited].sort(),
-      sources:[...dependencies].sort().map(uri=>{
-        let digest=this.digests.get(uri);if(!digest){digest=callbackDigest(this.fileByUri.get(uri)!.text);this.digests.set(uri,digest);}return[uri,digest];
-      }),snippets:snippets.map(item=>item.id),targets:[...targets.keys()].sort(),truncated}));
+      sources:this.sources(dependencies),snippets:snippets.map(item=>item.id),targets:[...targets.keys()].sort(),truncated}));
     return{build:this.buildContext(file),key,callsite:call.location,expression,fingerprint,preferredTargetId,selection:'source-search',snippets,targets:[...targets.values()].slice(0,32),truncated:truncated||targets.size>32};
   }
 }

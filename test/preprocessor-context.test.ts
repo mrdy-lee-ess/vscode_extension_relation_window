@@ -177,14 +177,18 @@ test('an indirect conditional undef may invalidate a conventional guard', async 
 });
 
 test('speculative include replays cannot starve later headers or other translation units', async () => {
-  const f = buildFixture({ 'section.h': '#define SET_X 4\nint member;', 'tail.h': 'int final_value;' });
+  const section = '#define SET_X 4\nint member;', tail = 'int final_value;';
+  const f = buildFixture({ 'section.h': section, 'tail.h': tail });
   const workBudget = new AnalysisWorkBudget({ functionWork: 3, projectWork: 1000 }, true);
   for (const name of ['a.c', 'b.c']) {
     const unit = await normalizeCompileContext({ profileId: 'A', sourceUri: 'file:///p/' + name, cwdUri: 'file:///p',
       argv: ['gcc', '-c', name], dialect: 'posix', evidence: [] }, f.fs);
     const text = '#include "section.h"\n#if UNKNOWN\n#include "section.h"\n#endif\n#include "section.h"\n#include "tail.h"';
-    const result = await preparePreprocessorContext(unit, f.fs, text, { workBudget, eligibleHeader: () => true });
+    const result = await preparePreprocessorContext(unit, f.fs, text, {
+      workBudget, eligibleHeader: () => true, headerCharacters: name === 'a.c' ? 2 * section.length + tail.length : undefined
+    });
     assert.equal(result.issues.filter(issue => issue.code === 'include-alternatives').length, 1);
+    assert.ok(!result.issues.some(issue => issue.code === 'automatic-header-limit'));
     assert.equal(result.occurrences.filter(o => o.uri.endsWith('/section.h')).length, 2);
     assert.equal(result.occurrences.filter(o => o.uri.endsWith('/tail.h')).length, 1);
     assert.ok(result.occurrences.at(-1)!.timeline.some(event => event.value.kind === 'include'));
@@ -215,6 +219,26 @@ test('an automatic header budget keeps earlier options but leaves conditions aft
   const main=result.occurrences.find(o=>o.uri===unit.sourceUri)!;
   assert.ok(result.issues.some(i=>i.code==='automatic-header-limit'));
   assert.ok(!main.maskedText.includes('wrong') && main.maskedText.includes('one') && main.maskedText.includes('two'));
+});
+
+test('an oversized include leaves room for a later header without restoring unknown macros', async () => {
+  const cfg = '#define MODE 1\n';
+  const f = buildFixture({ 'large.h': '#undef ORIGINAL\n', 'cfg.h': cfg, 'extra.h': '#define B 1\n' });
+  const unit = await normalizeCompileContext({ profileId:'A', sourceUri:'file:///p/a.c', cwdUri:'file:///p',
+    argv:['gcc','-DORIGINAL','-c','a.c'], dialect:'posix', evidence:[] }, f.fs);
+  const text = [
+    '#include "large.h"', '#include "cfg.h"', '#if MODE', 'int chosen;', '#else', 'int wrong;', '#endif',
+    '#ifdef ORIGINAL', 'int one;', '#else', 'int two;', '#endif', '#include "extra.h"'
+  ].join('\n');
+  const result = await preparePreprocessorContext(unit, f.fs, text, {
+    workBudget:new AnalysisWorkBudget(), eligibleHeader:()=>true, headerCharacters:cfg.length
+  });
+  const main = result.occurrences.at(-1)!;
+  assert.deepEqual(main.resolvedIncludes.map(i=>i.uri), ['file:///p/cfg.h']);
+  assert.ok(main.maskedText.includes('chosen') && !main.maskedText.includes('wrong'));
+  assert.ok(main.maskedText.includes('one') && main.maskedText.includes('two'));
+  assert.ok(result.issues.some(i=>i.code==='automatic-header-limit'));
+  assert.ok(result.dependencies.some(d=>d.uri.endsWith('/large.h')));
 });
 
 test('a skipped guarded or once-only include does not exhaust the automatic header budget', async () => {

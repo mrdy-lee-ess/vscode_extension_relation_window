@@ -1,3 +1,4 @@
+import type { ContextFlow, FlowNode } from '../src/context-flow';
 import type { Access, GraphNode, Kind } from '../src/model';
 import { locationKey } from '../src/model';
 import { describeLimit } from '../src/analysis-notices';
@@ -826,11 +827,75 @@ function copySource(code: HTMLElement, event: ClipboardEvent) {
   event.clipboardData.setData('text/plain', lines.join('\n'));
   event.preventDefault();
 }
+let diagramSelected=false, flowRequest=0;
+let showFlow: ((message:{gitId:number;requestId:number;flow?:ContextFlow})=>void) | undefined;
+function addDiagram(heading: HTMLElement, code: HTMLElement, gitId: number) {
+  const tabs=el('div','context-tabs'), diagram=el('div','context-flow');
+  const source=button('코드',()=>select(false)), map=button('흐름도',()=>select(true),'현재 함수의 직접 호출 관계');
+  tabs.append(source,map);
+  heading.append(tabs);
+  context.append(diagram);
+  let requested=false;
+  function select(enabled:boolean) {
+    diagramSelected=enabled;
+    code.hidden=enabled;
+    diagram.hidden=!enabled;
+    source.setAttribute('aria-pressed',String(!enabled));
+    map.setAttribute('aria-pressed',String(enabled));
+    if (enabled && !requested) {
+      diagram.textContent='직접 호출 관계를 찾는 중…';
+      requested=true;
+      send('contextFlow',{gitId,requestId:++flowRequest});
+    }
+    if (!enabled) code.querySelector('.highlight')?.scrollIntoView({block:'center'});
+  }
+  showFlow=message=>{
+    if (message.gitId!==gitId || message.requestId!==flowRequest) return;
+    const {flow,requestId}=message;
+    if (!flow) {
+      diagram.textContent='이 위치를 포함하는 함수 정의를 찾지 못했습니다. 함수 안에서 다시 선택하세요.';
+      requested=false;
+      return;
+    }
+    const stops={end:'확인된 상위 호출은 여기까지',branch:'상위 호출 경로가 여러 개입니다',cycle:'재귀 호출에서 멈춤',limit:'상위 4단계까지 표시'};
+    const note=el('div','flow-note','직접 호출 · '+stops[flow.stop]);
+    if ([...flow.parents.flat(),...flow.children].some(n=>n.candidate)) note.append(el('span','flow-uncertain','? 확인 필요'));
+    diagram.replaceChildren(note);
+    let item=0;
+    function level(nodes:FlowNode[], kind:string) {
+      const row=el('div','flow-level '+kind);
+      for (const n of nodes) {
+        const index=item++, loc=n.location;
+        const open=(site:boolean)=>send('openContextFlow',{gitId,requestId,item:index,site});
+        const line=el('div','flow-row');
+        const target=button('',()=>open(false),n.name+' · '+loc.uri.split('/').pop()+' L'+(loc.line+1)+' 정의 열기');
+        target.append(el('span','flow-dot',kind==='here'?'현재':kind==='child'?'↳':'↓'),el('span','flow-name',n.name));
+        line.append(target);
+        if (n.candidate) line.append(el('span','flow-uncertain','?'));
+        if (n.site) {
+          const site=n.site;
+          const jump=button('호출 L'+(site.line+1),()=>open(true),site.uri.split('/').pop()+' · 호출 위치 열기');
+          jump.className='flow-line';
+          line.append(jump);
+        } else line.append(el('span','flow-line','정의 L'+(loc.line+1)));
+        row.append(line);
+      }
+      diagram.append(row);
+    }
+    flow.parents.forEach(nodes=>level(nodes,'parent'));
+    level([flow.current],'here');
+    if (flow.children.length) level(flow.children,'child');
+    else diagram.append(el('div','flow-note','연결된 하위 함수 정의 없음'));
+    if (flow.truncated) diagram.append(el('div','flow-note','각 단계는 최대 6개까지 표시합니다.'));
+    diagram.querySelector('.here')?.scrollIntoView({block:'nearest'});
+  };
+  select(diagramSelected);
+}
 function renderContext(preview: ViewState['context'], reveal: boolean) {
   const previewNext = JSON.stringify(preview);
   const changed = previewNext !== previewSignature;
   if (changed) {
-    previewSignature = previewNext; context.replaceChildren();
+    previewSignature = previewNext; showFlow=undefined; context.replaceChildren();
     contextGit?.dispose(); contextGit = undefined;
     const heading = el('div', 'pane-heading'); heading.append(el('strong', '', `Context v${__EXTENSION_VERSION__}`), el('span', 'muted', preview ? `${preview.path}:${preview.location.line + 1}` : 'Code preview'));
     context.append(heading);
@@ -859,7 +924,10 @@ function renderContext(preview: ViewState['context'], reveal: boolean) {
         line.append(source); code.append(line);
       });
       context.append(code);
-      if (preview.gitId !== undefined) contextGit = createContextGit(preview.gitId, code, send);
+      if (preview.gitId !== undefined) {
+        contextGit = createContextGit(preview.gitId, code, send);
+        addDiagram(heading,code,preview.gitId);
+      }
     } else context.append(el('div', 'empty', 'Select a symbol or call site in Relation.'));
   }
   if (changed || reveal) context.querySelector('.highlight')?.scrollIntoView({ block: 'center' });
@@ -1130,6 +1198,7 @@ function render(state: ViewState, revealContext: boolean) {
   }
 }
 window.addEventListener('message', event => {
+  if (event.data?.type === 'contextFlowResult') showFlow?.(event.data);
   if (event.data?.type === 'contextGitResult') contextGit?.receive(event.data);
   if (event.data?.type === 'checkPanel' && !contextOnly && toolbar.isConnected && graph.isConnected) {
     send('panelStatus', { panel: document.body.dataset.panel, request: event.data.request,

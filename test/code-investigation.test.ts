@@ -174,6 +174,9 @@ test('direct navigation ignores a previous macro expansion and follows the curre
   const children=runNavigation(index,{...graph,directOnly:true}).graph!.root.children;
   assert.ok(!children.some(n=>n.name==='start_command'));
   assert.ok(children.some(n=>n.name==='log_call'));
+  const flow=runNavigation(index,{kind:'contextFlow',location:index.symbol(id)!.location,directOnly:true})!;
+  assert.deepEqual(flow.children.map(n=>n.name),['log_call']);
+  assert.deepEqual(runNavigation(index,{kind:'contextFlow',location:start.location,directOnly:true})!.parents,[]);
   const selection=runNavigation(index,{kind:'selection',key:uri,uri,offset:caller.indexOf('DISPATCH'),directOnly:true});
   assert.deepEqual(selection.candidates.map(symbol=>[symbol.name,symbol.location.line]),[['DISPATCH',1]]);
   for (const mode of ['callers','references'] as const) {
@@ -308,4 +311,44 @@ test('a newly included macro can shadow a static function and a conditional unde
   const id=index.symbolsNamed('DISPATCH').find(s=>s.kind==='function')!.id;
   const {items}=runNavigation(index,{kind:'salgu',id,mode:'callers',filter:'all',sort:'source',directOnly:true});
   assert.deepEqual(items.map(i=>[i.name,i.candidate]),[['caller',true]]);
+});
+
+test('context diagram traces the enclosing function, keeps siblings together and stops at competing callers',()=>{
+  const index=project([
+    'static int sink(int a) { return a; }',
+    'static int gate(int a) { int local=a; return sink(local); }',
+    'static void run(void) { gate(1); }',
+    'void first(void) { run(); }',
+    'void second(void) { run(); }',
+    'void start(void) { first(); }'
+  ].join('\n'),'static void gate(void) {} void wrong(void) { gate(); }');
+  const local=index.symbolsNamed('gate').find(s=>s.location.uri.endsWith('0.c'))!;
+  const location={...local.location,start:local.location.start+18};
+  const flow=runNavigation(index,{kind:'contextFlow',location})!;
+  assert.deepEqual(flow.parents.map(level=>level.map(n=>n.name).sort()),[['first','second'],['run']]);
+  assert.equal(flow.parents[1][0].site?.line,2);
+  assert.equal(flow.current.name,'gate');
+  assert.deepEqual(flow.children.map(n=>n.name),['sink']);
+  assert.equal(flow.children[0].site?.line,1);
+  assert.equal(runNavigation(index,{kind:'contextFlow',location:{...location,uri:'file:///missing.c'}}),undefined);
+});
+
+test('context diagram bounds recursion and never draws a callback argument as a direct call',()=>{
+  const index=project('void again(void) { again(); }\nvoid attach(void (*cb)(void)){}\nvoid reg(void){ attach(again); }');
+  const location=index.symbolsNamed('again')[0].location;
+  const flow=runNavigation(index,{kind:'contextFlow',location})!;
+  assert.equal(flow.stop,'cycle');
+  assert.equal(flow.parents.length,0);
+  assert.deepEqual(flow.children.map(n=>n.name),['again']);
+});
+
+test('context diagram retains uncertain direct edges and marks them without inventing an entry point',()=>{
+  const index=project('void gate(void) {}\nvoid pass(void) { gate(); }\nvoid run(void){ pass(); }');
+  const actual=index.guideRelations.bind(index);
+  index.guideRelations=(...args)=>actual(...args).map(g=>({...g,sites:g.sites.map(s=>({...s,ambiguous:true}))}));
+  const location=index.symbolsNamed('gate')[0].location;
+  const flow=runNavigation(index,{kind:'contextFlow',location})!;
+  assert.deepEqual(flow.parents.flat().map(n=>[n.name,n.candidate]),[['run',true],['pass',true]]);
+  assert.equal(flow.parents[1][0].site?.line,1);
+  assert.equal(flow.parents[1][0].location.line,1);
 });

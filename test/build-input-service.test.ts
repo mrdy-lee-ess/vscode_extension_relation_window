@@ -229,6 +229,17 @@ test('a delayed worker message cannot replace the status of a subsequent failed 
   assert.equal(results.get('file:///p').navigationOnly,'previous');
 });
 
+test('only a direct Make build using its default input permits Makefile-based estimates',()=>{
+  const {events,workers,shell}=observer();
+  for(const cmd of ['make all','gmake -j4 TARGET=dev','make -f other.mk','make --file=app.mk','ninja','make app && make test']) {
+    shell.execution.commandLine.value=cmd;
+    events.emit('shell',shell); events.emit('end',shell);
+    const request=(workers.at(-1) as any).options.workerData.buildInputs;
+    assert.equal(request.defaultMake,cmd==='make all'||cmd.startsWith('gmake'),cmd);
+    assert.notEqual(request.command,cmd);
+  }
+});
+
 test('streams complete compile lines only, even across chunks and an early shell exit',async()=>{
   const {events,workers,shell}=observer();
   Object.assign(shell.execution,{read:async function*(){
@@ -458,4 +469,17 @@ test('estimated flags stay visible as provisional even when all objects can be i
   events.emit('dynsight.showBuildInputs');
   assert.match(report(),/Estimated.*z.c → z.o/);
   assert.match(report(),/Matched compiler commands 0\/1/);
+});
+
+test('the report separates per-file estimates from observed commands without printing macro values',()=>{
+  const {events,workers,task,report}=observer();
+  events.emit('start',task);events.emit('exit',task);
+  workers[0].emit('message',{decision:'captured',files:['one.c','two.c'],target:'app',basis:'map',
+    compilation:[{source:'one.c',object:'one.o',origin:'define',argv:['gcc','-DTAG=private']},
+      {source:'two.c',object:'two.o',origin:'include',argv:['gcc','-Igen']}],
+    commandAudit:{expected:2,matched:0,fresh:2,freshMatched:0,missing:[],estimated:2}});
+  events.emit('dynsight.showBuildInputs');
+  assert.match(report(),/Estimated.*-D.*one.c → one.o/);
+  assert.match(report(),/Estimated.*-I.*two.c → two.o/);
+  assert.doesNotMatch(report(),/private/);
 });

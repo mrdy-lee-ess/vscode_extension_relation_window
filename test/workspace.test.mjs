@@ -1323,6 +1323,38 @@ test('idle update ignores duplicate save watcher and close notifications', async
   assert.equal(workspace.diagnostics.index.deferredUpdate.at, deadline);
   assert.equal(workspace.diagnostics.index.deferredUpdate.files, 1);
 });
+for (const phase of ['parse', 'derive']) for (const duplicate of [true, false])
+test(`only a changed editor snapshot restarts a running save during ${phase}, duplicate=${duplicate}`, async t => {
+  const clock = idleClock(), file = uri('live.c'), sources = new Map([[file.toString(), latest]]);
+  const { workspace, adapter, saved, changed } = fixture(t, [file], { sources, clock });
+  await workspace.ready; await bounded(workspace.whenIdle());
+  const before = workspace.diagnostics.index, request = workspace.request;
+  const doc = { uri: file, getText: () => sources.get(file.toString()), isDirty: false, isClosed: false };
+  adapter.textDocuments.push(doc);
+  let injected = false;
+  workspace.request = function(message) {
+    const result = request.call(this, message);
+    if (!injected && (phase === 'derive' ? message.type === 'derive' : message.uri === file.toString())) {
+      injected = true;
+      queueMicrotask(() => {
+        if (!duplicate) sources.set(file.toString(), latest.replaceAll('new_target', 'final_target'));
+        changed.fire(file);
+      });
+    }
+    return result;
+  };
+  sources.set(file.toString(), latest.replaceAll('new_target', 'next_target'));
+  saved.fire(doc);
+  await bounded(workspace.whenIdle());
+  clock.advance(5_000); await bounded(workspace.whenIdle());
+  clock.advance(5_000); await bounded(workspace.whenIdle());
+  const after = workspace.diagnostics.index;
+  assert.ok(injected && after.detailedCurrent);
+  assert.equal(workspace.parsingEditors.size, 0);
+  assert.equal(after.sourceParses, before.sourceParses + (duplicate ? 1 : 2));
+  assert.equal(after.relationPasses, before.relationPasses + (!duplicate && phase === 'derive' ? 2 : 1));
+  assert.ok(workspace.index.files.get(file.toString()).references.some(r => r.callKind === 'inferred' && r.name === (duplicate ? 'next_target' : 'final_target')));
+});
 test('idle update manual resume skips the wait without reparsing', async t => {
   const clock = idleClock(), file = uri('idle-manual.c'), sources = new Map([[file.toString(), latest]]);
   const { workspace, changed } = fixture(t, [file], { sources, clock });
@@ -1498,7 +1530,7 @@ for (const recorded of [true, false]) test('idle update preserves the deadline f
   assert.equal(next.workspace.diagnostics.index.deferredUpdate?.at, recorded ? deadline : clock.now + 5_000, 'a restored dirty overlay keeps its deadline or starts a new wait if its record is unavailable');
   document.isDirty = false; sources.set(file.toString(), document.getText()); next.saved.fire(document); await bounded(next.workspace.whenIdle());
   assert.equal(next.workspace.diagnostics.index.relationPasses, 0);
-  clock.advance(recorded ? 3_000_000 : 5_000); await bounded(next.workspace.whenIdle());
+  clock.advance(recorded ? 4_000 : 5_000); await bounded(next.workspace.whenIdle());
   assert.equal(next.workspace.diagnostics.index.relationPasses, 1);
   assert.ok(next.workspace.sourceFiles.get(file.toString()).references.some(ref => ref.callKind === 'inferred' && ref.name === 'restored_target'));
 });
@@ -1937,7 +1969,7 @@ test('live navigation updates direct calls during editing without publishing a s
   assert.equal(w.copilotSnapshotReady,false);
   assert.equal(w.diagnostics.index.relationPasses,passes);
   assert.equal(w.diagnostics.index.deferredUpdate.files,1);
-  clock.advance(3_600_000); await bounded(w.whenIdle());
+  clock.advance(5_000); await bounded(w.whenIdle());
   assert.equal(w.diagnostics.index.detailedCurrent,true);
   assert.equal(w.copilotSnapshotReady,true);
 });
@@ -2092,8 +2124,8 @@ test('a navigation operation that stalls the engine is not replayed in the exten
   assert.equal((await workspace.navigate(workspace.index, operation)).value.graph.root.name, 'watchdog_target');
 });
 
-test('saving an already indexed dirty buffer keeps deferred detail without changing generation', async t => {
-  const file = uri('save.c'), { workspace, adapter, edited } = fixture(t, [file]);
+test('saving an already indexed dirty buffer publishes detail without changing generation', async t => {
+  const clock = idleClock(), file = uri('save.c'), { workspace, adapter, edited } = fixture(t, [file], { clock });
   await workspace.ready;
   const document = { uri: file, isClosed: false, isDirty: true, getText: () => 'void updated(void) {}' };
   adapter.textDocuments = [document];
@@ -2108,6 +2140,10 @@ test('saving an already indexed dirty buffer keeps deferred detail without chang
   await bounded(workspace.whenIdle());
   assert.equal(workspace.generation, generation);
   assert.equal(workspace.copilotWaitReason, 'analysis-deferred');
+  clock.advance(5_000); await bounded(workspace.whenIdle());
+  assert.equal(workspace.generation, generation);
+  assert.equal(workspace.copilotWaitReason, undefined);
+  assert.equal(workspace.stable, true);
 });
 
 test('typing updates only the edited source without restarting project relations or replacing the saved cache', async t => {
@@ -2157,7 +2193,7 @@ test('saving the final dirty buffer waits for idle before callbacks without pars
   saved.fire(document); changed.fire(file); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.sourceParses, initial.sourceParses + 1);
   assert.equal(workspace.diagnostics.index.relationPasses, initial.relationPasses);
-  clock.advance(3_600_000); await bounded(workspace.whenIdle());
+  clock.advance(5_000); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.relationPasses, initial.relationPasses + 1);
   assert.equal(workspace.diagnostics.index.rebuildCount, initial.rebuildCount);
   assert.equal(workspace.diagnostics.index.detailedCurrent, true);
@@ -2167,7 +2203,7 @@ test('saving the final dirty buffer waits for idle before callbacks without pars
 
 test('saving all buffers still waits for idle before deriving project relations', async t => {
   const files = ['dirty-a.c', 'dirty-b.c'].map(uri), sources = new Map(files.map((file, n) => [file.toString(), `void task${n}(void){}`]));
-  const { workspace, adapter, edited, saved } = fixture(t, files, { sources });
+  const clock = idleClock(), { workspace, adapter, edited, saved } = fixture(t, files, { sources, clock });
   await workspace.ready; await bounded(workspace.whenIdle());
   const initial = workspace.diagnostics.index;
   const documents = files.map((file, n) => ({ uri: file, isClosed: false, isDirty: true, getText: () => `void task${n}(void){int local=1;}` }));
@@ -2179,7 +2215,7 @@ test('saving all buffers still waits for idle before deriving project relations'
   assert.equal(workspace.diagnostics.index.relationPasses, initial.relationPasses);
   documents[1].isDirty = false; saved.fire(documents[1]); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.relationPasses, initial.relationPasses);
-  await workspace.resumeAnalysis(); await bounded(workspace.whenIdle());
+  clock.advance(5_000); await bounded(workspace.whenIdle());
   assert.equal(workspace.diagnostics.index.relationPasses, initial.relationPasses + 1);
   assert.equal(workspace.diagnostics.index.sourceParses, initial.sourceParses + 2);
 });
@@ -3018,8 +3054,8 @@ test('dirty editor overlays cannot replace the persisted saved generation', asyn
   assert.equal(second.index.symbols().some(s => s.name === 'unsaved_target'), false);
 });
 
-test('unchanged document events do not increase counters; edits parse immediately and defer relations', async t => {
-  const { workspace, adapter, closed, edited } = fixture(t);
+test('unchanged document events do not increase counters and a clean document change refreshes once', async t => {
+  const clock = idleClock(), { workspace, adapter, closed, edited } = fixture(t, [], { clock });
   await workspace.ready;
   const file = uri('navigation.c');
   let source = 'void original(void){}';
@@ -3039,6 +3075,8 @@ test('unchanged document events do not increase counters; edits parse immediatel
   assert.equal(changed.sourceParses, initial.sourceParses + 1);
   assert.equal(changed.relationPasses, initial.relationPasses);
   assert.equal(changed.lastSourceEvent.kind, 'editor-change');
+  clock.advance(5_000); await bounded(workspace.whenIdle());
+  assert.equal(workspace.diagnostics.index.relationPasses, initial.relationPasses + 1);
 });
 
 test('overlapping rebuilds keep a completed latest record and mark obsolete runs superseded', async t => {
@@ -3876,6 +3914,7 @@ test('pending diagnostics count distinct sources under the busiest workspace fol
   sources.set(again.toString(),'int value0=42;');changed.fire(again);await bounded(workspace.whenIdle());
   const pending=workspace.diagnostics.index.deferredUpdate;
   assert.equal(pending.files,5);
+  assert.equal(pending.at,clock.now+60_000);
   assert.equal(pending.folders.length,3);
   assert.equal(pending.folders[0].folder,'build/copy');
   assert.equal(pending.folders[0].files,2);
@@ -3920,6 +3959,30 @@ test('a build cannot release an unrelated pending edit or a mismatched delayed s
   workspace.clearPendingRelations();
   workspace.deferRelations(source.toString(),time-1,'int edited;');
   assert.equal(workspace.relationsWaiting,true);
+});
+
+test('saved build validation publishes compiler-filtered navigation before restoring source rows', async t => {
+  const { workspace } = fixture(t);
+  await workspace.ready;
+  const file = uri('saved.c');
+  file.scheme = 'file';
+  workspace.selectedBuild = { observed:true, units:[], conditionInputs:[[file.toString(),'digest']] };
+  workspace.initCache = async () => ({ cache:{restored:0}, initialized:{state:'ready'} });
+  workspace.discover = async () => ({uris:[file]});
+  const requests = [];
+  let visible = false;
+  workspace.request = message => {
+    requests.push(message.type);
+    if (message.type==='navigation-preview') return {promise:Promise.resolve({
+      uri:message.uri, text:'', symbols:[], references:[], includes:[], issues:[]
+    })};
+    visible = workspace.navigationPreview?.files.has(file.toString());
+    return {promise:Promise.resolve({invalid:true})};
+  };
+  await workspace.restoreCache();
+  assert.deepEqual(requests,['navigation-preview','cache-restore']);
+  assert.equal(visible,true);
+  assert.equal(workspace.navigationPreview,undefined);
 });
 
 test('source navigation is published atomically, invalidated on edits and never marks analysis complete', async t => {
@@ -4006,6 +4069,7 @@ test('a queued local question remains clickable when basic and detailed results 
   w.receiveRelationFile=async(...args)=>{await gate.promise;return original(...args);};
   const handlers=new Map();
   vscode.window.createTreeView=()=>({});
+  vscode.window.registerWebviewViewProvider=disposable;
   vscode.TreeItem=class{constructor(label){this.label=label;}};
   vscode.TreeItemCollapsibleState={Collapsed:1};
   vscode.commands={executeCommand:async()=>{},registerCommand:(id,fn)=>handlers.set(id,fn)};
@@ -4062,4 +4126,65 @@ test('the selected source is navigable first while bounded restore preserves ana
   assert.deepEqual(Array.from(w.workerVersions(),item=>item[0]),files.map(String));
   assert.equal(w.diagnostics.index.cache.restored,files.length);
   assert.equal(w.diagnostics.index.relationPasses,0);
+});
+
+test('a header opened from a C file uses one verified unit and ignores late results after switching sources', async t=>{
+  const {workspace:w,adapter}=fixture(t);
+  await w.ready;
+  adapter.isTrusted=true;
+  const name=f=>uri(f).toString(), a=name('a.c'), b=name('b.c'), h=name('shared.h');
+  const units=[a,b].map((sourceUri,i)=>({sourceUri,outputUri:sourceUri+'.o',id:'unit'+i,
+    compiler:'gcc',status:'resolved',membership:'included',emitted:[1,2]}));
+  w.selectedBuild={observed:true,entry:{rootUri:'file:///review'},units,conditionInputs:[[h,'sha']]};
+  w.headerIndex={key:'key'};
+  w.buildHeaders=source=>source==='a.c'||source==='b.c'?['shared.h']:undefined;
+  const requests=[];
+  w.request=message=>{
+    const job=deferred();requests.push({...job,message});
+    return job;
+  };
+  const result=i=>({uri:h,text:'int test;',symbols:[],references:[],includes:[],issues:[],inactive:[],
+    context:{unitId:units[i].id,key:units[i].id+':h',prepared:{resolvedIncludes:[],timeline:[]}}});
+  assert.equal(await w.focusHeader(a,name('other.h')),undefined);
+  w.basicIndex.update({uri:b,text:'int test;',references:[],includes:[],symbols:[],issues:[]});
+  const earlier=w.focusHeader(a,h), later=w.focusHeader(b,h);
+  assert.equal(requests.length,2);
+  requests[1].resolve(result(1));
+  await later;
+  requests[0].resolve(result(0));
+  await earlier;
+  assert.equal(w.indexFor(h).contextsAt(h)[0]?.context.unitId,units[1].id);
+  assert.equal(w.indexFor(h).contextsAt(b).length,1);
+  assert.equal(w.index.contextsAt(h).length,0);
+  w.sourceChanged.fire('configuration');
+  assert.equal(w.indexFor(h).contextsAt(h).length,0);
+  units.push({...units[0],id:'other',outputUri:name('alt.o')});
+  assert.equal(await w.focusHeader(a,h),undefined);
+  adapter.isTrusted=false;
+  assert.equal(await w.focusHeader(b,h),undefined);
+  assert.equal(requests.length,2);
+});
+
+for (const edit of ['module.c', 'route.h']) test('saving ' + edit + ' refreshes macro and pointer targets without a manual update', async t => {
+  const files = ['module.c','route.h','other.c'].map(uri);
+  const header = '#define SEND() first()\n#define HOOK first\n';
+  const code = 'void first(void){} void second(void){}\nvoid send(void){ SEND(); }\nvoid dispatch(void){void (*cb)(void) = HOOK; cb();}';
+  const sources = new Map([[files[0].toString(), (edit === 'route.h' ? '#include "route.h"\n' : header) + code],
+    [files[1].toString(), edit === 'route.h' ? header : ''], [files[2].toString(), 'void unrelated(void){}']]);
+  const clock = idleClock(), { workspace, saved } = fixture(t, files, { sources, clock });
+  await workspace.ready; await bounded(workspace.whenIdle());
+  const calls = name => Array.from(workspace.index.relations(workspace.index.symbolsNamed(name).find(x => x.definition).id, 'callees'),
+    group => group.name).filter(name => ['first','second'].includes(name)).sort();
+  assert.deepEqual(calls('send'), ['first']);
+  assert.deepEqual(calls('dispatch'), ['first']);
+  const target=uri(edit);
+  sources.set(target.toString(), sources.get(target.toString()).replaceAll(' first()\n#define HOOK first',' second()\n#define HOOK second'));
+  saved.fire({ uri: target, isDirty: false });
+  await bounded(workspace.whenIdle());
+  const wait = edit === 'route.h' ? 60_000 : 5_000;
+  assert.equal(workspace.diagnostics.index.deferredUpdate.at, clock.now + wait);
+  clock.advance(wait); await bounded(workspace.whenIdle());
+  assert.deepEqual(calls('send'), ['second']);
+  assert.deepEqual(calls('dispatch'), ['second']);
+  assert.equal(workspace.stable, true);
 });

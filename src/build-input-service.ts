@@ -6,7 +6,7 @@ import { lstat } from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import { configured } from './analysis-policy';
 import { mergeBuildCommands, prepareObserver, watchBuildProcesses } from './build-processes';
-import { compilerLine } from './observed-compiler';
+import { compilerLine, usesDefaultMake } from './observed-compiler';
 import { auditScope } from './build-input-audit';
 import { commandIdentity, scriptGuide } from './build-script';
 import { linkMapStorageKey } from './link-map';
@@ -19,7 +19,7 @@ type Observation = BuildObservation & {
 };
 type Session = {
   variant?:string; pendingMap?:boolean; artifactChanged?:boolean; scopeId?:string;
-  folder: vscode.WorkspaceFolder; since: number; running: Set<object>; task: boolean; taskBanner?:boolean;
+  folder: vscode.WorkspaceFolder; since: number; running: Set<object>; task: boolean; taskBanner?:boolean; defaultMake?:boolean;
   buildCommand?:boolean; make?:boolean; ninja?:boolean; stopSampling?:ReturnType<typeof watchBuildProcesses>; output?:Promise<string[]>; command?:string; failed: boolean; timer?: NodeJS.Timeout; worker?: Worker;
 };
 
@@ -108,7 +108,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     const key = s.folder.uri.toString(), since = started, before = results.get(key);
     const {include,exclude,id,localHeaders}=inputRules(s.folder,scope?.localHeaders(s.folder));
     s.scopeId=id;
-    const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,variant:s.variant,commands,ninjaCommands,
+    const options: BuildRequest = { root:s.folder.uri.fsPath, since, until,command:s.command,variant:s.variant,commands,ninjaCommands,defaultMake:s.defaultMake,
       event:status==='Restore' ? 'restore' : status==='File activity only' ? 'files' : 'success',include,exclude,localHeaders };
     const unrelated=options.event==='success' && s.command && !s.buildCommand && !s.artifactChanged && !commands?.length;
     if (unrelated && s.worker) return;
@@ -200,6 +200,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
     if (!task && s.task && s.running.size && (!s.command || (taskBanner && s.command===command))) {
       if (taskBanner && !s.command) { s.command=command; s.variant=variant; }
       s.buildCommand ||= buildTool.test(text);
+      s.defaultMake=usesDefaultMake(text);
       s.make ||= directMake.test(text);
       s.ninja ||= directNinja.test(text);
       return;
@@ -218,6 +219,7 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
       s.variant=variant;
       s.artifactChanged=false;
       s.buildCommand=buildTool.test(text) || scope?.matchesScript(command,variant);
+      s.defaultMake=usesDefaultMake(text);
       s.make=directMake.test(text);
       s.ninja=directNinja.test(text);
       s.output=undefined;
@@ -351,6 +353,8 @@ export function registerBuildInputs(context: vscode.ExtensionContext, workspace:
         if (audit?.estimated) lines.push('  Estimated options are provisional. File-specific defines or include paths can differ.');
         for (const row of r.compilation) {
           const label=row.origin==='repeat'?'Estimated from identical rebuild':row.origin==='peer'?'Estimated from this build':
+            row.origin==='define'?'Estimated -D from build text and object string':
+            row.origin==='include'?'Estimated -I from compiler dependencies':
             row.origin==='process'?'Recovered from live compiler':undefined;
           if (label) lines.push('  '+label+' · '+row.source+' → '+row.object);
         }

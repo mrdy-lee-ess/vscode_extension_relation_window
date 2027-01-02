@@ -35,23 +35,28 @@ class Cursor {
 
 // File indices in a DWARF 2–4 line table are one-based. File 1 need
 // not be the primary input when the assembler saw a header first.
-function primaryName(data:Buffer,index:number) {
+function lineFile(data:Buffer,index:number) {
   const version=data.readUInt16LE(4);
   check(version>=2 && version<=4 && index>0 && index<=65536);
   const table=new Cursor(data.subarray(0,10+data.readUInt32LE(6)),version===4?14:13);
   const base=table.byte();
   check(base>0);
   table.at+=base-1;
-  while (table.text()) { /* include directories */ }
+  const dirs=[''];
+  for(let next=table.text();next;next=table.text())dirs.push(next);
   for(let i=1;;i++) {
     const file=table.text();
     check(file);
-    if(i===index)return path.posix.basename(file);
-    table.leb();table.leb();table.leb();
+    const dir=table.leb();
+    if(i===index) {
+      check(dir<dirs.length);
+      return path.posix.join(dirs[dir],file);
+    }
+    table.leb();table.leb();
   }
 }
 
-function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:string,undef:boolean)=>void) {
+function armSections(obj:Buffer) {
   check(obj.readUInt32LE(0)===0x464c457f && obj[4]===1 && obj[5]===1 &&
     obj.readUInt16LE(16)===1 && obj.readUInt16LE(18)===40 && obj.readUInt16LE(46)===40);
   const offset=obj.readUInt32LE(32), count=obj.readUInt16LE(48);
@@ -65,6 +70,63 @@ function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:stri
   };
   const strings=section(obj.readUInt16LE(50));
   const name=(i:number)=>stringAt(strings,field(i,0));
+  return {count,field,section,name};
+}
+
+// Release objects may lack DW_AT_producer. These two sections identify
+// a compatible toolchain and ABI but cannot establish the missing flags.
+export function releaseCompiler(obj:Buffer) {
+  const {count,field,section,name}=armSections(obj);
+  let compiler:Buffer|undefined,abi:Buffer|undefined;
+  for(let i=1;i<count;i++) {
+    const label=name(i);
+    if(label==='.comment') {
+      if(compiler || field(i,4)!==1 || field(i,20)>4096)return;
+      compiler=section(i);
+    } else if(label==='.ARM.attributes') {
+      if(abi || field(i,4)!==0x70000003 || field(i,20)>4096)return;
+      abi=section(i);
+    } else if(label==='.debug_info' || label==='.debug_macro')return;
+  }
+  if(compiler && /^\0?GCC: [^\0]*\d+\.\d+[^\0]*\0$/.test(compiler.toString('ascii')) &&
+      abi && abi[0]===65 && abi.readUInt32LE(1)===abi.length-1 && abi.toString('ascii',5,11)==='aeabi\0') {
+    return createHash('sha256').update(compiler).update(abi).digest('hex');
+  }
+}
+
+// Check a literal from the build files only against allocated, read-only
+// string data. Debug text and unrelated partial strings are not evidence.
+export function objectLiteral(obj:Buffer,prefix:string,newline:boolean) {
+  const {count,field,section,name}=armSections(obj);
+  const text=Buffer.from(prefix);
+  let found:string|undefined,bytes=0;
+  for(let i=1;i<count;i++) {
+    // At -O0 GCC also emits literals into ordinary .rodata without SHF_STRINGS.
+    const flags=field(i,8);
+    if(field(i,4)!==1 || (flags&7)!==2 || !(flags&0x20) && !/^\.rodata(?:\.|$)/.test(name(i)))continue;
+    const data=section(i);
+    if((bytes+=data.length)>8*1024*1024)return;
+    for(let start=0;start<data.length;) {
+      const end=data.indexOf(0,start);
+      if(end<0)return;
+      if(data.subarray(start,start+text.length).equals(text)){
+        if(end-start>text.length+128)return;
+        // GCC may have folded printf("...\n") into puts("...").
+        const stop=newline && data[end-1]===10 ? end-1 : end;
+        const value=data.toString('utf8',start+text.length,stop);
+        if(!/^[A-Za-z0-9_.+-]+$/.test(value) || found!==undefined && found!==value)return;
+        found=value;
+      }
+      start=end+1;
+    }
+  }
+  return found;
+}
+
+export type MacroSink=(line:number,definition:string,undef:boolean)=>void;
+
+function macroEvents(obj:Buffer,source:string,apply:MacroSink,header?:{name:string;enter:()=>void;leave:()=>void}) {
+  const {count,field,section,name}=armSections(obj);
   const rel=new Map<number,number>();
   let main=0,lines:Buffer|undefined;
   for(let i=1;i<count;i++) {
@@ -76,6 +138,8 @@ function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:stri
     if(label==='.debug_macro' && section(i)[2]===2) {check(!main);main=i;}
   }
   let depth=0,include=0,started=false,remaining=100000,characters=0;
+  let inside=0,completed=false;
+  const files=new Map<number,string>();
   function visit(id:number) {
     const cursor=new Cursor(section(id)), kind=cursor.data.readUInt16LE(0);
     check((kind===4 || kind===5) && cursor.data[2]===(id===main?2:0));
@@ -108,12 +172,21 @@ function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:stri
         check(id===main);
         const line=cursor.leb(),file=cursor.leb();
         if(!depth) {
-          check(!started && !line && lines && primaryName(lines,file)===path.basename(source));
+          check(!started && !line && lines && path.posix.basename(lineFile(lines,file))===path.basename(source));
           started=true;
+        } else if(header) {
+          check(lines);
+          if(!files.has(file)) files.set(file,lineFile(lines,file));
+          if(files.get(file)===header.name) {
+            check(!inside);
+            inside=depth+1;
+            header.enter();
+          } else if(depth===inside) include=line;
         } else if(depth===1) include=line;
         depth++;
       } else if (op===4) {
         check(id===main && depth>0);
+        if(depth===inside && header) { header.leave(); inside=0; completed=true; }
         depth--;
       } else if (op===7) {
         const {target,addend}=reference('.debug_macro');
@@ -129,28 +202,30 @@ function macroEvents(obj:Buffer,source:string,apply:(line:number,definition:stri
           macro=stringAt(section(target),addend);
         }
         check((characters+=macro.length)<=8*1024*1024 && (!started || depth));
-        apply(!depth?0:depth===1?line:include,macro,op===2 || op===6);
+        const active=header ? inside : 1;
+        apply(!active || depth<active?0:depth===active?line:include,macro,op===2 || op===6);
       }
     }
     check(remaining>0 && cursor.at===cursor.data.length && r===(reloc?.length??0));
   }
   check(main);
   visit(main);
-  check(started && !depth);
+  check(started && !depth && (!header || completed));
 }
 
 // Compare definitions before the first source file, including implicit
 // builtins and per-file -D/-U changes. Never persist the macro text.
-export function startupMacros(obj:Buffer,source:string) {
+export function startupMacros(obj:Buffer,source:string,omit?:string) {
   try {
     const hash=createHash('sha256');
-    let gcc=false;
+    let gcc=false,omitted=0;
     macroEvents(obj,source,(line,text,undef)=>{
       if (line) return;
+      if (!undef && text===omit) { omitted++; return; }
       if (text.startsWith('__GNUC__ ')) gcc=true;
       hash.update(undef?'U':'D').update(text).update('\0');
     });
-    if (gcc) return hash.digest('hex');
+    if (gcc && (omit===undefined || omitted===1)) return hash.digest('hex');
   } catch { return undefined; }
 }
 
@@ -169,6 +244,15 @@ function atomic(body:string) {
 // Resolve only simple source conditions. All changes inside nested headers
 // take effect at the outer include, never before it or in a sibling unit.
 export function objectConditions(obj:Buffer,source:string,text:string) {
+  return recordedConditions(text,apply=>macroEvents(obj,source,apply));
+}
+
+export type MacroStream=(apply:MacroSink,enter:()=>void,leave:()=>void)=>void;
+export function objectHeaderEvents(obj:Buffer,source:string,name:string):MacroStream {
+  return (apply,enter,leave)=>macroEvents(obj,source,apply,{name,enter,leave});
+}
+
+export function recordedConditions(text:string,read:MacroStream,visit?:(conditions:[number,boolean][])=>void) {
   try {
     const env=new Map<string,{body:string}|undefined>();
     const result:[number,boolean][]=[];
@@ -177,7 +261,7 @@ export function objectConditions(obj:Buffer,source:string,text:string) {
       '__COUNTER__','__DATE__','__TIME__','__TIMESTAMP__','__has_include','__has_include_next',
       '__has_attribute','__has_builtin','__has_c_attribute','__has_cpp_attribute']) env.set(name,undefined);
     const tokens=tokenizeC(text,locationIn(text,''),'only');
-    let cursor=0,previous=0;
+    let cursor=0,previous=0,visits=0;
     function advance(line:number) {
       check(line>=previous);
       previous=line;
@@ -199,7 +283,7 @@ export function objectConditions(obj:Buffer,source:string,text:string) {
         if(value!==undefined)result.push([token.location.line+1,value!==0n]);
       }
     }
-    macroEvents(obj,source,(line,macro,undef)=>{
+    read((line,macro,undef)=>{
       advance(line);
       const m=/^([A-Za-z_]\w*)(.*)$/.exec(macro);
       check(m);
@@ -209,9 +293,17 @@ export function objectConditions(obj:Buffer,source:string,text:string) {
         const simple=!m[2].startsWith('(') && atomic(body);
         env.set(m[1],{body:simple?body:''});
       }
+    },()=>{check(++visits<=512);},()=>{
+      // The compiler's macro environment survives exits. Only the position
+      // within the selected header starts over on the next inclusion.
+      check(visit && visits*text.length<=64*1024*1024);
+      advance(Infinity);
+      visit(result);
+      result.length=0;
+      cursor=previous=0;
     });
     check(env.has('__GNUC__'));
-    advance(Infinity);
+    if(!visits)advance(Infinity);
     return result;
   } catch { return undefined; }
 }

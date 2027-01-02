@@ -599,7 +599,12 @@ export async function createAnalyzer(runtime: string, grammar: string) {
       const inBody = body && node.startIndex >= body.startIndex;
       const inInitializer = value && node.startIndex >= value.startIndex;
       const inParameterBound = !inBody && inBound(node, fn);
-      if (!inBody && !inInitializer && !inParameterBound) continue;
+      if (!inBody && !inInitializer && !inParameterBound) {
+        // A file-scope array bound can name a macro defined by the selected header variant.
+        if (context?.headerVisits !== 1) continue;
+        const size = ancestor(node, 'array_declarator')?.childForFieldName('size');
+        if (!size || node.startIndex < size.startIndex || node.endIndex > size.endIndex) continue;
+      }
       const parent = parentOf(node);
       if (nodeType === 'field_identifier') {
         const designator = parent?.type === 'field_designator';
@@ -703,9 +708,12 @@ export async function createAnalyzer(runtime: string, grammar: string) {
     const value: FlowExpression = facts.initializers[0]?.value ?? { kind: 'unknown', location: original(0, text.length) };
     const issues = tree.rootNode.hasError ? ['Expanded initializer has incomplete or unsupported syntax'] : [];
     tree.delete(); return { value, issues };
-  }, basic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean) {
+  }, bindBasic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean): FileAnalysis[] {
     files = bindIncludedFunctionTypes(resolveSignatures(files, options.shouldCancel, memoryPressure));
-    files = bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
+    return bindMacroReferences(files, analyzer.analyze, options.shouldCancel, memoryPressure);
+  }, basic(files: FileAnalysis[], options: CallbackAnalysisOptions = {}, memoryPressure?: () => boolean) {
+    return analyzer.basicBound(analyzer.bindBasic(files, options, memoryPressure), options);
+  }, basicBound(files: FileAnalysis[], options: CallbackAnalysisOptions = {}) {
     const index = new RelationIndex('bindings'); files.forEach(file=>index.update(file));
     const argumentsFound = new FunctionArguments(files,index);
     const facts = files.map(file => {

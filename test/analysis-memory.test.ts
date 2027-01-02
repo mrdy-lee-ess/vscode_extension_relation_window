@@ -992,6 +992,49 @@ test('included signature reparsing keeps worker source and reference pages acros
   assert.equal(parser.basic([raw, header])[0], basic);
 });
 
+test('warm bindings skip unchanged worker pages but a new header can still change the result', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-warm-bindings-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  const header = (type: string, target: string) => store.retain(parser.analyze('file:///defs.h',
+    Array.from({ length: 256 }, (_, i) => '#define FLAG_' + i + ' ' + i + '\n').join('') +
+    'typedef int Fn' + type + ';\n#define RUN() ' + target + '()\n'));
+  const caller = store.retain(parser.analyze('file:///caller.c',
+    '#include "defs.h"\nFn target; void fire(void){' + 'RUN();'.repeat(150) + '}'));
+  const first = header('(void)', 'one'), initial = parser.bindBasic([caller, first]);
+  assert.ok(initial[0].symbols.some(s => s.name === 'target' && s.kind === 'function'));
+  const decoded = new WeakRef(first.symbols);
+  store.clear();
+  await assertCollected([decoded], 'binding facts retained all decoded symbols');
+  const reads = t.mock.method(fs, 'readFileSync');
+  const warm = parser.bindBasic([caller, first]);
+  assert.ok(warm[0] === initial[0]);
+  // Looking up include guards can still read text and preprocessor events.
+  const pages = reads.mock.calls.map(call => path.basename(String(call.arguments[0])));
+  assert.deepEqual(pages.filter(name => /^(symbols-|\d+$)/.test(name)), []);
+  const changed = header('', 'longer');
+  const result = parser.bindBasic([caller, changed]);
+  assert.ok(result[0].symbols.some(s => s.name === 'target' && s.kind === 'variable'));
+  assert.deepEqual(result, (await create()).bindBasic([caller, changed]));
+});
+
+test('paged headers still bind function types and macros beyond the summary limit', async t => {
+  const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-binding-limit-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const store = new WorkerReferences(folder, true);
+  const text = Array.from({ length: workerSymbolPageSize + 1 }, (_, i) => 'typedef int T' + i + ';\n').join('') +
+    'typedef int Fn(void);\n#define RUN() target()\n';
+  const files = () => [parser.analyze('file:///caller.c', '#include "defs.h"\nFn target; void fire(void){RUN();}'),
+    parser.analyze('file:///defs.h', text)];
+  const expected = parser.bindBasic(files());
+  assert.ok(expected[0].symbols.some(s => s.name === 'target' && s.kind === 'function'));
+  assert.deepEqual(expected[0].references.find(r => r.name === 'RUN')?.macroIds, ['file:///defs.h#' + text.indexOf('RUN')]);
+  const input = files().map(file => store.retain(file));
+  assert.deepEqual(parser.bindBasic(input), expected);
+  store.clear();
+  assert.deepEqual(parser.bindBasic(input), expected);
+});
+
 test('worker source pages release parsed tables and preserve macros, arguments and callbacks through revisions', async t => {
   const parser = await create(), folder = mkdtempSync(path.join(tmpdir(), 'dynsight-worker-sources-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));

@@ -7,7 +7,7 @@ import { BuildProfile, canUseCompileOptions, fingerprintBuildInput, normalizeCom
 import type { ObservedInputs } from './build-input-discovery';
 
 type Unit = ObservedInputs['units'][number];
-type Origin = 'terminal'|'database'|'ninja'|'process'|'peer'|'repeat';
+type Origin = 'terminal'|'database'|'ninja'|'process'|'peer'|'repeat'|'define'|'include';
 export type Compilation = {
   object:string; source:string; stamp:string;
   argv?:string[]; cwd?:string; origin?:Origin;
@@ -16,11 +16,19 @@ export type Compilation = {
   emitted?:number[];
   macroConditions?:[number,boolean][];
   lineOrigin?:'local';
+  headerInputDigest?:string;
 };
 type Command = { argv:string[]; origin:Origin; cwd?:string; file?:string; time?:number };
 const gcc = /^(?:[\w.+-]+-)?gcc(?:\.exe)?$/i;
 const local = (file:string) => process.platform==='darwin' && file.startsWith('/tmp/') ? '/private'+file : file;
 const resolve = (dir:string,file:string) => local(path.resolve(dir,file));
+
+// The worker receives an invocation hash, never the shell transcript.
+export function usesDefaultMake(command:string) {
+  const words=splitBuildWords(command,'posix',true);
+  return !!words?.length && /^(?:g|gnu)?make$/.test(path.basename(words[0])) &&
+    !words.slice(1).some(arg=>/^(?:--(?:file|makefile|eval|directory)|-[^-]*[fCE]|MAKEFILES?=|MAKEFLAGS=)/.test(arg));
+}
 
 export function compilerLine(line:string) {
   // Retain just a complete invocation. Never save arbitrary terminal output.
@@ -39,6 +47,7 @@ function supported(argv:string[]) {
   return argv.length<=4096 && gcc.test(path.basename(argv[0]??'')) &&
     argv.filter(a=>a==='-o').length===1 && argv.every(a=>!/^[@#]|^-(?:E|S|M|MM)$|[*?\[\]{}\0\r\n]/.test(a));
 }
+export { supported as supportedCompilerCommand };
 function output(argv:string[]) {return argv[argv.indexOf('-o')+1];}
 
 // The caller has already matched the source, output and working directory.

@@ -223,6 +223,7 @@ show where the source stores a named function, as in `.cb = handler`. Enable
 Resolving a later indirect call or a macro expansion requires fresh analysis.
 **Diagnostics** shows local search availability, the last source update,
 basic navigation and detailed results separately.
+Dynsight reuses independent results when dependencies are known. Missing dependency data or project-wide limits can require wider analysis.
 After the last change, detailed analysis waits **5 seconds** for up to four C files or **60 seconds** for headers and larger batches. Set `dynsight.relationUpdateDelaySeconds` to 1–3600 for a fixed delay in seconds. The default, 0, selects the automatic policy. Use 3600 for one hour.
 Further changes reset the wait and accumulate affected files.
 Duplicate save/watch notifications do not extend it. Temporary copies that disappear before Dynsight reads them do not count as changes. Deleting an indexed file still schedules an update. Saving reuses the parsed
@@ -411,6 +412,10 @@ to another function. Close and reopen to see the current name. Escape closes the
 popup, and keyboard Tab reaches Copy.
 
 ## Navigate Relation and Context
+
+Context starts in **코드** (code). Choose **흐름도** (diagram) to locate the function containing the preview. **현재** marks that function. Callers appear above it and direct callees below it. Select a name to open its definition or **호출 L…** to open a call site.
+
+The diagram follows a unique caller up to four levels. Competing callers share a level. Each level shows up to six functions. **?** marks a candidate that needs verification, for example because of conditional code or incomplete build information. This static view uses the local index. Verify runtime order and entry points separately. Inspect indirect calls and callback registrations in Relation.
 
 - Type a name in **Search functions or variables**. Check the definition or declaration, file path and line number to distinguish matches. Select a result with **↑ / ↓** and open it with **Enter**. **Esc** closes the list and keeps the text. Press **↓** to reopen it.
 - With **Following selection** active, opening a new function centers it vertically in the Relation pane if the graph is taller than the pane. The view starts at the left edge and scrolls horizontally only if needed to reveal the function. As indexing adds results, the view keeps the function centered until you scroll or drag the graph.
@@ -962,11 +967,13 @@ Open the trusted local workspace before building as usual in a VS Code Task or i
 
 ## Investigate code without a known entry point
 
-1. Run **Dynsight: Ask About Code (Local)**. Enter an identifier or a question such as `Where is the motor voltage limit read at startup?`. The active index ranks up to 30 candidates by identifiers, callers, body terms and a small Korean and English vocabulary. Try project vocabulary if the matches are weak.
+Open **Dynsight Questions** in Explorer. Press Enter to search or Shift+Enter for a new line. Click a current or previous question to edit it. The circular arrow repeats a search. **Dynsight: Ask About Code (Local)** also focuses this input.
+
+1. Enter an identifier or a question such as `Where is the motor voltage limit read at startup?`. The active index ranks up to 30 candidates by identifiers, callers, body terms and a small Korean and English vocabulary. Try project vocabulary if the matches are weak.
 2. Select a result in **Dynsight Investigation** to open source and follow it in Relation and Context. Unlock a pinned root to follow selections. **Possible value paths** pairs writes and reads of a shared symbol. Check the instance and execution order separately.
 3. Alternatively, select a variable or function and run **Dynsight: Trace Symbol and Callbacks**. Inspect assignment inputs, arguments, registrations, indirect calls and direct calls. `?` marks uncertainty. Follow **Trace Related Symbol** and use the back arrow to retrace your steps.
 4. Expand **Test the hypothesis** for branch alternatives, watch expressions and candidate statements before and after a write. Check debug information and optimization for actual stoppable addresses. Review device and volatile reads for side effects. Dynsight does not evaluate expressions, set breakpoints or run the target.
-5. Try `start command 시작위치 알려줘` and watch the search progress in **Dynsight Investigation**. Local searches include unsaved edits once parsed and use names while detailed analysis is pending. Unchanged symbol locations remain clickable after edits in other files. Search again to include new candidates and refresh evidence. Check **Analysis notices** when the index is partial. Closing the investigation clears its in-memory trail.
+5. Try `start command 시작위치 알려줘` and watch the search progress in **Dynsight Investigation**. Local searches include unsaved edits once parsed and use names while detailed analysis is pending. Unchanged symbol locations remain clickable after edits in other files. Search again to include new candidates and refresh evidence. Check **Analysis notices** when the index is partial. Closing the investigation clears its in-memory trail. Each workspace keeps the latest 30 distinct questions. Restarting restores the text without rerunning searches. Click × beside an earlier question to remove it.
 6. Select one of up to three lines starting with `L` at the top of **Dynsight Investigation** to open the source. Expand **More evidence** for additional lines and **#if · Build conditions** for links to the preprocessor directives. Above 256 files or the full evidence limits (20,971,520 UTF-16 units or 300,000 code rows), **Related files only** searches up to 24 files from the ranked candidates with a combined limit of 2,097,152 UTF-16 units. Other files may contain additional evidence. **Symbol search only** appears when the evidence cannot fit. AI explanations require a saved analysis and confirmation before sending.
 7. Optionally run **Dynsight: Explain Code Evidence with AI**. After confirmation the selected provider receives the question and scoped C and header snippets in up to two requests. Account usage may apply. For code questions, **Default model** in Codex uses GPT-6 Luna first. Dynsight requests GPT-6.3 Astra once only if the first answer lacks support and the search finds new relevant source lines. If you select a specific model, both requests use it. Automatic callback analysis settings stay unchanged. **보완** marks locally added lines. **Partial** indicates incomplete evidence. Verify runtime behavior separately.
 8. For a supported answer, **답변 근거** in Relation shows up to three source locations. Relation follows the first available enclosing function or definition and Context previews the cited line. Select a button to open the source. A locked graph stays in place. If you navigate elsewhere while waiting, the answer leaves your selection in place. Local searches and partial answers do not automatically move the graph.
@@ -1002,9 +1009,11 @@ Click **⚠ Dynsight · 5/6 commands** in the status bar to open **Dynsight: Sho
 
 - **Recovered from live compiler** uses GCC arguments observed during a direct CMake build or Ninja invocation on macOS when a rule is unavailable. The fresh Ninja dependency record must agree with the object.
 - **Estimated from this build** uses at least two agreeing C commands from the current build, the fresh dependency file and compatible GCC information. For different source directories, recorded startup macros must also match.
+- **Estimated -I from compiler dependencies** retries preprocessing with one directory when the missing header uniquely matches a fresh dependency under the working directory.
+- **Estimated -D from build text and object string** checks an unexpanded string macro against a literal Make flag and a read-only string in the Arm ELF32 object. With no peers in the source directory, this check requires at least two agreeing commands from child directories with the same output directory. Make expressions and recipes are never executed.
 - **Estimated from identical rebuild** uses previously observed options only for the same target and build invocation with unchanged local inputs and identical object contents.
 
-Estimates require either local preprocessing with matching dependencies or supported object macro records. File-specific defines or include paths may still differ. Confirm the original command before relying on a provisional result. Estimates do not count toward matched commands.
+For Arm ELF32 objects without debug information, both the GCC version and Arm ABI records must agree. These alone cannot establish an option. Dynsight tries one file-specific flag at most. The local dependency set must match the build and a corrected macro must expand in the primary source. For other estimates, Dynsight requires either local preprocessing with matching dependencies or supported object macro records. File-specific defines or include paths may still differ. Confirm the original command before relying on a provisional result. Estimates do not count toward matched commands.
 
 The warning persists across no-op builds and restarts. Rebuild the affected files with verbose output or refresh matching build metadata. The warning clears when every command matches. **Coverage unknown** means current evidence is insufficient to verify the target. Even when all commands match, check preprocessing and link evidence separately.
 
