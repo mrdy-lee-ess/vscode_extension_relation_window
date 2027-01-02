@@ -631,3 +631,16 @@ test('on-demand header analysis validates every input and the exact object befor
   put('one/build/obj/main.o','new object');
   assert.equal(read(),undefined);
 });
+
+test('case aliases cannot mask an unrecorded changed header', {skip:!SearchStore.supported}, t => {
+  const store=SearchStore.temporary();
+  t.after(()=>store.cleanup());
+  const ref={cache:'',target:'app',key:'case'};
+  const aux={source:'aux.c',object:'aux.o'};
+  store.indexBuildHeaders(ref,()=>({target:ref.target,files:['config.h','CONFIG.H','aux.h'],units:[
+    {source:'main.c',object:'main.o',headers:[0]}, {source:'other.c',object:'other.o',headers:[1]}, {...aux,headers:[2]}
+  ]}));
+  const independent=(...names:string[])=>store.independentBuildUnits(ref.key,new Set(names),s=>s.toLowerCase());
+  assert.deepEqual(independent('config.h','new.h'),[]);
+  assert.deepEqual(independent('config.h'),[aux]);
+});

@@ -116,7 +116,7 @@ export interface BuildMacroSummary {
 }
 export interface FileAnalysis {
   enumValues?: { location: Location; entries: [string, number][] }[];
-  context?: { profileId: string; unitId: string; key: string; headerVisits?: number; configurationFingerprint?: string;
+  context?: { profileId: string; unitId: string; key: string; headerVisits?: number; configurationFingerprint?: string; preprocessingFingerprint?: string;
     prepared: import('./preprocessor-context').PreparedOccurrence; macroSummary?: BuildMacroSummary };
   analysisPolicy?: FileAnalysisPolicy;
   uri: string; text: string; symbols: SymbolRecord[]; references: ReferenceRecord[];

@@ -136,10 +136,12 @@ export class SearchStore {
   // evidence across edits. Unknown paths may change include resolution.
   independentBuildUnits(key: string, changed: ReadonlySet<string>, canonical = (path: string) => path): {source: string; object: string}[] {
     if (this.statement('SELECT key FROM build_snapshot').get()?.key !== key) return [];
-    const ids = new Set<number>();
-    for (const row of this.statement('SELECT id, name FROM build_files').all())
-      if (changed.has(canonical(String(row.name)))) ids.add(Number(row.id));
-    if (ids.size !== changed.size) return [];
+    const ids = new Set<number>(), missing = new Set(changed);
+    for (const row of this.statement('SELECT id, name FROM build_files').all()) {
+      const path = canonical(String(row.name));
+      if (changed.has(path)) { ids.add(Number(row.id)); missing.delete(path); }
+    }
+    if (missing.size) return [];
     return this.statement('SELECT source, object, ids FROM build_headers').all().flatMap(row => {
       const source = String(row.source);
       if (changed.has(canonical(source)) || JSON.parse(String(row.ids)).some((id: number) => ids.has(id))) return [];

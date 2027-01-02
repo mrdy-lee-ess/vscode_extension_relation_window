@@ -973,3 +973,77 @@ test('a local dispatch edit does not revisit the entire graph through another fu
   raw[1] = parser.analyze(raw[1].uri, raw[1].text.replaceAll('one','two'));
   assert.ok(!(await run()).includes('file:///p/b.c'), 'a wider edit must not disable subsequent local updates');
 });
+
+test('a stored manual callback requires review when only the including code changes its macro environment', async () => {
+  const { CallbackOverrideStore, makeCallbackOverride } = await import('../src/callback-overrides');
+  const { raw, profile } = await fixture();
+  const build = new BuildAnalysis();
+  const source = raw.find(file => file.uri.endsWith('/a.c'))!;
+  const load = async (mode: number) => {
+    const text = '#undef MODE\n#define MODE ' + mode + '\n' + source.text;
+    const files = await build.prepare(parser, raw.map(f => f === source ? parser.analyze(f.uri, text) : f), profile, new AnalysisWorkBudget());
+    const index = new RelationIndex();
+    parser.derive(files).forEach(f => index.update(f));
+    return index;
+  };
+  const before = await load(1);
+  const dispatch = before.contextsAt('file:///p/inc/ops.h').find(f => f.context?.unitId === profile.units[0].id)!;
+  const site = dispatch.references.find(r => r.kind === 'call' && r.access)!;
+  const id = (name: string) => before.symbolsNamed(name).find(s => s.definition)!.id;
+  const record = makeCallbackOverride(before, site.location, id('first'), id('second'));
+  const saved = new CallbackOverrideStore([record]);
+  assert.equal(saved.resolve(before)[0].status, 'active');
+  const after = await load(2);
+  const updated = after.contextsAt(dispatch.uri).find(f => f.context?.unitId === dispatch.context!.unitId)!;
+  assert.notEqual(updated.context!.prepared.entryEnvironmentFingerprint, dispatch.context!.prepared.entryEnvironmentFingerprint);
+  assert.equal(saved.resolve(after)[0].status, 'needs-review');
+});
+
+test('changing a header rechecks only manual targets in its consuming units', async () => {
+  const { CallbackOverrideStore, makeCallbackOverride } = await import('../src/callback-overrides');
+  const body = (n:string) => '#include "' + n + '.h"\nstatic void one(void){} static void two(void){} void run(void){void (*cb)(void)=HOOK;cb();}';
+  const f = buildFixture({ 'a.c':body('a'), 'b.c':body('b'), 'a.h':'#define HOOK one\n', 'b.h':'#define HOOK one\n' });
+  const raw = [...f.texts].map(([uri,text]) => parser.analyze(uri,text));
+  const units = await Promise.all(['a.c','b.c'].map(name => normalizeCompileContext({
+    profileId:'A',sourceUri:'file:///p/'+name,cwdUri:'file:///p',dialect:'posix',evidence:[],argv:['gcc','-c',name]
+  },f.fs)));
+  const profile = { ...(await fixture()).profile, units }, build = new BuildAnalysis();
+  const load = async () => {
+    const index = new RelationIndex();
+    parser.derive(await build.prepare(parser,raw,profile,new AnalysisWorkBudget())).forEach(file => index.update(file));
+    return index;
+  };
+  const index = await load(), saved = new CallbackOverrideStore();
+  for (const unit of units) {
+    const file = index.contextsAt(unit.sourceUri)[0];
+    const site = file.references.find(r => r.kind === 'call' && r.access)!;
+    const id = (name:string) => file.symbols.find(s => s.name === name && s.definition)!.id;
+    saved.set(makeCallbackOverride(index,site.location,id('one'),id('two')));
+  }
+  assert.deepEqual(saved.resolve(index).map(r=>r.status),['active','active']);
+  const header = raw.findIndex(file => file.uri.endsWith('/a.h'));
+  raw[header] = parser.analyze(raw[header].uri,'#define HOOK two\n');
+  assert.deepEqual(saved.resolve(await load()).map(r=>r.status),['needs-review','active']);
+});
+
+test('a newly visible quoted header cannot borrow compiler lines from the old include search', async () => {
+  const { createHash } = await import('node:crypto');
+  const text = '#include "config.h"\n#if OPTION\nvoid on(void){}\n#else\nvoid off(void){}\n#endif\n';
+  const f = buildFixture({'a.c':text, 'inc/config.h':'#define OPTION 1\n'});
+  const raw = [...f.texts].map(([uri,source])=>parser.analyze(uri,source));
+  const unit = await normalizeCompileContext({profileId:'A',sourceUri:'file:///p/a.c',cwdUri:'file:///p',dialect:'posix',
+    evidence:[],argv:['gcc','-Iinc','-c','a.c','-o','a.o']},f.fs);
+  const conditionInputs=raw.map(({uri,text}):[string,string]=>[uri,createHash('sha256').update(text).digest('hex')]);
+  const profile={...(await fixture()).profile,observed:true,conditionInputs,units:[{...unit,emitted:[3,3]}]};
+  const build = new BuildAnalysis();
+  const functions = async (engine: BuildAnalysis) => {
+    const files = await engine.prepare(parser,raw,profile,new AnalysisWorkBudget());
+    return files.find(file=>file.uri===unit.sourceUri)!.symbols.map(s=>s.name);
+  };
+  assert.deepEqual(await functions(build),['on']);
+  raw.push(parser.analyze('file:///p/config.h','#define OPTION 0\n'));
+  assert.deepEqual(await functions(build),['off']);
+  assert.deepEqual(await functions(new BuildAnalysis()),['off']);
+  raw.pop();
+  assert.deepEqual(await functions(build),['on']);
+});

@@ -123,7 +123,7 @@ export class BuildAnalysis {
     // Compiler line evidence belongs to a translation unit. Without the
     // exact dependency snapshot, conservatively invalidate all of it.
     const recorded = profile.observed && profile.conditionInputs?.length ? profile.conditionInputs : undefined;
-    const changed = new Set<string>();
+    const changed = new Set<string>(), matching = new Set<string>();
     for (const [uri, hash] of recorded ?? []) {
       const key = canonicalBuildUri(uri), file = sources.get(key);
       if (!file) { changed.add(key); continue; }
@@ -133,6 +133,7 @@ export class BuildAnalysis {
         this.hashes.set(file, digest);
       }
       if (digest !== hash) changed.add(key);
+      else matching.add(key);
     }
     const unaffected = changed.size ? independentUnits?.(changed) : undefined;
     const configurationFingerprint = fingerprintBuildInput([profile.fingerprint, scopeKey]);
@@ -150,8 +151,8 @@ export class BuildAnalysis {
       checkMemory();
       const source = getSource(unit.sourceUri); if (!source) continue;
       const evidence = unit.macroConditions || unit.emitted;
-      const verified = !!recorded && !!evidence && (!changed.size ||
-        (!changed.has(canonicalBuildUri(unit.sourceUri)) && unaffected?.has(unit.id) === true));
+      const verified = !!evidence && matching.has(canonicalBuildUri(unit.sourceUri)) &&
+        (!changed.size || unaffected?.has(unit.id) === true);
       const signature = fingerprintBuildInput([unit.fingerprint, configurationFingerprint, verified]);
       const previous = this.cache.get(unit.id);
       if (previous?.unit === signature && previous.source === source && [...previous.dependencies].every(([uri, file]) => getSource(uri) === file)) {
@@ -164,6 +165,7 @@ export class BuildAnalysis {
         // Bound repeated SDK header expansions in a passive, automatic build.
         // Manual configurations retain their original analysis limits.
         headerCharacters: profile.observed ? Math.min(65536,Math.floor(2_000_000/profile.units.length)) : undefined,
+        matchesRecordedInput: verified ? uri => matching.has(canonicalBuildUri(uri)) : undefined,
         macroConditions: verified && useOptions ? unit.macroConditions : undefined,
         emitted: verified && useOptions ? unit.emitted : undefined,
         workBudget: budget, shouldCancel, eligibleHeader, checkMemory, onOccurrence: retainOccurrence
@@ -181,7 +183,10 @@ export class BuildAnalysis {
             occurrence.inactive[0].end === occurrence.text.length && occurrence.uri !== unit.sourceUri) continue;
         const original = getSource(occurrence.uri); if (!original) continue;
         checkMemory(original.text.length);
-        const context = { profileId: profile.id, unitId: unit.id, key: occurrence.key, configurationFingerprint, prepared: occurrence };
+        // The site key survives edits. Saved decisions still depend on the
+        // included files, compiler evidence and macros visible at this site.
+        const preprocessingFingerprint = fingerprintBuildInput([signature, prepared.fingerprint, occurrence.entryEnvironmentFingerprint]);
+        const context = { profileId: profile.id, unitId: unit.id, key: occurrence.key, configurationFingerprint, preprocessingFingerprint, prepared: occurrence };
         const restored = await this.disk?.restore(context.key, original.text, true, original.expandMacros !== false,
           original.analysisPolicy?.propagateCallbacks !== false, context);
         const compatible = restored?.raw.context && (restored.raw.context === context || fingerprintBuildInput(restored.raw.context) === fingerprintBuildInput(context)) &&

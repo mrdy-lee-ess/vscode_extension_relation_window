@@ -103,6 +103,7 @@ export function integerCondition(expression: string, env: ConditionMacros, close
 export async function preparePreprocessorContext(unit: CompileUnitContext, fs: BuildFileSystem, text: string,
   control: { shouldCancel?: () => boolean; workBudget: AnalysisWorkBudget; eligibleHeader: (uri: string) => boolean;
     headerCharacters?: number;
+    matchesRecordedInput?: (uri: string) => boolean;
     emitted?: number[];
     macroConditions?: [number,boolean][];
     headerDefinitions?: ReadonlySet<number>;
@@ -150,11 +151,15 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
     const previous = identities.get(signature); if (previous) return previous;
     identities.set(signature, fallback); return fallback;
   }
+  let compilerEvidenceValid = true;
   async function read(uri: string) {
     if (texts.has(uri)) return texts.get(uri);
     const value = await fs.readText(uri); texts.set(uri, value);
     result.dependencies.push({ uri, digest: fingerprintBuildInput(value ?? null) });
     if (value === undefined) result.missingCandidates.push(uri);
+    // A newly added file can shadow a recorded header earlier in the
+    // include search even when every original input still matches.
+    else if (control.matchesRecordedInput && !control.matchesRecordedInput(uri)) compilerEvidenceValid = false;
     return value;
   }
   const origin = { ...locationIn(text, unit.sourceUri)(0, 0), context: 'command:' + unit.id };
@@ -330,7 +335,7 @@ export async function preparePreprocessorContext(unit: CompileUnitContext, fs: B
       n = last - 1;
       const test = (kind: string): Truth => {
         if(control.headerBranches?.has(location.line+1))return control.headerBranches.get(location.line+1);
-        const observed = choices?.get(location.start) ?? recorded?.get(location.line+1);
+        const observed = compilerEvidenceValid ? choices?.get(location.start) ?? recorded?.get(location.line+1) : undefined;
         if (observed !== undefined) return observed;
         if (kind === 'ifdef' || kind === 'ifndef' || kind === 'elifdef' || kind === 'elifndef') {
           const name = tail[0]?.text, known = env.has(name) ? env.get(name) === undefined ? undefined : env.get(name) !== null : unit.builtins === 'known' ? false : undefined;
